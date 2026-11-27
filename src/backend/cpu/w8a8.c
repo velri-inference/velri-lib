@@ -20,6 +20,11 @@ static void pack_weights(const int8_t *w, size_t ws, size_t channels, size_t dep
     for (size_t c = 0; c < channels; c += NR)
         pack_panel(w + c * ws, ws, dst + c * depth, depth);
 }
+
+static void compute_row_corrections(const int8_t *x, size_t xs, size_t r0, size_t r1, size_t depth,
+                                    uint32_t *out) {
+    for (size_t r = r0; r < r1; ++r) out[r] = row_correction(x + r * xs, depth);
+}
 #else
 /* The signed 32-channel panels are also consumed by the existing Slang decode kernel. */
 enum { NR = VELRI_W8A8_SIGNED_PANEL_WIDTH, ROW_BLOCK = 128 };
@@ -69,25 +74,27 @@ static void direct_row(const int8_t *x, const int8_t *w, size_t ws, bool packed,
 VELRI_W8A8_NOINLINE static void run_tiled(const int8_t *x, size_t xs, const int8_t *w, size_t ws,
                                           bool packed, const float *bias, const float *xscale,
                                           const float *wscale, float *y, size_t ys, size_t r0,
-                                          size_t r1, size_t c0, size_t c1, size_t depth) {
+                                          size_t r1, size_t c0, size_t c1, size_t depth,
+                                          const uint32_t *pre_corr) {
 #if defined(VELRI_W8A8_USE_VNNI)
     alignas(64) uint8_t scratch[2 * KC * NR];
     uint32_t corrections[ROW_BLOCK];
+#else
+    (void)pre_corr;
 #endif
     alignas(64) uint32_t sums[ROW_BLOCK * NR];
     for (size_t rb = r0; rb < r1; rb += ROW_BLOCK) {
         size_t height = r1 - rb < ROW_BLOCK ? r1 - rb : ROW_BLOCK;
         size_t block_depth = KC;
 #if defined(VELRI_W8A8_USE_VNNI)
-        for (size_t r = 0; r < height; ++r)
-            corrections[r] = row_correction(x + (rb + r) * xs, depth);
-        /* A prepared panel needs no repacking scratch. Small row blocks stream the
-           full panel from L2 without spilling partial sums; large blocks reuse L1D. */
-        if (packed) {
-            block_depth = (height <= MR) ? depth : 2U * KC;
-        } else if (height <= 128U) {
-            block_depth = 2U * KC;
+        const uint32_t *row_corr = pre_corr ? pre_corr + rb : corrections;
+        if (!pre_corr) {
+            for (size_t r = 0; r < height; ++r)
+                corrections[r] = row_correction(x + (rb + r) * xs, depth);
         }
+        /* Keep each 64-column K-panel (32 KiB at 2*KC=512) resident in L1D across
+           all rows; single-tile GEMV streams full depth without touching sums[]. */
+        block_depth = (packed && height <= MR) ? depth : 2U * KC;
 #endif
         for (size_t c = c0 - c0 % NR; c < c1; c += NR) {
             size_t begin = c0 > c ? c0 - c : 0;
@@ -99,7 +106,7 @@ VELRI_W8A8_NOINLINE static void run_tiled(const int8_t *x, size_t xs, const int8
                 .row_scale = xscale + rb,
                 .column_scale = wscale + c,
                 .bias = bias ? bias + c : nullptr,
-                .correction = corrections,
+                .correction = row_corr,
                 .lanes = (UINT64_MAX << begin) & (UINT64_MAX >> (NR - end)),
             };
 #endif
@@ -135,12 +142,14 @@ VELRI_W8A8_NOINLINE static void run_tiled(const int8_t *x, size_t xs, const int8
 
 static void run(const int8_t *x, size_t xs, const int8_t *w, size_t ws, bool packed,
                 const float *bias, const float *xscale, const float *wscale, float *y, size_t ys,
-                size_t r0, size_t r1, size_t c0, size_t c1, size_t depth, bool direct) {
+                size_t r0, size_t r1, size_t c0, size_t c1, size_t depth, bool direct,
+                const uint32_t *pre_corr) {
     if (r0 >= r1 || c0 >= c1) return;
 #if defined(VELRI_W8A8_USE_VNNI)
     if (direct) {
         for (size_t r = r0; r < r1; ++r) {
-            uint32_t corr = packed ? row_correction(x + r * xs, depth) : 0U;
+            uint32_t corr = packed ? (pre_corr ? pre_corr[r] : row_correction(x + r * xs, depth))
+                                   : 0U;
             direct_row(x + r * xs, w, ws, packed, y + r * ys, c0, c1, depth, corr, xscale + r,
                        wscale, bias);
         }
@@ -149,12 +158,13 @@ static void run(const int8_t *x, size_t xs, const int8_t *w, size_t ws, bool pac
 #else
     (void)direct;
 #endif
-    run_tiled(x, xs, w, ws, packed, bias, xscale, wscale, y, ys, r0, r1, c0, c1, depth);
+    run_tiled(x, xs, w, ws, packed, bias, xscale, wscale, y, ys, r0, r1, c0, c1, depth, pre_corr);
 }
 
 const velri_w8a8_kernel VELRI_W8A8_VARIANT = {
 #if defined(VELRI_W8A8_USE_VNNI)
     .pack = pack_weights,
+    .row_corr = compute_row_corrections,
 #endif
     .run = run,
 };

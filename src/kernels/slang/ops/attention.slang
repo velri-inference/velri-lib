@@ -5,6 +5,7 @@ module attention;
 import numeric;
 import activations;
 import key_iter;
+import linear_cpu;
 
 public void kv_append_cpu(
     Ptr<float, Access.Read> k_in, uint k_stride,
@@ -192,7 +193,500 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint, TIter : IKe
     }
 }
 
-public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint>(
+float softmax_tile_row_cpu(
+    float scores[32], out float probs[32], uint bk,
+    uint pos, uint r_start, uint r_len, bool interior,
+    inout float m, inout float l)
+{
+    if (interior) {
+        float blk_max = kNegInfSentinel;
+        if (bk == 32u) {
+            for (uint j = 0u; j < 32u; ++j) {
+                float s = scores[j];
+                blk_max = select(s > blk_max, s, blk_max);
+            }
+        } else {
+            for (uint j = 0u; j < bk; ++j) {
+                float s = scores[j];
+                blk_max = select(s > blk_max, s, blk_max);
+            }
+        }
+        float m_new = select(blk_max > m, blk_max, m);
+        float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
+        l *= alpha;
+        float blk_l = 0.0f;
+        if (bk == 32u) {
+            for (uint j = 0u; j < 32u; ++j) {
+                float p = fast_expf(scores[j] - m_new);
+                probs[j] = p;
+                blk_l += p;
+            }
+        } else {
+            for (uint j = 0u; j < bk; ++j) {
+                float p = fast_expf(scores[j] - m_new);
+                probs[j] = p;
+                blk_l += p;
+            }
+        }
+        l += blk_l;
+        m = m_new;
+        return alpha;
+    }
+
+    uint r_end = r_start + r_len;
+    float blk_max = kNegInfSentinel;
+    bool any_vis = false;
+    for (uint j = 0u; j < bk; ++j) {
+        uint key = pos + j;
+        if (key >= r_start && key < r_end) {
+            float s = scores[j];
+            blk_max = select(s > blk_max, s, blk_max);
+            any_vis = true;
+        }
+    }
+    if (!any_vis) {
+        for (uint j = 0u; j < bk; ++j) probs[j] = 0.0f;
+        return 1.0f;
+    }
+    float m_new = select(blk_max > m, blk_max, m);
+    float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
+    l *= alpha;
+    float blk_l = 0.0f;
+    for (uint j = 0u; j < bk; ++j) {
+        uint key = pos + j;
+        float p = (key >= r_start && key < r_end) ? fast_expf(scores[j] - m_new) : 0.0f;
+        probs[j] = p;
+        blk_l += p;
+    }
+    l += blk_l;
+    m = m_new;
+    return alpha;
+}
+
+// Q-tiled (MR=4, BK=32) online FlashAttention microkernel for head_dim == 64.
+// Reuses every K and V vector across 4 query rows and holds all 4x64 outputs in 16 ZMM regs.
+void attention_online_q4_fixed<let DK : uint, let DV : uint>(
+    Ptr<float, Access.Read> q0_ptr, Ptr<float, Access.Read> q1_ptr,
+    Ptr<float, Access.Read> q2_ptr, Ptr<float, Access.Read> q3_ptr,
+    Ptr<float, Access.Read> k_head, uint64_t krs64,
+    Ptr<float, Access.Read> v_head, uint64_t vrs64,
+    Ptr<float> o0_ptr, Ptr<float> o1_ptr, Ptr<float> o2_ptr, Ptr<float> o3_ptr,
+    float scale, DenseRangeIter r0, DenseRangeIter r1, DenseRangeIter r2, DenseRangeIter r3)
+{
+    uint start_all = r0.start;
+    uint end_all = r3.start + r3.len;
+    if (start_all >= end_all) {
+        for (uint d = 0u; d < DV; ++d) {
+            o0_ptr[d] = 0.0f; o1_ptr[d] = 0.0f; o2_ptr[d] = 0.0f; o3_ptr[d] = 0.0f;
+        }
+        return;
+    }
+    uint common_start = r3.start;
+    uint common_end = r0.start + r0.len;
+
+    float q0[DK], q1[DK], q2[DK], q3[DK];
+    float acc0[DV], acc1[DV], acc2[DV], acc3[DV];
+    for (uint d = 0u; d < DK; ++d) {
+        q0[d] = q0_ptr[d]; q1[d] = q1_ptr[d]; q2[d] = q2_ptr[d]; q3[d] = q3_ptr[d];
+    }
+    for (uint d = 0u; d < DV; ++d) {
+        acc0[d] = 0.0f; acc1[d] = 0.0f; acc2[d] = 0.0f; acc3[d] = 0.0f;
+    }
+
+    float m0 = kNegInfSentinel, m1 = kNegInfSentinel, m2 = kNegInfSentinel, m3 = kNegInfSentinel;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+    float s0[32], s1[32], s2[32], s3[32];
+    float p0[32], p1[32], p2[32], p3[32];
+
+    for (uint pos = start_all; pos < end_all; pos += 32u) {
+        uint bk = min(32u, end_all - pos);
+        uint kj = 0u;
+        // 2-key unroll: 16 Q ZMMs + 8 dot ZMMs + 2 K ZMMs = 26 <= 32 ZMMs (zero stack spills).
+        for (; kj + 2u <= bk; kj += 2u) {
+            Ptr<float, Access.Read> k0 = k_head + uint64_t(pos + kj + 0u) * krs64;
+            Ptr<float, Access.Read> k1 = k_head + uint64_t(pos + kj + 1u) * krs64;
+            float d00 = 0.0f, d01 = 0.0f;
+            float d10 = 0.0f, d11 = 0.0f;
+            float d20 = 0.0f, d21 = 0.0f;
+            float d30 = 0.0f, d31 = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float qa = q0[d], qb = q1[d], qc = q2[d], qd = q3[d];
+                float ka = k0[d], kb = k1[d];
+                d00 += qa * ka; d01 += qa * kb;
+                d10 += qb * ka; d11 += qb * kb;
+                d20 += qc * ka; d21 += qc * kb;
+                d30 += qd * ka; d31 += qd * kb;
+            }
+            s0[kj + 0u] = d00 * scale; s0[kj + 1u] = d01 * scale;
+            s1[kj + 0u] = d10 * scale; s1[kj + 1u] = d11 * scale;
+            s2[kj + 0u] = d20 * scale; s2[kj + 1u] = d21 * scale;
+            s3[kj + 0u] = d30 * scale; s3[kj + 1u] = d31 * scale;
+        }
+        for (; kj < bk; ++kj) {
+            Ptr<float, Access.Read> kk = k_head + uint64_t(pos + kj) * krs64;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float kv = kk[d];
+                d0 += q0[d] * kv; d1 += q1[d] * kv; d2 += q2[d] * kv; d3 += q3[d] * kv;
+            }
+            s0[kj] = d0 * scale; s1[kj] = d1 * scale; s2[kj] = d2 * scale; s3[kj] = d3 * scale;
+        }
+
+        bool interior = (pos >= common_start) && (pos + bk <= common_end);
+        float a0 = softmax_tile_row_cpu(s0, p0, bk, pos, r0.start, r0.len, interior, m0, l0);
+        float a1 = softmax_tile_row_cpu(s1, p1, bk, pos, r1.start, r1.len, interior, m1, l1);
+        float a2 = softmax_tile_row_cpu(s2, p2, bk, pos, r2.start, r2.len, interior, m2, l2);
+        float a3 = softmax_tile_row_cpu(s3, p3, bk, pos, r3.start, r3.len, interior, m3, l3);
+        if (a0 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc0[d] *= a0; }
+        if (a1 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc1[d] *= a1; }
+        if (a2 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc2[d] *= a2; }
+        if (a3 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc3[d] *= a3; }
+
+        uint vj = 0u;
+        for (; vj + 2u <= bk; vj += 2u) {
+            float w0a = p0[vj + 0u], w1a = p1[vj + 0u], w2a = p2[vj + 0u], w3a = p3[vj + 0u];
+            float w0b = p0[vj + 1u], w1b = p1[vj + 1u], w2b = p2[vj + 1u], w3b = p3[vj + 1u];
+            Ptr<float, Access.Read> va = v_head + uint64_t(pos + vj + 0u) * vrs64;
+            Ptr<float, Access.Read> vb = v_head + uint64_t(pos + vj + 1u) * vrs64;
+            for (uint d = 0u; d < DV; ++d) {
+                float vda = va[d];
+                float vdb = vb[d];
+                acc0[d] += w0a * vda + w0b * vdb;
+                acc1[d] += w1a * vda + w1b * vdb;
+                acc2[d] += w2a * vda + w2b * vdb;
+                acc3[d] += w3a * vda + w3b * vdb;
+            }
+        }
+        for (; vj < bk; ++vj) {
+            float w0 = p0[vj], w1 = p1[vj], w2 = p2[vj], w3 = p3[vj];
+            Ptr<float, Access.Read> vrow = v_head + uint64_t(pos + vj) * vrs64;
+            for (uint d = 0u; d < DV; ++d) {
+                float vd = vrow[d];
+                acc0[d] += w0 * vd;
+                acc1[d] += w1 * vd;
+                acc2[d] += w2 * vd;
+                acc3[d] += w3 * vd;
+            }
+        }
+    }
+
+    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    float inv2 = (l2 > 0.0f) ? (1.0f / l2) : 0.0f;
+    float inv3 = (l3 > 0.0f) ? (1.0f / l3) : 0.0f;
+    for (uint d = 0u; d < DV; ++d) {
+        o0_ptr[d] = acc0[d] * inv0;
+        o1_ptr[d] = acc1[d] * inv1;
+        o2_ptr[d] = acc2[d] * inv2;
+        o3_ptr[d] = acc3[d] * inv3;
+    }
+}
+
+// Q-tiled (MR=2, BK=32) online FlashAttention microkernel for head_dim == 128 (2x128 = 16 ZMM regs).
+void attention_online_q2_fixed<let DK : uint, let DV : uint>(
+    Ptr<float, Access.Read> q0_ptr, Ptr<float, Access.Read> q1_ptr,
+    Ptr<float, Access.Read> k_head, uint64_t krs64,
+    Ptr<float, Access.Read> v_head, uint64_t vrs64,
+    Ptr<float> o0_ptr, Ptr<float> o1_ptr,
+    float scale, DenseRangeIter r0, DenseRangeIter r1)
+{
+    uint start_all = r0.start;
+    uint end_all = r1.start + r1.len;
+    if (start_all >= end_all) {
+        for (uint d = 0u; d < DV; ++d) { o0_ptr[d] = 0.0f; o1_ptr[d] = 0.0f; }
+        return;
+    }
+    uint common_start = r1.start;
+    uint common_end = r0.start + r0.len;
+
+    float q0[DK], q1[DK];
+    float acc0[DV], acc1[DV];
+    for (uint d = 0u; d < DK; ++d) { q0[d] = q0_ptr[d]; q1[d] = q1_ptr[d]; }
+    for (uint d = 0u; d < DV; ++d) { acc0[d] = 0.0f; acc1[d] = 0.0f; }
+
+    float m0 = kNegInfSentinel, m1 = kNegInfSentinel;
+    float l0 = 0.0f, l1 = 0.0f;
+    float s0[32], s1[32], p0[32], p1[32];
+
+    for (uint pos = start_all; pos < end_all; pos += 32u) {
+        uint bk = min(32u, end_all - pos);
+        uint kj = 0u;
+        for (; kj + 4u <= bk; kj += 4u) {
+            Ptr<float, Access.Read> k0 = k_head + uint64_t(pos + kj + 0u) * krs64;
+            Ptr<float, Access.Read> k1 = k_head + uint64_t(pos + kj + 1u) * krs64;
+            Ptr<float, Access.Read> k2 = k_head + uint64_t(pos + kj + 2u) * krs64;
+            Ptr<float, Access.Read> k3 = k_head + uint64_t(pos + kj + 3u) * krs64;
+            float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+            float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float qa = q0[d], qb = q1[d];
+                float ka = k0[d], kb = k1[d], kc = k2[d], kd = k3[d];
+                d00 += qa * ka; d01 += qa * kb; d02 += qa * kc; d03 += qa * kd;
+                d10 += qb * ka; d11 += qb * kb; d12 += qb * kc; d13 += qb * kd;
+            }
+            s0[kj + 0u] = d00 * scale; s0[kj + 1u] = d01 * scale; s0[kj + 2u] = d02 * scale; s0[kj + 3u] = d03 * scale;
+            s1[kj + 0u] = d10 * scale; s1[kj + 1u] = d11 * scale; s1[kj + 2u] = d12 * scale; s1[kj + 3u] = d13 * scale;
+        }
+        for (; kj < bk; ++kj) {
+            Ptr<float, Access.Read> kk = k_head + uint64_t(pos + kj) * krs64;
+            float d0 = 0.0f, d1 = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float kv = kk[d];
+                d0 += q0[d] * kv; d1 += q1[d] * kv;
+            }
+            s0[kj] = d0 * scale; s1[kj] = d1 * scale;
+        }
+
+        bool interior = (pos >= common_start) && (pos + bk <= common_end);
+        float a0 = softmax_tile_row_cpu(s0, p0, bk, pos, r0.start, r0.len, interior, m0, l0);
+        float a1 = softmax_tile_row_cpu(s1, p1, bk, pos, r1.start, r1.len, interior, m1, l1);
+        if (a0 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc0[d] *= a0; }
+        if (a1 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc1[d] *= a1; }
+
+        for (uint j = 0u; j < bk; ++j) {
+            float w0 = p0[j], w1 = p1[j];
+            Ptr<float, Access.Read> vj = v_head + uint64_t(pos + j) * vrs64;
+            for (uint d = 0u; d < DV; ++d) {
+                float vd = vj[d];
+                acc0[d] += w0 * vd;
+                acc1[d] += w1 * vd;
+            }
+        }
+    }
+
+    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    for (uint d = 0u; d < DV; ++d) {
+        o0_ptr[d] = acc0[d] * inv0;
+        o1_ptr[d] = acc1[d] * inv1;
+    }
+}
+
+[ForceInline] float softmax_tile_row_inplace_cpu<let BK : uint>(
+    Ptr<float> sp, uint bk, float scale,
+    uint pos, uint r_start, uint r_len, bool interior,
+    inout float m, inout float l)
+{
+    if (interior && bk == BK) {
+        float blk_max = kNegInfSentinel;
+        for (uint j = 0u; j < BK; ++j) {
+            float s = sp[j] * scale;
+            blk_max = select(s > blk_max, s, blk_max);
+        }
+        float m_new = select(blk_max > m, blk_max, m);
+        float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
+        l *= alpha;
+        float blk_l = 0.0f;
+        for (uint j = 0u; j < BK; ++j) {
+            float p = fast_expf(sp[j] * scale - m_new);
+            sp[j] = p;
+            blk_l += p;
+        }
+        l += blk_l;
+        m = m_new;
+        return alpha;
+    }
+    if (interior) {
+        float blk_max = kNegInfSentinel;
+        for (uint j = 0u; j < bk; ++j) {
+            float s = sp[j] * scale;
+            blk_max = select(s > blk_max, s, blk_max);
+        }
+        float m_new = select(blk_max > m, blk_max, m);
+        float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
+        l *= alpha;
+        float blk_l = 0.0f;
+        for (uint j = 0u; j < bk; ++j) {
+            float p = fast_expf(sp[j] * scale - m_new);
+            sp[j] = p;
+            blk_l += p;
+        }
+        l += blk_l;
+        m = m_new;
+        return alpha;
+    }
+
+    uint r_end = r_start + r_len;
+    float blk_max = kNegInfSentinel;
+    bool any_vis = false;
+    for (uint j = 0u; j < bk; ++j) {
+        uint key = pos + j;
+        if (key >= r_start && key < r_end) {
+            float s = sp[j] * scale;
+            blk_max = select(s > blk_max, s, blk_max);
+            any_vis = true;
+        }
+    }
+    if (!any_vis) {
+        for (uint j = 0u; j < bk; ++j) sp[j] = 0.0f;
+        return 1.0f;
+    }
+    float m_new = select(blk_max > m, blk_max, m);
+    float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
+    l *= alpha;
+    float blk_l = 0.0f;
+    for (uint j = 0u; j < bk; ++j) {
+        uint key = pos + j;
+        float p = (key >= r_start && key < r_end) ? fast_expf(sp[j] * scale - m_new) : 0.0f;
+        sp[j] = p;
+        blk_l += p;
+    }
+    l += blk_l;
+    m = m_new;
+    return alpha;
+}
+
+[ForceInline] void attn_run_gemm_rows<let QT : uint, let NR : int, let ZERO_INIT : bool>(
+    Ptr<float, Access.Read> a, uint lda, Ptr<float, Access.Read> b,
+    Ptr<float, Access.Read> c_src, uint lds, Ptr<float> c_dst, uint ldd, uint kc)
+{
+    if (QT == 32u) {
+        // 4 x 6 + 2 x 4 = 32 queries (6-row microkernel maximizes B reuse in 24 ZMMs).
+        [ForceUnroll] for (uint rb = 0u; rb < 24u; rb += 6u) {
+            gemm_mk_f32<6, NR, ZERO_INIT>(
+                a + rb * lda, lda, b, c_src + rb * lds, lds, c_dst + rb * ldd, ldd, kc);
+        }
+        [ForceUnroll] for (uint rb = 24u; rb < 32u; rb += 4u) {
+            gemm_mk_f32<4, NR, ZERO_INIT>(
+                a + rb * lda, lda, b, c_src + rb * lds, lds, c_dst + rb * ldd, ldd, kc);
+        }
+    } else {
+        [ForceUnroll] for (uint rb = 0u; rb < QT; rb += 4u) {
+            gemm_mk_f32<4, NR, ZERO_INIT>(
+                a + rb * lda, lda, b, c_src + rb * lds, lds, c_dst + rb * ldd, ldd, kc);
+        }
+    }
+}
+
+// BLIS-GEMM online FlashAttention microkernel (QT = 32 on AVX-512 D=64, 16 on D=128 / AVX2).
+// Reuses linear_cpu.slang's pack_b_f32 + gemm_mk_f32 (zero gathers/scatters, zero horizontal
+// dot reductions, direct zero-copy PV on contiguous V when DV == 64 on AVX-512).
+void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, let QT : uint>(
+    Ptr<float, Access.Read> q_base, uint64_t qs64,
+    Ptr<float, Access.Read> k_head, uint64_t krs64,
+    Ptr<float, Access.Read> v_head, uint64_t vrs64,
+    Ptr<float> o_base, uint64_t os64,
+    float scale, uint kv_pos, uint t0, uint active_t, uint sliding_window, uint causal)
+{
+    uint r_start[QT];
+    uint r_len[QT];
+    uint start_all = 0xFFFFFFFFu;
+    uint end_all = 0u;
+    uint common_start = 0u;
+    uint common_end = 0xFFFFFFFFu;
+    for (uint q = 0u; q < QT; ++q) {
+        DenseRangeIter it =
+            make_dense_range_iter(kv_pos, t0 + q, active_t, 0xFFFFFFFFu, sliding_window, causal);
+        uint rs = it.start;
+        uint re = it.start + it.len;
+        r_start[q] = rs;
+        r_len[q] = it.len;
+        if (it.len > 0u) {
+            if (rs < start_all) start_all = rs;
+            if (re > end_all) end_all = re;
+        }
+        if (rs > common_start) common_start = rs;
+        if (re < common_end) common_end = re;
+    }
+    if (start_all >= end_all) {
+        for (uint q = 0u; q < QT; ++q) {
+            Ptr<float> op = o_base + uint64_t(q) * os64;
+            for (uint d = 0u; d < DV; ++d) op[d] = 0.0f;
+        }
+        return;
+    }
+
+    // Copy QT Q rows into contiguous L1D buffer; reuse one sp[QT * BK] buffer in-place for
+    // scores -> probs so QT=32, BK=64 stays within 40 KiB (< 48 KiB L1D).
+    float q_buf[QT * DK];
+    float4 kt4[DK * (BK / 4u)];
+    float sp[QT * BK];
+    float acc[QT * DV];
+    q_buf[0] = 0.0f; kt4[0] = float4(0.0f); sp[0] = 0.0f; acc[0] = 0.0f;
+
+    Ptr<float> q_wr = &q_buf[0];
+    Ptr<float, Access.Read> q_rd = Ptr<float, Access.Read>(&q_buf[0]);
+    Ptr<float> kt_wr = Ptr<float>(&kt4[0]);
+    Ptr<float, Access.Read> kt_rd = Ptr<float, Access.Read>(&kt4[0]);
+    Ptr<float> sp_wr = &sp[0];
+    Ptr<float, Access.Read> sp_rd = Ptr<float, Access.Read>(&sp[0]);
+    Ptr<float> acc_wr = &acc[0];
+    Ptr<float, Access.Read> acc_rd = Ptr<float, Access.Read>(&acc[0]);
+
+    for (uint q = 0u; q < QT; ++q) {
+        Ptr<float, Access.Read> qp = q_base + uint64_t(q) * qs64;
+        Ptr<float> dst = q_wr + q * DK;
+        for (uint d = 0u; d < DK; ++d) dst[d] = qp[d];
+    }
+
+    float m[QT];
+    float l[QT];
+    for (uint q = 0u; q < QT; ++q) {
+        m[q] = kNegInfSentinel;
+        l[q] = 0.0f;
+    }
+
+    static const uint kPvNr = (BK >= 32u) ? 64u : 16u;
+    bool direct_v = (BK >= 32u) && (DV == 64u) && (vrs64 == 64ULL);
+
+    for (uint pos = start_all; pos < end_all; pos += BK) {
+        uint bk = min(BK, end_all - pos);
+        bool first_tile = (pos == start_all);
+
+        // 1. Pack K[pos..pos+bk) into kt4[DK x BK] and compute S[QT x BK] = Q[QT x DK] * kt.
+        pack_b_f32<ElemF32, int(BK), false>(k_head, uint(krs64), pos, bk, 0u, DK, &kt4[0], false);
+        attn_run_gemm_rows<QT, int(BK), true>(
+            q_rd, DK, kt_rd, sp_rd, BK, sp_wr, BK, DK);
+
+        // 2. Online softmax per query row (in-place scores -> probs, vectorized across BK lanes).
+        bool interior = (pos >= common_start) && (pos + bk <= common_end);
+        for (uint r = 0u; r < QT; ++r) {
+            float alpha = softmax_tile_row_inplace_cpu<BK>(
+                sp_wr + r * BK, bk, scale,
+                pos, r_start[r], r_len[r], interior, m[r], l[r]);
+            if (!first_tile && alpha != 1.0f) {
+                Ptr<float> ar = acc_wr + r * DV;
+                for (uint d = 0u; d < DV; ++d) ar[d] *= alpha;
+            }
+        }
+
+        // 3. PV: acc[QT x DV] += probs[QT x bk] * V[pos..pos+bk, 0..DV).
+        if (direct_v) {
+            Ptr<float, Access.Read> vp = v_head + uint64_t(pos) * vrs64;
+            if (first_tile) {
+                attn_run_gemm_rows<QT, 64, true>(sp_rd, BK, vp, acc_rd, DV, acc_wr, DV, bk);
+            } else {
+                attn_run_gemm_rows<QT, 64, false>(sp_rd, BK, vp, acc_rd, DV, acc_wr, DV, bk);
+            }
+        } else {
+            for (uint d0 = 0u; d0 < DV; d0 += kPvNr) {
+                for (uint j = 0u; j < bk; ++j) {
+                    Ptr<float, Access.Read> vj = v_head + uint64_t(pos + j) * vrs64 + d0;
+                    Ptr<float> vt = kt_wr + j * kPvNr;
+                    for (uint d = 0u; d < kPvNr; ++d) vt[d] = vj[d];
+                }
+                if (first_tile) {
+                    attn_run_gemm_rows<QT, int(kPvNr), true>(
+                        sp_rd, BK, kt_rd, acc_rd + d0, DV, acc_wr + d0, DV, bk);
+                } else {
+                    attn_run_gemm_rows<QT, int(kPvNr), false>(
+                        sp_rd, BK, kt_rd, acc_rd + d0, DV, acc_wr + d0, DV, bk);
+                }
+            }
+        }
+    }
+
+    for (uint q = 0u; q < QT; ++q) {
+        float inv = (l[q] > 0.0f) ? (1.0f / l[q]) : 0.0f;
+        Ptr<float, Access.Read> ar = acc_rd + q * DV;
+        Ptr<float> op = o_base + uint64_t(q) * os64;
+        for (uint d = 0u; d < DV; ++d) {
+            op[d] = ar[d] * inv;
+        }
+    }
+}
+
+public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, let BK : uint = 32u>(
     Ptr<float, Access.Read> q, uint q_stride,
     Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
     Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
@@ -202,7 +696,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint>(
     uint sliding_window, uint causal)
 {
     if (d_k == 0u || d_k > MAX_DK || d_v == 0u || d_v > MAX_DV ||
-        n_heads == 0u || n_kv_heads == 0u) {
+        n_heads == 0u || n_kv_heads == 0u || active_t == 0u) {
         return;
     }
 
@@ -216,20 +710,86 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint>(
     uint64_t dk64 = uint64_t(d_k);
     uint64_t dv64 = uint64_t(d_v);
 
-    for (uint w = w0; w < w1; ++w) {
-        uint t = w / n_heads;
-        uint h = w - t * n_heads;
+    // Head-major work partitioning (w = h * active_t + t) balances causal triangular work
+    // evenly across threads and keeps one KV head resident in each core's private L2 cache.
+    uint w = w0;
+    while (w < w1) {
+        uint h = w / active_t;
+        uint t_lo = w - h * active_t;
+        uint count = min(active_t - t_lo, w1 - w);
+        uint t_hi = t_lo + count;
         uint kvh = h / heads_per_kv;
 
-        DenseRangeIter iter =
-            make_dense_range_iter(kv_pos, t, active_t, 0xFFFFFFFFu, sliding_window, causal);
-
-        Ptr<float, Access.Read> q_ptr = q + uint64_t(t) * qs64 + uint64_t(h) * dk64;
         Ptr<float, Access.Read> k_head = k_cache + uint64_t(kvh) * khs64;
         Ptr<float, Access.Read> v_head = v_cache + uint64_t(kvh) * vhs64;
-        Ptr<float> o_ptr = out + uint64_t(t) * os64 + uint64_t(h) * dv64;
+        uint64_t q_h_off = uint64_t(h) * dk64;
+        uint64_t o_h_off = uint64_t(h) * dv64;
 
-        attention_online_core_cpu<MAX_DK, MAX_DV, DenseRangeIter>(
-            q_ptr, k_head, krs64, v_head, vrs64, o_ptr, d_k, d_v, scale, iter);
+        uint t = t_lo;
+        if (MAX_DK == 256u && d_k == 64u && d_v == 64u) {
+            if (BK >= 32u) {
+                for (; t + 32u <= t_hi; t += 32u) {
+                    attention_online_gemm_fixed<64u, 64u, BK, 32u>(
+                        q + uint64_t(t) * qs64 + q_h_off, qs64,
+                        k_head, krs64, v_head, vrs64,
+                        out + uint64_t(t) * os64 + o_h_off, os64,
+                        scale, kv_pos, t, active_t, sliding_window, causal);
+                }
+                for (; t + 16u <= t_hi; t += 16u) {
+                    attention_online_gemm_fixed<64u, 64u, BK, 16u>(
+                        q + uint64_t(t) * qs64 + q_h_off, qs64,
+                        k_head, krs64, v_head, vrs64,
+                        out + uint64_t(t) * os64 + o_h_off, os64,
+                        scale, kv_pos, t, active_t, sliding_window, causal);
+                }
+            }
+            for (; t + 4u <= t_hi; t += 4u) {
+                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                DenseRangeIter r2 = make_dense_range_iter(kv_pos, t + 2u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                DenseRangeIter r3 = make_dense_range_iter(kv_pos, t + 3u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                attention_online_q4_fixed<64u, 64u>(
+                    q + uint64_t(t + 0u) * qs64 + q_h_off,
+                    q + uint64_t(t + 1u) * qs64 + q_h_off,
+                    q + uint64_t(t + 2u) * qs64 + q_h_off,
+                    q + uint64_t(t + 3u) * qs64 + q_h_off,
+                    k_head, krs64, v_head, vrs64,
+                    out + uint64_t(t + 0u) * os64 + o_h_off,
+                    out + uint64_t(t + 1u) * os64 + o_h_off,
+                    out + uint64_t(t + 2u) * os64 + o_h_off,
+                    out + uint64_t(t + 3u) * os64 + o_h_off,
+                    scale, r0, r1, r2, r3);
+            }
+        } else if (MAX_DK == 256u && d_k == 128u && d_v == 128u) {
+            if (BK >= 32u) {
+                static const uint kBk128 = (BK >= 32u) ? 32u : BK;
+                for (; t + 16u <= t_hi; t += 16u) {
+                    attention_online_gemm_fixed<128u, 128u, kBk128, 16u>(
+                        q + uint64_t(t) * qs64 + q_h_off, qs64,
+                        k_head, krs64, v_head, vrs64,
+                        out + uint64_t(t) * os64 + o_h_off, os64,
+                        scale, kv_pos, t, active_t, sliding_window, causal);
+                }
+            }
+            for (; t + 2u <= t_hi; t += 2u) {
+                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal);
+                attention_online_q2_fixed<128u, 128u>(
+                    q + uint64_t(t + 0u) * qs64 + q_h_off,
+                    q + uint64_t(t + 1u) * qs64 + q_h_off,
+                    k_head, krs64, v_head, vrs64,
+                    out + uint64_t(t + 0u) * os64 + o_h_off,
+                    out + uint64_t(t + 1u) * os64 + o_h_off,
+                    scale, r0, r1);
+            }
+        }
+        for (; t < t_hi; ++t) {
+            DenseRangeIter iter =
+                make_dense_range_iter(kv_pos, t, active_t, 0xFFFFFFFFu, sliding_window, causal);
+            attention_online_core_cpu<MAX_DK, MAX_DV, DenseRangeIter>(
+                q + uint64_t(t) * qs64 + q_h_off, k_head, krs64, v_head, vrs64,
+                out + uint64_t(t) * os64 + o_h_off, d_k, d_v, scale, iter);
+        }
+        w += count;
     }
 }

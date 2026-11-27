@@ -158,14 +158,33 @@ public float4 apply_act4<A : IActivation>(float4 v) {
     return float4(A::apply(v.x), A::apply(v.y), A::apply(v.z), A::apply(v.w));
 }
 
-public uint2 swizzle_tile_2d(uint3 gid, uint grid_x, uint grid_y) {
+public uint pack_i8x4_scaled(float4 scaled) {
+    float4 s = clamp(round(scaled), float4(-kSymI8MaxQ), float4(kSymI8MaxQ));
+    uint b0 = uint(int32_t(s.x)) & 0xFFu;
+    uint b1 = uint(int32_t(s.y)) & 0xFFu;
+    uint b2 = uint(int32_t(s.z)) & 0xFFu;
+    uint b3 = uint(int32_t(s.w)) & 0xFFu;
+    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+public void subgroup_smem_barrier() {
+    uint sc = 3u;
+    uint sem = 0x108u; // Subgroup, AcquireRelease | WorkgroupMemory
+    spirv_asm { OpControlBarrier $sc $sc $sem; };
+}
+
+public uint2 swizzle_tile_rows(uint3 gid, uint grid_x, uint grid_y, uint swiz) {
     uint linear = gid.y * grid_x + gid.x;
-    uint tiles_per_grp = 8u * grid_x;
+    uint tiles_per_grp = swiz * grid_x;
     uint grp = linear / tiles_per_grp;
     uint rem = linear - grp * tiles_per_grp;
-    uint first_y = grp * 8u;
-    uint grp_h = min(8u, grid_y - first_y);
+    uint first_y = grp * swiz;
+    uint grp_h = min(swiz, grid_y - first_y);
     return uint2(rem / grp_h, first_y + (rem % grp_h));
+}
+
+public uint2 swizzle_tile_2d(uint3 gid, uint grid_x, uint grid_y) {
+    return swizzle_tile_rows(gid, grid_x, grid_y, 8u);
 }
 
 // Unified 80-byte C-layout push-constant block shared by GEMV, F32 GEMM, and CoopMat GEMM.

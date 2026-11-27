@@ -720,6 +720,96 @@ static void compute_storage_lifetimes(const velri_plan *plan, uint32_t *first_us
             touch_lifetime(step->u.transfer.dst_plan_storage_idx, s, first_use, last_use);
         }
     }
+    /* Keep GatedMLP's `up` input disjoint from the following QuantizeRow output so multi-row
+     * GatedSiLU+Quant fusion on both GPU and CPU has no cross-worker F32/I8 row-stride overlap. */
+    for (uint32_t s = 0U; s + 1U < plan->num_steps; ++s) {
+        const velri_launch_step *a = &plan->steps[s];
+        const velri_launch_step *b = &plan->steps[s + 1U];
+        if (a->kind == VELRI_STEP_OP && b->kind == VELRI_STEP_OP &&
+            a->u.op.device_id == b->u.op.device_id &&
+            a->u.op.resolved.kind == VELRI_OP_GATED_MLP &&
+            b->u.op.resolved.kind == VELRI_OP_QUANTIZE_ROW &&
+            a->u.op.out_storage_idx[0] == b->u.op.in_storage_idx[0] &&
+            a->u.op.resolved.input_present[1]) {
+            touch_lifetime(a->u.op.in_storage_idx[1], s + 1U, first_use, last_use);
+        }
+        /* GPU decode-fusion lifetime guards (not needed on host-memory CPU execution, where
+         * keeping intermediate F32 buffers compact improves L3 scratch residency). */
+        if (plan->ctx->devices[a->u.op.device_id].caps.is_host_memory) {
+            continue;
+        }
+        /* Keep QuantizeRow's F32 input disjoint from an immediately following W8A8 Linear's output
+         * so fused Quant+GEMV (e.g. down_proj) has no cross-workgroup RAW/WAR scratch overlap. */
+        if (a->kind == VELRI_STEP_OP && b->kind == VELRI_STEP_OP &&
+            a->u.op.device_id == b->u.op.device_id &&
+            a->u.op.resolved.kind == VELRI_OP_QUANTIZE_ROW &&
+            b->u.op.resolved.kind == VELRI_OP_LINEAR &&
+            b->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+            a->u.op.out_storage_idx[0] == b->u.op.in_storage_idx[0]) {
+            touch_lifetime(a->u.op.in_storage_idx[0], s + 1U, first_use, last_use);
+        }
+        /* Keep RMSNorm's input and normalized output disjoint from Gate/Up outputs when followed by
+         * QuantizeRow + Gate + Up + GatedMLP so fused RMS+Quant+GatedW8A8 stays race-free. */
+        if (s + 4U < plan->num_steps && a->kind == VELRI_STEP_OP && b->kind == VELRI_STEP_OP &&
+            a->u.op.device_id == b->u.op.device_id &&
+            a->u.op.resolved.kind == VELRI_OP_RMSNORM &&
+            b->u.op.resolved.kind == VELRI_OP_QUANTIZE_ROW &&
+            a->u.op.out_storage_idx[0] == b->u.op.in_storage_idx[0]) {
+            const velri_launch_step *g = &plan->steps[s + 2U];
+            const velri_launch_step *u = &plan->steps[s + 3U];
+            const velri_launch_step *act = &plan->steps[s + 4U];
+            if (g->kind == VELRI_STEP_OP && u->kind == VELRI_STEP_OP &&
+                act->kind == VELRI_STEP_OP &&
+                g->u.op.device_id == a->u.op.device_id &&
+                u->u.op.device_id == a->u.op.device_id &&
+                act->u.op.device_id == a->u.op.device_id &&
+                g->u.op.resolved.kind == VELRI_OP_LINEAR &&
+                u->u.op.resolved.kind == VELRI_OP_LINEAR &&
+                act->u.op.resolved.kind == VELRI_OP_GATED_MLP &&
+                g->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+                u->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+                g->u.op.in_storage_idx[0] == b->u.op.out_storage_idx[0] &&
+                u->u.op.in_storage_idx[0] == b->u.op.out_storage_idx[0]) {
+                touch_lifetime(a->u.op.in_storage_idx[0], s + 4U, first_use, last_use);
+                touch_lifetime(a->u.op.out_storage_idx[0], s + 4U, first_use, last_use);
+            }
+        }
+        /* Keep RMSNorm's input and normalized output disjoint from Q/K/V outputs when followed by
+         * QuantizeRow + Q + K + V + RoPE(Q) + RoPE(K) so fused RMS+Quant+QKV+RoPE stays race-free. */
+        if (s + 6U < plan->num_steps && a->kind == VELRI_STEP_OP && b->kind == VELRI_STEP_OP &&
+            a->u.op.device_id == b->u.op.device_id &&
+            a->u.op.resolved.kind == VELRI_OP_RMSNORM &&
+            b->u.op.resolved.kind == VELRI_OP_QUANTIZE_ROW &&
+            a->u.op.out_storage_idx[0] == b->u.op.in_storage_idx[0]) {
+            const velri_launch_step *q = &plan->steps[s + 2U];
+            const velri_launch_step *k = &plan->steps[s + 3U];
+            const velri_launch_step *v = &plan->steps[s + 4U];
+            const velri_launch_step *rq = &plan->steps[s + 5U];
+            const velri_launch_step *rk = &plan->steps[s + 6U];
+            if (q->kind == VELRI_STEP_OP && k->kind == VELRI_STEP_OP &&
+                v->kind == VELRI_STEP_OP && rq->kind == VELRI_STEP_OP &&
+                rk->kind == VELRI_STEP_OP &&
+                q->u.op.device_id == a->u.op.device_id &&
+                k->u.op.device_id == a->u.op.device_id &&
+                v->u.op.device_id == a->u.op.device_id &&
+                rq->u.op.device_id == a->u.op.device_id &&
+                rk->u.op.device_id == a->u.op.device_id &&
+                q->u.op.resolved.kind == VELRI_OP_LINEAR &&
+                k->u.op.resolved.kind == VELRI_OP_LINEAR &&
+                v->u.op.resolved.kind == VELRI_OP_LINEAR &&
+                rq->u.op.resolved.kind == VELRI_OP_ROPE &&
+                rk->u.op.resolved.kind == VELRI_OP_ROPE &&
+                q->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+                k->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+                v->u.op.resolved.inputs[1].dtype == VELRI_DTYPE_I8 &&
+                q->u.op.in_storage_idx[0] == b->u.op.out_storage_idx[0] &&
+                k->u.op.in_storage_idx[0] == b->u.op.out_storage_idx[0] &&
+                v->u.op.in_storage_idx[0] == b->u.op.out_storage_idx[0]) {
+                touch_lifetime(a->u.op.in_storage_idx[0], s + 6U, first_use, last_use);
+                touch_lifetime(a->u.op.out_storage_idx[0], s + 6U, first_use, last_use);
+            }
+        }
+    }
 }
 
 /* Sort descending by byte_size, then descending by lifetime span for tighter packing. */

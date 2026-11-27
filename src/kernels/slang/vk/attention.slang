@@ -43,7 +43,26 @@ void vk_kv_append_f32(uniform KvAppendArgs a, uint3 gtid : SV_GroupThreadID, uin
     if (pos64 >= uint64_t(a.max_ctx)) return;
 
     uint k_dim = a.n_kv_heads * a.d_k;
-    if (idx < k_dim) {
+    if ((a.d_k & 3u) == 0u && ((a.k_stride | a.k_head_stride | a.k_row_stride) & 3u) == 0u &&
+        is_ptr_aligned16(a.k_in) && is_ptr_aligned4(a.k_cache)) {
+        uint k_dim4 = k_dim >> 2u;
+        if (idx < k_dim4) {
+            uint d_k4 = a.d_k >> 2u;
+            uint kvh = idx / d_k4;
+            uint d4 = idx - kvh * d_k4;
+            Ptr<float4, Access.Read> src4 = Ptr<float4, Access.Read>(a.k_in + uint64_t(t) * uint64_t(a.k_stride));
+            float4 kv = load_a16(src4 + idx);
+            uint64_t k_dst = uint64_t(kvh) * uint64_t(a.k_head_stride) +
+                             pos64 * uint64_t(a.k_row_stride) + uint64_t(d4 << 2u);
+#ifdef VELRI_F16_KV
+            uint lo = f32tof16(kv.x) | (f32tof16(kv.y) << 16u);
+            uint hi = f32tof16(kv.z) | (f32tof16(kv.w) << 16u);
+            Ptr<uint2>(a.k_cache + k_dst)[0] = uint2(lo, hi);
+#else
+            store_f32x4_maybe_a16(a.k_cache + k_dst, kv);
+#endif
+        }
+    } else if (idx < k_dim) {
         uint kvh = idx / a.d_k;
         uint d = idx - kvh * a.d_k;
         uint64_t k_dst = uint64_t(kvh) * uint64_t(a.k_head_stride) +
@@ -53,7 +72,26 @@ void vk_kv_append_f32(uniform KvAppendArgs a, uint3 gtid : SV_GroupThreadID, uin
 
     if (a.same_kv_cache == 0u) {
         uint v_dim = a.n_kv_heads * a.d_v;
-        if (idx < v_dim) {
+        if ((a.d_v & 3u) == 0u && ((a.v_stride | a.v_head_stride | a.v_row_stride) & 3u) == 0u &&
+            is_ptr_aligned16(a.v_in) && is_ptr_aligned4(a.v_cache)) {
+            uint v_dim4 = v_dim >> 2u;
+            if (idx < v_dim4) {
+                uint d_v4 = a.d_v >> 2u;
+                uint kvh = idx / d_v4;
+                uint d4 = idx - kvh * d_v4;
+                Ptr<float4, Access.Read> src4 = Ptr<float4, Access.Read>(a.v_in + uint64_t(t) * uint64_t(a.v_stride));
+                float4 vv = load_a16(src4 + idx);
+                uint64_t v_dst = uint64_t(kvh) * uint64_t(a.v_head_stride) +
+                                 pos64 * uint64_t(a.v_row_stride) + uint64_t(d4 << 2u);
+#ifdef VELRI_F16_KV
+                uint lo = f32tof16(vv.x) | (f32tof16(vv.y) << 16u);
+                uint hi = f32tof16(vv.z) | (f32tof16(vv.w) << 16u);
+                Ptr<uint2>(a.v_cache + v_dst)[0] = uint2(lo, hi);
+#else
+                store_f32x4_maybe_a16(a.v_cache + v_dst, vv);
+#endif
+            }
+        } else if (idx < v_dim) {
             uint kvh = idx / a.d_v;
             uint d = idx - kvh * a.d_v;
             uint64_t v_dst = uint64_t(kvh) * uint64_t(a.v_head_stride) +
@@ -518,34 +556,29 @@ void attention_wide_impl<TIter : IKeyIter>(
     }
 }
 
-// Each workgroup reduces eight output channels for one query head. Recomputing the
-// scores in neighboring workgroups exposes parallelism without a global partials pass.
+// Each workgroup computes one half of the output channels (value_slices = 2) for one query head
+// using register-resident online softmax across 8 warps and a single workgroup barrier.
 void attention_decode_slice<let D : uint>(AttentionArgs a, uint head, uint slice,
                                            DenseRangeIter keys) {
-    static const uint score_lanes = D == 64u ? 4u : 8u;
-    static const uint vectors_per_lane = D / (4u * score_lanes);
+    static const uint lanes_per_key = D / 8u;
+    static const uint keys_per_wg = 256u / lanes_per_key;
     uint lane = WaveGetLaneIndex();
     uint wave = WaveGetWaveIndex();
     uint tid = wave * 32u + lane;
-    uint channel = tid % score_lanes;
+    uint channel = lane % lanes_per_key;
+    uint key_in_wg = tid / lanes_per_key;
+    uint v_vec_idx = slice * lanes_per_key + channel;
     uint kv_head = head / (a.n_heads / a.n_kv_heads);
     Ptr<float4, Access.Read> query = Ptr<float4, Access.Read>(a.q + uint64_t(head) * D);
     Ptr<CacheScalar> k_cache = a.k_cache + uint64_t(kv_head) * a.k_head_stride;
     Ptr<CacheScalar> v_cache = a.v_cache + uint64_t(kv_head) * a.v_head_stride;
-    float4 q[vectors_per_lane];
-    [ForceUnroll] for (uint j = 0u; j < vectors_per_lane; ++j) {
-        q[j] = load_a16(query + channel + j * score_lanes);
-    }
+    float4 q0 = load_a16(query + channel);
+    float4 q1 = load_a16(query + channel + lanes_per_key);
 
-    // With an inline append all workgroups read this token from the inputs. Exactly
-    // one workgroup writes each cache head. Earlier positions are already resident.
+    // With an inline append all workgroups read the newest token directly from inputs,
+    // while exactly one workgroup writes each KV head into the cache.
     uint current = keys.start + keys.len - 1u;
-#ifdef VELRI_F16_KV
-    // The half-cache path uses a separate append or the fused QKV projection.
-    bool append = false;
-#else
     bool append = a.k_new != nullptr;
-#endif
     Ptr<float, Access.Read> k_new = a.k_new;
     Ptr<float, Access.Read> v_new = a.v_new;
     if (append) {
@@ -559,78 +592,115 @@ void attention_decode_slice<let D : uint>(AttentionArgs a, uint head, uint slice
         }
     }
 
-    // A captured primary graph can also serve long windows when split scratch is
-    // unavailable. Merge bounded tiles using their individual softmax maxima.
-    float max_so_far = asfloat(0xff800000u);
-    float mass_so_far = 0.0f;
-    float4 acc_so_far = float4(0.0f);
-    for (uint base = 0u; ; base += kDecodeTileKeys) {
-        uint count = min(keys.len - base, kDecodeTileKeys);
-        uint start = keys.start + base;
-        for (uint block = 0u; block < count; block += 256u / score_lanes) {
-            uint t = block + tid / score_lanes;
-            float dot_qk = 0.0f;
-            if (t < count) {
-                uint pos = start + t;
-                Ptr<CacheScalar, Access.Read> row = (append && pos == current)
-                    ? Ptr<CacheScalar, Access.Read>(k_new) : Ptr<CacheScalar, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-                [ForceUnroll] for (uint j = 0u; j < vectors_per_lane; ++j) {
-                    dot_qk += dot(q[j], load_cache4(Ptr<CacheVector, Access.Read>(row) + channel + j * score_lanes));
-                }
-            }
-            [ForceUnroll] for (uint step = score_lanes / 2u; step > 0u; step >>= 1u) {
-                dot_qk += WaveReadLaneAt(dot_qk, lane ^ step);
-            }
-            if (channel == 0u && t < count) s_scores[t] = dot_qk * a.scale;
+    float scale_log2 = a.scale * 1.4426950408889634f;
+    float m = asfloat(0xff800000u);
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+    uint cached_len = append ? (keys.len - 1u) : keys.len;
+    uint t = key_in_wg;
+    for (; t + keys_per_wg < cached_len; t += 2u * keys_per_wg) {
+        uint pos0 = keys.start + t;
+        uint pos1 = pos0 + keys_per_wg;
+        Ptr<CacheVector, Access.Read> kr0 = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos0) * a.k_row_stride);
+        Ptr<CacheVector, Access.Read> kr1 = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos1) * a.k_row_stride);
+        float d0 = dot(q0, load_cache4(kr0 + channel)) + dot(q1, load_cache4(kr0 + channel + lanes_per_key));
+        float d1 = dot(q0, load_cache4(kr1 + channel)) + dot(q1, load_cache4(kr1 + channel + lanes_per_key));
+        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
+            d0 += WaveReadLaneAt(d0, lane ^ step);
+            d1 += WaveReadLaneAt(d1, lane ^ step);
         }
-        GroupMemoryBarrierWithGroupSync();
+        float s0 = d0 * scale_log2;
+        float s1 = d1 * scale_log2;
+        float m_new = max(m, max(s0, s1));
+        float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
+        float p0 = exp2(s0 - m_new);
+        float p1 = exp2(s1 - m_new);
+        l = l * alpha + (p0 + p1);
+        m = m_new;
+        Ptr<CacheVector, Access.Read> vr0 = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos0) * a.v_row_stride);
+        Ptr<CacheVector, Access.Read> vr1 = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos1) * a.v_row_stride);
+        acc = fma(float4(p1), load_cache4(vr1 + v_vec_idx),
+                  fma(float4(p0), load_cache4(vr0 + v_vec_idx), acc * alpha));
+    }
+    if (t < cached_len) {
+        uint pos = keys.start + t;
+        Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
+        float dot_qk = dot(q0, load_cache4(kr + channel)) +
+                       dot(q1, load_cache4(kr + channel + lanes_per_key));
+        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
+            dot_qk += WaveReadLaneAt(dot_qk, lane ^ step);
+        }
+        float score = dot_qk * scale_log2;
+        float m_new = max(m, score);
+        float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
+        float p = exp2(score - m_new);
+        l = l * alpha + p;
+        m = m_new;
+        Ptr<CacheVector, Access.Read> vr = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos) * a.v_row_stride);
+        acc = fma(float4(p), load_cache4(vr + v_vec_idx), acc * alpha);
+    }
 
-        float largest = asfloat(0xff800000u);
-        for (uint t = lane; t < count; t += 32u) largest = max(largest, s_scores[t]);
-        largest = WaveActiveMax(largest);
-        uint half_slice = tid % 2u;
-        float mass = 0.0f;
-        float4 acc = float4(0.0f);
-        for (uint t = tid / 2u; t < count; t += 128u) {
-            uint pos = start + t;
-            float weight = exp(s_scores[t] - largest);
-            Ptr<CacheScalar, Access.Read> row = (append && pos == current)
-                ? Ptr<CacheScalar, Access.Read>(v_new) : Ptr<CacheScalar, Access.Read>(v_cache + uint64_t(pos) * a.v_row_stride);
-            acc = fma(float4(weight), load_cache4(Ptr<CacheVector, Access.Read>(row) + slice * 2u + half_slice), acc);
-            mass += weight;
+    if (append && wave == 0u) {
+        Ptr<float4, Access.Read> k_new4 = Ptr<float4, Access.Read>(k_new);
+        float dot_qk = 0.0f;
+        if (lane < lanes_per_key) {
+            float4 k0 = float4(vector<CacheScalar, 4>(load_a16(k_new4 + channel)));
+            float4 k1 = float4(vector<CacheScalar, 4>(load_a16(k_new4 + channel + lanes_per_key)));
+            dot_qk = dot(q0, k0) + dot(q1, k1);
         }
-        [ForceUnroll] for (uint step = 2u; step < 32u; step <<= 1u) {
-            acc += WaveReadLaneAt(acc, lane ^ step);
-            mass += WaveReadLaneAt(mass, lane ^ step);
+        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
+            dot_qk += WaveReadLaneAt(dot_qk, lane ^ step);
         }
-        if (lane < 2u) s_value_sums[wave * 2u + half_slice] = acc;
-        if (lane == 0u) s_l[wave] = mass;
-        GroupMemoryBarrierWithGroupSync();
+        if (lane < lanes_per_key) {
+            float score = dot_qk * scale_log2;
+            float m_new = max(m, score);
+            float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
+            float p = exp2(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            float4 vv = float4(vector<CacheScalar, 4>(load_a16(Ptr<float4, Access.Read>(v_new) + v_vec_idx)));
+            acc = fma(float4(p), vv, acc * alpha);
+        }
+    }
 
-        bool last = (keys.len - base == count);
-        if (tid < 2u) {
-            mass = s_l[0];
-            [ForceUnroll] for (uint w = 1u; w < 8u; ++w) {
-                acc += s_value_sums[w * 2u + half_slice];
-                mass += s_l[w];
-            }
-            if (base == 0u) {
-                acc_so_far = acc; mass_so_far = mass; max_so_far = largest;
-            } else {
-                float high = max(max_so_far, largest);
-                float before = exp(max_so_far - high);
-                float here = exp(largest - high);
-                acc_so_far = acc_so_far * before + acc * here;
-                mass_so_far = mass_so_far * before + mass * here;
-                max_so_far = high;
-            }
-            if (last) {
-                store_f32x4_maybe_a16(a.y + uint64_t(head) * D + slice * 8u + half_slice * 4u,
-                                      acc_so_far / mass_so_far);
+    [ForceUnroll] for (uint step = lanes_per_key; step < 32u; step <<= 1u) {
+        float om = WaveReadLaneAt(m, lane ^ step);
+        float ol = WaveReadLaneAt(l, lane ^ step);
+        float4 oa = WaveReadLaneAt(acc, lane ^ step);
+        float hi = max(m, om);
+        float fa = (l > 0.0f) ? exp2(m - hi) : 0.0f;
+        float fb = (ol > 0.0f) ? exp2(om - hi) : 0.0f;
+        m = hi;
+        l = l * fa + ol * fb;
+        acc = acc * fa + oa * fb;
+    }
+
+    if (lane == 0u) {
+        s_m[wave] = m;
+        s_l[wave] = l;
+    }
+    if (lane < lanes_per_key) {
+        s_value_sums[wave * lanes_per_key + lane] = acc;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid < lanes_per_key) {
+        float m_tot = asfloat(0xff800000u);
+        [ForceUnroll] for (uint w = 0u; w < 8u; ++w) {
+            m_tot = max(m_tot, s_m[w]);
+        }
+        float l_tot = 0.0f;
+        float4 a_tot = float4(0.0f);
+        [ForceUnroll] for (uint w = 0u; w < 8u; ++w) {
+            float lw = s_l[w];
+            if (lw > 0.0f) {
+                float fb = exp2(s_m[w] - m_tot);
+                l_tot = fma(lw, fb, l_tot);
+                a_tot = fma(float4(fb), s_value_sums[w * lanes_per_key + tid], a_tot);
             }
         }
-        if (last) break;
-        GroupMemoryBarrierWithGroupSync();
+        store_f32x4_maybe_a16(a.y + uint64_t(head) * D + (slice * lanes_per_key + tid) * 4u,
+                              (l_tot > 0.0f) ? (a_tot / l_tot) : float4(0.0f));
     }
 }
 

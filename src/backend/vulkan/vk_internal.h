@@ -65,7 +65,8 @@ enum {
     VK_CAP_CM_I8    = 1U << 7,
     VK_CAP_F16_KV   = 1U << 8,
     VK_CAP_SHARED_32K = 1U << 9,
-    VK_CAP_NV_ATTENTION = 1U << 10
+    VK_CAP_NV_ATTENTION = 1U << 10,
+    VK_CAP_SHARED_48K = 1U << 11
 };
 
 enum {
@@ -87,6 +88,8 @@ enum {
     PIPE_FWHT_F32,
     PIPE_QUANTIZE_ROW_F32_I8,
     PIPE_RMS_QUANT,
+    PIPE_ADD_RMS_QUANT,
+    PIPE_GATED_SILU_QUANT,
     PIPE_GEMV_F32,
     PIPE_QKV_ROPE_CACHE_F32,
     PIPE_QKV_ROPE_CACHE_F16KV,
@@ -99,17 +102,23 @@ enum {
     PIPE_GEMV_BF16,
     PIPE_GEMV_W8A8,
     PIPE_QUANT_GEMV_W8A8,
+    PIPE_QUANT_GEMV_W8A8_8K,
     PIPE_GEMM_F32,
+    PIPE_GEMM_F32_128x256,
     PIPE_GEMM_SHORT_F32,
     PIPE_GEMV_ROWS_F32,
     PIPE_SPLITK_REDUCE,
+    PIPE_SPLITK_REDUCE_W8A8,
     PIPE_GEMM_COOPMAT_F16,
     PIPE_GEMM_COOPMAT_BF16,
     PIPE_GEMM_COOPMAT_W8A8,
+    PIPE_GEMM_COOPMAT_W8A8_128_K128,
     PIPE_GEMM_COOPMAT_F16_64,
     PIPE_GEMM_F32_AS_F16,
     PIPE_GEMM_COOPMAT_BF16_64,
     PIPE_GEMM_COOPMAT_W8A8_64,
+    PIPE_GEMM_COOPMAT_W8A8_64_K128,
+    PIPE_GEMM_COOPMAT_W8A8_128x64,
     PIPE_GEMM_SHORT_W8A8,
     PIPE_EMBEDDING_F32,
     PIPE_COPY_LAST_ROW_F32,
@@ -123,6 +132,9 @@ enum {
     PIPE_FLASH_ATTENTION_F16KV,
     PIPE_PREFILL_COOP_F16KV,
     PIPE_PREFILL_COOP_HALF_F16KV,
+    PIPE_PREFILL_FA2_F32,
+    PIPE_PREFILL_FA2_F16KV,
+    PIPE_PREFILL_FA2_COMP_F16KV,
     PIPE_PREFILL_COOP_NV_F16KV,
     PIPE_PREFILL_TILE_F32,
     PIPE_PREFILL_SPLIT_F32,
@@ -138,7 +150,9 @@ enum {
     PIPE_BATCHED_LINEAR_NT_F32,
     PIPE_BATCHED_LINEAR_NN_F32,
     PIPE_GATED_W8A8,
+    PIPE_RMS_GATED_W8A8,
     PIPE_QKV_ROPE_W8A8,
+    PIPE_RMS_QKV_W8A8,
     PIPE_COUNT
 };
 
@@ -378,11 +392,26 @@ static inline bool velri_vk_f16kv_coop_fits(const velri_backend_device *dev,
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & 7U) == 0U;
 }
 
-// The NV matrix loads consume complete 32-row KV and query tiles.
+// Q-tiled FlashAttention-2 (64 queries/WG x 32 keys, head_dim == 64) on KHR CoopMat.
+static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
+                                     const velri_resolved_op *op, uint32_t rows) {
+    const velri_tensor_view *q = &op->inputs[0], *k = &op->outputs[1], *v = &op->outputs[2];
+    size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
+    return rows >= 64U && dev->subgroup_size == 32U &&
+           op->raw.attr.attention.head_dim == 64U && velri_op_attn_dv(op) == 64U &&
+           (q->strides[0] & 3U) == 0U &&
+           ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
+}
+
+// The NV matrix loads consume complete 32-row KV and query tiles (head_dim == 64).
 static inline bool velri_vk_nv_prefill_shape(const velri_resolved_op *op) {
-    size_t capacity = op->outputs[1].dims[1];
-    return capacity >= 1536U && (capacity & 31U) == 0U &&
-           op->raw.attr.attention.causal && !op->raw.attr.attention.sliding_window;
+    const velri_tensor_view *q = &op->inputs[0], *k = &op->outputs[1], *v = &op->outputs[2];
+    size_t capacity = k->dims[1];
+    return capacity >= 1536U && (capacity & 31U) == 0U && op->raw.attr.attention.causal &&
+           !op->raw.attr.attention.sliding_window && k->dtype == VELRI_DTYPE_F16 &&
+           op->raw.attr.attention.head_dim == 64U && velri_op_attn_dv(op) == 64U &&
+           (q->strides[0] & 3U) == 0U &&
+           ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & 7U) == 0U;
 }
 
 /* ---- Cross-TU Vulkan Backend Functions ---- */
@@ -432,6 +461,8 @@ bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *ou
                             size_t *out_bytes);
 uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
                                  uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
+bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
+                               uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
 bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
                              uint32_t *out_part_stride, size_t *out_bytes);
 uint32_t velri_vk_prefill_splits(const velri_backend_device *dev, const velri_resolved_op *op,
@@ -453,5 +484,25 @@ velri_status velri_vk_query_operation(const velri_backend_device *dev, const vel
 velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
                                  velri_prepared_op **out_prepared);
 void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared);
+
+/* vk_dispatch.c */
+velri_status velri_vk_encode_item_locked(velri_backend_device *dev, const velri_submit_item *item,
+                                         uint64_t step_params_bda, bool allow_splitk,
+                                         uint32_t force_splitkv, vk_encoded_dispatch *out);
+velri_status velri_vk_ensure_enc_scratch_locked(velri_backend_device *dev, uint32_t count);
+void velri_vk_record_encoded_batch(velri_backend_device *dev, VkCommandBuffer cmd,
+                                   const velri_submit_item *items, const vk_encoded_dispatch *enc,
+                                   uint32_t count);
+
+/* vk_capture.c */
+velri_status velri_vk_capture_outputs(velri_backend_device *dev, const velri_submit_item *items,
+                                      uint32_t count, void *io_arena, velri_io_range range,
+                                      const void **out_readback, velri_captured_graph **out_graph);
+velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submit_item *items,
+                                    uint32_t count, velri_captured_graph **out_graph);
+void velri_vk_destroy_captured_graph(velri_backend_device *dev, velri_captured_graph *graph);
+velri_status velri_vk_replay_graph(velri_backend_device *dev, velri_captured_graph *graph,
+                                   const velri_step_params *params,
+                                   velri_completion **out_completion);
 
 #endif /* VELRI_BACKEND_VK_INTERNAL_H */

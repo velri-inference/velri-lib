@@ -7,8 +7,14 @@ import activations;
 public void activation_cpu<A : IActivation>(
     Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1)
 {
-    for (uint i = i0; i < i1; ++i) {
-        y[i] = A::apply(x[i]);
+    if (Ptr<float, Access.Read>(y) == x) {
+        for (uint i = i0; i < i1; ++i) {
+            y[i] = A::apply(y[i]);
+        }
+    } else {
+        for (uint i = i0; i < i1; ++i) {
+            y[i] = A::apply(x[i]);
+        }
     }
 }
 
@@ -18,15 +24,30 @@ public void gated_mlp_cpu<A : IActivation>(
     Ptr<float> y,
     uint i0, uint i1, float clamp_limit)
 {
+    bool inplace_gate = (Ptr<float, Access.Read>(y) == gate);
     if (clamp_limit > 0.0f) {
-        for (uint i = i0; i < i1; ++i) {
-            float g = apply_symmetric_clamp(gate[i], clamp_limit);
-            float u = apply_symmetric_clamp(up[i], clamp_limit);
-            y[i] = A::apply(g) * u;
+        if (inplace_gate) {
+            for (uint i = i0; i < i1; ++i) {
+                float g = apply_symmetric_clamp(y[i], clamp_limit);
+                float u = apply_symmetric_clamp(up[i], clamp_limit);
+                y[i] = A::apply(g) * u;
+            }
+        } else {
+            for (uint i = i0; i < i1; ++i) {
+                float g = apply_symmetric_clamp(gate[i], clamp_limit);
+                float u = apply_symmetric_clamp(up[i], clamp_limit);
+                y[i] = A::apply(g) * u;
+            }
         }
     } else {
-        for (uint i = i0; i < i1; ++i) {
-            y[i] = A::apply(gate[i]) * up[i];
+        if (inplace_gate) {
+            for (uint i = i0; i < i1; ++i) {
+                y[i] = A::apply(y[i]) * up[i];
+            }
+        } else {
+            for (uint i = i0; i < i1; ++i) {
+                y[i] = A::apply(gate[i]) * up[i];
+            }
         }
     }
 }
@@ -96,7 +117,15 @@ public void axpby_cpu(
     float beta, Ptr<float, Access.Read> b,
     Ptr<float> y, uint i0, uint i1)
 {
-    if (beta == 0.0f) {
+    if (Ptr<float, Access.Read>(y) == a) {
+        if (beta == 0.0f) {
+            for (uint i = i0; i < i1; ++i) y[i] = alpha * y[i];
+        } else if (alpha == 1.0f && beta == 1.0f) {
+            for (uint i = i0; i < i1; ++i) y[i] = y[i] + b[i];
+        } else {
+            for (uint i = i0; i < i1; ++i) y[i] = fma(alpha, y[i], beta * b[i]);
+        }
+    } else if (beta == 0.0f) {
         for (uint i = i0; i < i1; ++i) y[i] = alpha * a[i];
     } else {
         for (uint i = i0; i < i1; ++i) y[i] = fma(alpha, a[i], beta * b[i]);
@@ -108,8 +137,10 @@ public void mul_cpu(
     Ptr<float, Access.Read> b,
     Ptr<float> y, uint i0, uint i1)
 {
-    for (uint i = i0; i < i1; ++i) {
-        y[i] = a[i] * b[i];
+    if (Ptr<float, Access.Read>(y) == a) {
+        for (uint i = i0; i < i1; ++i) y[i] = y[i] * b[i];
+    } else {
+        for (uint i = i0; i < i1; ++i) y[i] = a[i] * b[i];
     }
 }
 
@@ -230,6 +261,74 @@ public void quantize_rows_f32_i8_cpu(
         } else {
             for (uint c = 0u; c < cols; ++c) {
                 qr[c] = quantize_sym_i8(xr[c], inv_scale);
+            }
+        }
+    }
+}
+
+public void gated_silu_quant_rows_cpu(
+    Ptr<float, Access.Read> gate,
+    Ptr<float, Access.Read> up,
+    Ptr<float> y,
+    Ptr<int8_t> x_i8, uint xi8_stride,
+    Ptr<float> scale_out,
+    uint r0, uint r1, uint cols, float clamp_limit)
+{
+    bool inplace_gate = (Ptr<float, Access.Read>(y) == gate);
+    for (uint r = r0; r < r1; ++r) {
+        uint64_t row_off = uint64_t(r) * uint64_t(cols);
+        Ptr<float, Access.Read> gr = gate + row_off;
+        Ptr<float, Access.Read> ur = up + row_off;
+        Ptr<float> yr = y + row_off;
+        Ptr<int8_t> qr = x_i8 + uint64_t(r) * uint64_t(xi8_stride);
+        float amax = 0.0f;
+        if (clamp_limit > 0.0f) {
+            if (inplace_gate) {
+                for (uint c = 0u; c < cols; ++c) {
+                    float g = apply_symmetric_clamp(yr[c], clamp_limit);
+                    float u = apply_symmetric_clamp(ur[c], clamp_limit);
+                    float v = ActSiLU::apply(g) * u;
+                    yr[c] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint c = 0u; c < cols; ++c) {
+                    float g = apply_symmetric_clamp(gr[c], clamp_limit);
+                    float u = apply_symmetric_clamp(ur[c], clamp_limit);
+                    float v = ActSiLU::apply(g) * u;
+                    yr[c] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        } else {
+            if (inplace_gate) {
+                for (uint c = 0u; c < cols; ++c) {
+                    float v = ActSiLU::apply(yr[c]) * ur[c];
+                    yr[c] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint c = 0u; c < cols; ++c) {
+                    float v = ActSiLU::apply(gr[c]) * ur[c];
+                    yr[c] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        }
+        float scale, inv_scale;
+        compute_sym_i8_scale(amax, scale, inv_scale);
+        scale_out[r] = scale;
+        if (inv_scale == 0.0f) {
+            for (uint c = 0u; c < cols; ++c) {
+                qr[c] = int8_t(0);
+            }
+        } else {
+            for (uint c = 0u; c < cols; ++c) {
+                qr[c] = quantize_sym_i8(yr[c], inv_scale);
             }
         }
     }

@@ -141,6 +141,24 @@ import batched_linear;
     fused_add_rmsnorm_rows_cpu(res, rs, x, xs, w, has_w, y, ys, r0, r1, dim, eps, unit_offset);
 }
 
+[DllExport] export __extern_cpp void VSYM(rms_quant_f32)(
+    Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
+    Ptr<float> y, uint ys, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps, uint unit_offset)
+{
+    rms_quant_rows_cpu(x, xs, w, has_w, y, ys, xi8, xi8s, scale_out, r0, r1, dim, eps, unit_offset);
+}
+
+[DllExport] export __extern_cpp void VSYM(add_rms_quant_f32)(
+    Ptr<float> res, uint rs, Ptr<float, Access.Read> delta, uint ds,
+    Ptr<float, Access.Read> w, uint has_w, Ptr<float> y, uint ys,
+    Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps, uint unit_offset)
+{
+    add_rms_quant_rows_cpu(res, rs, delta, ds, w, has_w, y, ys, xi8, xi8s, scale_out,
+                           r0, r1, dim, eps, unit_offset);
+}
+
 [DllExport] export __extern_cpp void VSYM(layernorm_f32)(
     Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
     Ptr<float, Access.Read> b, uint has_b, Ptr<float> y, uint ys,
@@ -248,6 +266,14 @@ import batched_linear;
     quantize_rows_f32_i8_cpu(x, xs, xi8, xi8s, scale_out, r0, r1, cols);
 }
 
+[DllExport] export __extern_cpp void VSYM(gated_silu_quant_f32)(
+    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
+    Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    uint r0, uint r1, uint cols, float clamp_limit)
+{
+    gated_silu_quant_rows_cpu(gate, up, y, xi8, xi8s, scale_out, r0, r1, cols, clamp_limit);
+}
+
 // ---- Embedding, CopyLastRow, KV Append, Attention, and Batched Linear ----
 
 [DllExport] export __extern_cpp void VSYM(embedding_f32)(
@@ -291,7 +317,8 @@ import batched_linear;
     uint d_k, uint d_v, uint kv_pos, float scale,
     uint sliding_window, uint causal)
 {
-    attention_rows_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim>(
+    static const uint kAttnBK = (VELRI_NR_F32 >= 64) ? 64u : ((VELRI_NR_F32 >= 32) ? 32u : 16u);
+    attention_rows_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, kAttnBK>(
         q, q_stride, k_cache, k_head_stride, k_row_stride,
         v_cache, v_head_stride, v_row_stride,
         out, o_stride, w0, w1, active_t, n_heads, n_kv_heads,

@@ -104,3 +104,135 @@ public void layernorm_rows_cpu(
         }
     }
 }
+
+float rmsnorm_apply_amax_f32_cpu(
+    Ptr<float, Access.Read> src,
+    Ptr<float, Access.Read> weight, uint has_weight,
+    Ptr<float> dst,
+    uint dim, float inv_rms, uint unit_offset)
+{
+    float amax = 0.0f;
+    bool inplace = (Ptr<float, Access.Read>(dst) == src);
+    if (has_weight != 0u) {
+        if (unit_offset != 0u) {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = dst[d] * inv_rms * (1.0f + weight[d]);
+                    dst[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = src[d] * inv_rms * (1.0f + weight[d]);
+                    dst[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        } else {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = dst[d] * inv_rms * weight[d];
+                    dst[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = src[d] * inv_rms * weight[d];
+                    dst[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        }
+    } else {
+        if (inplace) {
+            for (uint d = 0u; d < dim; ++d) {
+                float v = dst[d] * inv_rms;
+                dst[d] = v;
+                float a = abs(v);
+                amax = select(a > amax, a, amax);
+            }
+        } else {
+            for (uint d = 0u; d < dim; ++d) {
+                float v = src[d] * inv_rms;
+                dst[d] = v;
+                float a = abs(v);
+                amax = select(a > amax, a, amax);
+            }
+        }
+    }
+    return amax;
+}
+
+void quantize_hot_row_f32_i8_cpu(
+    Ptr<float, Access.Read> yr, Ptr<int8_t> qr, Ptr<float> scale_out,
+    uint r, uint cols, float amax)
+{
+    float scale, inv_scale;
+    compute_sym_i8_scale(amax, scale, inv_scale);
+    scale_out[r] = scale;
+    if (inv_scale == 0.0f) {
+        for (uint c = 0u; c < cols; ++c) {
+            qr[c] = int8_t(0);
+        }
+    } else {
+        for (uint c = 0u; c < cols; ++c) {
+            qr[c] = quantize_sym_i8(yr[c], inv_scale);
+        }
+    }
+}
+
+public void rms_quant_rows_cpu(
+    Ptr<float, Access.Read> x, uint x_stride,
+    Ptr<float, Access.Read> weight, uint has_weight,
+    Ptr<float> y, uint y_stride,
+    Ptr<int8_t> x_i8, uint xi8_stride,
+    Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps, uint unit_offset)
+{
+    float inv_dim = 1.0f / float(dim);
+    for (uint r = r0; r < r1; ++r) {
+        Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
+        Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
+        Ptr<int8_t> qr = x_i8 + uint64_t(r) * uint64_t(xi8_stride);
+        float sum_sq = 0.0f;
+        for (uint d = 0u; d < dim; ++d) {
+            float v = xr[d];
+            sum_sq += v * v;
+        }
+        float inv_rms = 1.0f / sqrt(sum_sq * inv_dim + eps);
+        float amax = rmsnorm_apply_amax_f32_cpu(xr, weight, has_weight, yr, dim, inv_rms, unit_offset);
+        quantize_hot_row_f32_i8_cpu(Ptr<float, Access.Read>(yr), qr, scale_out, r, dim, amax);
+    }
+}
+
+public void add_rms_quant_rows_cpu(
+    Ptr<float> residual_inout, uint r_stride,
+    Ptr<float, Access.Read> delta, uint d_stride,
+    Ptr<float, Access.Read> weight, uint has_weight,
+    Ptr<float> y, uint y_stride,
+    Ptr<int8_t> x_i8, uint xi8_stride,
+    Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps, uint unit_offset)
+{
+    float inv_dim = 1.0f / float(dim);
+    for (uint r = r0; r < r1; ++r) {
+        Ptr<float> rr = residual_inout + uint64_t(r) * uint64_t(r_stride);
+        Ptr<float, Access.Read> dr = delta + uint64_t(r) * uint64_t(d_stride);
+        Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
+        Ptr<int8_t> qr = x_i8 + uint64_t(r) * uint64_t(xi8_stride);
+        float sum_sq = 0.0f;
+        for (uint d = 0u; d < dim; ++d) {
+            float s = rr[d] + dr[d];
+            rr[d] = s;
+            sum_sq += s * s;
+        }
+        float inv_rms = 1.0f / sqrt(sum_sq * inv_dim + eps);
+        float amax = rmsnorm_apply_amax_f32_cpu(
+            Ptr<float, Access.Read>(rr), weight, has_weight, yr, dim, inv_rms, unit_offset);
+        quantize_hot_row_f32_i8_cpu(Ptr<float, Access.Read>(yr), qr, scale_out, r, dim, amax);
+    }
+}

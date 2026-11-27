@@ -24,7 +24,7 @@ public struct ReduceMax : IReduceOp {
     public static float waveReduce(float v) { return WaveActiveMax(v); }
 }
 
-public float wg_reduce<Op : IReduceOp>(float val, uint tid, uint wg_size) {
+public float wg_reduce<Op : IReduceOp, let REUSE_BARRIER : bool = true>(float val, uint tid, uint wg_size) {
     float wave_val = Op::waveReduce(val);
     uint lane_count = WaveGetLaneCount();
     uint lane_id = WaveGetLaneIndex();
@@ -39,6 +39,14 @@ public float wg_reduce<Op : IReduceOp>(float val, uint tid, uint wg_size) {
     }
     GroupMemoryBarrierWithGroupSync();
 
+    float res;
+    if (num_waves <= lane_count) {
+        float acc = (lane_id < num_waves) ? g_reduce_buf[lane_id] : Op::identity();
+        res = Op::waveReduce(acc);
+        if (REUSE_BARRIER) GroupMemoryBarrierWithGroupSync();
+        return res;
+    }
+
     if (wave_id == 0u) {
         float acc = Op::identity();
         for (uint i = lane_id; i < num_waves; i += lane_count) {
@@ -50,15 +58,19 @@ public float wg_reduce<Op : IReduceOp>(float val, uint tid, uint wg_size) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    float res = g_reduce_buf[0];
-    GroupMemoryBarrierWithGroupSync();
+    res = g_reduce_buf[0];
+    if (REUSE_BARRIER) GroupMemoryBarrierWithGroupSync();
     return res;
 }
 
 public float wg_reduce_sum(float val, uint tid, uint wg_size) {
-    return wg_reduce<ReduceAdd>(val, tid, wg_size);
+    return wg_reduce<ReduceAdd, true>(val, tid, wg_size);
 }
 
 public float wg_reduce_max(float val, uint tid, uint wg_size) {
-    return wg_reduce<ReduceMax>(val, tid, wg_size);
+    return wg_reduce<ReduceMax, true>(val, tid, wg_size);
+}
+
+public float wg_reduce_max_once(float val, uint tid, uint wg_size) {
+    return wg_reduce<ReduceMax, false>(val, tid, wg_size);
 }

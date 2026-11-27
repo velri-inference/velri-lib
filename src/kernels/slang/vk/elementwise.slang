@@ -295,15 +295,6 @@ struct QuantizeRowArgs {
     uint xi8_stride;
 };
 
-uint pack_i8x4_scaled(float4 scaled) {
-    float4 s = clamp(round(scaled), float4(-kSymI8MaxQ), float4(kSymI8MaxQ));
-    uint b0 = uint(int32_t(s.x)) & 0xFFu;
-    uint b1 = uint(int32_t(s.y)) & 0xFFu;
-    uint b2 = uint(int32_t(s.z)) & 0xFFu;
-    uint b3 = uint(int32_t(s.w)) & 0xFFu;
-    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
-}
-
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint row = gid.x;
@@ -313,38 +304,45 @@ void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThre
     Ptr<int8_t> qr = a.x_i8 + uint64_t(row) * uint64_t(a.xi8_stride);
 
     bool aligned = ((a.k & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned4(qr);
-    // Cache one row through the max reduction so the output needs no second input pass.
-    static const uint chunks = 8u;
-    if (aligned && a.k <= chunks * 4u * kRowWgSize) {
+    // Cache up to 6144 elements in registers (covers 2048 & 5632) with a single WG barrier.
+    static const uint chunks = 6u;
+    if (aligned) {
         uint n4 = a.k >> 2u;
         Ptr<float4, Access.Read> xr4 = Ptr<float4, Access.Read>(xr);
         Ptr<uint> qr4 = Ptr<uint>(qr);
-
-        float4 reg[chunks];
-        float local_max = 0.0f;
-        [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n4) {
-                float4 v = load_a16(xr4 + idx);
-                reg[s] = v;
-                float4 av = abs(v);
-                local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+        if (n4 <= chunks * kRowWgSize) {
+            float4 reg[chunks];
+            float local_max = 0.0f;
+            [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
+                uint idx = s * kRowWgSize + tid;
+                if (idx < n4) {
+                    float4 v = load_a16(xr4 + idx);
+                    reg[s] = v;
+                    float4 av = abs(v);
+                    local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+                }
             }
+            float amax = wg_reduce_max_once(local_max, tid, kRowWgSize);
+            float scale, inv_scale;
+            compute_sym_i8_scale(amax, scale, inv_scale);
+            if (tid == 0u) a.scale_out[row] = scale;
+            [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
+                uint idx = s * kRowWgSize + tid;
+                if (idx < n4) qr4[idx] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(reg[s] * inv_scale);
+            }
+            return;
         }
-        float amax = wg_reduce_max(local_max, tid, kRowWgSize);
+        float local_max = 0.0f;
+        for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+            float4 av = abs(load_a16(xr4 + idx));
+            local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+        float amax = wg_reduce_max_once(local_max, tid, kRowWgSize);
         float scale, inv_scale;
         compute_sym_i8_scale(amax, scale, inv_scale);
         if (tid == 0u) a.scale_out[row] = scale;
-        if (inv_scale == 0.0f) {
-            [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
-                uint idx = s * kRowWgSize + tid;
-                if (idx < n4) qr4[idx] = 0u;
-            }
-        } else {
-            [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
-                uint idx = s * kRowWgSize + tid;
-                if (idx < n4) qr4[idx] = pack_i8x4_scaled(reg[s] * inv_scale);
-            }
+        for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+            qr4[idx] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(load_a16(xr4 + idx) * inv_scale);
         }
         return;
     }
@@ -353,7 +351,7 @@ void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThre
     for (uint c = tid; c < a.k; c += kRowWgSize) {
         local_max = max(local_max, abs(xr[c]));
     }
-    float amax = wg_reduce_max(local_max, tid, kRowWgSize);
+    float amax = wg_reduce_max_once(local_max, tid, kRowWgSize);
     float scale, inv_scale;
     compute_sym_i8_scale(amax, scale, inv_scale);
     if (tid == 0u) a.scale_out[row] = scale;
@@ -364,108 +362,178 @@ void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThre
     }
 }
 
-struct QuantGemvArgs {
-    Ptr<float4, Access.Read> x;
-    Ptr<uint> x_i8;
-    Ptr<float> scale_out;
-    Ptr<uint4, Access.Read> weights;
-    Ptr<float, Access.Read> weight_scale;
-    Ptr<float> y;
-    Ptr<float> residual;
-    uint channels;
-    uint k4;
-    uint stride16;
-};
-
-groupshared uint quant_words[2u * kRowWgSize];
-
-[shader("compute")] [numthreads(256, 1, 1)]
-void vk_quant_gemv_w8a8(uniform QuantGemvArgs a, uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint tid = gtid.x;
-    float4 reg[2] = { float4(0.0f), float4(0.0f) };
-    float peak = 0.0f;
-    [ForceUnroll] for (uint j = 0u; j < 2u; ++j) {
-        uint i = tid + j * kRowWgSize;
-        if (i < a.k4) {
-            reg[j] = load_a16(a.x + i);
-            float4 v = abs(reg[j]);
-            peak = max(peak, max(max(v.x, v.y), max(v.z, v.w)));
-        }
-    }
-    float scale, inv_scale;
-    compute_sym_i8_scale(wg_reduce_max(peak, tid, kRowWgSize), scale, inv_scale);
-    if (group.x == 0u && tid == 0u) a.scale_out[0] = scale;
-    [ForceUnroll] for (uint j = 0u; j < 2u; ++j) {
-        uint i = tid + j * kRowWgSize;
-        if (i < a.k4) {
-            uint packed = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(reg[j] * inv_scale);
-            quant_words[i] = packed;
-            if (group.x == 0u) a.x_i8[i] = packed;
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint lanes = WaveGetLaneCount();
-    uint col = group.x * (kRowWgSize / lanes) + WaveGetWaveIndex();
-    if (col >= a.channels) return;
-    Ptr<uint4, Access.Read> weights = a.weights + uint64_t(col) * a.stride16;
-    int32_t sum = 0;
-    for (uint i = WaveGetLaneIndex(); i < a.k4 / 4u; i += lanes) {
-        uint4 w = load_a16(weights + i);
-        sum = dot4add_i8packed(quant_words[4u*i], w.x, sum);
-        sum = dot4add_i8packed(quant_words[4u*i + 1u], w.y, sum);
-        sum = dot4add_i8packed(quant_words[4u*i + 2u], w.z, sum);
-        sum = dot4add_i8packed(quant_words[4u*i + 3u], w.w, sum);
-    }
-    sum = WaveActiveSum(sum);
-    if (WaveGetLaneIndex() == 0u) {
-        precise float y = float(sum) * (a.weight_scale[col] * scale);
-        a.y[col] = y;
-        if (a.residual != nullptr) a.residual[col] = a.residual[col] + y;
-    }
-}
-
 struct RmsQuantArgs {
-    Ptr<float4, Access.Read> x;
+    Ptr<float, Access.Read> x;
     Ptr<float4, Access.Read> weight;
-    Ptr<float4> normalized;
-    Ptr<uint> quantized;
+    Ptr<float> normalized;
+    Ptr<int8_t> quantized;
     Ptr<float> scale;
+    uint rows;
     uint dim;
+    uint x_stride;
+    uint y_stride;
+    uint xi8_stride;
     float eps;
+    uint pad;
 };
 
-[shader("compute")] [numthreads(256, 1, 1)]
-void vk_rms_quant(uniform RmsQuantArgs a, uint3 gtid : SV_GroupThreadID) {
-    uint tid = gtid.x, count = a.dim / 4u;
+groupshared float s_rq_sum[8];
+groupshared float s_rq_max[8];
+
+void rms_quant_core<let HAS_RESIDUAL : bool>(
+    Ptr<float> residual, Ptr<float, Access.Read> x_or_delta, Ptr<float4, Access.Read> weight,
+    Ptr<float> normalized, Ptr<int8_t> quantized, Ptr<float> scale_out,
+    uint rows, uint dim, uint x_stride, uint y_stride, uint xi8_stride, float eps,
+    uint3 gtid, uint3 gid)
+{
+    uint row = gid.x;
+    if (row >= rows) return;
+    uint tid = gtid.x, lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex(), count = dim >> 2u;
+    Ptr<float4> rr = HAS_RESIDUAL ? Ptr<float4>(residual + uint64_t(row) * uint64_t(dim)) : Ptr<float4>(normalized);
+    Ptr<float4, Access.Read> xr = Ptr<float4, Access.Read>(x_or_delta + uint64_t(row) * uint64_t(x_stride));
+    Ptr<float4> yr = Ptr<float4>(normalized + uint64_t(row) * uint64_t(y_stride));
+    Ptr<uint> qr = Ptr<uint>(quantized + uint64_t(row) * uint64_t(xi8_stride));
     float4 values[2], weights[2];
     float energy = 0.0f;
     [ForceUnroll] for (uint j = 0u; j < 2u; ++j) {
         uint i = tid + j * kRowWgSize;
         if (i < count) {
-            values[j] = load_a16(a.x + i);
+            float4 v = load_a16(xr + i);
+            if (HAS_RESIDUAL) {
+                v = load_a16(Ptr<float4, Access.Read>(rr) + i) + v;
+                store_a16(rr + i, v);
+            }
+            values[j] = v;
             // Standalone RMS adds +0 to gamma when unit_offset is disabled, mapping -0 to +0.
-            float4 w = load_a16(a.weight + i);
+            float4 w = load_a16(weight + i);
             weights[j] = select(w == float4(0.0f), float4(0.0f), w);
-            energy += dot(values[j], values[j]);
+            energy += dot(v, v);
         }
     }
-    float inv_rms = rsqrt(wg_reduce_sum(energy, tid, kRowWgSize) / float(a.dim) + a.eps);
+    float w_energy = WaveActiveSum(energy);
+    if (lane == 0u) s_rq_sum[wave] = w_energy;
+    GroupMemoryBarrierWithGroupSync();
+    float inv_rms = rsqrt(WaveActiveSum(lane < 8u ? s_rq_sum[lane] : 0.0f) / float(dim) + eps);
     float peak = 0.0f;
     [ForceUnroll] for (uint j = 0u; j < 2u; ++j) {
         uint i = tid + j * kRowWgSize;
         if (i < count) {
             values[j] *= inv_rms * weights[j];
-            store_a16(a.normalized + i, values[j]);
+            store_a16(yr + i, values[j]);
             float4 v = abs(values[j]);
             peak = max(peak, max(max(v.x, v.y), max(v.z, v.w)));
         }
     }
+    float w_peak = WaveActiveMax(peak);
+    if (lane == 0u) s_rq_max[wave] = w_peak;
+    GroupMemoryBarrierWithGroupSync();
     float scale, inv_scale;
-    compute_sym_i8_scale(wg_reduce_max(peak, tid, kRowWgSize), scale, inv_scale);
-    if (tid == 0u) a.scale[0] = scale;
+    compute_sym_i8_scale(WaveActiveMax(lane < 8u ? s_rq_max[lane] : 0.0f), scale, inv_scale);
+    if (tid == 0u) scale_out[row] = scale;
     [ForceUnroll] for (uint j = 0u; j < 2u; ++j) {
         uint i = tid + j * kRowWgSize;
-        if (i < count) a.quantized[i] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(values[j] * inv_scale);
+        if (i < count) qr[i] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(values[j] * inv_scale);
+    }
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_rms_quant(uniform RmsQuantArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    rms_quant_core<false>(a.normalized, a.x, a.weight, a.normalized, a.quantized, a.scale,
+                          a.rows, a.dim, a.x_stride, a.y_stride, a.xi8_stride, a.eps, gtid, gid);
+}
+
+struct AddRmsQuantArgs {
+    Ptr<float> residual;
+    Ptr<float, Access.Read> delta;
+    Ptr<float4, Access.Read> weight;
+    Ptr<float> normalized;
+    Ptr<int8_t> quantized;
+    Ptr<float> scale;
+    uint rows;
+    uint dim;
+    uint y_stride;
+    uint xi8_stride;
+    float eps;
+    uint pad;
+};
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_add_rms_quant(uniform AddRmsQuantArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    rms_quant_core<true>(a.residual, a.delta, a.weight, a.normalized, a.quantized, a.scale,
+                         a.rows, a.dim, a.dim, a.y_stride, a.xi8_stride, a.eps, gtid, gid);
+}
+
+struct GatedSiluQuantArgs {
+    Ptr<float, Access.Read> gate;
+    Ptr<float, Access.Read> up;
+    Ptr<float> y;
+    Ptr<int8_t> x_i8;
+    Ptr<float> scale_out;
+    uint rows;
+    uint k;
+    uint xi8_stride;
+    float clamp_limit;
+    uint pad;
+};
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_gated_silu_quant(uniform GatedSiluQuantArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    uint row = gid.x;
+    if (row >= a.rows) return;
+    uint tid = gtid.x, lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
+    uint n4 = a.k >> 2u;
+    uint64_t row_off = uint64_t(row) * uint64_t(a.k);
+    Ptr<float4, Access.Read> gr = Ptr<float4, Access.Read>(a.gate + row_off);
+    Ptr<float4, Access.Read> ur = Ptr<float4, Access.Read>(a.up + row_off);
+    Ptr<float4> yr = Ptr<float4>(a.y + row_off);
+    Ptr<uint> qr = Ptr<uint>(a.x_i8 + uint64_t(row) * uint64_t(a.xi8_stride));
+
+    static const uint chunks = 8u;
+    if (a.k <= chunks * 4u * kRowWgSize) {
+        float4 reg[chunks];
+        float peak = 0.0f;
+        [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
+            uint idx = s * kRowWgSize + tid;
+            if (idx < n4) {
+                float4 g = apply_symmetric_clamp4(load_a16(gr + idx), a.clamp_limit);
+                float4 u = apply_symmetric_clamp4(load_a16(ur + idx), a.clamp_limit);
+                float4 v = apply_act4<ActSiLU>(g) * u;
+                store_a16(yr + idx, v);
+                reg[s] = v;
+                float4 av = abs(v);
+                peak = max(peak, max(max(av.x, av.y), max(av.z, av.w)));
+            }
+        }
+        float w_peak = WaveActiveMax(peak);
+        if (lane == 0u) s_rq_max[wave] = w_peak;
+        GroupMemoryBarrierWithGroupSync();
+        float scale, inv_scale;
+        compute_sym_i8_scale(WaveActiveMax(lane < 8u ? s_rq_max[lane] : 0.0f), scale, inv_scale);
+        if (tid == 0u) a.scale_out[row] = scale;
+        [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
+            uint idx = s * kRowWgSize + tid;
+            if (idx < n4) qr[idx] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(reg[s] * inv_scale);
+        }
+        return;
+    }
+
+    float peak = 0.0f;
+    for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+        float4 g = apply_symmetric_clamp4(load_a16(gr + idx), a.clamp_limit);
+        float4 u = apply_symmetric_clamp4(load_a16(ur + idx), a.clamp_limit);
+        float4 v = apply_act4<ActSiLU>(g) * u;
+        store_a16(yr + idx, v);
+        float4 av = abs(v);
+        peak = max(peak, max(max(av.x, av.y), max(av.z, av.w)));
+    }
+    float w_peak = WaveActiveMax(peak);
+    if (lane == 0u) s_rq_max[wave] = w_peak;
+    GroupMemoryBarrierWithGroupSync();
+    float scale, inv_scale;
+    compute_sym_i8_scale(WaveActiveMax(lane < 8u ? s_rq_max[lane] : 0.0f), scale, inv_scale);
+    if (tid == 0u) a.scale_out[row] = scale;
+    for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+        float4 v = load_a16(Ptr<float4, Access.Read>(yr) + idx);
+        qr[idx] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(v * inv_scale);
     }
 }

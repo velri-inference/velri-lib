@@ -42,11 +42,6 @@ void store_product(AccTile tile, uint offset, uint stride) {
     };
 }
 
-void sync_subgroup_shared() {
-    uint subgroup = 3u, acquire_release_workgroup_memory = 0x108u;
-    spirv_asm { OpControlBarrier $subgroup $subgroup $acquire_release_workgroup_memory; };
-}
-
 void store_pair(uint slot, float x, float y) {
     uint hi = f32tof16(x) | (f32tof16(y) << 16u);
     packed[slot] = hi;
@@ -213,7 +208,7 @@ void VELRI_PREFILL_KERNEL_ENTRY(uniform AttentionArgs a, uint3 group : SV_GroupI
             if (kCompensated) sum = sum + correction * (1.0f / 2048.0f);
             store_product(sum, wave * kWaveFloats + 16u * t * kScoreStride, kScoreStride);
         }
-        sync_subgroup_shared();
+        subgroup_smem_barrier();
 
         bool interior = wave_base >= last_range.start && wave_base + 64u <= first_range.start + first_range.len;
         float carry;
@@ -221,13 +216,13 @@ void VELRI_PREFILL_KERNEL_ENTRY(uniform AttentionArgs a, uint3 group : SV_GroupI
             carry = normalize_tile<false>(a, wave_base, range, scale, high, mass);
         else
             carry = normalize_tile<true>(a, wave_base, range, scale, high, mass);
-        sync_subgroup_shared();
+        subgroup_smem_barrier();
 
         AccTile sums[4], corrections[4];
         // Column-major stride zero broadcasts one carry per row across all channels.
 #ifdef VELRI_HALF_ATTENTION_OPERANDS
         if (side == 0u) product[wave * kWaveFloats + row] = carry;
-        sync_subgroup_shared();
+        subgroup_smem_barrier();
         AccTile alpha = load_acc(wave * kWaveFloats, 0u, 1u);
         [ForceUnroll] for (uint c = 0u; c < 4u; ++c) {
             out_acc[c] = out_acc[c] * alpha;
@@ -239,7 +234,7 @@ void VELRI_PREFILL_KERNEL_ENTRY(uniform AttentionArgs a, uint3 group : SV_GroupI
         // tile's PV sum before adding it to the running output.
         if (!WaveActiveAllTrue(carry == 1.0f)) {
             if (side == 0u) product[wave * kWaveFloats + row] = carry;
-            sync_subgroup_shared();
+            subgroup_smem_barrier();
             AccTile alpha = load_acc(wave * kWaveFloats, 0u, 1u);
             [ForceUnroll] for (uint c = 0u; c < 4u; ++c) out_acc[c] = out_acc[c] * alpha;
         }
@@ -273,7 +268,7 @@ void VELRI_PREFILL_KERNEL_ENTRY(uniform AttentionArgs a, uint3 group : SV_GroupI
             // A masked non-finite V may contaminate this tile before it joins the running output.
             [ForceUnroll] for (uint c = 0u; c < 4u; ++c)
                 store_product(sums[c], wave * kWaveFloats + 16u * c, kOutputStride);
-            sync_subgroup_shared();
+            subgroup_smem_barrier();
             [ForceUnroll] for (uint i = 0u; i < 8u; ++i) {
                 uint channel = side * 32u + i * 4u;
                 uint x = wave * kWaveFloats + row * kOutputStride + channel;
@@ -283,7 +278,7 @@ void VELRI_PREFILL_KERNEL_ENTRY(uniform AttentionArgs a, uint3 group : SV_GroupI
                     [ForceUnroll] for (uint j = 0u; j < 4u; ++j) product[x + j] = v4[j];
                 }
             }
-            sync_subgroup_shared();
+            subgroup_smem_barrier();
             [ForceUnroll] for (uint c = 0u; c < 4u; ++c)
                 out_acc[c] = out_acc[c] + load_acc(wave * kWaveFloats + 16u * c, kOutputStride, 0u);
         }

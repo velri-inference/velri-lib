@@ -383,6 +383,10 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev, const 
         dev->caps_mask |= VK_CAP_INT_DOT;
     }
     if (max_smem >= 32768U) dev->caps_mask |= VK_CAP_SHARED_32K;
+    if (max_smem >= 40960U && limits->maxComputeWorkGroupInvocations >= 512U &&
+        limits->maxComputeWorkGroupSize[0] >= 512U) {
+        dev->caps_mask |= VK_CAP_SHARED_48K;
+    }
     if (max_smem >= VK_GEMM_F32_SMEM_BYTES) {
         dev->caps_mask |= VK_CAP_F32_GEMM;
     }

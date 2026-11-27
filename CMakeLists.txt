@@ -124,6 +124,7 @@ set(VELRI_SOURCES
     src/plan/weight_packing.c
     src/runtime/executor.c
     src/backend/cpu/cpu_backend.c
+    src/backend/cpu/cpu_fusion.c
     ${VELRI_SLANG_CPU_OBJS}
 )
 if(VELRI_ENABLE_VULKAN)
@@ -133,6 +134,7 @@ if(VELRI_ENABLE_VULKAN)
         src/backend/vulkan/vk_pipeline.c
         src/backend/vulkan/vk_decode_fusion.c
         src/backend/vulkan/vk_dispatch.c
+        src/backend/vulkan/vk_capture.c
         "${VELRI_VK_SHADER_HEADER}"
         "${VELRI_VK_ABI_HEADER}"
     )

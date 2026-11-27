@@ -403,7 +403,10 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
         endif()
         set(_slang_entry "${_entry}")
         set(_extra_caps)
-        if(_entry MATCHES "_f16kv$")
+        if(_entry STREQUAL "vk_prefill_fa2_comp_f16kv")
+            set(_slang_entry "vk_prefill_fa2_f32")
+            list(APPEND _extra_caps -DVELRI_F16_KV=1 -DVELRI_F16_KV_COMP=1)
+        elseif(_entry MATCHES "_f16kv$")
             string(REGEX REPLACE "_f16kv$" "_f32" _slang_entry "${_entry}")
             list(APPEND _extra_caps -DVELRI_F16_KV=1)
         endif()
@@ -494,6 +497,8 @@ if(VELRI_ENABLE_VULKAN)
         "${_vk}/elementwise.slang|vk_fwht_f32"
         "${_vk}/elementwise.slang|vk_quantize_row_f32_i8"
         "${_vk}/elementwise.slang|vk_rms_quant"
+        "${_vk}/elementwise.slang|vk_add_rms_quant"
+        "${_vk}/elementwise.slang|vk_gated_silu_quant"
         "${_vk}/gemv.slang|vk_gemv_f32"
         "${_vk}/decode_fusion.slang|vk_qkv_rope_cache_f32"
         "${_vk}/decode_fusion.slang|vk_qkv_rope_cache_f16kv"
@@ -505,20 +510,28 @@ if(VELRI_ENABLE_VULKAN)
         "${_vk}/gemv.slang|vk_gemv_f16"
         "${_vk}/gemv.slang|vk_gemv_bf16"
         "${_vk}/gemv.slang|vk_gemv_w8a8"
-        "${_vk}/elementwise.slang|vk_quant_gemv_w8a8"
+        "${_vk}/w8_projections.slang|vk_quant_gemv_w8a8"
+        "${_vk}/w8_projections.slang|vk_quant_gemv_w8a8_8k"
         "${_vk}/w8_projections.slang|vk_gated_w8a8"
+        "${_vk}/w8_projections.slang|vk_rms_gated_w8a8"
         "${_vk}/w8_projections.slang|vk_qkv_rope_w8a8"
+        "${_vk}/w8_projections.slang|vk_rms_qkv_w8a8"
         "${_vk}/gemm_f32.slang|vk_gemm_f32"
+        "${_vk}/gemm_f32.slang|vk_gemm_f32_128x256"
         "${_vk}/gemm_short.slang|vk_gemm_short_f32"
         "${_vk}/gemv.slang|vk_gemv_rows_f32"
         "${_vk}/gemm_f32.slang|vk_splitk_reduce"
+        "${_vk}/gemm_f32.slang|vk_splitk_reduce_w8a8"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_f16"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_bf16"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8"
+        "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_128_k128"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_f16_64"
         "${_vk}/gemm_coopmat.slang|vk_gemm_f32_as_f16"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_bf16_64"
+        "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_128x64"
         "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64"
+        "${_vk}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64_k128"
         "${_vk}/gemm_coopmat.slang|vk_gemm_short_w8a8"
         "${_vk}/gather_copy.slang|vk_embedding_f32"
         "${_vk}/gather_copy.slang|vk_copy_last_row_f32"
@@ -532,6 +545,9 @@ if(VELRI_ENABLE_VULKAN)
         "${_vk}/flash_attention.slang|vk_flash_attention_f16kv"
         "${_vk}/flash_attention_coop.slang|vk_prefill_coop_f16kv"
         "${_vk}/flash_attention_coop_half.slang|vk_prefill_coop_half_f16kv"
+        "${_vk}/flash_attention_fa2.slang|vk_prefill_fa2_f32"
+        "${_vk}/flash_attention_fa2.slang|vk_prefill_fa2_f16kv"
+        "${_vk}/flash_attention_fa2.slang|vk_prefill_fa2_comp_f16kv"
         "${_vk}/flash_attention_coop_nv.slang|vk_prefill_coop_nv_f16kv"
         "${_vk}/flash_attention_split.slang|vk_prefill_tile_f32"
         "${_vk}/flash_attention_split.slang|vk_prefill_split_f32"
