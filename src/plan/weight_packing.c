@@ -16,6 +16,17 @@ static void inspect_uses(velri_plan *plan, weight_use *uses) {
             if (src < plan->num_user_storages) uses[src] = NEEDS_RAW;
             continue;
         }
+        if (step->u.op.is_region) {
+            const velri_resolved_region *reg = &step->u.op.region;
+            for (uint32_t i = 0U; i < reg->num_inputs; ++i) {
+                if (!reg->input_present[i]) continue;
+                uint32_t sid = step->u.op.in_storage_idx[i];
+                if (sid < plan->num_user_storages && plan->storages[sid].kind == VELRI_STORAGE_WEIGHT) {
+                    uses[sid] = NEEDS_RAW;
+                }
+            }
+            continue;
+        }
         const velri_resolved_op *op = &step->u.op.resolved;
         const velri_device_entry *de = &plan->ctx->devices[step->u.op.device_id];
         for (uint32_t i = 0; i < op->num_inputs; ++i) {
@@ -25,8 +36,9 @@ static void inspect_uses(velri_plan *plan, weight_use *uses) {
             velri_plan_storage *ps = &plan->storages[sid];
             if (ps->kind != VELRI_STORAGE_WEIGHT) continue;
             velri_weight_packing candidate = {0};
-            if (ps->device_id != step->u.op.device_id || !de->hooks || !de->hooks->describe_weight ||
-                !de->hooks->describe_weight(de->dev, op, i, &candidate) ||
+            if (!de->caps.is_host_memory || ps->device_id != step->u.op.device_id ||
+                !de->vt->describe_weight_pack ||
+                !de->vt->describe_weight_pack(de->dev, op, i, &candidate) ||
                 (uses[sid] == PACKABLE && !same_packing(&candidate, &ps->packing))) {
                 uses[sid] = NEEDS_RAW;
             } else {
@@ -68,7 +80,7 @@ velri_status velri_plan_prepare_host_weights(velri_plan *plan) {
     if (st == VELRI_OK) {
         for (uint32_t s = 0; s < plan->num_steps; ++s) {
             velri_launch_step *step = &plan->steps[s];
-            if (step->kind != VELRI_STEP_OP) continue;
+            if (step->kind != VELRI_STEP_OP || step->u.op.is_region) continue;
             const velri_resolved_op *op = &step->u.op.resolved;
             for (uint32_t i = 0; i < op->num_inputs; ++i) {
                 if (op->input_present[i] && plan->storages[step->u.op.in_storage_idx[i]].packing.bytes) {

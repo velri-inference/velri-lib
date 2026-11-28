@@ -1,3 +1,4 @@
+#include "backend.h"
 #include "bench_decode.h"
 #include "os.h"
 #include "pool.h"
@@ -197,7 +198,7 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
 
     velri_parallel_fn rd_fn = bw_read_worker;
 #if VELRI_X86_VARIANTS && !defined(_MSC_VER)
-    if (velri_get_cpu_info()->has_avx512f) rd_fn = bw_read_avx512_worker;
+    if (velri_cpu_caps_info()->has_avx512f) rd_fn = bw_read_avx512_worker;
 #endif
     cpu_bw_ctx bctx = {.src = buf_a, .dst = buf_b, .n = n_rd};
     velri_pool_parallel(pool, nw, rd_fn, &bctx);
@@ -220,7 +221,7 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
     velri_os_aligned_free(buf_b);
 
 #if VELRI_X86_VARIANTS && !defined(_MSC_VER)
-    const velri_cpu_info *ci = velri_get_cpu_info();
+    const cpu_isa_info *ci = velri_cpu_caps_info();
     if (ci->has_avx512f && ci->has_fma) {
         cpu_compute_ctx fctx = {.iters = 3000000U};
         for (int w = 0; w < 4; ++w) velri_pool_parallel(pool, nw, ceil_fma_f32_worker, &fctx);
@@ -331,7 +332,7 @@ static double bench_linear_sec(velri_context *ctx, velri_device_id dev, velri_li
     }
 
     velri_plan *plan = nullptr;
-    uint32_t plan_flags = pack_weights ? VELRI_PLAN_PACK_CPU_WEIGHTS : 0U;
+    uint32_t plan_flags = pack_weights ? VELRI_PLAN_PACK_WEIGHTS : 0U;
     check_ok(velri_plan_prepare_ex(ctx, g, nullptr, plan_flags, &plan), "prep");
 
     uint64_t rng = 0xA0000001ULL ^ (uint64_t)rows ^ ((uint64_t)m << 12);
@@ -398,7 +399,7 @@ static double bench_linear_sec(velri_context *ctx, velri_device_id dev, velri_li
 int main(int argc, char **argv) {
     size_t nw = 0U;
     bool decode = false;
-    velri_cpu_variant isa = VELRI_CPU_AUTO;
+    const char *isa = "auto";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--decode") == 0) {
             decode = true;
@@ -409,24 +410,38 @@ int main(int argc, char **argv) {
             nw = (size_t)value;
         } else if (strcmp(argv[i], "--isa") == 0 && i + 1 < argc) {
             const char *name = argv[++i];
-            if (!strcmp(name, "base")) isa = VELRI_CPU_BASE;
-            else if (!strcmp(name, "avx2")) isa = VELRI_CPU_AVX2;
-            else if (!strcmp(name, "avx512")) isa = VELRI_CPU_AVX512;
-            else return 2;
+            if (!strcmp(name, "base") || !strcmp(name, "avx2") || !strcmp(name, "avx512")) {
+                isa = name;
+            } else {
+                return 2;
+            }
         } else {
             fprintf(stderr, "usage: %s [--workers N] [--decode [--isa base|avx2|avx512]]\n", argv[0]);
             return 2;
         }
     }
-    if (isa != VELRI_CPU_AUTO && (!decode || !velri_cpu_variant_supported(isa))) {
+    if (strcmp(isa, "auto") != 0 &&
+        (!decode || velri_backend_validate_option("cpu", "variant", isa, nullptr, 0U) != VELRI_OK)) {
         fprintf(stderr, "--isa requires --decode and a supported CPU variant\n");
         return 2;
     }
-    const velri_cpu_info *ci = velri_get_cpu_info();
+    const cpu_isa_info *ci = velri_cpu_caps_info();
     if (nw == 0U) nw = (size_t)(ci->hardware_threads > 16 ? ci->hardware_threads / 2 : ci->hardware_threads);
     if (nw == 0U) nw = 1U;
 
-    velri_context_config cfg = {.cpu_workers = nw, .cpu_variant = isa, .enable_vulkan = false};
+    char threads_buf[32];
+    snprintf(threads_buf, sizeof(threads_buf), "%zu", nw);
+    const char *backends[1] = {"cpu"};
+    velri_backend_option opts[2] = {
+        {.backend_name = "cpu", .key = "threads", .value = threads_buf},
+        {.backend_name = "cpu", .key = "variant", .value = isa},
+    };
+    velri_context_config cfg = {
+        .enabled_backends = backends,
+        .num_enabled_backends = 1U,
+        .options = opts,
+        .num_options = 2U,
+    };
     velri_context *ctx = nullptr;
     check_ok(velri_context_create(&cfg, &ctx), "ctx");
     velri_device_id dev = 0U;

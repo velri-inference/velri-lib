@@ -8,7 +8,7 @@
  *
  * Composition hierarchy:
  *   Operations (graph.h) -> Builder & Reusable Blocks (blocks.h)
- *     -> Engine Layer Helpers & Model Architectures (Velri `src/model/`)
+ *     -> Engine Layer Helpers & Model Architectures (Velri `src/models/`)
  *
  * Design guarantees:
  *   - Zero model-family branches (`if (family == ...)`) and zero engine config/scope hardcoding.
@@ -111,8 +111,6 @@ typedef struct {
     uint32_t layer_depth;
     uint32_t skipped_layer_pushes;
     velri_placement_resolve_checked_fn resolve_checked_fn;
-    bool allow_f16_matmul; /* Allow F32 linear ops to use F16 operands with F32 accumulation. */
-    bool allow_f16_attention_matmul; /* Permit F16 operands in dense prefill attention. */
 } velri_builder;
 
 void velri_b_init(velri_builder *b, velri_graph *graph, velri_manifest *manifest,

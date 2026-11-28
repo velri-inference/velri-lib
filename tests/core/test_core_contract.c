@@ -1,3 +1,4 @@
+#include "minimal_matops_backend.h"
 #include "mock_async_backend.h"
 #include "os.h"
 #include "reference.h"
@@ -89,16 +90,121 @@ static velri_view_id add_i8_matrix(velri_graph *g, velri_storage_kind kind, velr
     return id;
 }
 
-/* Run the real row-major linear operation on a second backend with explicit device copies.
- * This exercises the transfer even on hosts without a Vulkan device. */
-static velri_status remote_cpu_caps(const velri_backend_device *dev, velri_device_caps *caps) {
-    velri_status st = velri_cpu_backend_vtable()->query_caps(dev, caps);
-    if (st == VELRI_OK) {
-        caps->is_host_memory = false;
-        caps->is_uma = false;
-    }
-    return st;
+/* Minimal self-contained non-host row-major W8A8 backend for heterogeneous transfer tests. */
+typedef struct { uint8_t *bytes; size_t size; } remote_w8a8_buf;
+struct remote_w8a8_dev { uint32_t idx; };
+
+static velri_status rw8_enum(uint32_t *n) { *n = 1U; return VELRI_OK; }
+static velri_status rw8_open(uint32_t idx, const velri_backend_option *opts, uint32_t nopts,
+                             velri_backend_device **out) {
+    (void)opts; (void)nopts;
+    if (idx != 0U || !out) return VELRI_ERR_NOT_FOUND;
+    struct remote_w8a8_dev *d = calloc(1U, sizeof(*d));
+    if (!d) return VELRI_ERR_NOMEM;
+    *out = (velri_backend_device *)d;
+    return VELRI_OK;
 }
+static velri_status rw8_caps(const velri_backend_device *dev, velri_device_caps *caps) {
+    (void)dev;
+    memset(caps, 0, sizeof(*caps));
+    snprintf(caps->backend_name, sizeof(caps->backend_name), "%s", "remote_linear");
+    snprintf(caps->device_name, sizeof(caps->device_name), "%s", "Remote W8A8 Linear");
+    caps->is_host_memory = false;
+    caps->is_uma = false;
+    caps->min_align_bytes = 64U;
+    return VELRI_OK;
+}
+static void rw8_close(velri_backend_device *dev) { free(dev); }
+static velri_status rw8_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                              velri_arena_kind arena, void **out) {
+    (void)dev; (void)arena;
+    remote_w8a8_buf *b = calloc(1U, sizeof(*b));
+    if (!b) return VELRI_ERR_NOMEM;
+    size_t eff = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + eff - 1U) & ~(eff - 1U)) : eff;
+    b->bytes = (uint8_t *)velri_os_aligned_alloc(eff, sz);
+    if (!b->bytes) { free(b); return VELRI_ERR_NOMEM; }
+    memset(b->bytes, 0, sz);
+    b->size = sz;
+    *out = b;
+    return VELRI_OK;
+}
+static void rw8_free(velri_backend_device *dev, void *h) {
+    (void)dev;
+    remote_w8a8_buf *b = (remote_w8a8_buf *)h;
+    if (!b) return;
+    velri_os_aligned_free(b->bytes);
+    free(b);
+}
+static velri_status rw8_to_ram(velri_backend_device *dev, void *dst,
+                               const velri_buffer_binding *src, size_t bytes) {
+    (void)dev;
+    const remote_w8a8_buf *b = (const remote_w8a8_buf *)src->mem_handle;
+    if (bytes) memcpy(dst, b->bytes + src->byte_offset, bytes);
+    return VELRI_OK;
+}
+static velri_status rw8_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                 const void *src, size_t bytes) {
+    (void)dev;
+    remote_w8a8_buf *b = (remote_w8a8_buf *)dst->mem_handle;
+    if (bytes) memcpy(b->bytes + dst->byte_offset, src, bytes);
+    return VELRI_OK;
+}
+static velri_status rw8_zero(velri_backend_device *dev, void *h, size_t bytes) {
+    (void)dev;
+    remote_w8a8_buf *b = (remote_w8a8_buf *)h;
+    if (bytes) memset(b->bytes, 0, bytes);
+    return VELRI_OK;
+}
+static velri_status rw8_query(const velri_backend_device *dev, const velri_resolved_op *op) {
+    (void)dev;
+    return (op->kind == VELRI_OP_LINEAR && op->inputs[0].dtype == VELRI_DTYPE_I8 &&
+            op->inputs[1].dtype == VELRI_DTYPE_I8)
+               ? VELRI_OK
+               : VELRI_ERR_UNSUPPORTED;
+}
+static velri_status rw8_submit(velri_backend_device *dev, const velri_submit_item *item,
+                               velri_completion **out_comp) {
+    (void)dev;
+    if (out_comp) *out_comp = nullptr;
+    const remote_w8a8_buf *bx = (const remote_w8a8_buf *)item->inputs[0].mem_handle;
+    const remote_w8a8_buf *bw = (const remote_w8a8_buf *)item->inputs[1].mem_handle;
+    const remote_w8a8_buf *bxs = (const remote_w8a8_buf *)item->inputs[3].mem_handle;
+    const remote_w8a8_buf *bws = (const remote_w8a8_buf *)item->inputs[4].mem_handle;
+    remote_w8a8_buf *by = (remote_w8a8_buf *)item->outputs[0].mem_handle;
+    const int8_t *x = (const int8_t *)(bx->bytes + item->inputs[0].byte_offset);
+    const int8_t *w = (const int8_t *)(bw->bytes + item->inputs[1].byte_offset);
+    const float *xs = (const float *)(bxs->bytes + item->inputs[3].byte_offset);
+    const float *ws = (const float *)(bws->bytes + item->inputs[4].byte_offset);
+    float *y = (float *)(by->bytes + item->outputs[0].byte_offset);
+    const size_t rows = item->op->inputs[0].dims[0], k = item->op->inputs[0].dims[1];
+    const size_t m = item->op->inputs[1].dims[0];
+    const size_t xstr = item->op->inputs[0].strides[0], wstr = item->op->inputs[1].strides[0];
+    const size_t ystr = item->op->outputs[0].strides[0];
+    for (size_t r = 0U; r < rows; ++r) {
+        for (size_t c = 0U; c < m; ++c) {
+            int32_t dot = 0;
+            for (size_t i = 0U; i < k; ++i) dot += (int32_t)x[r * xstr + i] * (int32_t)w[c * wstr + i];
+            y[r * ystr + c] = (float)dot * xs[r] * ws[c];
+        }
+    }
+    return VELRI_OK;
+}
+static const velri_backend_vtable g_remote_w8a8_vt = {
+    .name = "remote_linear",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = rw8_enum,
+    .open_device = rw8_open,
+    .query_caps = rw8_caps,
+    .close_device = rw8_close,
+    .alloc = rw8_alloc,
+    .free = rw8_free,
+    .copy_to_ram = rw8_to_ram,
+    .copy_from_ram = rw8_from_ram,
+    .zero_mem = rw8_zero,
+    .query_operation = rw8_query,
+    .submit = rw8_submit,
+};
 
 static void test_w8a8_shared_with_remote(velri_context *ctx, velri_device_id cpu,
                                          velri_device_id remote) {
@@ -119,13 +225,13 @@ static void test_w8a8_shared_with_remote(velri_context *ctx, velri_device_id cpu
     };
     CHECK_OK(velri_graph_add_op(g, &op, cpu, nullptr), "CPU W8A8 consumer");
     velri_plan *plan = nullptr;
-    CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_PACK_CPU_WEIGHTS, &plan),
+    CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_PACK_WEIGHTS, &plan),
              "CPU-local W8A8 plan");
     CHECK(velri_plan_weight_is_packed(plan, sw), "CPU-local W8A8 weights can be packed");
     velri_plan_destroy(plan);
     op.outputs[0] = add_2d_view(g, sz, 1U, m);
     CHECK_OK(velri_graph_add_op(g, &op, remote, nullptr), "remote W8A8 consumer");
-    CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_PACK_CPU_WEIGHTS, &plan),
+    CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_PACK_WEIGHTS, &plan),
              "heterogeneous W8A8 plan");
     CHECK(!velri_plan_weight_is_packed(plan, sw), "remote consumer requires row-major weights");
     velri_memory_report report;
@@ -290,21 +396,23 @@ static void test_standalone_mlp_two_concurrent_slots(velri_context *ctx, velri_d
     velri_view_id vdn = add_2d_view(g, s_dn, rows, d);
     velri_view_id vy = add_2d_view(g, s_y, rows, d);
 
-    velri_op_desc ops[6] = {
+    velri_op_desc ops[7] = {
         {.kind = VELRI_OP_RMSNORM, .num_inputs = 2U, .num_outputs = 1U,
          .inputs = {vx, vnw}, .outputs = {vxn}, .attr.rmsnorm = {.eps = eps}},
         {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
          .inputs = {vxn, vwg}, .outputs = {vg}, .attr.linear.desc = velri_desc_f32()},
         {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
          .inputs = {vxn, vwu}, .outputs = {vu}, .attr.linear.desc = velri_desc_f32()},
-        {.kind = VELRI_OP_GATED_MLP, .num_inputs = 2U, .num_outputs = 1U,
-         .inputs = {vg, vu}, .outputs = {vh}, .attr.gated_mlp = {.act = VELRI_ACT_SILU}},
+        {.kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
+         .inputs = {vg}, .outputs = {vg}, .attr.activation = {.kind = VELRI_ACT_SILU}},
+        {.kind = VELRI_OP_VEC_MUL, .num_inputs = 2U, .num_outputs = 1U,
+         .inputs = {vg, vu}, .outputs = {vh}},
         {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
          .inputs = {vh, vwd}, .outputs = {vdn}, .attr.linear.desc = velri_desc_f32()},
         {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 2U, .num_outputs = 1U,
          .inputs = {vx, vdn}, .outputs = {vy}, .attr.axpby = {.alpha = 1.0f, .beta = 1.0f}},
     };
-    for (int i = 0; i < 6; ++i) CHECK_OK(velri_graph_add_op(g, &ops[i], dev, nullptr), "add");
+    for (int i = 0; i < 7; ++i) CHECK_OK(velri_graph_add_op(g, &ops[i], dev, nullptr), "add");
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare mlp");
@@ -576,33 +684,36 @@ static void test_shared_weights_and_resident_state(velri_context *ctx, velri_dev
 static void test_refcounted_lifetimes_and_graph_growth(void) {
     velri_context *ctx = nullptr;
     CHECK_OK(velri_context_create(nullptr, &ctx), "temp ctx");
-    velri_device_id cpu_dev = 0U;
-    CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &cpu_dev), "find cpu");
+    velri_device_id dev = 0U;
+    if (velri_context_find_device(ctx, "cpu", 0U, &dev) != VELRI_OK) {
+        CHECK_OK(velri_context_register_backend(ctx, velri_mock_async_backend_vtable()), "reg mock");
+        CHECK_OK(velri_context_find_device(ctx, "mock_async", 0U, &dev), "find mock");
+    }
 
     velri_graph *g = nullptr;
     CHECK_OK(velri_graph_create(&g), "growth g");
 
     /* Add 40 storages (crosses 16 and 32 realloc thresholds) and chain 38 ops (A8). */
     const size_t n = 16U;
-    velri_storage_id s_in = add_f32_storage(g, VELRI_STORAGE_INPUT, n, cpu_dev);
+    velri_storage_id s_in = add_f32_storage(g, VELRI_STORAGE_INPUT, n, dev);
     velri_view_id prev = add_1d_view(g, s_in, n);
     for (int i = 0; i < 38; ++i) {
-        velri_storage_id s_tmp = add_f32_storage(g, VELRI_STORAGE_SCRATCH, n, cpu_dev);
+        velri_storage_id s_tmp = add_f32_storage(g, VELRI_STORAGE_SCRATCH, n, dev);
         velri_view_id v_tmp = add_1d_view(g, s_tmp, n);
         velri_op_desc op = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {prev}, .outputs = {v_tmp}, .attr.axpby = {.alpha = 1.0f, .beta = 0.0f},
         };
-        CHECK_OK(velri_graph_add_op(g, &op, cpu_dev, nullptr), "chain op");
+        CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "chain op");
         prev = v_tmp;
     }
-    velri_storage_id s_out = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, cpu_dev);
+    velri_storage_id s_out = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, dev);
     velri_view_id v_out = add_1d_view(g, s_out, n);
     velri_op_desc final_op = {
         .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
         .inputs = {prev}, .outputs = {v_out}, .attr.axpby = {.alpha = 2.0f, .beta = 0.0f},
     };
-    CHECK_OK(velri_graph_add_op(g, &final_op, cpu_dev, nullptr), "final op");
+    CHECK_OK(velri_graph_add_op(g, &final_op, dev, nullptr), "final op");
 
     velri_plan *plan = nullptr;
     velri_slot *slot = nullptr;
@@ -637,9 +748,9 @@ static void delayed_cancel_thread(void *arg) {
 }
 
 static void test_errors_and_cancellation(velri_context *ctx, velri_device_id cpu_dev,
-                                         velri_device_id mock_dev) {
+                                         bool has_cpu, velri_device_id mock_dev) {
     /* A4: Out-of-bounds runtime RoPE pos_offset_override rejected pre-accept (slot stays clean). */
-    {
+    if (has_cpu) {
         velri_graph *rg = nullptr;
         CHECK_OK(velri_graph_create(&rg), "rope g");
         velri_storage_id sx = add_f32_storage(rg, VELRI_STORAGE_INPUT, 2U * 2U * 8U, cpu_dev);
@@ -770,7 +881,6 @@ static void test_errors_and_cancellation(velri_context *ctx, velri_device_id cpu
     printf("  [PASS] RoPE override bounds (A4), pre/post/partial errors, and cancellation.\n");
 }
 
-#ifdef VELRI_CORE_HAS_VULKAN
 /* ---- Test 8: Hybrid CPU <-> Vulkan graph + multi-op Vulkan command batching ---- */
 static void test_hybrid_cpu_vulkan(velri_context *ctx, velri_device_id cpu_dev) {
     velri_device_id vk_dev = 0U;
@@ -858,7 +968,6 @@ static void test_hybrid_cpu_vulkan(velri_context *ctx, velri_device_id cpu_dev) 
     free(hx); free(hw); free(hy); free(t0); free(t1); free(t2); free(href);
     printf("  [PASS] Hybrid CPU <-> batched Vulkan graph (max_err=%.2e).\n", err);
 }
-#endif
 
 /* ---- Test 9: Dual-Plan Shared WEIGHT Slabs & Shared STATE Arenas (0 Duplication) ---- */
 static void test_shared_weights_and_shared_state_dual_plan(velri_context *ctx,
@@ -1174,8 +1283,17 @@ static void test_concurrent_cpu_pools(void) {
     size_t nw = phys >= 4U ? (size_t)(phys / 2U) : 2U;
     if (nw > 8U) nw = 8U;
 
+    char threads_buf[32];
+    snprintf(threads_buf, sizeof(threads_buf), "%zu", nw);
+    const char *backends[1] = {"cpu"};
+    velri_backend_option opts[1] = {{.backend_name = "cpu", .key = "threads", .value = threads_buf}};
     for (size_t i = 0U; i < n_ctxs; ++i) {
-        velri_context_config c = {.cpu_workers = nw, .cpu_variant = VELRI_CPU_AUTO, .enable_vulkan = false};
+        velri_context_config c = {
+            .enabled_backends = backends,
+            .num_enabled_backends = 1U,
+            .options = opts,
+            .num_options = 1U,
+        };
         CHECK_OK(velri_context_create(&c, &ctxs[i]), "concurrent pool ctx");
         CHECK_OK(velri_context_find_device(ctxs[i], "cpu", 0U, &devs[i]), "concurrent pool cpu");
     }
@@ -1218,45 +1336,286 @@ static void test_concurrent_cpu_pools(void) {
     printf("  [PASS] Concurrent CPU pools core reservation & oversubscription safety.\n");
 }
 
+/* ---- Test 11: Minimal Pure-MatOps Backend Proof Across ALL Atomic Blocks & Layers ---- */
+typedef struct {
+    bool use_latent;
+    bool f16_kv;
+    bool use_rope;
+    bool gated_mlp;
+    float clamp_limit;
+    uint32_t sliding_window;
+} block_model_cfg;
+
+static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_device_id dev,
+                                   const block_model_cfg *cfg, uint32_t max_t, uint32_t max_ctx,
+                                   uint32_t vocab, uint32_t dim, uint32_t nh, uint32_t nkvh,
+                                   uint32_t hd, uint32_t ff) {
+    velri_builder b;
+    velri_b_init(&b, g, m, dev, dev, nullptr, nullptr);
+
+    velri_embedding_spec emb = {
+        .scope = "embed",
+        .token_weight = "tok.weight",
+        .pos_weight = cfg->use_rope ? nullptr : "pos.weight",
+        .vocab_size = vocab,
+        .max_pos = max_ctx,
+        .dim = dim,
+        .max_seq_len = max_t,
+        .dtype = VELRI_DTYPE_F32,
+    };
+    velri_tensor h = velri_block_embedding(&b, &emb);
+
+    velri_layer_spec layer = {
+        .scope = "layer",
+        .attn_scope = "attn",
+        .mlp_scope = "mlp",
+        .norm1_name = "norm1",
+        .norm2_name = "norm2",
+        .norm = {
+            .kind = cfg->gated_mlp ? VELRI_NORM_RMS : VELRI_NORM_LAYER,
+            .eps = 1e-5f,
+            .has_bias = !cfg->gated_mlp,
+            .rms_unit_offset = false,
+        },
+        .attn = {
+            .scope = "self_attn",
+            .kv_cache_scope = "kv_cache",
+            .state_prefix = "kv",
+            .qkv_name = "qkv",
+            .q_name = "q_proj",
+            .k_name = "k_proj",
+            .v_name = "v_proj",
+            .o_name = "o_proj",
+            .n_heads = nh,
+            .n_kv_heads = nkvh,
+            .head_dim = hd,
+            .max_ctx = max_ctx,
+            .sliding_window = cfg->sliding_window,
+            .scale = 0.0f,
+            .causal = true,
+            .fused_qkv = !cfg->use_rope && !cfg->use_latent,
+            .qkv_bias = !cfg->gated_mlp,
+            .o_bias = !cfg->gated_mlp,
+            .latent_kv = cfg->use_latent,
+            .rope = {
+                .enabled = cfg->use_rope,
+                .rotary_dim = hd,
+                .mode = VELRI_ROPE_HALF,
+                .cos_name = "rope.cos",
+                .sin_name = "rope.sin",
+            },
+            .dtype = VELRI_DTYPE_F32,
+            .f16_kv = cfg->f16_kv,
+        },
+        .mlp = {
+            .scope = "ffn",
+            .gate_name = "gate_proj",
+            .up_name = "up_proj",
+            .down_name = "down_proj",
+            .intermediate_size = ff,
+            .act = cfg->gated_mlp ? VELRI_ACT_SILU : VELRI_ACT_GELU_TANH,
+            .clamp_limit = cfg->clamp_limit,
+            .is_gated = cfg->gated_mlp,
+            .has_bias = !cfg->gated_mlp,
+            .dtype = VELRI_DTYPE_F32,
+        },
+        .last_row_only = false,
+    };
+    h = velri_layer_pre_norm(&b, h, "layers.0", 0U, &layer);
+
+    velri_lm_head_spec lm = {
+        .scope = "lm_head",
+        .norm_name = "final_norm",
+        .norm = layer.norm,
+        .weight_name = "lm_head.weight",
+        .tie_to = "tok.weight",
+        .vocab_size = vocab,
+        .dim = dim,
+        .dtype = VELRI_DTYPE_F32,
+        .full_seq_logits = false,
+        .has_bias = false,
+    };
+    (void)velri_block_lm_head(&b, h, &lm);
+    CHECK_OK(velri_b_status(&b), "build_tiny_transformer");
+    CHECK(velri_graph_region_count(g) == 1U, "attention emits 1 semantic region over pure MatOps");
+}
+
+static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
+                                      const block_model_cfg *cfg, const int32_t *prefill_ids,
+                                      size_t prefill_n, int32_t dec_id, uint64_t seed,
+                                      float *out_pre_logits, float *out_dec_logits,
+                                      uint32_t vocab) {
+    const uint32_t max_t = 6U, max_ctx = 16U, dim = 32U, nh = 4U, nkvh = 2U, hd = 8U, ff = 48U;
+    velri_graph *g = nullptr;
+    velri_manifest m;
+    velri_manifest_init(&m);
+    CHECK_OK(velri_graph_create(&g), "mm graph");
+    build_tiny_transformer(g, &m, dev, cfg, max_t, max_ctx, vocab, dim, nh, nkvh, hd, ff);
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "mm prepare");
+    velri_memory_report rep;
+    CHECK_OK(velri_plan_memory_report(plan, &rep), "mm report");
+    size_t scratch_unpacked = rep.devices[dev].scratch_unpacked_bytes;
+
+    /* Deterministically populate every weight in manifest by logical name. */
+    float **wbufs = (float **)calloc(m.num_weights ? m.num_weights : 1U, sizeof(*wbufs));
+    CHECK(wbufs != nullptr, "wbufs");
+    for (uint32_t i = 0U; i < m.num_weights; ++i) {
+        const velri_manifest_entry *e = &m.weights[i];
+        size_t elems = 1U;
+        for (uint32_t d = 0U; d < e->rank; ++d) elems *= e->dims[d];
+        wbufs[i] = (float *)calloc(elems, sizeof(float));
+        CHECK(wbufs[i] != nullptr, "wbuf");
+        uint64_t rng = seed ^ ((uint64_t)i * 0x9E3779B97F4A7C15ULL);
+        for (const char *p = e->name; *p; ++p) rng = rng * 131ULL + (uint8_t)*p;
+        if (strstr(e->name, "cos")) {
+            for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = cosf((float)k * 0.13f);
+        } else if (strstr(e->name, "sin")) {
+            for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = sinf((float)k * 0.13f);
+        } else if (strstr(e->name, "norm") && strstr(e->name, "weight")) {
+            for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = 0.8f + velri_test_rand_f32(&rng, 0.0f, 0.4f);
+        } else {
+            velri_test_fill_dtype(VELRI_DTYPE_F32, wbufs[i], elems, &rng, 0.25f);
+        }
+        CHECK_OK(velri_plan_bind_weight_host(plan, e->storage_id, wbufs[i], elems * sizeof(float)),
+                 "bind weight");
+    }
+
+    velri_slot *slot = nullptr;
+    CHECK_OK(velri_slot_create(plan, &slot), "mm slot");
+    int32_t ids[6] = {0};
+    for (size_t i = 0U; i < prefill_n; ++i) ids[i] = prefill_ids[i];
+    CHECK_OK(velri_slot_bind_host(slot, m.token_ids_in, ids, sizeof(ids)), "bind ids");
+    CHECK_OK(velri_slot_bind_host(slot, m.logits_out, out_pre_logits, vocab * sizeof(float)), "bind out");
+    velri_step_params sp_pre = {
+        .has_seq_len = true, .seq_len_override = prefill_n,
+        .has_pos_offset = true, .pos_offset_override = 0U,
+        .has_kv_len = true, .kv_len_override = 0U,
+    };
+    CHECK_OK(velri_slot_run(slot, &sp_pre, nullptr), "run prefill");
+
+    ids[0] = dec_id;
+    CHECK_OK(velri_slot_bind_host(slot, m.logits_out, out_dec_logits, vocab * sizeof(float)), "bind dec out");
+    velri_step_params sp_dec = {
+        .has_seq_len = true, .seq_len_override = 1U,
+        .has_pos_offset = true, .pos_offset_override = prefill_n,
+        .has_kv_len = true, .kv_len_override = prefill_n,
+    };
+    CHECK_OK(velri_slot_run(slot, &sp_dec, nullptr), "run decode");
+
+    velri_slot_destroy(slot);
+    velri_plan_destroy(plan);
+    velri_graph_destroy(g);
+    for (uint32_t i = 0U; i < m.num_weights; ++i) free(wbufs[i]);
+    free(wbufs);
+    velri_manifest_destroy(&m);
+    return scratch_unpacked;
+}
+
+static void test_minimal_matops_all_blocks(velri_context *ctx, velri_device_id cpu_dev,
+                                           bool has_cpu, velri_device_id vk_dev, bool has_vk) {
+    CHECK_OK(velri_context_register_backend(ctx, velri_minimal_matops_backend_vtable()),
+             "register minimal_matops");
+    velri_device_id mm_dev = 0U;
+    CHECK_OK(velri_context_find_device(ctx, "minimal_matops", 0U, &mm_dev), "find minimal_matops:0");
+
+    const block_model_cfg configs[4] = {
+        /* 0: Dense RoPE + GQA + SwiGLU + sliding window (Llama/Mistral style) */
+        {.use_latent = false, .f16_kv = false, .use_rope = true, .gated_mlp = true,
+         .clamp_limit = 0.0f, .sliding_window = 3U},
+        /* 1: Dense F16KV + RoPE + GQA + clamped SwiGLU */
+        {.use_latent = false, .f16_kv = true, .use_rope = true, .gated_mlp = true,
+         .clamp_limit = 2.0f, .sliding_window = 0U},
+        /* 2: Dense learned-pos + fused QKV + LayerNorm + ungated GELU (GPT-2 style) */
+        {.use_latent = false, .f16_kv = false, .use_rope = false, .gated_mlp = false,
+         .clamp_limit = 0.0f, .sliding_window = 0U},
+        /* 3: Weight-absorbed Latent KV attention + SwiGLU */
+        {.use_latent = true, .f16_kv = false, .use_rope = false, .gated_mlp = true,
+         .clamp_limit = 0.0f, .sliding_window = 0U},
+    };
+    const int32_t prefill_ids[4] = {3, 11, 7, 19};
+    const int32_t dec_id = 5;
+    const uint32_t vocab = 32U;
+
+    for (size_t ci = 0U; ci < 4U; ++ci) {
+        float mm_pre[32] = {0}, mm_dec[32] = {0};
+        size_t mm_scratch = run_tiny_transformer_on(ctx, mm_dev, &configs[ci], prefill_ids, 4U,
+                                                    dec_id, 0xAA0001ULL + ci, mm_pre, mm_dec, vocab);
+        for (uint32_t k = 0U; k < vocab; ++k) {
+            CHECK(isfinite(mm_pre[k]) && isfinite(mm_dec[k]), "minimal_matops outputs finite");
+        }
+        /* Score tensor is [max_t=6, nh=4, max_ctx=16] * 4 B = 1536 B (must be eliminated on CPU/VK!). */
+        const size_t score_bytes = 6U * 4U * 16U * sizeof(float);
+
+        if (has_cpu && !configs[ci].f16_kv) {
+            float cpu_pre[32] = {0}, cpu_dec[32] = {0};
+            size_t cpu_scratch = run_tiny_transformer_on(ctx, cpu_dev, &configs[ci], prefill_ids, 4U,
+                                                         dec_id, 0xAA0001ULL + ci, cpu_pre, cpu_dec, vocab);
+            CHECK(cpu_scratch + score_bytes <= mm_scratch,
+                  "CPU prepare_region eliminates 100% of attention score scratch");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, mm_pre, cpu_pre, 1U, vocab, vocab) < 1e-4,
+                  "CPU prefill matches pure-15-MatOps backend");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, mm_dec, cpu_dec, 1U, vocab, vocab) < 1e-4,
+                  "CPU decode matches pure-15-MatOps backend");
+        }
+        if (has_vk) {
+            float vk_pre[32] = {0}, vk_dec[32] = {0};
+            size_t vk_scratch = run_tiny_transformer_on(ctx, vk_dev, &configs[ci], prefill_ids, 4U,
+                                                        dec_id, 0xAA0001ULL + ci, vk_pre, vk_dec, vocab);
+            CHECK(vk_scratch + score_bytes <= mm_scratch,
+                  "Vulkan prepare_region eliminates 100% of attention score scratch");
+            double tol = configs[ci].f16_kv ? 2e-3 : 1e-4;
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, mm_pre, vk_pre, 1U, vocab, vocab) < tol,
+                  "Vulkan prefill matches pure-15-MatOps backend");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, mm_dec, vk_dec, 1U, vocab, vocab) < tol,
+                  "Vulkan decode matches pure-15-MatOps backend");
+        }
+    }
+    printf("  [PASS] Pure-15-MatOps backend runs ALL atomic blocks & layers (0 B score scratch on CPU/VK).\n");
+}
+
 int main(void) {
     printf("=== Velri-lib Core & Backend Contract Suite ===\n");
+    velri_backend_option opts[1] = {{.backend_name = "cpu", .key = "threads", .value = "4"}};
     velri_context_config cfg = {
-        .cpu_workers = 4U,
-        .cpu_variant = VELRI_CPU_AUTO,
-        .enable_vulkan = true,
+        .options = opts,
+        .num_options = 1U,
     };
     velri_context *ctx = nullptr;
     CHECK_OK(velri_context_create(&cfg, &ctx), "context_create");
     CHECK_OK(velri_context_register_backend(ctx, velri_mock_async_backend_vtable()),
              "register mock_async");
 
-    velri_device_id cpu_dev = 0U, mock_dev = 0U;
-    CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &cpu_dev), "find cpu:0");
+    velri_device_id cpu_dev = 0U, mock_dev = 0U, vk_dev = 0U;
     CHECK_OK(velri_context_find_device(ctx, "mock_async", 0U, &mock_dev), "find mock_async:0");
+    bool has_cpu = (velri_context_find_device(ctx, "cpu", 0U, &cpu_dev) == VELRI_OK);
+    bool has_vk = (velri_context_find_device(ctx, "vulkan", 0U, &vk_dev) == VELRI_OK);
 
-    test_validation_and_guards(ctx, cpu_dev);
-    test_standalone_mlp_two_concurrent_slots(ctx, cpu_dev, false);
-    test_no_silent_cpu_fallback(ctx, mock_dev);
-    test_cross_device_coherence_and_dedup(ctx, cpu_dev, mock_dev);
+    test_validation_and_guards(ctx, has_cpu ? cpu_dev : mock_dev);
     test_shared_weights_and_resident_state(ctx, mock_dev);
     test_refcounted_lifetimes_and_graph_growth();
-    test_errors_and_cancellation(ctx, cpu_dev, mock_dev);
-    test_shared_weights_and_shared_state_dual_plan(ctx, cpu_dev, mock_dev);
-    test_concurrent_cpu_pools();
-    velri_backend_vtable remote = *velri_cpu_backend_vtable();
-    remote.name = "remote_linear";
-    remote.query_caps = remote_cpu_caps;
-    CHECK_OK(velri_context_register_backend(ctx, &remote), "register remote linear backend");
-    velri_device_id remote_dev;
-    CHECK_OK(velri_context_find_device(ctx, remote.name, 0U, &remote_dev), "find remote linear");
-    test_w8a8_shared_with_remote(ctx, cpu_dev, remote_dev);
-#ifdef VELRI_CORE_HAS_VULKAN
-    velri_device_id vk_dev;
-    if (velri_context_find_device(ctx, "vulkan", 0U, &vk_dev) == VELRI_OK) {
+    test_errors_and_cancellation(ctx, cpu_dev, has_cpu, mock_dev);
+
+    if (has_cpu) {
+        test_standalone_mlp_two_concurrent_slots(ctx, cpu_dev, false);
+        test_no_silent_cpu_fallback(ctx, mock_dev);
+        test_cross_device_coherence_and_dedup(ctx, cpu_dev, mock_dev);
+        test_shared_weights_and_shared_state_dual_plan(ctx, cpu_dev, mock_dev);
+        test_concurrent_cpu_pools();
+        CHECK_OK(velri_context_register_backend(ctx, &g_remote_w8a8_vt), "register remote linear");
+        velri_device_id remote_dev = 0U;
+        CHECK_OK(velri_context_find_device(ctx, g_remote_w8a8_vt.name, 0U, &remote_dev),
+                 "find remote linear");
+        test_w8a8_shared_with_remote(ctx, cpu_dev, remote_dev);
+    }
+    if (has_vk) {
         test_standalone_mlp_two_concurrent_slots(ctx, vk_dev, true);
     }
-    test_hybrid_cpu_vulkan(ctx, cpu_dev);
-#endif
+    if (has_cpu && has_vk) {
+        test_hybrid_cpu_vulkan(ctx, cpu_dev);
+    }
+    test_minimal_matops_all_blocks(ctx, cpu_dev, has_cpu, vk_dev, has_vk);
 
     velri_context_destroy(ctx);
     printf("=== All Core Contract Tests PASSED ===\n");

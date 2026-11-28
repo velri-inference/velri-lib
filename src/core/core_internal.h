@@ -8,7 +8,8 @@
 
 /*
  * Core Runtime, Graph, Plan, and Slot Internal Data Structures.
- * (Generic math/vector helpers live in `util_internal.h`; op metadata lives in `ops_internal.h`.)
+ * Zero concrete backend symbols or side-tables live here: built-in backends are
+ * discovered solely through the CMake-generated `k_velri_builtin_backends[]` table.
  */
 
 enum {
@@ -17,16 +18,8 @@ enum {
     VELRI_MAX_WEIGHT_SLABS = 64
 };
 
-/* Pack non-host weights into slabs up to 512 MiB each (avoids per-tensor Vulkan allocations). */
+/* Pack non-host weights into slabs up to 512 MiB each (avoids per-tensor device allocations). */
 #define VELRI_WEIGHT_SLAB_LIMIT ((size_t)512U * 1024U * 1024U)
-
-typedef enum {
-    VELRI_ARENA_NONE = 0,
-    VELRI_ARENA_SCRATCH = 1,
-    VELRI_ARENA_WEIGHT = 2,
-    VELRI_ARENA_STATE = 3,
-    VELRI_ARENA_IO = 4
-} velri_arena_kind;
 
 typedef enum {
     VELRI_SLOT_ARENA_SCRATCH = 0,
@@ -35,7 +28,7 @@ typedef enum {
     VELRI_SLOT_ARENA_COUNT = 3
 } velri_slot_arena_id;
 
-/* ---- Buffer Binding Pointer Helpers (shared by executor & CPU backend) ---- */
+/* ---- Buffer Binding Pointer Helpers (shared by executor & host-memory backends) ---- */
 
 static inline void *velri_binding_ptr(const velri_buffer_binding *b) {
     return (void *)((uint8_t *)b->mem_handle + b->byte_offset);
@@ -60,48 +53,11 @@ bool velri_tensor_view_covers_storage(const velri_tensor_view *v, size_t storage
 
 /* ---- Context & Registered Backends ---- */
 
-typedef struct {
-    size_t workers;
-    velri_cpu_variant variant;
-    bool use_physical_cores;
-    uint32_t reserve_cores;
-} velri_cpu_open_cfg;
-
-typedef struct {
-    bool defer_secondary_devices;
-} velri_vk_open_cfg;
-
-typedef velri_status (*velri_alloc_fn)(velri_backend_device *, size_t, size_t, void **);
-
-typedef struct {
-    size_t offset;
-    size_t bytes;
-} velri_io_range;
-
-/* One backend-native representation for all uses of an immutable matrix. */
-typedef struct {
-    size_t bytes;
-    uint32_t channels;
-    uint32_t depth;
-    uint32_t stride;
-} velri_weight_packing;
-
-typedef struct {
-    const velri_prepared_op *packed_weight_op; /* Static backend descriptor for native weight operands. */
-    bool (*describe_weight)(const velri_backend_device *dev, const velri_resolved_op *op,
-                            uint32_t input, velri_weight_packing *out);
-    void (*pack_weight)(const velri_backend_device *dev, const velri_weight_packing *packing,
-                        const void *source, void *dst);
-    velri_alloc_fn alloc_io;
-    size_t max_readback_bytes;
-    velri_status (*capture_outputs)(velri_backend_device *dev, const velri_submit_item *items,
-                                    uint32_t count, void *io_arena, velri_io_range range,
-                                    const void **out_readback, velri_captured_graph **out_graph);
-} velri_device_hooks;
+typedef const velri_backend_vtable *(*velri_backend_getter)(void);
+extern const velri_backend_getter k_velri_builtin_backends[];
 
 typedef struct {
     const velri_backend_vtable *vt;
-    const velri_device_hooks *hooks;
     velri_backend_device *dev;
     velri_device_caps caps;
 } velri_device_entry;
@@ -109,7 +65,6 @@ typedef struct {
 struct velri_context {
     _Atomic uint32_t refcount;
     _Atomic uint64_t total_allocs;
-    velri_context_config cfg;
     const velri_backend_vtable *backends[VELRI_MAX_BACKENDS];
     uint32_t num_backends;
     velri_device_entry devices[VELRI_MAX_DEVICES];
@@ -140,10 +95,16 @@ struct velri_graph {
     velri_graph_node *nodes;
     uint32_t num_nodes;
     uint32_t cap_nodes;
+
+    velri_graph_region *regions;
+    uint32_t num_regions;
+    uint32_t cap_regions;
 };
 
 void velri_graph_resolve_node(const velri_graph *graph, const velri_op_desc *op,
                               velri_resolved_op *out);
+void velri_graph_resolve_region(const velri_graph *graph, const velri_graph_region *reg,
+                                velri_resolved_region *out);
 
 /* ---- Prepared Launch Plan ---- */
 
@@ -158,9 +119,9 @@ typedef struct {
     velri_device_id device_id;
     size_t byte_size;
     size_t align;
-    velri_arena_kind arena_kind; /* Arena owning this storage's device memory (if any) */
-    uint32_t slab_idx;           /* For VELRI_ARENA_WEIGHT: index in plan->weight_slabs[dev] */
-    size_t arena_offset;         /* Byte offset inside the owning arena/slab */
+    velri_arena_kind arena_kind;
+    uint32_t slab_idx;
+    size_t arena_offset;
     velri_weight_packing packing;
 } velri_plan_storage;
 
@@ -171,10 +132,9 @@ typedef struct {
     bool is_bound;
 } velri_plan_weight_binding;
 
-/* Set on the first OP step of each submission. Transfer steps stand alone. */
 typedef struct {
     uint32_t count;
-    uint32_t capture_index; /* Index in each slot's capture array on backends supporting replay */
+    uint32_t capture_index;
     bool static_t1;
 } velri_launch_batch;
 
@@ -183,13 +143,15 @@ typedef struct {
     union {
         struct {
             velri_device_id device_id;
-            velri_resolved_op resolved;  /* Authoritative num_inputs/outputs, present, byte_offset */
-            velri_prepared_op *prepared; /* Optional backend handle (may be nullptr) */
+            bool is_region;
+            velri_resolved_op resolved;
+            velri_resolved_region region;
+            velri_prepared_op *prepared;
             uint32_t in_storage_idx[VELRI_OP_MAX_INPUTS];
             uint32_t out_storage_idx[VELRI_OP_MAX_OUTPUTS];
             velri_launch_batch batch;
             bool uses_packed_weight;
-            bool no_barrier_before; /* True => DAG analysis proved no RAW/WAR/WAW hazard in batch */
+            bool no_barrier_before;
         } op;
         struct {
             velri_device_id src_device_id;
@@ -208,10 +170,10 @@ struct velri_plan {
     velri_plan_storage *storages;
     uint32_t num_storages;
 
-    velri_plan_weight_binding *weight_bindings; /* Shared immutable WEIGHT bindings [num_user_storages] */
-    velri_plan *weight_owner;                   /* Optional retained peer plan owning WEIGHT slabs/bindings */
+    velri_plan_weight_binding *weight_bindings;
+    velri_plan *weight_owner;
     bool has_packed_weights;
-    uint32_t *weight_peer_sid;                  /* [num_user_storages] -> owner storage_id when borrowed */
+    uint32_t *weight_peer_sid;
 
     void *weight_slabs[VELRI_MAX_DEVICES][VELRI_MAX_WEIGHT_SLABS];
     size_t weight_slab_bytes[VELRI_MAX_DEVICES][VELRI_MAX_WEIGHT_SLABS];
@@ -221,26 +183,22 @@ struct velri_plan {
     size_t slot_arena_bytes[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
     size_t slot_arena_align[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
     size_t ram_staging_bytes;
-    velri_io_range readback; /* Final batch output span and per-slot allocation budget. */
+    velri_io_range readback;
 
     velri_launch_step *steps;
     uint32_t num_steps;
-    uint32_t max_batch_len;       /* Max consecutive same-device OP steps (for 0-alloc batching) */
-    uint32_t num_capture_batches; /* Batches on backends supporting capture/replay */
-    uint32_t dag_total_ops;       /* Total VELRI_STEP_OP steps in plan */
-    uint32_t dag_elided_barriers; /* Intra-batch barriers elided by DAG hazard analysis */
+    uint32_t max_batch_len;
+    uint32_t num_capture_batches;
+    uint32_t dag_total_ops;
+    uint32_t dag_elided_barriers;
 
     velri_memory_report report;
 };
 
-extern const velri_device_hooks velri_cpu_device_hooks;
 velri_status velri_plan_prepare_host_weights(velri_plan *plan);
+velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *owner,
+                                     velri_storage_kind kind, uint32_t *out_peer_sid);
 void velri_plan_retain(velri_plan *plan);
 void velri_plan_release(velri_plan *plan);
-
-#ifdef VELRI_CORE_HAS_VULKAN
-const velri_backend_vtable *velri_vulkan_backend_vtable(void);
-extern const velri_device_hooks velri_vulkan_device_hooks;
-#endif
 
 #endif /* VELRI_CORE_INTERNAL_H */

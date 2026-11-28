@@ -432,7 +432,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s [--decode]\n", argv[0]);
         return 2;
     }
-    velri_context_config cfg = {.cpu_workers = 1U, .cpu_variant = VELRI_CPU_AUTO, .enable_vulkan = true};
+    const char *backends[1] = {"vulkan"};
+    velri_context_config cfg = {
+        .enabled_backends = backends,
+        .num_enabled_backends = 1U,
+    };
     velri_context *ctx = nullptr;
     check_ok(velri_context_create(&cfg, &ctx), "ctx");
 

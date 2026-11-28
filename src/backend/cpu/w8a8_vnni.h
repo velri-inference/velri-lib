@@ -22,7 +22,13 @@ static uint32_t row_correction(const int8_t *x, size_t depth) {
     for (; k < depth; k += 64)
         s0 = _mm512_dpbusd_epi32(s0, c128, _mm512_loadu_si512(x + k));
     s0 = _mm512_add_epi32(_mm512_add_epi32(s0, s1), _mm512_add_epi32(s2, s3));
-    return (uint32_t)_mm512_reduce_add_epi32(s0);
+    /* Reduce modulo 2^32 using vector adds to avoid signed-int overflow UB in libgcc's
+       scalar `_mm512_reduce_add_epi32` helper under Debug + UBSan. */
+    __m256i sum256 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti32x8_epi32(s0, 1));
+    __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(sum256), _mm256_extracti128_si256(sum256, 1));
+    sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0x4E));
+    sum128 = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0xB1));
+    return (uint32_t)_mm_cvtsi128_si32(sum128);
 }
 
 static inline void transpose16(__m512i rows[16], uint8_t *dst, size_t stride, __m512i flip) {
@@ -115,7 +121,7 @@ static inline void store_output_row(__m512i a0, __m512i a1, __m512i a2, __m512i 
 /* Separate row pointers prevent LSR from folding x + r * xs into serial LEA chains.
    B-outer loop preloads all 6 activation broadcasts and streams 4 weight vectors
    through 2 ZMMs (24 acc + 6 bcast + 2 weight = 32 ZMMs, zero spills). */
-[[gnu::noinline]] static void tile_6x64(const int8_t *x0, const int8_t *x1, const int8_t *x2,
+VELRI_W8A8_NOINLINE static void tile_6x64(const int8_t *x0, const int8_t *x1, const int8_t *x2,
                                         const int8_t *x3, const int8_t *x4, const int8_t *x5,
                                         const uint8_t *panel, size_t n, uint32_t *y, size_t ys,
                                         bool first, const panel_output *out, size_t row) {
@@ -271,7 +277,7 @@ static inline void store_output_row(__m512i a0, __m512i a1, __m512i a2, __m512i 
 
 /* Caller contract (`velri_w8a8_panel_shape`): `n` is a multiple of 64 (hence of 16). */
 #define DEFINE_VNNI_TILE(NAME, ROWS)                                                               \
-    [[gnu::noinline]] static void NAME(const int8_t *x, size_t xs, const uint8_t *panel, size_t n, \
+    VELRI_W8A8_NOINLINE static void NAME(const int8_t *x, size_t xs, const uint8_t *panel, size_t n, \
                                        uint32_t *y, size_t ys, bool first,                         \
                                        const panel_output *out, size_t row) {                      \
         __m512i acc[ROWS][NR / 16];                                                                \

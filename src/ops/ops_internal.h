@@ -7,17 +7,16 @@
 #include <math.h>
 
 /*
- * Central Operation Metadata Registry, Linear Classification, ABI Flag Constants,
- * and Unified Dynamic Step-Parameter Semantics.
+ * Central Operation & Semantic-Region Metadata Registry, Linear Classification,
+ * ABI Flag Constants, and Unified Dynamic Step-Parameter Semantics.
  *
- * Single source of truth shared by `graph/`, `plan/`, `runtime/`, and all backends.
- * Neither `planner.c` nor `executor.c` should switch on `velri_op_kind`.
+ * Single source of truth shared by `graph/`, `blocks/`, `plan/`, `runtime/`, and all backends.
  */
 
 enum {
     VELRI_ATTN_FAST_HEAD_DIM = 256,
 
-    /* Cross-language (C <-> Slang) epilogue bitflags for Linear & BatchedLinear. */
+    /* Cross-language (C <-> Slang) epilogue bitflags for Linear & BatchedMatmul. */
     VELRI_EP_FLAG_BIAS    = 1U << 0,
     VELRI_EP_FLAG_X_SCALE = 1U << 1,
     VELRI_EP_FLAG_W_SCALE = 1U << 2,
@@ -45,7 +44,7 @@ typedef struct {
     uint32_t req_input_mask;   /* Bit i => inputs[i] must be present */
     uint32_t rmw_output_mask;  /* Bit o => outputs[o] is read-modify-write (must preserve on offload) */
     bool always_dynamic_seq;   /* Axis-0 scales with seq_len_override even when op.dynamic_seq==false */
-    bool rows_from_output0;    /* True for EMBEDDING (outputs[0].dims[0]); false => inputs[0].dims[0] */
+    bool rows_from_output0;    /* True for GATHER (outputs[0].dims[0]); false => inputs[0].dims[0] */
 } velri_op_meta;
 
 typedef struct {
@@ -55,14 +54,40 @@ typedef struct {
     uint32_t d_v;
     uint32_t max_ctx;
     float scale;
-} velri_attn_step_args;
+} velri_sdpa_step_args;
 
-/* Declarative op metadata table & validators (implemented in `src/ops/registry.c`). */
+/* Declarative op & region metadata tables and validators (implemented in `src/ops/registry.c`). */
 const velri_op_meta *velri_op_get_meta(velri_op_kind kind);
 velri_linear_mode velri_linear_classify(const velri_linear_desc *d);
 velri_status velri_op_validate(const velri_resolved_op *op);
 velri_status velri_op_validate_step_params(const velri_resolved_op *op,
                                            const velri_step_params *params);
+
+velri_status velri_region_validate(const velri_resolved_region *region);
+velri_status velri_region_validate_step_params(const velri_resolved_region *region,
+                                               const velri_step_params *params);
+bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx);
+
+static inline velri_status velri_validate_step_params_header(const velri_step_params *params) {
+    if (!params) {
+        return VELRI_OK;
+    }
+    if (params->has_pos_offset && params->pos_offset_override > (size_t)UINT32_MAX) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    if (params->has_seq_len) {
+        if (params->seq_len_override == 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        if (params->seq_len_override > (size_t)UINT32_MAX) {
+            return VELRI_ERR_OVERFLOW;
+        }
+    }
+    if (params->has_kv_len && params->kv_len_override > (size_t)UINT32_MAX) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    return VELRI_OK;
+}
 
 static inline bool velri_op_is_dynamic_seq(const velri_resolved_op *op) {
     if (!op) {
@@ -88,12 +113,11 @@ static inline size_t velri_op_static_rows(const velri_resolved_op *op) {
     return op->num_inputs > 0U ? op->inputs[0].dims[0] : 0U;
 }
 
-static inline velri_status velri_op_active_rows(const velri_resolved_op *op,
-                                                const velri_step_params *params,
-                                                uint32_t *out_rows) {
-    size_t static_rows = velri_op_static_rows(op);
+static inline velri_status velri_resolve_active_rows_for(size_t static_rows, bool is_dynamic,
+                                                         const velri_step_params *params,
+                                                         uint32_t *out_rows) {
     size_t active = static_rows;
-    if (params && params->has_seq_len && velri_op_is_dynamic_seq(op)) {
+    if (params && params->has_seq_len && is_dynamic) {
         if (params->seq_len_override == 0U || params->seq_len_override > static_rows) {
             return VELRI_ERR_INVALID;
         }
@@ -107,6 +131,13 @@ static inline velri_status velri_op_active_rows(const velri_resolved_op *op,
     }
     *out_rows = (uint32_t)active;
     return VELRI_OK;
+}
+
+static inline velri_status velri_op_active_rows(const velri_resolved_op *op,
+                                                const velri_step_params *params,
+                                                uint32_t *out_rows) {
+    return velri_resolve_active_rows_for(velri_op_static_rows(op), velri_op_is_dynamic_seq(op),
+                                         params, out_rows);
 }
 
 static inline velri_status velri_op_effective_elemwise_count(const velri_resolved_op *op,
@@ -196,26 +227,13 @@ static inline velri_status velri_op_resolve_kv_pos(const velri_step_params *para
     return VELRI_OK;
 }
 
-static inline uint32_t velri_op_attn_dv(const velri_resolved_op *op) {
-    uint32_t dk = op->raw.attr.attention.head_dim;
-    return op->raw.attr.attention.v_head_dim ? op->raw.attr.attention.v_head_dim : dk;
-}
-
-static inline float velri_op_attn_scale(const velri_resolved_op *op) {
-    return (op->raw.attr.attention.scale > 0.0f)
-               ? op->raw.attr.attention.scale
-               : (1.0f / sqrtf((float)op->raw.attr.attention.head_dim));
-}
-
-static inline bool velri_op_attn_is_wide(uint32_t dk, uint32_t dv) {
-    return dk > VELRI_ATTN_FAST_HEAD_DIM || dv > VELRI_ATTN_FAST_HEAD_DIM;
-}
-
-static inline velri_status velri_op_resolve_attention_step(const velri_resolved_op *op,
-                                                           const velri_step_params *params,
-                                                           velri_attn_step_args *out) {
+static inline velri_status velri_resolve_kv_window_for(size_t static_rows, bool is_dynamic,
+                                                       const velri_step_params *params,
+                                                       size_t max_ctx_sz, uint32_t *out_active_t,
+                                                       uint32_t *out_kv_pos,
+                                                       uint32_t *out_kv_end) {
     uint32_t active_t = 0U;
-    velri_status st = velri_op_active_rows(op, params, &active_t);
+    velri_status st = velri_resolve_active_rows_for(static_rows, is_dynamic, params, &active_t);
     if (st != VELRI_OK) {
         return st;
     }
@@ -224,7 +242,6 @@ static inline velri_status velri_op_resolve_attention_step(const velri_resolved_
     if (st != VELRI_OK) {
         return st;
     }
-    size_t max_ctx_sz = op->outputs[1].dims[1];
     size_t kv_end = 0U;
     if (velri_add_overflow_size((size_t)kv_pos, (size_t)active_t, &kv_end) ||
         max_ctx_sz > (size_t)UINT32_MAX) {
@@ -233,16 +250,73 @@ static inline velri_status velri_op_resolve_attention_step(const velri_resolved_
     if (kv_end > max_ctx_sz) {
         return VELRI_ERR_INVALID;
     }
-    out->active_t = active_t;
-    out->kv_pos = kv_pos;
-    out->d_k = op->raw.attr.attention.head_dim;
-    out->d_v = velri_op_attn_dv(op);
-    out->max_ctx = (uint32_t)max_ctx_sz;
-    out->scale = velri_op_attn_scale(op);
+    if (out_active_t) *out_active_t = active_t;
+    if (out_kv_pos) *out_kv_pos = kv_pos;
+    if (out_kv_end) *out_kv_end = (uint32_t)kv_end;
     return VELRI_OK;
 }
 
-static inline bool velri_op_embedding_has_ids(const velri_resolved_op *op) {
+static inline velri_status velri_op_resolve_kv_window(const velri_resolved_op *op,
+                                                      const velri_step_params *params,
+                                                      size_t max_ctx_sz, uint32_t *out_active_t,
+                                                      uint32_t *out_kv_pos, uint32_t *out_kv_end) {
+    return velri_resolve_kv_window_for(velri_op_static_rows(op), velri_op_is_dynamic_seq(op),
+                                       params, max_ctx_sz, out_active_t, out_kv_pos, out_kv_end);
+}
+
+static inline bool velri_kv_views_share_prefix(velri_storage_id k_in_sid, size_t k_in_off,
+                                               size_t k_in_s0, velri_storage_id v_in_sid,
+                                               size_t v_in_off, size_t v_in_s0,
+                                               velri_storage_id k_cache_sid, size_t k_cache_off,
+                                               size_t k_cache_s0, size_t k_cache_s1,
+                                               velri_storage_id v_cache_sid, size_t v_cache_off,
+                                               size_t v_cache_s0, size_t v_cache_s1,
+                                               uint32_t n_kv_heads, uint32_t dk, uint32_t dv) {
+    bool cache_ok = (k_cache_sid == v_cache_sid && k_cache_off == v_cache_off &&
+                     k_cache_s0 == v_cache_s0 && k_cache_s1 == v_cache_s1 && dv <= dk);
+    bool in_ok = (k_in_sid == v_in_sid && k_in_off == v_in_off && k_in_s0 == v_in_s0 &&
+                  (dv == dk || n_kv_heads == 1U));
+    return cache_ok && in_ok;
+}
+
+static inline uint32_t velri_region_sdpa_dv(const velri_resolved_region *reg) {
+    uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    return reg->raw.attr.sdpa.head_dim_v ? reg->raw.attr.sdpa.head_dim_v : dk;
+}
+
+static inline float velri_region_sdpa_scale(const velri_resolved_region *reg) {
+    return (reg->raw.attr.sdpa.scale > 0.0f)
+               ? reg->raw.attr.sdpa.scale
+               : (1.0f / sqrtf((float)reg->raw.attr.sdpa.head_dim_k));
+}
+
+static inline bool velri_op_attn_is_wide(uint32_t dk, uint32_t dv) {
+    return dk > VELRI_ATTN_FAST_HEAD_DIM || dv > VELRI_ATTN_FAST_HEAD_DIM;
+}
+
+static inline velri_status velri_region_resolve_sdpa_step(const velri_resolved_region *reg,
+                                                          const velri_step_params *params,
+                                                          velri_sdpa_step_args *out) {
+    if (!reg || reg->kind != VELRI_REGION_SDPA || !out) {
+        return VELRI_ERR_INVALID;
+    }
+    uint32_t active_t = 0U, kv_pos = 0U;
+    size_t max_ctx_sz = reg->outputs[1].dims[1];
+    velri_status st = velri_resolve_kv_window_for(reg->inputs[0].dims[0], true, params, max_ctx_sz,
+                                                  &active_t, &kv_pos, nullptr);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    out->active_t = active_t;
+    out->kv_pos = kv_pos;
+    out->d_k = reg->raw.attr.sdpa.head_dim_k;
+    out->d_v = velri_region_sdpa_dv(reg);
+    out->max_ctx = (uint32_t)max_ctx_sz;
+    out->scale = velri_region_sdpa_scale(reg);
+    return VELRI_OK;
+}
+
+static inline bool velri_op_gather_has_indices(const velri_resolved_op *op) {
     return op && op->num_inputs >= 2U && op->input_present[1];
 }
 
@@ -261,8 +335,32 @@ static inline uint32_t velri_op_fwht_suh_mode(const velri_resolved_op *op) {
 }
 
 static inline bool velri_submit_item_header_valid(const velri_submit_item *item) {
-    return item && item->op && item->num_inputs == item->op->num_inputs &&
-           item->num_outputs == item->op->num_outputs;
+    if (!item) {
+        return false;
+    }
+    if (item->op && !item->region) {
+        return item->num_inputs == item->op->num_inputs &&
+               item->num_outputs == item->op->num_outputs;
+    }
+    if (item->region && !item->op) {
+        return item->num_inputs == item->region->num_inputs &&
+               item->num_outputs == item->region->num_outputs;
+    }
+    return false;
+}
+
+static inline const velri_tensor_view *velri_submit_item_input_view(const velri_submit_item *item,
+                                                                    uint32_t i) {
+    return item->region ? &item->region->inputs[i] : &item->op->inputs[i];
+}
+
+static inline bool velri_submit_item_input_present(const velri_submit_item *item, uint32_t i) {
+    return item->region ? item->region->input_present[i] : item->op->input_present[i];
+}
+
+static inline const velri_tensor_view *velri_submit_item_output_view(const velri_submit_item *item,
+                                                                     uint32_t o) {
+    return item->region ? &item->region->outputs[o] : &item->op->outputs[o];
 }
 
 #endif /* VELRI_OPS_INTERNAL_H */

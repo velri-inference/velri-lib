@@ -5,18 +5,19 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v3.
  *
- * Backend contract (`velri-lib/docs/EN/architecture.md §5`):
- *   1. Registration (name, contract version, device enumeration)
- *   2. Device       (open with optional config, capabilities/limits, close)
- *   3. Memory       (alloc, free, copy_to_ram, copy_from_ram, optional zero_mem)
- *   4. Preparation  (query_operation, optional prepare_op / destroy_prepared_op)
- *   5. Execution    (submit, optional submit_batch for multi-op command batching)
- *   6. Completion   (optional wait / destroy_completion for asynchronous devices)
+ * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
+ *   1. Registration   (name, contract version, option validation, device enumeration)
+ *   2. Device         (open with generic key-value options, query_caps, close)
+ *   3. Memory         (alloc with arena kind, free, RAM transfers, optional zero_mem & weight packing)
+ *   4. Preparation    (query_operation, optional prepare_op/destroy, optional prepare_region)
+ *   5. Execution      (submit, optional submit_batch)
+ *   6. Completion     (optional wait / destroy_completion for asynchronous devices)
+ *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 2U
+#define VELRI_BACKEND_CONTRACT_VERSION 3U
 
 enum {
     VELRI_MAX_RANK = 4,
@@ -38,6 +39,14 @@ typedef enum {
     VELRI_STORAGE_STATE = 3,   /* Mutable session state (KV, GDN, conv) resident across steps. */
     VELRI_STORAGE_SCRATCH = 4  /* Temporary slot-local buffer packed/reused by lifetime planner. */
 } velri_storage_kind;
+
+typedef enum {
+    VELRI_ARENA_NONE = 0,
+    VELRI_ARENA_SCRATCH = 1,
+    VELRI_ARENA_WEIGHT = 2,
+    VELRI_ARENA_STATE = 3,
+    VELRI_ARENA_IO = 4
+} velri_arena_kind;
 
 typedef struct {
     velri_storage_kind kind;
@@ -73,26 +82,34 @@ velri_status velri_tensor_view_validate(const velri_tensor_view *view,
                                         const velri_storage_desc *storage);
 bool velri_tensor_view_is_contiguous(const velri_tensor_view *view);
 
-/* ---- Operation Descriptors ---- */
+/* ---- Pure Mathematical Operations (MatOps) ---- */
 
 typedef enum {
     VELRI_OP_LINEAR = 0,
-    VELRI_OP_RMSNORM = 1,
-    VELRI_OP_FUSED_ADD_RMSNORM = 2,
+    VELRI_OP_BATCHED_MATMUL = 1,
+    VELRI_OP_RMSNORM = 2,
     VELRI_OP_LAYERNORM = 3,
     VELRI_OP_ROPE = 4,
     VELRI_OP_ACTIVATION = 5,
-    VELRI_OP_GATED_MLP = 6,
-    VELRI_OP_SOFTMAX = 7,
+    VELRI_OP_SOFTMAX = 6,
+    VELRI_OP_MASK = 7,
     VELRI_OP_VEC_AXPBY = 8,
     VELRI_OP_VEC_MUL = 9,
     VELRI_OP_FWHT = 10,
     VELRI_OP_QUANTIZE_ROW = 11,
-    VELRI_OP_EMBEDDING = 12,
-    VELRI_OP_ATTENTION = 13,
-    VELRI_OP_COPY_LAST_ROW = 14,
-    VELRI_OP_BATCHED_LINEAR = 15
+    VELRI_OP_GATHER = 12,
+    VELRI_OP_SLICE_READ = 13,
+    VELRI_OP_SLICE_WRITE = 14
 } velri_op_kind;
+
+typedef enum {
+    /* 2D packed grouped matmul: X [T, B*K] x W [G*M, K] (or [G*K, M] if b_transposed) -> Y [T, B*M]. */
+    VELRI_BMM_PACKED_2D = 0,
+    /* 3D sequence NT matmul: A [T, B*K] x B [G, L, K]^T * scale -> Y [T, B, L]. */
+    VELRI_BMM_SEQ_NT = 1,
+    /* 3D sequence NN matmul: A [T, B, L] x B [G, L, M] * scale -> Y [T, B*M]. */
+    VELRI_BMM_SEQ_NN = 2
+} velri_bmm_layout;
 
 typedef struct {
     velri_op_kind kind;
@@ -100,12 +117,21 @@ typedef struct {
     uint32_t num_outputs;
     velri_view_id inputs[VELRI_OP_MAX_INPUTS]; /* VELRI_INVALID_ID for optional absent inputs */
     velri_view_id outputs[VELRI_OP_MAX_OUTPUTS];
-    bool dynamic_seq; /* True => axis-0 scales dynamically with seq_len_override (EMBEDDING, ATTENTION, COPY_LAST_ROW are always dynamic-seq) */
+    bool dynamic_seq; /* True => axis-0 scales dynamically with seq_len_override */
     union {
         struct {
             velri_linear_desc desc;
-            bool allow_f16_matmul; /* Optional reduced operand precision for multirow F32 GEMM. */
         } linear;
+        struct {
+            velri_bmm_layout layout;
+            uint32_t n_heads;  /* Batch count B >= 1 */
+            uint32_t n_groups; /* Broadcast groups G >= 1, B % G == 0 */
+            uint32_t in_dim;   /* Inner feature dim K (PACKED_2D / SEQ_NT) or L (SEQ_NN) */
+            uint32_t out_dim;  /* Output feature dim M */
+            float scale;       /* 0.0f => 1.0f */
+            bool b_transposed; /* PACKED_2D: false => W [G*M, K] (X@W^T); true => W [G*K, M] (X@W) */
+            bool dynamic_kv;   /* SEQ_NT / SEQ_NN: bound L to kv_pos + active_t */
+        } batched_matmul;
         struct {
             float eps;
             bool unit_offset;
@@ -120,11 +146,15 @@ typedef struct {
         } rope;
         struct {
             velri_act_kind kind;
+            float clamp_limit; /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] before act */
         } activation;
         struct {
-            velri_act_kind act;
-            float clamp_limit;
-        } gated_mlp;
+            bool dynamic_kv; /* 3D [T, H, L]: active row width = kv_pos + active_t */
+        } softmax;
+        struct {
+            uint32_t sliding_window; /* 0 => unbounded history */
+            bool causal;
+        } mask;
         struct {
             float alpha;
             float beta;
@@ -134,25 +164,12 @@ typedef struct {
             velri_dtype suh_dtype;
         } fwht;
         struct {
-            size_t pos_offset; /* Used when inputs[1] (`ids`) is absent (positional lookup) */
-        } embedding;
+            size_t pos_offset; /* Used when inputs[1] (`indices`) is absent (contiguous slice gather) */
+        } gather;
         struct {
-            uint32_t n_heads;
-            uint32_t n_kv_heads;
-            uint32_t head_dim;       /* Key/query dim d_k (1..VELRI_ATTN_MAX_HEAD_DIM) */
-            uint32_t v_head_dim;     /* Value/output dim d_v (0 => head_dim; 1..VELRI_ATTN_MAX_HEAD_DIM) */
-            float scale;             /* 0.0f => 1.0f / sqrtf((float)head_dim) */
-            uint32_t sliding_window; /* 0 => full causal history */
-            bool causal;
-            bool allow_f16_matmul; /* Dense prefill may round Q and softmax weights to F16. */
-        } attention;
-        struct {
-            uint32_t n_heads;       /* Batch count per token row (B >= 1) */
-            uint32_t n_groups;      /* Weight groups (G >= 1, B % G == 0) */
-            uint32_t in_dim;        /* Input features per head (K >= 1) */
-            uint32_t out_dim;       /* Output features per head (M >= 1) */
-            bool weight_transposed; /* false: W [G*M, K] (Y = X @ W^T + b); true: W [G*K, M] (Y = X @ W + b) */
-        } batched_linear;
+            size_t row_offset; /* 0 with from_end=true => last active row */
+            bool from_end;
+        } slice_read;
     } attr;
 } velri_op_desc;
 
@@ -165,6 +182,43 @@ typedef struct {
     velri_tensor_view outputs[VELRI_OP_MAX_OUTPUTS];
     velri_op_desc raw;
 } velri_resolved_op;
+
+/* ---- Semantic Graph Regions (Optional Backend Lowering Hints over Pure MatOps) ---- */
+
+typedef enum {
+    VELRI_REGION_SDPA = 0
+} velri_region_kind;
+
+typedef struct {
+    velri_region_kind kind;
+    velri_node_id first_node; /* First MatOp node covered by this semantic region (inclusive) */
+    velri_node_id last_node;  /* Last MatOp node covered by this semantic region (inclusive) */
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+    velri_view_id inputs[VELRI_OP_MAX_INPUTS];
+    velri_view_id outputs[VELRI_OP_MAX_OUTPUTS];
+    union {
+        struct {
+            uint32_t n_heads;
+            uint32_t n_kv_heads;
+            uint32_t head_dim_k;     /* Key/query dim d_k (1..VELRI_ATTN_MAX_HEAD_DIM) */
+            uint32_t head_dim_v;     /* Value/output dim d_v (0 => head_dim_k) */
+            float scale;             /* 0.0f => 1.0f / sqrtf((float)head_dim_k) */
+            uint32_t sliding_window; /* 0 => full causal history */
+            bool causal;
+        } sdpa;
+    } attr;
+} velri_graph_region;
+
+typedef struct {
+    velri_region_kind kind;
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+    bool input_present[VELRI_OP_MAX_INPUTS];
+    velri_tensor_view inputs[VELRI_OP_MAX_INPUTS];
+    velri_tensor_view outputs[VELRI_OP_MAX_OUTPUTS];
+    velri_graph_region raw;
+} velri_resolved_region;
 
 typedef struct {
     void *mem_handle;   /* Backend allocation handle (or host ptr on host-memory device) */
@@ -199,16 +253,45 @@ static inline bool velri_cancel_is_requested(const velri_cancel_token *tok) {
     return tok ? atomic_load_explicit(&tok->cancelled, memory_order_acquire) : false;
 }
 
+/* Generic key-value backend option parsed and validated exclusively by the owning backend brick. */
+typedef struct {
+    const char *backend_name; /* Target backend name (e.g. "cpu", "vulkan", "metal") */
+    const char *key;          /* Backend-private option key */
+    const char *value;        /* Option value as UTF-8 string */
+} velri_backend_option;
+
+typedef struct {
+    size_t offset;
+    size_t bytes;
+} velri_io_range;
+
+/* Optional readback descriptor passed to `capture_graph` for final-batch output staging. */
+typedef struct {
+    void *io_arena;
+    velri_io_range range;
+} velri_capture_readback;
+
+/* Backend-native immutable weight packing layout descriptor. */
+typedef struct {
+    size_t bytes;
+    uint32_t channels;
+    uint32_t depth;
+    uint32_t stride;
+} velri_weight_packing;
+
 typedef struct {
     char backend_name[32];
     char device_name[128];
+    char variant_info[64]; /* Optional backend-reported ISA/variant tag (e.g. "avx512", "vulkan1.3") */
     uint32_t local_index;
-    bool is_host_memory;    /* Device directly executes on host RAM pointers */
-    bool is_uma;            /* Shares physical RAM pool with CPU */
-    bool mem_total_known;   /* False if driver does not report reliable memory size */
-    size_t mem_total_bytes; /* 0 if !mem_total_known */
-    size_t min_align_bytes; /* Required base allocation alignment */
-    uint32_t cpu_workers;   /* Actual pool size, including the caller; 0 on other devices */
+    bool is_host_memory;             /* Device directly executes on host RAM pointers */
+    bool is_uma;                     /* Shares physical RAM pool with host */
+    bool mem_total_known;            /* False if driver does not report reliable memory size */
+    size_t mem_total_bytes;          /* 0 if !mem_total_known */
+    size_t min_align_bytes;          /* Required base allocation alignment */
+    uint32_t worker_count;           /* Host worker pool size including caller; 0 on accelerators */
+    size_t max_readback_bytes;       /* Max mapped readback window for captured graphs (0 => disabled) */
+    uint32_t preferred_prefill_chunk; /* Optional backend-configured prefill chunk size (0 => default) */
 } velri_device_caps;
 
 typedef struct velri_backend_device velri_backend_device;
@@ -217,7 +300,8 @@ typedef struct velri_completion velri_completion;
 typedef struct velri_captured_graph velri_captured_graph;
 
 typedef struct {
-    const velri_resolved_op *op;
+    const velri_resolved_op *op;          /* Non-null for standard MatOp execution */
+    const velri_resolved_region *region;  /* Non-null for lowered semantic region execution */
     const velri_prepared_op *prepared;
     const velri_buffer_binding *inputs;
     uint32_t num_inputs;
@@ -227,6 +311,8 @@ typedef struct {
     /* DAG barrier hint (default false => conservative barrier before item; true => planner proved
      * zero RAW/WAR/WAW hazard against preceding un-barriered items in this batch). */
     bool no_barrier_before;
+    /* True when one or more immutable weight inputs were packed via `pack_weight`. */
+    bool uses_packed_weight;
 } velri_submit_item;
 
 /*
@@ -243,28 +329,36 @@ typedef struct velri_backend_vtable {
     /* 1. Registration */
     const char *name;
     uint32_t contract_version;
+    velri_status (*validate_option)(const char *key, const char *value, char *err_msg,
+                                    size_t err_cap); /* opt */
     velri_status (*enumerate_devices)(uint32_t *out_count);
 
     /* 2. Device */
-    velri_status (*open_device)(uint32_t local_index, const void *cfg,
-                                velri_backend_device **out_dev);
+    velri_status (*open_device)(uint32_t local_index, const velri_backend_option *opts,
+                                uint32_t num_opts, velri_backend_device **out_dev);
     velri_status (*query_caps)(const velri_backend_device *dev, velri_device_caps *out_caps);
     void (*close_device)(velri_backend_device *dev);
 
-    /* 3. Memory */
+    /* 3. Memory & Optional Native Weight Packing */
     velri_status (*alloc)(velri_backend_device *dev, size_t bytes, size_t align,
-                          void **out_mem_handle);
+                          velri_arena_kind arena_kind, void **out_mem_handle);
     void (*free)(velri_backend_device *dev, void *mem_handle);
     velri_status (*copy_to_ram)(velri_backend_device *dev, void *dst_ram,
                                 const velri_buffer_binding *src, size_t bytes);
     velri_status (*copy_from_ram)(velri_backend_device *dev, const velri_buffer_binding *dst,
                                   const void *src_ram, size_t bytes);
     velri_status (*zero_mem)(velri_backend_device *dev, void *mem_handle, size_t bytes); /* opt */
+    bool (*describe_weight_pack)(const velri_backend_device *dev, const velri_resolved_op *op,
+                                 uint32_t input_idx, velri_weight_packing *out); /* opt pair */
+    void (*pack_weight)(const velri_backend_device *dev, const velri_weight_packing *packing,
+                        const void *source, void *dst); /* opt pair */
 
     /* 4. Preparation */
     velri_status (*query_operation)(const velri_backend_device *dev, const velri_resolved_op *op);
     velri_status (*prepare_op)(velri_backend_device *dev, const velri_resolved_op *op,
                                velri_prepared_op **out_prepared);                       /* opt */
+    velri_status (*prepare_region)(velri_backend_device *dev, const velri_resolved_region *region,
+                                   velri_prepared_op **out_prepared);                   /* opt */
     void (*destroy_prepared_op)(velri_backend_device *dev, velri_prepared_op *prepared); /* opt */
 
     /* 5. Execution */
@@ -279,7 +373,9 @@ typedef struct velri_backend_vtable {
 
     /* 7. Optional Persistent Launch-Graph Capture (all 3 provided together or all nullptr) */
     velri_status (*capture_graph)(velri_backend_device *dev, const velri_submit_item *items,
-                                  uint32_t count, velri_captured_graph **out_graph); /* opt */
+                                  uint32_t count, const velri_capture_readback *readback,
+                                  const void **out_readback_ptr,
+                                  velri_captured_graph **out_graph); /* opt */
     void (*destroy_captured_graph)(velri_backend_device *dev,
                                    velri_captured_graph *graph); /* opt */
     velri_status (*replay_graph)(velri_backend_device *dev, velri_captured_graph *graph,
@@ -287,28 +383,34 @@ typedef struct velri_backend_vtable {
                                  velri_completion **out_completion); /* opt */
 } velri_backend_vtable;
 
-/* Runtime context owning statically registered backends and open devices. */
+/* Runtime context owning statically or dynamically registered backends and open devices. */
 typedef struct velri_context velri_context;
 
 typedef struct {
-    size_t cpu_workers;            /* 0 => auto */
-    velri_cpu_variant cpu_variant; /* VELRI_CPU_AUTO by default */
-    bool enable_vulkan;            /* Try opening Vulkan devices if compiled with Vulkan */
-    bool use_physical_cores;       /* When cpu_workers == 0, count accessible physical cores */
-    uint32_t cpu_reserve_cores;    /* Subtracted in physical-core mode; at least one worker */
+    const velri_backend_option *options;
+    uint32_t num_options;
+    const char *const *enabled_backends; /* Optional allowlist; nullptr => open all built-in backends */
+    uint32_t num_enabled_backends;
 } velri_context_config;
 
 velri_status velri_context_create(const velri_context_config *cfg, velri_context **out_ctx);
 void velri_context_destroy(velri_context *ctx);
 
 velri_status velri_context_register_backend(velri_context *ctx, const velri_backend_vtable *vtable);
+velri_status velri_context_register_backend_with_options(velri_context *ctx,
+                                                         const velri_backend_vtable *vtable,
+                                                         const velri_backend_option *opts,
+                                                         uint32_t num_opts);
+
+/* Query & validate built-in backend bricks without hardcoding backend names in callers. */
+bool velri_builtin_backend_exists(const char *backend_name);
+velri_status velri_backend_validate_option(const char *backend_name, const char *key,
+                                           const char *value, char *err_msg, size_t err_cap);
 
 uint32_t velri_context_device_count(const velri_context *ctx);
 velri_status velri_context_device_caps(const velri_context *ctx, velri_device_id device_id,
                                        velri_device_caps *out_caps);
 velri_status velri_context_find_device(const velri_context *ctx, const char *backend_name,
                                        uint32_t local_index, velri_device_id *out_device_id);
-
-const velri_backend_vtable *velri_cpu_backend_vtable(void);
 
 #endif /* VELRI_LIB_BACKEND_H */

@@ -73,9 +73,10 @@ static velri_status mock_enumerate_devices(uint32_t *out_count) {
     return VELRI_OK;
 }
 
-static velri_status mock_open_device(uint32_t local_index, const void *cfg,
-                                     velri_backend_device **out_dev) {
-    (void)cfg;
+static velri_status mock_open_device(uint32_t local_index, const velri_backend_option *opts,
+                                     uint32_t num_opts, velri_backend_device **out_dev) {
+    (void)opts;
+    (void)num_opts;
     if (local_index != 0U || !out_dev) return VELRI_ERR_NOT_FOUND;
     velri_backend_device *dev = (velri_backend_device *)calloc(1U, sizeof(*dev));
     if (!dev) return VELRI_ERR_NOMEM;
@@ -101,8 +102,9 @@ static velri_status mock_query_caps(const velri_backend_device *dev, velri_devic
 static void mock_close_device(velri_backend_device *dev) { free(dev); }
 
 static velri_status mock_alloc(velri_backend_device *dev, size_t bytes, size_t align,
-                               void **out_mem_handle) {
+                               velri_arena_kind arena_kind, void **out_mem_handle) {
     (void)dev;
+    (void)arena_kind;
     if (!out_mem_handle || (align != 0U && (align & (align - 1U)) != 0U)) {
         return VELRI_ERR_INVALID;
     }

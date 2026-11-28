@@ -1,11 +1,13 @@
 #ifndef VELRI_BLOCKS_INTERNAL_H
 #define VELRI_BLOCKS_INTERNAL_H
 
+#include "ops_internal.h"
 #include "util_internal.h"
 #include "velri_lib/blocks.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 /*
  * Private helpers shared across `velri-lib/src/blocks/` and `velri-lib/src/layers/`.
@@ -62,6 +64,30 @@ velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input input
                                   const char *name, velri_dtype w_dtype, size_t out_dim, bool bias);
 velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
                                       velri_tensor bias, velri_tensor weight_scale, velri_tensor out);
+
+/* Shared builder primitives across `builder.c`, `manifest.c`, and `attention.c`. */
+velri_tensor velri_blocks_tensor_from_view(const velri_tensor_view *v, velri_view_id vid,
+                                           velri_device_id device_id, bool is_seq_dynamic);
+velri_tensor velri_blocks_alloc_tensor(velri_builder *b, velri_storage_kind kind,
+                                       velri_device_id device_id, velri_dtype dtype, uint32_t rank,
+                                       const size_t *dims);
+bool velri_blocks_emit_op_on(velri_builder *b, const velri_op_desc *op, velri_device_id dev);
+
+static inline velri_op_desc velri_blocks_init_op_desc(velri_op_kind kind, uint32_t num_inputs,
+                                                      uint32_t num_outputs) {
+    velri_op_desc op;
+    memset(&op, 0, sizeof(op));
+    op.kind = kind;
+    op.num_inputs = num_inputs;
+    op.num_outputs = num_outputs;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) {
+        op.inputs[i] = VELRI_INVALID_ID;
+    }
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_OUTPUTS; ++i) {
+        op.outputs[i] = VELRI_INVALID_ID;
+    }
+    return op;
+}
 
 static inline velri_tensor velri_blocks_weight_scale(velri_builder *b, const char *prefix,
                                                       const char *name, const char *suffix,

@@ -36,10 +36,12 @@ velri_status velri_graph_add_view(velri_graph *graph, const velri_tensor_view *v
                                   velri_view_id *out_id);
 velri_status velri_graph_add_op(velri_graph *graph, const velri_op_desc *op,
                                 velri_device_id device_id, velri_node_id *out_node_id);
+velri_status velri_graph_add_region(velri_graph *graph, const velri_graph_region *region);
 
 uint32_t velri_graph_storage_count(const velri_graph *graph);
 uint32_t velri_graph_view_count(const velri_graph *graph);
 uint32_t velri_graph_node_count(const velri_graph *graph);
+uint32_t velri_graph_region_count(const velri_graph *graph);
 
 /* ---- Plan Preparation & Memory Budget Report ---- */
 
@@ -75,8 +77,8 @@ typedef struct {
 velri_status velri_plan_prepare(velri_context *ctx, const velri_graph *graph,
                                 const velri_plan_options *opts, velri_plan **out_plan);
 enum {
-    /* Pack dedicated immutable host matrices at bind time where the backend supports it. */
-    VELRI_PLAN_PACK_CPU_WEIGHTS = 1U
+    /* Pack dedicated immutable matrices at bind time where the owning backend supports it. */
+    VELRI_PLAN_PACK_WEIGHTS = 1U
 };
 
 /* Existing prepare() uses flags=0. Shared plans inherit the owner's weight layout. */

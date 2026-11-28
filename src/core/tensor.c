@@ -58,23 +58,36 @@ static velri_status fill_contiguous_strides(uint32_t rank, const size_t *dims,
     return VELRI_OK;
 }
 
+static velri_status mul_dims_checked(uint32_t rank, const size_t *dims, size_t *out_elems) {
+    if (!dims || !out_elems || rank == 0U || rank > VELRI_MAX_RANK) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t n = 1U;
+    for (uint32_t d = 0U; d < rank; ++d) {
+        if (dims[d] == 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        if (velri_mul_overflow_size(n, dims[d], &n)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+    }
+    *out_elems = n;
+    return VELRI_OK;
+}
+
 velri_status velri_shape_byte_size(velri_dtype dtype, uint32_t rank, const size_t *dims,
                                    size_t *out_bytes) {
-    if (!dims || !out_bytes || rank == 0U || rank > VELRI_MAX_RANK) {
+    if (!out_bytes) {
         return VELRI_ERR_INVALID;
     }
     size_t eb = velri_dtype_bytes(dtype);
     if (eb == 0U) {
         return VELRI_ERR_INVALID;
     }
-    size_t total_elems = 1U;
-    for (uint32_t d = 0U; d < rank; ++d) {
-        if (dims[d] == 0U) {
-            return VELRI_ERR_INVALID;
-        }
-        if (velri_mul_overflow_size(total_elems, dims[d], &total_elems)) {
-            return VELRI_ERR_OVERFLOW;
-        }
+    size_t total_elems = 0U;
+    velri_status st = mul_dims_checked(rank, dims, &total_elems);
+    if (st != VELRI_OK) {
+        return st;
     }
     size_t bytes = 0U;
     if (velri_mul_overflow_size(total_elems, eb, &bytes)) {
@@ -180,20 +193,10 @@ velri_status velri_tensor_view_subview(const velri_tensor_view *base, uint32_t r
 }
 
 velri_status velri_tensor_view_num_elements(const velri_tensor_view *view, size_t *out_elems) {
-    if (!view || !out_elems || view->rank == 0U || view->rank > VELRI_MAX_RANK) {
+    if (!view) {
         return VELRI_ERR_INVALID;
     }
-    size_t n = 1U;
-    for (uint32_t d = 0U; d < view->rank; ++d) {
-        if (view->dims[d] == 0U) {
-            return VELRI_ERR_INVALID;
-        }
-        if (velri_mul_overflow_size(n, view->dims[d], &n)) {
-            return VELRI_ERR_OVERFLOW;
-        }
-    }
-    *out_elems = n;
-    return VELRI_OK;
+    return mul_dims_checked(view->rank, view->dims, out_elems);
 }
 
 velri_status velri_tensor_view_byte_span(const velri_tensor_view *view, size_t *out_start,

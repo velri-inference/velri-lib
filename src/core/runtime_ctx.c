@@ -1,4 +1,6 @@
 #include "core_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool validate_vtable(const velri_backend_vtable *vt) {
@@ -13,8 +15,11 @@ static bool validate_vtable(const velri_backend_vtable *vt) {
         !vt->query_operation || !vt->submit) {
         return false;
     }
-    /* Optional paired hooks must either both be provided or both be nullptr. */
-    if ((vt->prepare_op != nullptr) != (vt->destroy_prepared_op != nullptr)) {
+    if ((vt->describe_weight_pack != nullptr) != (vt->pack_weight != nullptr)) {
+        return false;
+    }
+    if (((vt->prepare_op != nullptr) || (vt->prepare_region != nullptr)) !=
+        (vt->destroy_prepared_op != nullptr)) {
         return false;
     }
     if ((vt->wait != nullptr) != (vt->destroy_completion != nullptr)) {
@@ -28,9 +33,56 @@ static bool validate_vtable(const velri_backend_vtable *vt) {
     return true;
 }
 
-static velri_status register_backend_with_cfg(velri_context *ctx,
-                                              const velri_backend_vtable *vtable,
-                                              const void *open_cfg, const velri_device_hooks *hooks) {
+static bool backend_name_enabled(const velri_context_config *cfg, const char *name) {
+    if (!cfg || !cfg->enabled_backends || cfg->num_enabled_backends == 0U) {
+        return true;
+    }
+    for (uint32_t i = 0U; i < cfg->num_enabled_backends; ++i) {
+        if (cfg->enabled_backends[i] && strcmp(cfg->enabled_backends[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static velri_status filter_backend_options(const char *backend_name,
+                                           const velri_backend_option *all_opts,
+                                           uint32_t num_all_opts,
+                                           velri_backend_option **out_filtered,
+                                           uint32_t *out_count) {
+    *out_filtered = nullptr;
+    *out_count = 0U;
+    if (!all_opts || num_all_opts == 0U) {
+        return VELRI_OK;
+    }
+    uint32_t matched = 0U;
+    for (uint32_t i = 0U; i < num_all_opts; ++i) {
+        if (all_opts[i].backend_name && strcmp(all_opts[i].backend_name, backend_name) == 0) {
+            matched++;
+        }
+    }
+    if (matched == 0U) {
+        return VELRI_OK;
+    }
+    velri_backend_option *arr = (velri_backend_option *)calloc(matched, sizeof(*arr));
+    if (!arr) {
+        return VELRI_ERR_NOMEM;
+    }
+    uint32_t k = 0U;
+    for (uint32_t i = 0U; i < num_all_opts; ++i) {
+        if (all_opts[i].backend_name && strcmp(all_opts[i].backend_name, backend_name) == 0) {
+            arr[k++] = all_opts[i];
+        }
+    }
+    *out_filtered = arr;
+    *out_count = matched;
+    return VELRI_OK;
+}
+
+velri_status velri_context_register_backend_with_options(velri_context *ctx,
+                                                         const velri_backend_vtable *vtable,
+                                                         const velri_backend_option *opts,
+                                                         uint32_t num_opts) {
     if (!ctx || !validate_vtable(vtable)) {
         return VELRI_ERR_INVALID;
     }
@@ -43,9 +95,27 @@ static velri_status register_backend_with_cfg(velri_context *ctx,
         return VELRI_ERR_NOMEM;
     }
 
-    uint32_t count = 0U;
-    velri_status st = vtable->enumerate_devices(&count);
+    velri_backend_option *filtered = nullptr;
+    uint32_t n_filtered = 0U;
+    velri_status st = filter_backend_options(vtable->name, opts, num_opts, &filtered, &n_filtered);
     if (st != VELRI_OK) {
+        return st;
+    }
+
+    if (vtable->validate_option) {
+        for (uint32_t i = 0U; i < n_filtered; ++i) {
+            st = vtable->validate_option(filtered[i].key, filtered[i].value, nullptr, 0U);
+            if (st != VELRI_OK) {
+                free(filtered);
+                return st;
+            }
+        }
+    }
+
+    uint32_t count = 0U;
+    st = vtable->enumerate_devices(&count);
+    if (st != VELRI_OK) {
+        free(filtered);
         return st;
     }
 
@@ -55,7 +125,7 @@ static velri_status register_backend_with_cfg(velri_context *ctx,
             break;
         }
         velri_backend_device *dev = nullptr;
-        st = vtable->open_device(idx, open_cfg, &dev);
+        st = vtable->open_device(idx, filtered, n_filtered, &dev);
         if (st != VELRI_OK || !dev) {
             st = (st != VELRI_OK) ? st : VELRI_ERR_EXEC;
             goto rollback;
@@ -68,16 +138,17 @@ static velri_status register_backend_with_cfg(velri_context *ctx,
             goto rollback;
         }
         ctx->devices[ctx->num_devices].vt = vtable;
-        ctx->devices[ctx->num_devices].hooks = hooks;
         ctx->devices[ctx->num_devices].dev = dev;
         ctx->devices[ctx->num_devices].caps = caps;
         ctx->num_devices++;
     }
 
+    free(filtered);
     ctx->backends[ctx->num_backends++] = vtable;
     return VELRI_OK;
 
 rollback:
+    free(filtered);
     for (uint32_t j = ctx->num_devices; j > start_dev; --j) {
         velri_device_entry *e = &ctx->devices[j - 1U];
         e->vt->close_device(e->dev);
@@ -89,7 +160,39 @@ rollback:
 
 velri_status velri_context_register_backend(velri_context *ctx,
                                             const velri_backend_vtable *vtable) {
-    return register_backend_with_cfg(ctx, vtable, nullptr, nullptr);
+    return velri_context_register_backend_with_options(ctx, vtable, nullptr, 0U);
+}
+
+static const velri_backend_vtable *find_builtin_backend(const char *backend_name) {
+    if (!backend_name || backend_name[0] == '\0') {
+        return nullptr;
+    }
+    for (size_t i = 0U; k_velri_builtin_backends[i] != nullptr; ++i) {
+        const velri_backend_vtable *vt = k_velri_builtin_backends[i]();
+        if (vt && vt->name && strcmp(vt->name, backend_name) == 0) {
+            return vt;
+        }
+    }
+    return nullptr;
+}
+
+bool velri_builtin_backend_exists(const char *backend_name) {
+    return find_builtin_backend(backend_name) != nullptr;
+}
+
+velri_status velri_backend_validate_option(const char *backend_name, const char *key,
+                                           const char *value, char *err_msg, size_t err_cap) {
+    if (!backend_name || !key || !value) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_backend_vtable *vt = find_builtin_backend(backend_name);
+    if (vt) {
+        return vt->validate_option ? vt->validate_option(key, value, err_msg, err_cap) : VELRI_OK;
+    }
+    if (err_msg && err_cap) {
+        snprintf(err_msg, err_cap, "backend '%s' is not available in this build", backend_name);
+    }
+    return VELRI_ERR_NOT_FOUND;
 }
 
 velri_status velri_context_create(const velri_context_config *cfg, velri_context **out_ctx) {
@@ -104,33 +207,33 @@ velri_status velri_context_create(const velri_context_config *cfg, velri_context
     }
     atomic_init(&ctx->refcount, 1U);
     atomic_init(&ctx->total_allocs, 0U);
-    if (cfg) {
-        ctx->cfg = *cfg;
-    } else {
-        ctx->cfg.cpu_workers = 0U;
-        ctx->cfg.cpu_variant = VELRI_CPU_AUTO;
-        ctx->cfg.enable_vulkan = false;
-    }
 
-    velri_cpu_open_cfg cpu_cfg = {
-        .workers = ctx->cfg.cpu_workers,
-        .variant = ctx->cfg.cpu_variant,
-        .use_physical_cores = ctx->cfg.use_physical_cores,
-        .reserve_cores = ctx->cfg.cpu_reserve_cores,
-    };
-    velri_status st = register_backend_with_cfg(ctx, velri_cpu_backend_vtable(), &cpu_cfg, &velri_cpu_device_hooks);
-    if (st != VELRI_OK) {
-        velri_context_release(ctx);
-        return st;
-    }
+    const velri_backend_option *opts = cfg ? cfg->options : nullptr;
+    uint32_t num_opts = cfg ? cfg->num_options : 0U;
 
-#ifdef VELRI_CORE_HAS_VULKAN
-    if (ctx->cfg.enable_vulkan) {
-        const velri_vk_open_cfg vk_cfg = {.defer_secondary_devices = true};
-        (void)register_backend_with_cfg(ctx, velri_vulkan_backend_vtable(), &vk_cfg,
-                                        &velri_vulkan_device_hooks);
+    for (size_t i = 0U; k_velri_builtin_backends[i] != nullptr; ++i) {
+        const velri_backend_vtable *vt = k_velri_builtin_backends[i]();
+        if (!vt || !vt->name || !backend_name_enabled(cfg, vt->name)) {
+            continue;
+        }
+        velri_status st = velri_context_register_backend_with_options(ctx, vt, opts, num_opts);
+        if (st != VELRI_OK) {
+            /* Non-host optional accelerator without runtime driver may fail enumeration/open
+             * with UNSUPPORTED; only fail context creation on invalid/unsupported explicit options
+             * or host-memory backend failure. */
+            bool has_explicit_opt = false;
+            for (uint32_t k = 0U; k < num_opts; ++k) {
+                if (opts[k].backend_name && strcmp(opts[k].backend_name, vt->name) == 0) {
+                    has_explicit_opt = true;
+                    break;
+                }
+            }
+            if (has_explicit_opt || st != VELRI_ERR_UNSUPPORTED) {
+                velri_context_release(ctx);
+                return st;
+            }
+        }
     }
-#endif
 
     *out_ctx = ctx;
     return VELRI_OK;
@@ -160,10 +263,7 @@ void velri_context_destroy(velri_context *ctx) { velri_context_release(ctx); }
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle) {
     velri_device_entry *de = &ctx->devices[dev_id];
-    velri_alloc_fn alloc = (kind == VELRI_ARENA_IO && de->hooks && de->hooks->alloc_io)
-                               ? de->hooks->alloc_io
-                               : de->vt->alloc;
-    velri_status st = alloc(de->dev, bytes, align, out_handle);
+    velri_status st = de->vt->alloc(de->dev, bytes, align, kind, out_handle);
     if (st == VELRI_OK) {
         atomic_fetch_add_explicit(&ctx->total_allocs, 1U, memory_order_relaxed);
     }

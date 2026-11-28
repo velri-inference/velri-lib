@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /*
- * Portable C23 primitive types, enums, and CPU ISA queries for Velri-lib.
+ * Portable C23 primitive types and backend-agnostic enums for Velri-lib.
  *
  * Explicit 16-bit floating-point storage representations:
  *   - velri_fp16: IEEE-754 binary16 (1 sign, 5 exponent, 10 fraction bits)
@@ -27,13 +27,6 @@ typedef enum {
 } velri_status;
 
 typedef enum {
-    VELRI_CPU_AUTO = 0,
-    VELRI_CPU_BASE = 1,
-    VELRI_CPU_AVX2 = 2,
-    VELRI_CPU_AVX512 = 3
-} velri_cpu_variant;
-
-typedef enum {
     VELRI_DTYPE_F32 = 0,
     VELRI_DTYPE_F64 = 1,
     VELRI_DTYPE_F16 = 2,
@@ -50,7 +43,8 @@ typedef enum {
 typedef enum {
     VELRI_ACT_SILU = 0,
     VELRI_ACT_GELU_TANH = 1,
-    VELRI_ACT_RELU2 = 2
+    VELRI_ACT_RELU2 = 2,
+    VELRI_ACT_IDENTITY = 3
 } velri_act_kind;
 
 /*
@@ -84,32 +78,10 @@ static inline velri_linear_desc velri_desc_w8a8_f32(void) {
     return (velri_linear_desc){VELRI_DTYPE_I8, VELRI_DTYPE_I8, VELRI_DTYPE_F32, true, true};
 }
 
-typedef struct {
-    int hardware_threads;
-    bool has_avx2;
-    bool has_fma;
-    bool has_f16c;
-    bool has_avx512f;
-    bool has_avx512bw;
-    bool has_avx512dq;
-    bool has_avx512vl;
-    bool has_avx512_bf16;
-    bool has_avx512_vnni;
-} velri_cpu_info;
-
 /* Query element storage size in bytes (returns 0 for unknown enum values). */
 size_t velri_dtype_bytes(velri_dtype dtype);
 
 /* Query required natural alignment in bytes for a dtype. */
 size_t velri_dtype_align(velri_dtype dtype);
-
-/* Check whether BOTH the CPU and OS extended-state support `variant`. */
-bool velri_cpu_variant_supported(velri_cpu_variant variant);
-
-/* Resolve VELRI_CPU_AUTO to the widest supported variant on this host. */
-velri_cpu_variant velri_cpu_resolve_variant(velri_cpu_variant variant);
-
-/* Return immutable detected CPU ISA capability summary. */
-const velri_cpu_info *velri_get_cpu_info(void);
 
 #endif /* VELRI_LIB_TYPES_H */
