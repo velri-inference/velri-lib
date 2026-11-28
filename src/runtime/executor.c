@@ -48,6 +48,9 @@ velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
         uint32_t widx =
             plan->weight_owner ? plan->weight_peer_sid[plan_storage_idx] : plan_storage_idx;
         const velri_plan_weight_binding *wb = &wplan->weight_bindings[widx];
+        if (!wb->is_bound) {
+            return b;
+        }
         b.mem_handle = wb->packed_mem ? wb->packed_mem : (void *)wb->host_ptr;
         b.byte_offset = view_byte_offset;
         b.byte_size = wb->bound_bytes;
@@ -324,7 +327,8 @@ static velri_status slot_check_bindings(const velri_slot *slot) {
     return VELRI_OK;
 }
 
-static velri_status slot_upload_inputs(velri_slot *slot, velri_cancel_token *cancel) {
+static velri_status slot_upload_inputs(velri_slot *slot, velri_cancel_token *cancel,
+                                       bool *out_state_mutated) {
     const velri_plan *plan = slot->plan;
     velri_state_group *sg = slot->state_group;
     for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
@@ -342,13 +346,16 @@ static velri_status slot_upload_inputs(velri_slot *slot, velri_cancel_token *can
         if (velri_cancel_is_requested(cancel)) {
             return VELRI_ERR_CANCELLED;
         }
+        if (need_state_up) {
+            *out_state_mutated = true;
+            sg->state_clean = false;
+        }
         velri_status st = velri_slot_copy_host_to_storage(slot, i, slot->user_bindings[i].host_ptr);
         if (st != VELRI_OK) {
             return st;
         }
         if (need_state_up) {
             sg->state_initialized[ord] = true;
-            sg->state_clean = false;
         }
     }
     return VELRI_OK;
@@ -390,11 +397,12 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
     const velri_plan *plan = slot->plan;
-    uint64_t allocs_before = atomic_load_explicit(&plan->ctx->total_allocs, memory_order_relaxed);
+    uint64_t allocs_before = velri_thread_device_allocs();
     slot->last_run_allocs = 0U;
     slot->last_run_graph_replays = 0U;
 
     bool any_work_accepted = false;
+    bool state_mutated = false;
     bool mark_needs_reset = false;
     velri_status st = slot_check_bindings(slot);
     if (st != VELRI_OK) {
@@ -413,7 +421,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
         goto finish;
     }
 
-    st = slot_upload_inputs(slot, cancel);
+    st = slot_upload_inputs(slot, cancel, &state_mutated);
     if (st != VELRI_OK) {
         goto finish;
     }
@@ -460,13 +468,13 @@ finish:
             slot->state_group->state_initialized[i] = true;
         }
     }
-    if (st != VELRI_OK && mark_needs_reset) {
+    if (st != VELRI_OK && (mark_needs_reset || state_mutated)) {
         slot->needs_reset = true;
-        if (any_work_accepted && slot->state_group) {
+        if ((any_work_accepted || state_mutated) && slot->state_group) {
             slot->state_group->needs_reset = true;
+            slot->state_group->state_clean = false;
         }
     }
-    slot->last_run_allocs =
-        atomic_load_explicit(&plan->ctx->total_allocs, memory_order_relaxed) - allocs_before;
+    slot->last_run_allocs = velri_thread_device_allocs() - allocs_before;
     return st;
 }

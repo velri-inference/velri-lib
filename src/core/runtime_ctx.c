@@ -260,12 +260,17 @@ void velri_context_release(velri_context *ctx) {
 
 void velri_context_destroy(velri_context *ctx) { velri_context_release(ctx); }
 
+static thread_local uint64_t g_tls_device_allocs = 0U;
+
+uint64_t velri_thread_device_allocs(void) { return g_tls_device_allocs; }
+
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle) {
     velri_device_entry *de = &ctx->devices[dev_id];
     velri_status st = de->vt->alloc(de->dev, bytes, align, kind, out_handle);
     if (st == VELRI_OK) {
         atomic_fetch_add_explicit(&ctx->total_allocs, 1U, memory_order_relaxed);
+        g_tls_device_allocs++;
     }
     return st;
 }

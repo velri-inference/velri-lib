@@ -752,12 +752,18 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
         if (st != VELRI_OK) {
             return st;
         }
+        ctx->packed_w8a8 = item->uses_packed_weight;
+        velri_weight_packing packing = {0};
+        if (ctx->packed_w8a8 && (!velri_cpu_describe_weight_pack(dev, op, 1U, &packing) ||
+                                 !velri_binding_range_valid(&item->inputs[1], packing.bytes))) {
+            return VELRI_ERR_INVALID;
+        }
+        const bool overlaps = cpu_linear_output_overlaps_input(item, packing.bytes);
         ctx->linear_flags = velri_op_linear_epilogue_flags(op);
 #if VELRI_X86_VARIANTS
         if (ctx->linear_mode != VELRI_LIN_W8A8_F32 && ctx->active_rows == 1U &&
             !velri_cpu_is_base_vt(dev->vt) && op->inputs[1].dims[1] >= CPU_GEMV_STREAM_MIN_K &&
-            op->inputs[1].strides[0] == op->inputs[1].dims[1] &&
-            !cpu_linear_output_overlaps_input(item, 0U)) {
+            op->inputs[1].strides[0] == op->inputs[1].dims[1] && !overlaps) {
             ctx->linear_flags |= CPU_LINEAR_STREAM_WEIGHTS;
         }
 #endif
@@ -768,23 +774,16 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
                 ctx->linear_flags |= CPU_LINEAR_ALIGNED_WEIGHTS;
             }
         }
-        ctx->packed_w8a8 = item->uses_packed_weight;
-        velri_weight_packing packing = {0};
-        if (ctx->packed_w8a8 && (!velri_cpu_describe_weight_pack(dev, op, 1U, &packing) ||
-                                 !velri_binding_range_valid(&item->inputs[1], packing.bytes))) {
-            return VELRI_ERR_INVALID;
-        }
 #if VELRI_C23_W8A8
         if (ctx->linear_mode == VELRI_LIN_W8A8_F32 &&
             velri_w8a8_panel_shape(op->inputs[1].dims[0], op->inputs[1].dims[1])) {
             ctx->w8a8 = dev->w8a8;
         }
 #endif
-        if (ctx->linear_mode == VELRI_LIN_W8A8_F32 &&
-            cpu_linear_output_overlaps_input(item, packing.bytes)) {
+        if (ctx->linear_mode == VELRI_LIN_W8A8_F32 && overlaps) {
             ctx->linear_flags |= CPU_W8A8_DIRECT_ORDER;
         }
-        work_units = 2U; /* Always parallelize across M or rows */
+        work_units = overlaps ? 1U : 2U; /* Serialize when output physically overlaps input */
         break;
     }
     case VELRI_OP_ROPE:
@@ -903,7 +902,8 @@ static velri_status dispatch_validated_item(velri_backend_device *dev,
                                             const velri_submit_item *item
 #if VELRI_C23_W8A8
                                             ,
-                                            cpu_corr_cache *corr_cache
+                                            cpu_corr_cache *corr_cache,
+                                            uint32_t *scratch_corr
 #endif
 ) {
     cpu_dispatch_ctx ctx;
@@ -925,7 +925,6 @@ static velri_status dispatch_validated_item(velri_backend_device *dev,
 
 #if VELRI_C23_W8A8
     const velri_resolved_op *op = item->op;
-    uint32_t stack_corr[CPU_CORR_CACHE_MAX_ROWS];
     if (op && op->kind == VELRI_OP_LINEAR && ctx.linear_mode == VELRI_LIN_W8A8_F32 && ctx.w8a8 &&
         ctx.w8a8->row_corr && (ctx.linear_flags & CPU_W8A8_DIRECT_ORDER) == 0U &&
         ctx.active_rows >= CPU_GEMV_ROW_THRESHOLD && ctx.active_rows <= CPU_CORR_CACHE_MAX_ROWS &&
@@ -937,24 +936,26 @@ static velri_status dispatch_validated_item(velri_backend_device *dev,
             corr_cache->rows >= ctx.active_rows && corr_cache->depth == depth) {
             ctx.w8a8_pre_corr = corr_cache->values;
         } else if ((uint64_t)ctx.active_rows * (uint64_t)depth >= UINT64_C(524288)) {
-            uint32_t *dst_corr = corr_cache ? corr_cache->values : stack_corr;
-            cpu_w8a8_corr_ctx cctx = {
-                .row_corr = ctx.w8a8->row_corr,
-                .x = (const int8_t *)x_ptr,
-                .xs = xs,
-                .rows = ctx.active_rows,
-                .depth = depth,
-                .out = dst_corr,
-            };
-            velri_pool_parallel(use_pool, use_nw, cpu_w8a8_corr_worker, &cctx);
-            ctx.w8a8_pre_corr = dst_corr;
-            if (corr_cache) {
-                corr_cache->valid = true;
-                corr_cache->x = x_ptr;
-                corr_cache->xs = xs;
-                corr_cache->rows = ctx.active_rows;
-                corr_cache->depth = depth;
-                corr_cache->x_span = cpu_input_span(item, 0U);
+            uint32_t *dst_corr = corr_cache ? corr_cache->values : scratch_corr;
+            if (dst_corr) {
+                cpu_w8a8_corr_ctx cctx = {
+                    .row_corr = ctx.w8a8->row_corr,
+                    .x = (const int8_t *)x_ptr,
+                    .xs = xs,
+                    .rows = ctx.active_rows,
+                    .depth = depth,
+                    .out = dst_corr,
+                };
+                velri_pool_parallel(use_pool, use_nw, cpu_w8a8_corr_worker, &cctx);
+                ctx.w8a8_pre_corr = dst_corr;
+                if (corr_cache) {
+                    corr_cache->valid = true;
+                    corr_cache->x = x_ptr;
+                    corr_cache->xs = xs;
+                    corr_cache->rows = ctx.active_rows;
+                    corr_cache->depth = depth;
+                    corr_cache->x_span = cpu_input_span(item, 0U);
+                }
             }
         }
     }
@@ -1001,12 +1002,12 @@ velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item
     if (!dev || !validate_submit_item(item)) {
         return VELRI_ERR_INVALID;
     }
-    return dispatch_validated_item(dev, item
 #if VELRI_C23_W8A8
-                                   ,
-                                   nullptr
+    uint32_t stack_corr[CPU_CORR_CACHE_MAX_ROWS];
+    return dispatch_validated_item(dev, item, nullptr, stack_corr);
+#else
+    return dispatch_validated_item(dev, item);
 #endif
-    );
 }
 
 velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submit_item *items,
@@ -1019,9 +1020,16 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
         return VELRI_ERR_INVALID;
     }
 
+    /* Pre-validate every item before mutating any state or output (Backend Contract v3). */
     for (uint32_t k = 0U; k < count; ++k) {
         if (!validate_submit_item(&items[k])) {
             return VELRI_ERR_INVALID;
+        }
+        cpu_dispatch_ctx probe_ctx;
+        size_t probe_work = 0U;
+        velri_status vst = prepare_dispatch_ctx(dev, &items[k], &probe_ctx, &probe_work);
+        if (vst != VELRI_OK) {
+            return vst;
         }
     }
 
@@ -1051,11 +1059,11 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
         velri_status st = dispatch_validated_item(dev, &items[i]
 #if VELRI_C23_W8A8
                                                   ,
-                                                  &corr_cache
+                                                  &corr_cache, nullptr
 #endif
         );
         if (st != VELRI_OK) {
-            return st;
+            return (i > 0U) ? VELRI_ERR_EXEC : st;
         }
 #if VELRI_C23_W8A8
         if (corr_cache.valid) {

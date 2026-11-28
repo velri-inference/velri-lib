@@ -1284,6 +1284,7 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
     slot->in_use = true;
     slot->uses_splitk = batch_uses_splitk;
     slot->is_captured_graph = false;
+    slot->waited = false;
     if (batch_uses_splitk) {
         dev->splitk_busy = true;
     }
@@ -1363,7 +1364,11 @@ velri_status velri_vk_wait(velri_backend_device *dev, velri_completion *comp) {
     }
     /* Wait without holding `dev->mtx` so other threads can prepare/submit concurrently. */
     VkResult res = dev->vkWaitForFences(dev->device, 1U, &comp->fence, VK_TRUE, UINT64_MAX);
-    return (res == VK_SUCCESS) ? VELRI_OK : VELRI_ERR_EXEC;
+    if (res != VK_SUCCESS) {
+        return VELRI_ERR_EXEC;
+    }
+    comp->waited = true;
+    return VELRI_OK;
 }
 
 void velri_vk_destroy_completion(velri_backend_device *dev, velri_completion *comp) {
@@ -1371,6 +1376,12 @@ void velri_vk_destroy_completion(velri_backend_device *dev, velri_completion *co
         return;
     }
     velri_os_mutex_lock(dev->mtx);
+    if (comp->in_use && !comp->waited && comp->fence != VK_NULL_HANDLE) {
+        VkFence fence = comp->fence;
+        velri_os_mutex_unlock(dev->mtx);
+        (void)dev->vkWaitForFences(dev->device, 1U, &fence, VK_TRUE, UINT64_MAX);
+        velri_os_mutex_lock(dev->mtx);
+    }
     velri_vk_release_completion_locked(dev, comp);
     velri_os_mutex_unlock(dev->mtx);
 }

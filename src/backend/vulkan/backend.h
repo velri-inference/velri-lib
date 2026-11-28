@@ -37,7 +37,8 @@ enum {
     VK_SPLITKV_MAX_SPLITS     = 64U,
     VK_SPLITKV_BUCKETS        = 6U,    /* Power-of-2 buckets: {2, 4, 8, 16, 32, 64} */
     VK_STEP_SLAB_SLOTS        = 1024U, /* 64 KiB shared host-BDA slab = 1024 captured batches */
-    VK_ENC_SCRATCH_INIT_CAP   = 2048U
+    VK_ENC_SCRATCH_INIT_CAP   = 2048U,
+    VK_ENC_SCRATCH_MAX_PREPARE_CAP = 32768U
 };
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
@@ -243,6 +244,7 @@ struct velri_completion {
     bool in_use;
     bool uses_splitk;
     bool is_captured_graph;
+    bool waited;
 };
 
 struct velri_captured_graph {
@@ -372,6 +374,7 @@ struct velri_backend_device {
     /* Pre-allocated batch-encoding scratch under `mtx` (eliminates stack cap & hot-path allocs). */
     vk_encoded_dispatch *enc_scratch;
     uint32_t enc_scratch_cap;
+    uint32_t live_prepared_ops;
     /* Backend-private options parsed from `backends.vulkan.*`. */
     bool allow_f16_matmul;
     bool allow_f16_attention_matmul;
@@ -442,6 +445,7 @@ static inline void velri_vk_release_completion_locked(velri_backend_device *dev,
         wake = true;
     }
     comp->in_use = false;
+    comp->waited = false;
     if (wake) {
         velri_os_cond_broadcast(dev->slot_cv);
     }

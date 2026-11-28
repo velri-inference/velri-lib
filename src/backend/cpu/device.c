@@ -17,7 +17,7 @@
  */
 
 static bool parse_u32_opt(const char *s, uint32_t max_val, uint32_t *out) {
-    if (!s || s[0] == '\0' || s[0] == '-') {
+    if (!s || s[0] < '0' || s[0] > '9') {
         return false;
     }
     errno = 0;
@@ -150,10 +150,13 @@ static velri_status cpu_enumerate_devices(uint32_t *out_count) {
 
 static velri_status cpu_open_device(uint32_t local_index, const velri_backend_option *opts,
                                     uint32_t num_opts, velri_backend_device **out_dev) {
-    if (local_index != 0U || !out_dev) {
-        return VELRI_ERR_NOT_FOUND;
+    if (!out_dev || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
     }
     *out_dev = nullptr;
+    if (local_index != 0U) {
+        return VELRI_ERR_NOT_FOUND;
+    }
 
     uint32_t req_workers = 0U;
     uint32_t reserve_cores = 1U;

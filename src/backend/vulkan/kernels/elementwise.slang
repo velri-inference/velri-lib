@@ -116,8 +116,13 @@ void vk_mask_f32(uniform MaskArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : 
     uint t = gid.z;
     if (k >= a.kv_end || h >= a.n_heads || t >= a.active_t) return;
     uint q_pos = a.kv_pos + t;
-    bool masked = (a.causal != 0u && k > q_pos) ||
-                  (a.sliding_window != 0u && k + a.sliding_window <= q_pos);
+    uint max_j = (a.causal != 0u)
+                     ? uint(min(uint64_t(q_pos) + 1ull, uint64_t(a.kv_end)))
+                     : a.kv_end;
+    uint min_j = (a.sliding_window > 0u && max_j > a.sliding_window)
+                     ? (max_j - a.sliding_window)
+                     : 0u;
+    bool masked = (k < min_j) || (k >= max_j);
     uint64_t x_off = uint64_t(t) * uint64_t(a.x_t_stride) + uint64_t(h) * uint64_t(a.x_h_stride) + uint64_t(k);
     uint64_t y_off = uint64_t(t) * uint64_t(a.y_t_stride) + uint64_t(h) * uint64_t(a.y_h_stride) + uint64_t(k);
     a.y[y_off] = masked ? kNegInfSentinel : a.x[x_off];

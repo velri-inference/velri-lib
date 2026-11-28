@@ -797,15 +797,15 @@ static velri_status ensure_splitk_buf_locked(velri_backend_device *dev, size_t t
     return VELRI_OK;
 }
 
-static velri_status alloc_prepared_op(const struct velri_prepared_op *plan,
-                                      velri_prepared_op **out_prepared) {
-    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
-    if (!res) {
-        return VELRI_ERR_NOMEM;
+static void reserve_prepared_enc_scratch_locked(velri_backend_device *dev) {
+    if (dev->live_prepared_ops < UINT32_MAX) {
+        dev->live_prepared_ops++;
     }
-    *res = *plan;
-    *out_prepared = res;
-    return VELRI_OK;
+    uint32_t target = dev->live_prepared_ops;
+    if (target > VK_ENC_SCRATCH_MAX_PREPARE_CAP) {
+        target = VK_ENC_SCRATCH_MAX_PREPARE_CAP;
+    }
+    (void)velri_vk_ensure_enc_scratch_locked(dev, target);
 }
 
 velri_status velri_vk_query_operation(const velri_backend_device *dev,
@@ -836,6 +836,10 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
     if (st != VELRI_OK) {
         return st;
     }
+    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
+    if (!res) {
+        return VELRI_ERR_NOMEM;
+    }
 
     const int req_pipes[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
 
@@ -845,11 +849,17 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
         prepare_optional_pipes_locked(dev, op, &plan);
         st = ensure_splitk_buf_locked(dev, plan.splitk_bytes, 0U, true);
     }
+    if (st == VELRI_OK) {
+        reserve_prepared_enc_scratch_locked(dev);
+    }
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) {
+        free(res);
         return st;
     }
-    return alloc_prepared_op(&plan, out_prepared);
+    *res = plan;
+    *out_prepared = res;
+    return VELRI_OK;
 }
 
 velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_resolved_region *reg,
@@ -866,6 +876,10 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
     st = velri_vk_resolve_region_pipes(dev, reg, &plan);
     if (st != VELRI_OK) {
         return st;
+    }
+    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
+    if (!res) {
+        return VELRI_ERR_NOMEM;
     }
 
     const int req_pipes[5] = {
@@ -894,15 +908,28 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
             }
         }
         (void)ensure_splitk_buf_locked(dev, preferred_bytes, plan.splitk_bytes, false);
+        reserve_prepared_enc_scratch_locked(dev);
     }
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) {
+        free(res);
         return st;
     }
-    return alloc_prepared_op(&plan, out_prepared);
+    *res = plan;
+    *out_prepared = res;
+    return VELRI_OK;
 }
 
 void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {
-    (void)dev;
+    if (!prepared) {
+        return;
+    }
+    if (dev && dev->mtx) {
+        velri_os_mutex_lock(dev->mtx);
+        if (dev->live_prepared_ops > 0U) {
+            dev->live_prepared_ops--;
+        }
+        velri_os_mutex_unlock(dev->mtx);
+    }
     free(prepared);
 }

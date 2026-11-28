@@ -155,7 +155,10 @@ velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *o
             const velri_plan_storage *ops = &owner->storages[j];
             if (ps->dtype != ops->dtype || ps->byte_size != ops->byte_size ||
                 ps->arena_kind != ops->arena_kind || ps->slab_idx != ops->slab_idx ||
-                ps->arena_offset != ops->arena_offset) {
+                ps->arena_offset != ops->arena_offset ||
+                (kind == VELRI_STORAGE_WEIGHT && ps->arena_kind == VELRI_ARENA_NONE &&
+                 velri_plan_effective_align(plan->ctx, d, ps->align) >
+                     velri_plan_effective_align(owner->ctx, d, ops->align))) {
                 return VELRI_ERR_INVALID;
             }
             if (out_peer_sid) {

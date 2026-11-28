@@ -38,10 +38,10 @@ public void mask_scores_cpu(
     bool inplace = (Ptr<float, Access.Read>(y) == x) && (tsx == tsy) && (hsx == hsy);
     for (uint t = t0; t < t1; ++t) {
         uint q_pos = kv_pos + t;
-        uint min_j = (sliding_window > 0u && q_pos >= sliding_window)
-                         ? (q_pos + 1u - sliding_window)
-                         : 0u;
         uint max_j = (causal != 0u && (q_pos + 1u) < kv_end) ? (q_pos + 1u) : kv_end;
+        uint min_j = (sliding_window > 0u && max_j > sliding_window)
+                         ? (max_j - sliding_window)
+                         : 0u;
         for (uint h = 0u; h < n_heads; ++h) {
             Ptr<float, Access.Read> xr = x + uint64_t(t) * uint64_t(tsx) + uint64_t(h) * uint64_t(hsx);
             Ptr<float> yr = y + uint64_t(t) * uint64_t(tsy) + uint64_t(h) * uint64_t(hsy);

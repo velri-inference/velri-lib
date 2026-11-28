@@ -425,9 +425,16 @@ static bool rms_quantize(const velri_backend_device *dev, const velri_submit_ite
         return false;
     const vk_rms_norm_args *n = &norm->args;
     /* Every lane reads its own input before writing the same elements for in-place RMS. */
+    const bool inplace = (n->x == n->y && (n->rows == 1U || n->x_stride == n->y_stride));
+    if (n->x == n->y && !inplace)
+        return false;
+    const device_span qi_span = output_span(quant, 0);
+    const device_span qs_span = output_span(quant, 1);
     const device_span reads[] = {norm->weight, norm->input};
-    const device_span writes[] = {norm->output, output_span(quant, 0), output_span(quant, 1)};
-    if (!independent(reads, n->x == n->y ? 1U : 2U, writes, 3U))
+    const device_span writes[] = {norm->output, qi_span, qs_span};
+    if (!independent(reads, inplace ? 1U : 2U, writes, 3U))
+        return false;
+    if (inplace && (overlap(norm->input, qi_span) || overlap(norm->input, qs_span)))
         return false;
     const vk_rms_quant_args args = {
         .x = n->x, .weight = n->w, .normalized = n->y, .quantized = q.x_i8, .scale = q.scale_out,

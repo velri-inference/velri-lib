@@ -257,7 +257,7 @@ void attention_online_q4_fixed<let DK : uint, let DV : uint>(
     float s0[32], s1[32], s2[32], s3[32];
     float p0[32], p1[32], p2[32], p3[32];
 
-    for (uint pos = start_all; pos < end_all; pos += 32u) {
+    for (uint pos = start_all; pos < end_all;) {
         uint bk = min(32u, end_all - pos);
         uint kj = 0u;
         // 2-key unroll: 16 Q ZMMs + 8 dot ZMMs + 2 K ZMMs = 26 <= 32 ZMMs (zero stack spills).
@@ -327,6 +327,7 @@ void attention_online_q4_fixed<let DK : uint, let DV : uint>(
                 acc3[d] += w3 * vd;
             }
         }
+        pos += bk;
     }
 
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
@@ -367,7 +368,7 @@ void attention_online_q2_fixed<let DK : uint, let DV : uint>(
     float l0 = 0.0f, l1 = 0.0f;
     float s0[32], s1[32], p0[32], p1[32];
 
-    for (uint pos = start_all; pos < end_all; pos += 32u) {
+    for (uint pos = start_all; pos < end_all;) {
         uint bk = min(32u, end_all - pos);
         uint kj = 0u;
         for (; kj + 4u <= bk; kj += 4u) {
@@ -411,6 +412,7 @@ void attention_online_q2_fixed<let DK : uint, let DV : uint>(
                 acc1[d] += w1 * vd;
             }
         }
+        pos += bk;
     }
 
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
@@ -576,7 +578,7 @@ void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, le
     static const uint kPvNr = (BK >= 32u) ? 64u : 16u;
     bool direct_v = (BK >= 32u) && (DV == 64u) && (vrs64 == 64ULL);
 
-    for (uint pos = start_all; pos < end_all; pos += BK) {
+    for (uint pos = start_all; pos < end_all;) {
         uint bk = min(BK, end_all - pos);
         bool first_tile = (pos == start_all);
 
@@ -621,6 +623,7 @@ void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, le
                 }
             }
         }
+        pos += bk;
     }
 
     for (uint q = 0u; q < QT; ++q) {
@@ -675,14 +678,14 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, let BK
         uint t = t_lo;
         if (MAX_DK == 256u && d_k == 64u && d_v == 64u) {
             if (BK >= 32u) {
-                for (; t + 32u <= t_hi; t += 32u) {
+                for (; t_hi - t >= 32u; t += 32u) {
                     attention_online_gemm_fixed<64u, 64u, BK, 32u>(
                         q + uint64_t(t) * qs64 + q_h_off, qs64,
                         k_head, krs64, v_head, vrs64,
                         out + uint64_t(t) * os64 + o_h_off, os64,
                         scale, kv_pos, t, active_t, sliding_window, causal);
                 }
-                for (; t + 16u <= t_hi; t += 16u) {
+                for (; t_hi - t >= 16u; t += 16u) {
                     attention_online_gemm_fixed<64u, 64u, BK, 16u>(
                         q + uint64_t(t) * qs64 + q_h_off, qs64,
                         k_head, krs64, v_head, vrs64,
@@ -690,7 +693,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, let BK
                         scale, kv_pos, t, active_t, sliding_window, causal);
                 }
             }
-            for (; t + 4u <= t_hi; t += 4u) {
+            for (; t_hi - t >= 4u; t += 4u) {
                 DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal);
                 DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal);
                 DenseRangeIter r2 = make_dense_range_iter(kv_pos, t + 2u, active_t, 0xFFFFFFFFu, sliding_window, causal);
@@ -710,7 +713,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, let BK
         } else if (MAX_DK == 256u && d_k == 128u && d_v == 128u) {
             if (BK >= 32u) {
                 static const uint kBk128 = (BK >= 32u) ? 32u : BK;
-                for (; t + 16u <= t_hi; t += 16u) {
+                for (; t_hi - t >= 16u; t += 16u) {
                     attention_online_gemm_fixed<128u, 128u, kBk128, 16u>(
                         q + uint64_t(t) * qs64 + q_h_off, qs64,
                         k_head, krs64, v_head, vrs64,
@@ -718,7 +721,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, let BK
                         scale, kv_pos, t, active_t, sliding_window, causal);
                 }
             }
-            for (; t + 2u <= t_hi; t += 2u) {
+            for (; t_hi - t >= 2u; t += 2u) {
                 DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal);
                 DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal);
                 attention_online_q2_fixed<128u, 128u>(

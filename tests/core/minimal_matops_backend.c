@@ -360,9 +360,11 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t yts = op->outputs[0].strides[0], yhs = op->outputs[0].strides[1];
         for (size_t t = 0U; t < rows; ++t) {
             size_t q_pos = kv_pos + t;
+            size_t max_j = causal ? ((q_pos + 1U < kv_end) ? (q_pos + 1U) : kv_end) : kv_end;
+            size_t min_j = (sw > 0U && max_j > (size_t)sw) ? (max_j - (size_t)sw) : 0U;
             for (size_t h = 0U; h < nh; ++h) {
                 for (size_t k = 0U; k < kv_end; ++k) {
-                    bool masked = (causal && k > q_pos) || (sw > 0U && k + (size_t)sw <= q_pos);
+                    bool masked = (k < min_j) || (k >= max_j);
                     y[t * yts + h * yhs + k] = masked ? -1.0e30f : x[t * xts + h * xhs + k];
                 }
             }

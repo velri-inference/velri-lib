@@ -325,7 +325,7 @@ void dot_slice<let PACKED : bool>(
             for (uint cb = c0; cb < c1;) {
                 uint cols = min(kPanelCols, c1 - cb);
                 Ptr<int8_t, Access.Read> wb = w + uint64_t(cb) * ws;
-                for (uint k0 = 0u; k0 < k; k0 += kRawKC) {
+                for (uint k0 = 0u; k0 < k;) {
                     uint kc = min(kRawKC, k - k0);
                     uint kc64 = kc + ((0u - kc) & 63u);
                     uint tile_ws = (kc64 & 511u) == 0u ? kc64 + 64u : kc64;
@@ -334,6 +334,7 @@ void dot_slice<let PACKED : bool>(
                         xb + uint64_t(k0), xs, wb + uint64_t(k0), ws, wt_wr, wt_rd,
                         &panel[0], height, cols, kc, ext_kc, tile_ws,
                         r1 - rb, k0 != 0u);
+                    k0 += kc;
                 }
                 store_panel(&panel[0], &correction[0], yb, ys, height, cols, rb, cb, ep);
                 cb += cols;

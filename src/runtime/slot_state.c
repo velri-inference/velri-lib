@@ -426,8 +426,13 @@ velri_status velri_slot_reset(velri_slot *slot) {
     velri_state_group *sg = slot->state_group;
 
     for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
-        velri_status st = zero_device_arena(plan->ctx, d, slot->arenas[VELRI_SLOT_ARENA_SCRATCH][d],
-                                            plan->slot_arena_bytes[VELRI_SLOT_ARENA_SCRATCH][d]);
+        size_t sz = plan->slot_arena_bytes[VELRI_SLOT_ARENA_SCRATCH][d];
+        if (!slot->arenas[VELRI_SLOT_ARENA_SCRATCH][d] || sz == 0U) {
+            continue;
+        }
+        slot->needs_reset = true;
+        velri_status st =
+            zero_device_arena(plan->ctx, d, slot->arenas[VELRI_SLOT_ARENA_SCRATCH][d], sz);
         if (st != VELRI_OK) {
             return st;
         }
@@ -436,6 +441,11 @@ velri_status velri_slot_reset(velri_slot *slot) {
     if (sg) {
         if (!sg->state_clean) {
             for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
+                if (!sg->arenas[d] || sg->arena_bytes[d] == 0U) {
+                    continue;
+                }
+                slot->needs_reset = true;
+                sg->needs_reset = true;
                 velri_status st =
                     zero_device_arena(plan->ctx, d, sg->arenas[d], sg->arena_bytes[d]);
                 if (st != VELRI_OK) {

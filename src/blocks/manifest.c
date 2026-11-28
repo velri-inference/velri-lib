@@ -209,7 +209,7 @@ static velri_tensor resolve_weight(velri_builder *b, const char *name, const cha
         return VELRI_TENSOR_NONE;
     }
     bool cross_device = src->device_id != dev;
-    if (named && tie_to && cross_device) {
+    if (named && name && tie_to && cross_device) {
         /* A local-only alias becomes visible to loaders on its first remote tie. */
         named = velri_manifest_find_weight(b->manifest, name);
     }
@@ -238,12 +238,8 @@ static velri_tensor resolve_weight(velri_builder *b, const char *name, const cha
         }
         return velri_blocks_tensor_from_view(&view, local->view_id, dev, false);
     }
-    if (!name) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return VELRI_TENSOR_NONE;
-    }
     char replica[VELRI_MANIFEST_NAME_MAX];
-    if (named) {
+    if (!name || named) {
         int n = snprintf(replica, sizeof(replica), "%s@dev%u", source, (unsigned)dev);
         if (n < 0 || (size_t)n >= sizeof(replica)) {
             velri_b_set_error(b, VELRI_ERR_OVERFLOW);

@@ -1575,6 +1575,789 @@ static void test_minimal_matops_all_blocks(velri_context *ctx, velri_device_id c
     printf("  [PASS] Pure-15-MatOps backend runs ALL atomic blocks & layers (0 B score scratch on CPU/VK).\n");
 }
 
+/* ---- Test 12: Core Audit Regressions (#1, #2, #3, #4, #5, #6, #7, #9 + non-causal MASK) ---- */
+typedef struct {
+    atomic_bool fail_zero;
+    atomic_uint upload_count;
+    atomic_uint fail_upload_on;
+    atomic_uint cancel_upload_on;
+    velri_cancel_token *cancel_tok;
+} audit_fail_ctrl;
+
+static audit_fail_ctrl g_af_ctrl;
+
+static void audit_fail_reset_ctrl(void) {
+    atomic_store(&g_af_ctrl.fail_zero, false);
+    atomic_store(&g_af_ctrl.upload_count, 0U);
+    atomic_store(&g_af_ctrl.fail_upload_on, 0U);
+    atomic_store(&g_af_ctrl.cancel_upload_on, 0U);
+    g_af_ctrl.cancel_tok = nullptr;
+}
+
+typedef struct {
+    uint8_t *bytes;
+    size_t size;
+} audit_buf;
+
+struct audit_dev {
+    uint32_t idx;
+};
+
+static velri_status af_enum(uint32_t *n) {
+    if (!n) return VELRI_ERR_INVALID;
+    *n = 1U;
+    return VELRI_OK;
+}
+static velri_status af_open(uint32_t idx, const velri_backend_option *opts, uint32_t nopts,
+                            velri_backend_device **out) {
+    (void)opts;
+    (void)nopts;
+    if (idx != 0U || !out) return VELRI_ERR_NOT_FOUND;
+    struct audit_dev *d = (struct audit_dev *)calloc(1U, sizeof(*d));
+    if (!d) return VELRI_ERR_NOMEM;
+    *out = (velri_backend_device *)d;
+    return VELRI_OK;
+}
+static velri_status af_caps(const velri_backend_device *dev, velri_device_caps *caps) {
+    (void)dev;
+    memset(caps, 0, sizeof(*caps));
+    snprintf(caps->backend_name, sizeof(caps->backend_name), "%s", "audit_fail");
+    snprintf(caps->device_name, sizeof(caps->device_name), "%s", "Audit Failure-Injection Device");
+    caps->is_host_memory = false;
+    caps->is_uma = false;
+    caps->min_align_bytes = 64U;
+    return VELRI_OK;
+}
+static void af_close(velri_backend_device *dev) { free(dev); }
+static velri_status af_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                             velri_arena_kind arena, void **out) {
+    (void)dev;
+    (void)arena;
+    audit_buf *b = (audit_buf *)calloc(1U, sizeof(*b));
+    if (!b) return VELRI_ERR_NOMEM;
+    size_t eff = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + eff - 1U) & ~(eff - 1U)) : eff;
+    b->bytes = (uint8_t *)velri_os_aligned_alloc(eff, sz);
+    if (!b->bytes) {
+        free(b);
+        return VELRI_ERR_NOMEM;
+    }
+    memset(b->bytes, 0, sz);
+    b->size = sz;
+    *out = b;
+    return VELRI_OK;
+}
+static void af_free(velri_backend_device *dev, void *h) {
+    (void)dev;
+    audit_buf *b = (audit_buf *)h;
+    if (!b) return;
+    velri_os_aligned_free(b->bytes);
+    free(b);
+}
+static velri_status af_to_ram(velri_backend_device *dev, void *dst,
+                              const velri_buffer_binding *src, size_t bytes) {
+    (void)dev;
+    const audit_buf *b = (const audit_buf *)src->mem_handle;
+    if (bytes) memcpy(dst, b->bytes + src->byte_offset, bytes);
+    return VELRI_OK;
+}
+static velri_status af_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                const void *src, size_t bytes) {
+    (void)dev;
+    uint32_t seq = atomic_fetch_add(&g_af_ctrl.upload_count, 1U) + 1U;
+    uint32_t fail_on = atomic_load(&g_af_ctrl.fail_upload_on);
+    if (fail_on != 0U && seq == fail_on) {
+        return VELRI_ERR_EXEC;
+    }
+    audit_buf *b = (audit_buf *)dst->mem_handle;
+    if (bytes) memcpy(b->bytes + dst->byte_offset, src, bytes);
+    uint32_t cancel_on = atomic_load(&g_af_ctrl.cancel_upload_on);
+    if (cancel_on != 0U && seq == cancel_on && g_af_ctrl.cancel_tok) {
+        velri_cancel_request(g_af_ctrl.cancel_tok);
+    }
+    return VELRI_OK;
+}
+static velri_status af_zero(velri_backend_device *dev, void *h, size_t bytes) {
+    (void)dev;
+    if (atomic_load(&g_af_ctrl.fail_zero)) {
+        return VELRI_ERR_EXEC;
+    }
+    audit_buf *b = (audit_buf *)h;
+    if (bytes) memset(b->bytes, 0, bytes);
+    return VELRI_OK;
+}
+static velri_status af_query(const velri_backend_device *dev, const velri_resolved_op *op) {
+    (void)dev;
+    return (op && op->kind == VELRI_OP_VEC_AXPBY) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+}
+static velri_status af_submit(velri_backend_device *dev, const velri_submit_item *item,
+                              velri_completion **out_comp) {
+    (void)dev;
+    if (out_comp) *out_comp = nullptr;
+    const audit_buf *ba = (const audit_buf *)item->inputs[0].mem_handle;
+    const audit_buf *bb = (item->num_inputs > 1U && item->op->input_present[1])
+                              ? (const audit_buf *)item->inputs[1].mem_handle
+                              : nullptr;
+    audit_buf *by = (audit_buf *)item->outputs[0].mem_handle;
+    size_t n = 0U;
+    (void)velri_tensor_view_num_elements(&item->op->inputs[0], &n);
+    const float *a = (const float *)(ba->bytes + item->inputs[0].byte_offset);
+    const float *b = bb ? (const float *)(bb->bytes + item->inputs[1].byte_offset) : nullptr;
+    float *y = (float *)(by->bytes + item->outputs[0].byte_offset);
+    for (size_t i = 0U; i < n; ++i) {
+        y[i] = item->op->raw.attr.axpby.alpha * a[i] +
+               (b ? item->op->raw.attr.axpby.beta * b[i] : 0.0f);
+    }
+    return VELRI_OK;
+}
+static const velri_backend_vtable g_audit_fail_vt = {
+    .name = "audit_fail",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = af_enum,
+    .open_device = af_open,
+    .query_caps = af_caps,
+    .close_device = af_close,
+    .alloc = af_alloc,
+    .free = af_free,
+    .copy_to_ram = af_to_ram,
+    .copy_from_ram = af_from_ram,
+    .zero_mem = af_zero,
+    .query_operation = af_query,
+    .submit = af_submit,
+};
+
+/* Host-memory mock with strict min_align_bytes=256, weight packing, and capture_graph (#7, #9). */
+typedef struct {
+    atomic_uint capture_calls;
+    atomic_bool saw_zero_size_binding;
+} audit_pack_ctrl;
+
+static audit_pack_ctrl g_ap_ctrl;
+
+static velri_status ap_caps(const velri_backend_device *dev, velri_device_caps *caps) {
+    (void)dev;
+    memset(caps, 0, sizeof(*caps));
+    snprintf(caps->backend_name, sizeof(caps->backend_name), "%s", "audit_pack");
+    snprintf(caps->device_name, sizeof(caps->device_name), "%s", "Audit Pack256 Host Device");
+    caps->is_host_memory = true;
+    caps->is_uma = true;
+    caps->min_align_bytes = 256U;
+    return VELRI_OK;
+}
+static velri_status ap_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                             velri_arena_kind arena, void **out) {
+    (void)dev;
+    (void)arena;
+    if (!out || align < 256U || (align & (align - 1U)) != 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t sz = bytes ? ((bytes + align - 1U) & ~(align - 1U)) : align;
+    void *p = velri_os_aligned_alloc(align, sz);
+    if (!p) return VELRI_ERR_NOMEM;
+    memset(p, 0, sz);
+    *out = p;
+    return VELRI_OK;
+}
+static void ap_free(velri_backend_device *dev, void *h) {
+    (void)dev;
+    velri_os_aligned_free(h);
+}
+static velri_status ap_to_ram(velri_backend_device *dev, void *dst,
+                              const velri_buffer_binding *src, size_t bytes) {
+    (void)dev;
+    if (bytes) memcpy(dst, (const uint8_t *)src->mem_handle + src->byte_offset, bytes);
+    return VELRI_OK;
+}
+static velri_status ap_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                const void *src, size_t bytes) {
+    (void)dev;
+    if (bytes) memcpy((uint8_t *)dst->mem_handle + dst->byte_offset, src, bytes);
+    return VELRI_OK;
+}
+static bool ap_describe_pack(const velri_backend_device *dev, const velri_resolved_op *op,
+                             uint32_t input_idx, velri_weight_packing *out) {
+    (void)dev;
+    if (!op || op->kind != VELRI_OP_LINEAR || input_idx != 1U ||
+        op->inputs[1].dtype != VELRI_DTYPE_F32 || op->inputs[1].byte_offset != 0U) {
+        return false;
+    }
+    out->channels = (uint32_t)op->inputs[1].dims[0];
+    out->depth = (uint32_t)op->inputs[1].dims[1];
+    out->stride = (uint32_t)op->inputs[1].strides[0];
+    out->bytes = op->inputs[1].dims[0] * op->inputs[1].dims[1] * sizeof(float);
+    return true;
+}
+static void ap_pack_weight(const velri_backend_device *dev, const velri_weight_packing *p,
+                           const void *source, void *dst) {
+    (void)dev;
+    const float *src = (const float *)source;
+    float *out = (float *)dst;
+    for (uint32_t r = 0U; r < p->channels; ++r) {
+        memcpy(out + (size_t)r * p->depth, src + (size_t)r * p->stride, p->depth * sizeof(float));
+    }
+}
+static velri_status ap_query(const velri_backend_device *dev, const velri_resolved_op *op) {
+    (void)dev;
+    return (op && op->kind == VELRI_OP_LINEAR && op->inputs[0].dtype == VELRI_DTYPE_F32)
+               ? VELRI_OK
+               : VELRI_ERR_UNSUPPORTED;
+}
+static velri_status ap_submit(velri_backend_device *dev, const velri_submit_item *item,
+                              velri_completion **out_comp) {
+    (void)dev;
+    if (out_comp) *out_comp = nullptr;
+    const velri_resolved_op *op = item->op;
+    const float *x = (const float *)((const uint8_t *)item->inputs[0].mem_handle +
+                                     item->inputs[0].byte_offset);
+    const float *w = (const float *)((const uint8_t *)item->inputs[1].mem_handle +
+                                     item->inputs[1].byte_offset);
+    float *y = (float *)((uint8_t *)item->outputs[0].mem_handle + item->outputs[0].byte_offset);
+    size_t rows = op->inputs[0].dims[0], k = op->inputs[0].dims[1], m = op->inputs[1].dims[0];
+    for (size_t r = 0U; r < rows; ++r) {
+        for (size_t c = 0U; c < m; ++c) {
+            float acc = 0.0f;
+            for (size_t i = 0U; i < k; ++i) acc += x[r * k + i] * w[c * k + i];
+            y[r * m + c] = acc;
+        }
+    }
+    return VELRI_OK;
+}
+static velri_status ap_capture(velri_backend_device *dev, const velri_submit_item *items,
+                               uint32_t count, const velri_capture_readback *readback,
+                               const void **out_readback, velri_captured_graph **out_graph) {
+    (void)dev;
+    (void)readback;
+    if (out_readback) *out_readback = nullptr;
+    atomic_fetch_add(&g_ap_ctrl.capture_calls, 1U);
+    for (uint32_t k = 0U; k < count; ++k) {
+        for (uint32_t i = 0U; i < items[k].num_inputs; ++i) {
+            if (items[k].inputs[i].mem_handle && items[k].inputs[i].byte_size == 0U) {
+                atomic_store(&g_ap_ctrl.saw_zero_size_binding, true);
+            }
+        }
+    }
+    int *dummy = (int *)calloc(1U, sizeof(*dummy));
+    if (!dummy) return VELRI_ERR_NOMEM;
+    *out_graph = (velri_captured_graph *)dummy;
+    return VELRI_OK;
+}
+static void ap_destroy_capture(velri_backend_device *dev, velri_captured_graph *g) {
+    (void)dev;
+    free(g);
+}
+static velri_status ap_replay(velri_backend_device *dev, velri_captured_graph *g,
+                              const velri_step_params *params, velri_completion **out_comp) {
+    (void)dev;
+    (void)g;
+    (void)params;
+    if (out_comp) *out_comp = nullptr;
+    return VELRI_ERR_UNSUPPORTED;
+}
+static const velri_backend_vtable g_audit_pack_vt = {
+    .name = "audit_pack",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = af_enum,
+    .open_device = af_open,
+    .query_caps = ap_caps,
+    .close_device = af_close,
+    .alloc = ap_alloc,
+    .free = ap_free,
+    .copy_to_ram = ap_to_ram,
+    .copy_from_ram = ap_from_ram,
+    .describe_weight_pack = ap_describe_pack,
+    .pack_weight = ap_pack_weight,
+    .query_operation = ap_query,
+    .submit = ap_submit,
+    .capture_graph = ap_capture,
+    .destroy_captured_graph = ap_destroy_capture,
+    .replay_graph = ap_replay,
+};
+
+static void test_core_audit_regressions(void) {
+    const char *none_backends[1] = {"__none__"};
+    velri_context_config empty_cfg = {
+        .enabled_backends = none_backends,
+        .num_enabled_backends = 1U,
+    };
+    velri_context *ctx = nullptr;
+    CHECK_OK(velri_context_create(&empty_cfg, &ctx), "audit ctx");
+    CHECK_OK(velri_context_register_backend(ctx, velri_minimal_matops_backend_vtable()), "reg mm");
+    CHECK_OK(velri_context_register_backend(ctx, velri_mock_async_backend_vtable()), "reg mock");
+    CHECK_OK(velri_context_register_backend(ctx, &g_audit_fail_vt), "reg audit_fail");
+    CHECK_OK(velri_context_register_backend(ctx, &g_audit_pack_vt), "reg audit_pack");
+
+    velri_device_id mm_dev = 0U, mock_dev = 0U, fail_dev = 0U, pack_dev = 0U;
+    CHECK_OK(velri_context_find_device(ctx, "minimal_matops", 0U, &mm_dev), "find mm");
+    CHECK_OK(velri_context_find_device(ctx, "mock_async", 0U, &mock_dev), "find mock");
+    CHECK_OK(velri_context_find_device(ctx, "audit_fail", 0U, &fail_dev), "find fail");
+    CHECK_OK(velri_context_find_device(ctx, "audit_pack", 0U, &pack_dev), "find pack");
+
+    /* 1. (#1 HIGH) Dynamic-seq offloaded write preserves untouched tail rows of STATE. */
+    {
+        velri_mock_async_reset_ctrl();
+        const size_t rows = 4U, cols = 4U, n = rows * cols;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg1 g");
+        velri_storage_id s_pin = add_f32_storage(g, VELRI_STORAGE_INPUT, n, mm_dev);
+        velri_storage_id s_poison = add_f32_storage(g, VELRI_STORAGE_SCRATCH, n, mm_dev);
+        velri_storage_id s_dummy = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, mm_dev);
+        velri_storage_id s_x = add_f32_storage(g, VELRI_STORAGE_INPUT, n, mm_dev);
+        velri_storage_id s_st = add_f32_storage(g, VELRI_STORAGE_STATE, n, mock_dev);
+
+        velri_view_id v_pin = add_2d_view(g, s_pin, rows, cols);
+        velri_view_id v_poison = add_2d_view(g, s_poison, rows, cols);
+        velri_view_id v_dummy = add_2d_view(g, s_dummy, rows, cols);
+        velri_view_id v_x = add_2d_view(g, s_x, rows, cols);
+        velri_view_id v_st = add_2d_view(g, s_st, rows, cols);
+
+        /* Step 0 & 1 poison scratch slot 0 on mm_dev with 999.0f and release it before step 2. */
+        velri_op_desc op0 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {v_pin}, .outputs = {v_poison}, .attr.axpby = {.alpha = 999.0f},
+        };
+        velri_op_desc op1 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {v_poison}, .outputs = {v_dummy}, .attr.axpby = {.alpha = 1.0f},
+        };
+        /* Step 2 writes dynamically to STATE stored on mock_dev while running on mm_dev. */
+        velri_op_desc op2 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {v_x}, .outputs = {v_st}, .dynamic_seq = true,
+            .attr.axpby = {.alpha = 2.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op0, mm_dev, nullptr), "reg1 op0");
+        CHECK_OK(velri_graph_add_op(g, &op1, mm_dev, nullptr), "reg1 op1");
+        CHECK_OK(velri_graph_add_op(g, &op2, mm_dev, nullptr), "reg1 op2");
+
+        velri_plan *plan = nullptr;
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "reg1 plan");
+        velri_memory_report rep;
+        CHECK_OK(velri_plan_memory_report(plan, &rep), "reg1 rep");
+        CHECK(rep.devices[mm_dev].scratch_packed_bytes == n * sizeof(float),
+              "reg1 offloaded shadow reuses poisoned scratch slot");
+        CHECK_OK(velri_slot_create(plan, &slot), "reg1 slot");
+
+        float hpin[16], hdummy[16] = {0}, hx[16], hst[16];
+        for (size_t i = 0U; i < n; ++i) {
+            hpin[i] = 1.0f;
+            hx[i] = (float)(i + 1U);
+            hst[i] = 10.0f * (float)(i / cols + 1U) + (float)(i % cols);
+        }
+        CHECK_OK(velri_slot_bind_host(slot, s_pin, hpin, sizeof(hpin)), "reg1 pin");
+        CHECK_OK(velri_slot_bind_host(slot, s_dummy, hdummy, sizeof(hdummy)), "reg1 dummy");
+        CHECK_OK(velri_slot_bind_host(slot, s_x, hx, sizeof(hx)), "reg1 x");
+        CHECK_OK(velri_slot_bind_host(slot, s_st, hst, sizeof(hst)), "reg1 st");
+
+        velri_step_params sp = {.has_seq_len = true, .seq_len_override = 1U};
+        CHECK_OK(velri_slot_run(slot, &sp, nullptr), "reg1 run");
+        CHECK_OK(velri_slot_sync_state_to_host(slot, s_st), "reg1 sync");
+        for (size_t c = 0U; c < cols; ++c) {
+            CHECK(fabsf(hst[c] - 2.0f * hx[c]) < 1e-5f, "reg1 row 0 updated");
+        }
+        for (size_t r = 1U; r < rows; ++r) {
+            for (size_t c = 0U; c < cols; ++c) {
+                float expected = 10.0f * (float)(r + 1U) + (float)c;
+                CHECK(fabsf(hst[r * cols + c] - expected) < 1e-5f,
+                      "reg1 untouched tail rows preserved across offload");
+            }
+        }
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 2. (#5 MEDIUM) Home device reading offloaded STATE reuses home storage (no shadow/double xfer). */
+    {
+        velri_mock_async_reset_ctrl();
+        const size_t n = 32U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg5 g");
+        velri_storage_id s_x = add_f32_storage(g, VELRI_STORAGE_INPUT, n, mm_dev);
+        velri_storage_id s_st = add_f32_storage(g, VELRI_STORAGE_STATE, n, mm_dev);
+        velri_storage_id s_y = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, mm_dev);
+        velri_view_id vx = add_1d_view(g, s_x, n);
+        velri_view_id vst = add_1d_view(g, s_st, n);
+        velri_view_id vy = add_1d_view(g, s_y, n);
+
+        velri_op_desc op0 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {vx}, .outputs = {vst}, .attr.axpby = {.alpha = 1.0f},
+        };
+        velri_op_desc op1 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {vst}, .outputs = {vst}, .attr.axpby = {.alpha = 3.0f},
+        };
+        velri_op_desc op2 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {vst}, .outputs = {vy}, .attr.axpby = {.alpha = 2.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op0, mm_dev, nullptr), "reg5 op0");
+        CHECK_OK(velri_graph_add_op(g, &op1, mock_dev, nullptr), "reg5 op1");
+        CHECK_OK(velri_graph_add_op(g, &op2, mm_dev, nullptr), "reg5 op2");
+
+        velri_plan *plan = nullptr;
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "reg5 plan");
+        velri_memory_report rep;
+        CHECK_OK(velri_plan_memory_report(plan, &rep), "reg5 rep");
+        CHECK(rep.num_ram_transfers == 2U, "reg5 single round-trip transfer (no duplicate flush)");
+        CHECK(rep.devices[mm_dev].scratch_unpacked_bytes == 0U,
+              "reg5 zero redundant scratch shadow on home device");
+
+        CHECK_OK(velri_slot_create(plan, &slot), "reg5 slot");
+        float hx[32], hst[32] = {0}, hy[32] = {0};
+        for (size_t i = 0U; i < n; ++i) hx[i] = (float)(i + 1U);
+        CHECK_OK(velri_slot_bind_host(slot, s_x, hx, sizeof(hx)), "reg5 x");
+        CHECK_OK(velri_slot_bind_host(slot, s_st, hst, sizeof(hst)), "reg5 st");
+        CHECK_OK(velri_slot_bind_host(slot, s_y, hy, sizeof(hy)), "reg5 y");
+        CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "reg5 run");
+        CHECK_OK(velri_slot_sync_state_to_host(slot, s_st), "reg5 sync");
+        for (size_t i = 0U; i < n; ++i) {
+            CHECK(fabsf(hy[i] - 6.0f * hx[i]) < 1e-5f, "reg5 output exact");
+            CHECK(fabsf(hst[i] - 3.0f * hx[i]) < 1e-5f, "reg5 home state updated");
+        }
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 3. (#2 HIGH) Failed velri_slot_reset marks slot & shared state_group needs_reset. */
+    {
+        audit_fail_reset_ctrl();
+        const size_t n = 16U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg2 g");
+        velri_storage_id s_x = add_f32_storage(g, VELRI_STORAGE_INPUT, n, fail_dev);
+        velri_storage_id s_st = add_f32_storage(g, VELRI_STORAGE_STATE, n, fail_dev);
+        velri_storage_id s_y = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, fail_dev);
+        velri_view_id vx = add_1d_view(g, s_x, n);
+        velri_view_id vst = add_1d_view(g, s_st, n);
+        velri_view_id vy = add_1d_view(g, s_y, n);
+        velri_op_desc op0 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {vst, vx}, .outputs = {vst}, .attr.axpby = {.alpha = 1.0f, .beta = 1.0f},
+        };
+        velri_op_desc op1 = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {vst}, .outputs = {vy}, .attr.axpby = {.alpha = 1.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op0, fail_dev, nullptr), "reg2 op0");
+        CHECK_OK(velri_graph_add_op(g, &op1, fail_dev, nullptr), "reg2 op1");
+
+        velri_plan *plan = nullptr;
+        velri_slot *slot0 = nullptr, *slot1 = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "reg2 plan");
+        CHECK_OK(velri_slot_create(plan, &slot0), "reg2 slot0");
+        CHECK_OK(velri_slot_create_shared_state(plan, slot0, &slot1), "reg2 slot1");
+        float hx[16], hy[16] = {0};
+        for (size_t i = 0U; i < n; ++i) hx[i] = 2.0f;
+        CHECK_OK(velri_slot_bind_host(slot0, s_x, hx, sizeof(hx)), "reg2 x0");
+        CHECK_OK(velri_slot_bind_host(slot0, s_y, hy, sizeof(hy)), "reg2 y0");
+        CHECK_OK(velri_slot_bind_host(slot1, s_x, hx, sizeof(hx)), "reg2 x1");
+        CHECK_OK(velri_slot_bind_host(slot1, s_y, hy, sizeof(hy)), "reg2 y1");
+        CHECK_OK(velri_slot_run(slot0, nullptr, nullptr), "reg2 initial run");
+        CHECK(!velri_slot_needs_reset(slot0) && !velri_slot_needs_reset(slot1), "reg2 clean");
+
+        atomic_store(&g_af_ctrl.fail_zero, true);
+        CHECK(velri_slot_reset(slot0) == VELRI_ERR_EXEC, "reg2 reset fails");
+        CHECK(velri_slot_needs_reset(slot0) && velri_slot_needs_reset(slot1),
+              "reg2 failed reset poisons slot & shared state_group");
+        CHECK(velri_slot_run(slot0, nullptr, nullptr) == VELRI_ERR_BUSY, "reg2 slot0 busy");
+        CHECK(velri_slot_run(slot1, nullptr, nullptr) == VELRI_ERR_BUSY, "reg2 slot1 busy");
+
+        atomic_store(&g_af_ctrl.fail_zero, false);
+        CHECK_OK(velri_slot_reset(slot0), "reg2 retry reset0");
+        CHECK_OK(velri_slot_reset(slot1), "reg2 retry reset1");
+        CHECK(!velri_slot_needs_reset(slot0) && !velri_slot_needs_reset(slot1), "reg2 recovered");
+        CHECK_OK(velri_slot_run(slot0, nullptr, nullptr), "reg2 run after recovery");
+        for (size_t i = 0U; i < n; ++i) CHECK(fabsf(hy[i] - 2.0f) < 1e-5f, "reg2 clean state");
+
+        velri_slot_destroy(slot1);
+        velri_slot_destroy(slot0);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 4. (#3 MEDIUM) Mid-upload cancel/error in slot_upload_inputs marks needs_reset. */
+    {
+        audit_fail_reset_ctrl();
+        const size_t n = 16U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg3 g");
+        velri_storage_id s_st0 = add_f32_storage(g, VELRI_STORAGE_STATE, n, fail_dev);
+        velri_storage_id s_st1 = add_f32_storage(g, VELRI_STORAGE_STATE, n, fail_dev);
+        velri_storage_id s_y = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, fail_dev);
+        velri_op_desc op = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_1d_view(g, s_st0, n), add_1d_view(g, s_st1, n)},
+            .outputs = {add_1d_view(g, s_y, n)},
+            .attr.axpby = {.alpha = 1.0f, .beta = 1.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op, fail_dev, nullptr), "reg3 op");
+
+        velri_plan *plan = nullptr;
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "reg3 plan");
+        CHECK_OK(velri_slot_create(plan, &slot), "reg3 slot");
+        float hs0[16], hs1[16], hy[16] = {0};
+        for (size_t i = 0U; i < n; ++i) {
+            hs0[i] = 100.0f;
+            hs1[i] = 200.0f;
+        }
+        CHECK_OK(velri_slot_bind_host(slot, s_st0, hs0, sizeof(hs0)), "reg3 st0");
+        CHECK_OK(velri_slot_bind_host(slot, s_st1, hs1, sizeof(hs1)), "reg3 st1");
+        CHECK_OK(velri_slot_bind_host(slot, s_y, hy, sizeof(hy)), "reg3 y");
+
+        /* Cancel right after state 0 uploads, before state 1 uploads. */
+        velri_cancel_token tok;
+        velri_cancel_init(&tok);
+        g_af_ctrl.cancel_tok = &tok;
+        atomic_store(&g_af_ctrl.cancel_upload_on, 1U);
+        CHECK(velri_slot_run(slot, nullptr, &tok) == VELRI_ERR_CANCELLED, "reg3 mid-upload cancel");
+        CHECK(velri_slot_needs_reset(slot), "reg3 mid-upload cancel sets needs_reset");
+        CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_ERR_BUSY, "reg3 busy after cancel");
+        audit_fail_reset_ctrl();
+        CHECK_OK(velri_slot_reset(slot), "reg3 reset after cancel");
+
+        /* Error during upload #2 (state 1) after state 0 uploaded. */
+        atomic_store(&g_af_ctrl.fail_upload_on, 2U);
+        CHECK(velri_slot_run(slot, nullptr, nullptr) == VELRI_ERR_EXEC, "reg3 mid-upload exec err");
+        CHECK(velri_slot_needs_reset(slot), "reg3 mid-upload error sets needs_reset");
+        audit_fail_reset_ctrl();
+        CHECK_OK(velri_slot_reset(slot), "reg3 reset after err");
+
+        for (size_t i = 0U; i < n; ++i) {
+            hs0[i] = 5.0f;
+            hs1[i] = 7.0f;
+        }
+        CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "reg3 clean run");
+        for (size_t i = 0U; i < n; ++i) CHECK(fabsf(hy[i] - 12.0f) < 1e-5f, "reg3 fresh state");
+
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 5. (#4 MEDIUM) Per-thread velri_slot_last_run_allocs isolation under concurrent slot_create. */
+    {
+        velri_mock_async_reset_ctrl();
+        const size_t n = 16U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg4 g");
+        velri_storage_id s_x = add_f32_storage(g, VELRI_STORAGE_INPUT, n, mock_dev);
+        velri_storage_id s_y = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, mock_dev);
+        velri_op_desc op = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {add_1d_view(g, s_x, n)}, .outputs = {add_1d_view(g, s_y, n)},
+            .attr.axpby = {.alpha = 2.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op, mock_dev, nullptr), "reg4 op");
+        velri_plan *plan = nullptr;
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "reg4 plan");
+        CHECK_OK(velri_slot_create(plan, &slot), "reg4 slot");
+        float hx[16], hy[16] = {0};
+        for (size_t i = 0U; i < n; ++i) hx[i] = (float)(i + 1U);
+        CHECK_OK(velri_slot_bind_host(slot, s_x, hx, sizeof(hx)), "reg4 x");
+        CHECK_OK(velri_slot_bind_host(slot, s_y, hy, sizeof(hy)), "reg4 y");
+
+        atomic_store(&velri_mock_async_control()->delay_ms, 30U);
+        slot_thread_args a = {.slot = slot, .st = VELRI_ERR_EXEC};
+        velri_os_thread *th = nullptr;
+        CHECK(velri_os_thread_spawn(&th, slot_runner_thread, &a), "reg4 spawn");
+        velri_os_sleep_ms(5U);
+        for (int k = 0; k < 4; ++k) {
+            velri_slot *tmp = nullptr;
+            CHECK_OK(velri_slot_create(plan, &tmp), "reg4 concurrent slot_create");
+            velri_slot_destroy(tmp);
+        }
+        velri_os_thread_join(th);
+        velri_mock_async_reset_ctrl();
+        CHECK_OK(a.st, "reg4 run");
+        CHECK(velri_slot_last_run_allocs(slot) == 0U,
+              "reg4 concurrent ctx allocs do not contaminate slot last_run_allocs");
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 6. (#6 MEDIUM) Anonymous cross-device tied weights (weight_name == nullptr, tie_to != nullptr). */
+    {
+        velri_graph *g = nullptr;
+        velri_manifest m;
+        velri_manifest_init(&m);
+        CHECK_OK(velri_graph_create(&g), "reg6 g");
+        velri_builder b;
+        velri_b_init(&b, g, &m, mm_dev, mm_dev, nullptr, nullptr);
+        velri_embedding_spec emb = {
+            .token_weight = "tok.weight",
+            .vocab_size = 8U,
+            .dim = 4U,
+            .max_seq_len = 2U,
+            .dtype = VELRI_DTYPE_F32,
+        };
+        velri_tensor h = velri_block_embedding(&b, &emb);
+        CHECK_OK(velri_b_status(&b), "reg6 emb");
+
+        /* Tie anonymously on a different store device: must synthesize tok.weight@devN and reuse. */
+        b.default_store_dev = mock_dev;
+        const size_t wdims[2] = {8U, 4U};
+        velri_tensor r1 = velri_b_weight_tied(&b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        velri_tensor r2 = velri_b_weight_tied(&b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        CHECK_OK(velri_b_status(&b), "reg6 anon cross-device tie");
+        CHECK(r1.valid && r2.valid && r1.storage_id == r2.storage_id &&
+                  r1.device_id == mock_dev && m.num_weights == 2U,
+              "reg6 anon cross-device replica created once and reused");
+        CHECK(strcmp(velri_manifest_weight_source(&m.weights[1]), "tok.weight") == 0,
+              "reg6 replica preserves canonical source_name");
+
+        velri_lm_head_spec lm = {
+            .weight_name = nullptr,
+            .tie_to = "tok.weight",
+            .vocab_size = 8U,
+            .dim = 4U,
+            .dtype = VELRI_DTYPE_F32,
+        };
+        velri_tensor logits = velri_block_lm_head(&b, h, &lm);
+        CHECK_OK(velri_b_status(&b), "reg6 lm_head anon cross-device tie");
+        CHECK(logits.valid && m.num_weights == 2U, "reg6 lm_head reuses anon replica");
+
+        velri_manifest_destroy(&m);
+        velri_graph_destroy(g);
+    }
+
+    /* 7. (#7 LOW & #9 LOW) packed_mem effective min_align_bytes, host align match, unbound capture. */
+    {
+        atomic_store(&g_ap_ctrl.capture_calls, 0U);
+        atomic_store(&g_ap_ctrl.saw_zero_size_binding, false);
+        velri_graph *g_lo = nullptr, *g_hi = nullptr;
+        CHECK_OK(velri_graph_create(&g_lo), "reg7 g_lo");
+        CHECK_OK(velri_graph_create(&g_hi), "reg7 g_hi");
+
+        /* Use STATE for x/y so both have live arenas during velri_slot_create and sw (unbound
+         * packed_mem) is the sole unbound operand exercising #9 in capture_decode_graphs. */
+        velri_storage_id sx = add_f32_storage(g_lo, VELRI_STORAGE_STATE, 4U, pack_dev);
+        velri_storage_id sw = add_f32_storage(g_lo, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id sy = add_f32_storage(g_lo, VELRI_STORAGE_STATE, 4U, pack_dev);
+        velri_op_desc op = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_lo, sx, 1U, 4U), add_2d_view(g_lo, sw, 4U, 4U)},
+            .outputs = {add_2d_view(g_lo, sy, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_lo, &op, pack_dev, nullptr), "reg7 op lo");
+
+        /* Borrower requiring higher host weight alignment (512 > 256 effective) on VELRI_ARENA_NONE. */
+        velri_storage_id hx_id = add_f32_storage(g_hi, VELRI_STORAGE_STATE, 4U, pack_dev);
+        velri_storage_desc hw_desc = {.kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_F32,
+                                      .byte_size = 16U * sizeof(float), .align = 512U,
+                                      .device_id = pack_dev};
+        velri_storage_id hw_id = 0U;
+        CHECK_OK(velri_graph_add_storage(g_hi, &hw_desc, &hw_id), "reg7 hw_id");
+        velri_storage_id hy_id = add_f32_storage(g_hi, VELRI_STORAGE_STATE, 4U, pack_dev);
+        velri_op_desc op_hi = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_hi, hx_id, 1U, 4U), add_2d_view(g_hi, hw_id, 4U, 4U)},
+            .outputs = {add_2d_view(g_hi, hy_id, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_hi, &op_hi, pack_dev, nullptr), "reg7 op hi");
+
+        velri_plan *p_lo = nullptr, *p_hi = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(ctx, g_lo, nullptr, VELRI_PLAN_PACK_WEIGHTS, &p_lo),
+                 "reg7 packed_mem respects min_align_bytes=256");
+        CHECK(velri_plan_weight_is_packed(p_lo, sw), "reg7 weight packed");
+        velri_plan_options share_opt = {.share_weights_from = p_lo};
+        CHECK(velri_plan_prepare(ctx, g_hi, &share_opt, &p_hi) == VELRI_ERR_INVALID,
+              "reg7 under-aligned VELRI_ARENA_NONE shared host weight rejected");
+
+        /* Creating slot before bind_weight_host must skip capture instead of passing byte_size=0. */
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_slot_create(p_lo, &slot), "reg9 slot before weight bind");
+        CHECK(atomic_load(&g_ap_ctrl.capture_calls) == 0U &&
+                  !atomic_load(&g_ap_ctrl.saw_zero_size_binding),
+              "reg9 unbound packed_mem skipped by capture_graph");
+
+        float hx[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        float hw[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4};
+        float hy[4] = {0};
+        CHECK_OK(velri_plan_bind_weight_host(p_lo, sw, hw, sizeof(hw)), "reg9 bind w");
+        velri_slot *slot2 = nullptr;
+        CHECK_OK(velri_slot_create(p_lo, &slot2), "reg9 slot after weight bind");
+        CHECK(atomic_load(&g_ap_ctrl.capture_calls) == 1U &&
+                  !atomic_load(&g_ap_ctrl.saw_zero_size_binding),
+              "reg9 bound packed_mem captures with non-zero byte_size");
+        velri_slot_destroy(slot2);
+
+        CHECK_OK(velri_slot_bind_host(slot, sx, hx, sizeof(hx)), "reg9 bind x");
+        CHECK_OK(velri_slot_bind_host(slot, sy, hy, sizeof(hy)), "reg9 bind y");
+        CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "reg9 run");
+        CHECK_OK(velri_slot_sync_state_to_host(slot, sy), "reg9 sync y");
+        for (size_t i = 0U; i < 4U; ++i) {
+            float exp_v = (float)((i + 1U) * (i + 1U));
+            CHECK(fabsf(hy[i] - exp_v) < 1e-5f, "reg9 packed linear output exact");
+        }
+        velri_slot_destroy(slot);
+        velri_plan_destroy(p_lo);
+        velri_graph_destroy(g_hi);
+        velri_graph_destroy(g_lo);
+    }
+
+    /* 8. Cross-slice alignment: non-causal sliding_window > 0 VELRI_OP_MASK in minimal_matops. */
+    {
+        const size_t rows = 4U, nh = 1U, max_ctx = 6U, n = rows * nh * max_ctx;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "reg_mask g");
+        velri_storage_id sx = add_f32_storage(g, VELRI_STORAGE_INPUT, n, mm_dev);
+        velri_storage_id sy = add_f32_storage(g, VELRI_STORAGE_OUTPUT, n, mm_dev);
+        size_t d3[3] = {rows, nh, max_ctx};
+        velri_tensor_view vx_t, vy_t;
+        CHECK_OK(velri_tensor_view_contiguous(sx, VELRI_DTYPE_F32, 3U, d3, 0U, &vx_t), "mask vx");
+        CHECK_OK(velri_tensor_view_contiguous(sy, VELRI_DTYPE_F32, 3U, d3, 0U, &vy_t), "mask vy");
+        velri_view_id vx = 0U, vy = 0U;
+        CHECK_OK(velri_graph_add_view(g, &vx_t, &vx), "add mask vx");
+        CHECK_OK(velri_graph_add_view(g, &vy_t, &vy), "add mask vy");
+        velri_op_desc mop = {
+            .kind = VELRI_OP_MASK, .num_inputs = 1U, .num_outputs = 1U,
+            .inputs = {vx}, .outputs = {vy},
+            .attr.mask = {.sliding_window = 2U, .causal = false},
+        };
+        CHECK_OK(velri_graph_add_op(g, &mop, mm_dev, nullptr), "add mask op");
+        velri_plan *plan = nullptr;
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "mask plan");
+        CHECK_OK(velri_slot_create(plan, &slot), "mask slot");
+        float hx[24], hy[24] = {0};
+        for (size_t i = 0U; i < n; ++i) hx[i] = (float)(i + 1U);
+        CHECK_OK(velri_slot_bind_host(slot, sx, hx, sizeof(hx)), "mask bx");
+        CHECK_OK(velri_slot_bind_host(slot, sy, hy, sizeof(hy)), "mask by");
+        /* kv_pos=1, rows=4 => kv_end=5, max_j=5 (non-causal), min_j=5-2=3. */
+        velri_step_params sp = {
+            .has_seq_len = true, .seq_len_override = 4U,
+            .has_kv_len = true, .kv_len_override = 1U,
+        };
+        CHECK_OK(velri_slot_run(slot, &sp, nullptr), "mask run");
+        for (size_t t = 0U; t < rows; ++t) {
+            for (size_t k = 0U; k < 5U; ++k) {
+                float got = hy[t * max_ctx + k];
+                if (k < 3U) {
+                    CHECK(got <= -1.0e29f, "non-causal sw masks k < kv_end - sw");
+                } else {
+                    CHECK(fabsf(got - hx[t * max_ctx + k]) < 1e-5f,
+                          "non-causal sw preserves k in [kv_end - sw, kv_end)");
+                }
+            }
+        }
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    velri_context_destroy(ctx);
+    printf("  [PASS] Core audit regressions (#1, #2, #3, #4, #5, #6, #7, #9 + non-causal MASK).\n");
+}
+
 int main(void) {
     printf("=== Velri-lib Core & Backend Contract Suite ===\n");
     velri_backend_option opts[1] = {{.backend_name = "cpu", .key = "threads", .value = "4"}};
@@ -1616,6 +2399,7 @@ int main(void) {
         test_hybrid_cpu_vulkan(ctx, cpu_dev);
     }
     test_minimal_matops_all_blocks(ctx, cpu_dev, has_cpu, vk_dev, has_vk);
+    test_core_audit_regressions();
 
     velri_context_destroy(ctx);
     printf("=== All Core Contract Tests PASSED ===\n");

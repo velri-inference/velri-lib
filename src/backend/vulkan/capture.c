@@ -12,8 +12,10 @@ static void free_captured_graph_locked(velri_backend_device *dev, velri_captured
     if (!cg) {
         return;
     }
-    if (cg->comp.in_use && cg->fence) {
-        dev->vkWaitForFences(dev->device, 1U, &cg->fence, VK_TRUE, UINT64_MAX);
+    if (cg->comp.in_use) {
+        if (!cg->comp.waited && cg->fence) {
+            dev->vkWaitForFences(dev->device, 1U, &cg->fence, VK_TRUE, UINT64_MAX);
+        }
         velri_vk_release_completion_locked(dev, &cg->comp);
     }
     if (cg->step_slab) {
@@ -154,8 +156,10 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                     }
                 }
             } else if (op->kind == VELRI_OP_SLICE_WRITE) {
+                uint32_t nt = 1U;
+                (void)velri_op_active_rows(op, items[i].params, &nt);
                 uint32_t max_ctx = (uint32_t)op->outputs[0].dims[1];
-                uint32_t kv_lim = (max_ctx > 0U) ? (max_ctx - 1U) : 0U;
+                uint32_t kv_lim = (max_ctx >= nt) ? (max_ctx - nt) : 0U;
                 cg->has_kv_bound = true;
                 if (kv_lim < cg->max_kv_pos) {
                     cg->max_kv_pos = kv_lim;
@@ -277,6 +281,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     cg->comp.in_use = false;
     cg->comp.uses_splitk = false;
     cg->comp.is_captured_graph = true;
+    cg->comp.waited = false;
 
     if (cg->readback && out_readback) {
         *out_readback = cg->readback->host_map;
@@ -373,9 +378,11 @@ velri_status velri_vk_replay_graph(velri_backend_device *dev, velri_captured_gra
         }
         dev->splitk_busy = true;
         graph->comp.uses_splitk = true;
+        graph->comp.waited = false;
     } else {
         graph->comp.in_use = true;
         graph->comp.uses_splitk = false;
+        graph->comp.waited = false;
     }
 
     /* Vulkan 1.3 §6.9 guarantees HOST_COHERENT writes before vkQueueSubmit are shader-visible. */

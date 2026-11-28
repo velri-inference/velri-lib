@@ -193,18 +193,31 @@ static velri_status lower_resolve_inputs(velri_plan_builder *pb, coherence_state
             }
         }
         if (use_idx == UINT32_MAX) {
-            velri_status st = add_shadow_storage(pb, chosen_dev, plan->storages[sid].dtype,
-                                                 plan->storages[sid].byte_size,
-                                                 plan->storages[sid].align, &use_idx);
-            if (st != VELRI_OK) {
-                return st;
+            const velri_storage_kind sk = plan->storages[sid].kind;
+            const bool return_home =
+                (plan->storages[sid].device_id == chosen_dev) &&
+                (sk == VELRI_STORAGE_STATE || sk == VELRI_STORAGE_OUTPUT);
+            velri_status st = VELRI_OK;
+            if (return_home) {
+                use_idx = sid;
+            } else {
+                st = add_shadow_storage(pb, chosen_dev, plan->storages[sid].dtype,
+                                        plan->storages[sid].byte_size,
+                                        plan->storages[sid].align, &use_idx);
+                if (st != VELRI_OK) {
+                    return st;
+                }
             }
             st = emit_ram_transfer(pb, cs->owner_dev[sid], cs->owner_idx[sid], chosen_dev, use_idx,
                                    plan->storages[sid].byte_size);
             if (st != VELRI_OK) {
                 return st;
             }
-            if (plan->storages[sid].kind != VELRI_STORAGE_WEIGHT) {
+            if (return_home) {
+                *coherence_slot(cs, sid, chosen_dev) = sid;
+                cs->owner_dev[sid] = chosen_dev;
+                cs->owner_idx[sid] = sid;
+            } else if (sk != VELRI_STORAGE_WEIGHT) {
                 *coherence_slot(cs, sid, chosen_dev) = use_idx;
             } else {
                 cur_w->sids[cur_w->cnt] = sid;
@@ -224,8 +237,9 @@ static velri_status lower_resolve_inputs(velri_plan_builder *pb, coherence_state
  */
 static velri_status lower_resolve_outputs(velri_plan_builder *pb, coherence_state *cs,
                                           uint32_t num_outputs, const velri_tensor_view *outputs,
-                                          bool is_region, velri_op_kind op_kind,
-                                          velri_region_kind region_kind, velri_device_id chosen_dev,
+                                          bool is_region, bool is_dynamic_seq,
+                                          velri_op_kind op_kind, velri_region_kind region_kind,
+                                          velri_device_id chosen_dev,
                                           velri_storage_id out_sids[VELRI_OP_MAX_OUTPUTS],
                                           uint32_t out_dsts[VELRI_OP_MAX_OUTPUTS]) {
     velri_plan *plan = pb->plan;
@@ -248,11 +262,16 @@ static velri_status lower_resolve_outputs(velri_plan_builder *pb, coherence_stat
 
         if (dst_idx == UINT32_MAX) {
             bool need_preserve = false;
+            const velri_storage_kind sk = plan->storages[sid].kind;
+            const bool persist_kind =
+                (sk == VELRI_STORAGE_STATE || sk == VELRI_STORAGE_OUTPUT);
             for (uint32_t k = o; k < num_outputs; ++k) {
                 bool is_rmw = is_region ? velri_region_output_is_rmw(region_kind, k)
                                         : velri_op_output_is_rmw(op_kind, k);
+                bool dynamic_partial = is_dynamic_seq && persist_kind && outputs[k].rank >= 1U &&
+                                       outputs[k].dims[0] > 1U;
                 if (outputs[k].storage_id == sid &&
-                    (is_rmw ||
+                    (is_rmw || dynamic_partial ||
                      !velri_tensor_view_covers_storage(&outputs[k],
                                                        plan->storages[sid].byte_size))) {
                     need_preserve = true;
@@ -365,7 +384,8 @@ static velri_status lower_step_common(velri_plan_builder *pb, coherence_state *c
     velri_status st = lower_resolve_inputs(pb, cs, wcache, n_in, in_present, in_views, chosen_dev,
                                            in_storage_idx, &cur_w);
     if (st == VELRI_OK) {
-        st = lower_resolve_outputs(pb, cs, n_out, out_views, is_reg,
+        const bool is_dynamic_seq = is_reg ? true : velri_op_is_dynamic_seq(op);
+        st = lower_resolve_outputs(pb, cs, n_out, out_views, is_reg, is_dynamic_seq,
                                    is_reg ? VELRI_OP_LINEAR : op->kind,
                                    is_reg ? reg->kind : VELRI_REGION_SDPA, chosen_dev, out_sids,
                                    out_storage_idx);

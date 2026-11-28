@@ -17,8 +17,13 @@ static uint32_t find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32
     return UINT32_MAX;
 }
 
+static const VkBufferUsageFlags k_vk_compute_buf_usage =
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
 static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, size_t align,
-                                     VkMemoryPropertyFlags properties, size_t budget, vk_buf **out_buf) {
+                                     VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
+                                     size_t budget, vk_buf **out_buf) {
     *out_buf = nullptr;
     size_t eff_align = 0U, alloc_bytes = 0U;
     velri_status st =
@@ -39,8 +44,7 @@ static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, si
     VkBufferCreateInfo b_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = (VkDeviceSize)alloc_bytes,
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .usage = usage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
     if (dev->vkCreateBuffer(dev->device, &b_ci, nullptr, &b->buffer) != VK_SUCCESS) {
@@ -57,13 +61,14 @@ static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, si
         return VELRI_ERR_NOMEM;
     }
 
+    const bool need_bda = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0U;
     VkMemoryAllocateFlagsInfo flags_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
     };
     VkMemoryAllocateInfo ma = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &flags_info,
+        .pNext = need_bda ? (const void *)&flags_info : nullptr,
         .allocationSize = mr.size,
         .memoryTypeIndex = mtype,
     };
@@ -79,11 +84,13 @@ static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, si
         return VELRI_ERR_NOMEM;
     }
 
-    VkBufferDeviceAddressInfo bda_info = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-        .buffer = b->buffer,
-    };
-    b->bda = dev->vkGetBufferDeviceAddress(dev->device, &bda_info);
+    if (need_bda) {
+        VkBufferDeviceAddressInfo bda_info = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = b->buffer,
+        };
+        b->bda = dev->vkGetBufferDeviceAddress(dev->device, &bda_info);
+    }
     b->size = alloc_bytes;
     if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
         dev->vkMapMemory(dev->device, b->memory, 0, mr.size, 0, &b->host_map) != VK_SUCCESS) {
@@ -100,13 +107,14 @@ velri_status velri_vk_alloc_readback_locked(velri_backend_device *dev, size_t by
     const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    return alloc_buf_locked(dev, bytes, 4U, cached, bytes, out);
+    return alloc_buf_locked(dev, bytes, 4U, VK_BUFFER_USAGE_TRANSFER_DST_BIT, cached, SIZE_MAX,
+                            out);
 }
 
 velri_status velri_vk_alloc_buf_locked(velri_backend_device *dev, size_t bytes, size_t align,
                                        vk_buf **out_buf) {
-    return alloc_buf_locked(dev, bytes, align, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, SIZE_MAX,
-                            out_buf);
+    return alloc_buf_locked(dev, bytes, align, k_vk_compute_buf_usage,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, SIZE_MAX, out_buf);
 }
 
 void velri_vk_free_buf_locked(velri_backend_device *dev, vk_buf *b) {
@@ -153,8 +161,8 @@ velri_status velri_vk_alloc_step_slot_locked(velri_backend_device *dev, vk_step_
     }
     const VkMemoryPropertyFlags host =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    velri_status st = alloc_buf_locked(
-        dev, (size_t)VK_STEP_SLAB_SLOTS * sizeof(vk_gpu_step_params), 64U, host, SIZE_MAX, &sl->buf);
+    velri_status st = alloc_buf_locked(dev, (size_t)VK_STEP_SLAB_SLOTS * sizeof(vk_gpu_step_params),
+                                       64U, k_vk_compute_buf_usage, host, SIZE_MAX, &sl->buf);
     if (st != VELRI_OK) {
         free(sl);
         return st;
@@ -311,7 +319,8 @@ velri_status velri_vk_alloc(velri_backend_device *dev, size_t bytes, size_t alig
                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         vk_buf *buf = nullptr;
         velri_os_mutex_lock(dev->mtx);
-        velri_status st = alloc_buf_locked(dev, bytes, align, properties, SIZE_MAX, &buf);
+        velri_status st =
+            alloc_buf_locked(dev, bytes, align, k_vk_compute_buf_usage, properties, SIZE_MAX, &buf);
         velri_os_mutex_unlock(dev->mtx);
         if (st == VELRI_OK) {
             *out_mem_handle = buf;

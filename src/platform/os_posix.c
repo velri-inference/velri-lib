@@ -527,6 +527,12 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
                     free_pin_plan_storage(p);
                 }
             }
+            if (!plan && g_active_pin_plans == 0U && g_reserved_cpus) {
+                CPU_FREE(g_reserved_cpus);
+                g_reserved_cpus = nullptr;
+                g_reserved_ncpus = 0U;
+                g_reserved_bytes = 0U;
+            }
         }
         pthread_mutex_unlock(&g_pin_mtx);
     }

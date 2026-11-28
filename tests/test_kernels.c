@@ -345,21 +345,7 @@ static void verify_scalar_w8a8_scale_binding(velri_context *ctx, velri_device_id
  * or panel GEMM corrupts `x[0..rows-2]` during the first column block. */
 static void verify_w8a8_overlap_direct_order(const char *variant_name) {
     const char *backends[1] = {"cpu"};
-    velri_backend_option opts[2] = {
-        {.backend_name = "cpu", .key = "threads", .value = "1"},
-        {.backend_name = "cpu", .key = "variant", .value = variant_name},
-    };
-    velri_context_config cfg = {
-        .enabled_backends = backends,
-        .num_enabled_backends = 1U,
-        .options = opts,
-        .num_options = 2U,
-    };
-    velri_context *ctx = nullptr;
-    CHECK_OK(velri_context_create(&cfg, &ctx), "overlap ctx");
-    velri_device_id dev = 0U;
-    CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &dev), "overlap cpu");
-
+    const char *thread_counts[2] = {"1", "4"};
     const struct {
         size_t rows, m, k, ys;
     } cases[] = {
@@ -367,83 +353,230 @@ static void verify_w8a8_overlap_direct_order(const char *variant_name) {
         {5U, 64U, 256U, 64U},
         {3U, 192U, 1024U, 256U},
         {5U, 192U, 1024U, 256U},
+        {48U, 64U, 256U, 64U}, /* Triggers row-split across threads if parallelized */
     };
-    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
-        const size_t rows = cases[ci].rows;
-        const size_t m = cases[ci].m;
-        const size_t k = cases[ci].k;
-        const size_t ys = cases[ci].ys;
-        const size_t row_bytes = ys * sizeof(float);
-        CHECK(row_bytes == k, "overlap fixture requires y row stride == x row bytes");
-
-        velri_graph *g = nullptr;
-        CHECK_OK(velri_graph_create(&g), "overlap g");
-        velri_storage_id sx = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_I8, rows * k, dev);
-        velri_storage_id sw = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I8, m * k, dev);
-        velri_storage_id sb = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m, dev);
-        velri_storage_id sxs = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, dev);
-        velri_storage_id sws = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m, dev);
-        velri_storage_id sy = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows * ys, dev);
-        velri_op_desc op = {
-            .kind = VELRI_OP_LINEAR, .num_inputs = 5U, .num_outputs = 1U,
-            .inputs = {add_view_2d_strided(g, sx, VELRI_DTYPE_I8, rows, k, k),
-                       add_view_2d_strided(g, sw, VELRI_DTYPE_I8, m, k, k),
-                       add_view_1d(g, sb, VELRI_DTYPE_F32, m, 0U),
-                       add_view_1d(g, sxs, VELRI_DTYPE_F32, rows, 0U),
-                       add_view_1d(g, sws, VELRI_DTYPE_F32, m, 0U)},
-            .outputs = {add_view_2d_strided(g, sy, VELRI_DTYPE_F32, rows, m, ys)},
-            .attr.linear.desc = velri_desc_w8a8_f32(),
+    for (size_t ti = 0U; ti < sizeof(thread_counts) / sizeof(thread_counts[0]); ++ti) {
+        velri_backend_option opts[2] = {
+            {.backend_name = "cpu", .key = "threads", .value = thread_counts[ti]},
+            {.backend_name = "cpu", .key = "variant", .value = variant_name},
         };
-        CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "overlap op");
+        velri_context_config cfg = {
+            .enabled_backends = backends,
+            .num_enabled_backends = 1U,
+            .options = opts,
+            .num_options = 2U,
+        };
+        velri_context *ctx = nullptr;
+        CHECK_OK(velri_context_create(&cfg, &ctx), "overlap ctx");
+        velri_device_id dev = 0U;
+        CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &dev), "overlap cpu");
 
-        int8_t *x_orig = (int8_t *)xcalloc(rows * k, sizeof(int8_t));
-        int8_t *w = (int8_t *)xcalloc(m * k, sizeof(int8_t));
-        float *bias = (float *)xcalloc(m, sizeof(float));
-        float *x_scale = (float *)xcalloc(rows, sizeof(float));
-        float *w_scale = (float *)xcalloc(m, sizeof(float));
-        float *y_ref = (float *)xcalloc(rows * ys, sizeof(float));
-        uint8_t *shared = (uint8_t *)xcalloc((rows + 1U) * row_bytes, 1U);
+        for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const size_t rows = cases[ci].rows;
+            const size_t m = cases[ci].m;
+            const size_t k = cases[ci].k;
+            const size_t ys = cases[ci].ys;
+            const size_t row_bytes = ys * sizeof(float);
+            CHECK(row_bytes == k, "overlap fixture requires y row stride == x row bytes");
 
-        uint64_t rng = 0x0AE80001ULL ^ (uint64_t)ci;
-        velri_test_fill_dtype(VELRI_DTYPE_I8, x_orig, rows * k, &rng, 1.0f);
-        velri_test_fill_dtype(VELRI_DTYPE_I8, w, m * k, &rng, 1.0f);
-        for (size_t c = 0U; c < m; ++c) {
-            w_scale[c] = 1.0f / (float)(1U << (c % 4U));
-            bias[c] = (float)((int)c - 3) * 0.25f;
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "overlap g");
+            velri_storage_id sx = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_I8, rows * k, dev);
+            velri_storage_id sw = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_I8, m * k, dev);
+            velri_storage_id sb = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m, dev);
+            velri_storage_id sxs = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows, dev);
+            velri_storage_id sws = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m, dev);
+            velri_storage_id sy = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows * ys, dev);
+            velri_op_desc op = {
+                .kind = VELRI_OP_LINEAR, .num_inputs = 5U, .num_outputs = 1U,
+                .inputs = {add_view_2d_strided(g, sx, VELRI_DTYPE_I8, rows, k, k),
+                           add_view_2d_strided(g, sw, VELRI_DTYPE_I8, m, k, k),
+                           add_view_1d(g, sb, VELRI_DTYPE_F32, m, 0U),
+                           add_view_1d(g, sxs, VELRI_DTYPE_F32, rows, 0U),
+                           add_view_1d(g, sws, VELRI_DTYPE_F32, m, 0U)},
+                .outputs = {add_view_2d_strided(g, sy, VELRI_DTYPE_F32, rows, m, ys)},
+                .attr.linear.desc = velri_desc_w8a8_f32(),
+            };
+            CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), "overlap op");
+
+            int8_t *x_orig = (int8_t *)xcalloc(rows * k, sizeof(int8_t));
+            int8_t *w = (int8_t *)xcalloc(m * k, sizeof(int8_t));
+            float *bias = (float *)xcalloc(m, sizeof(float));
+            float *x_scale = (float *)xcalloc(rows, sizeof(float));
+            float *w_scale = (float *)xcalloc(m, sizeof(float));
+            float *y_ref = (float *)xcalloc(rows * ys, sizeof(float));
+            uint8_t *shared = (uint8_t *)xcalloc((rows + 1U) * row_bytes, 1U);
+
+            uint64_t rng = 0x0AE80001ULL ^ (uint64_t)ci ^ ((uint64_t)ti << 16U);
+            velri_test_fill_dtype(VELRI_DTYPE_I8, x_orig, rows * k, &rng, 1.0f);
+            velri_test_fill_dtype(VELRI_DTYPE_I8, w, m * k, &rng, 1.0f);
+            for (size_t c = 0U; c < m; ++c) {
+                w_scale[c] = 1.0f / (float)(1U << (c % 4U));
+                bias[c] = (float)((int)c - 3) * 0.25f;
+            }
+            for (size_t r = 0U; r < rows; ++r) {
+                x_scale[r] = 1.0f / (float)(1U << (r % 3U));
+            }
+            velri_linear_desc desc = velri_desc_w8a8_f32();
+            ref_linear_run(&desc, rows, m, k, x_orig, k, x_scale, w, k, w_scale, bias, y_ref, ys);
+
+            for (unsigned packed = 0U; packed < 2U; ++packed) {
+                velri_plan *plan = nullptr;
+                uint32_t flags = packed ? VELRI_PLAN_PACK_WEIGHTS : 0U;
+                CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, flags, &plan), "overlap plan");
+                CHECK_OK(velri_plan_bind_weight_host(plan, sw, w, m * k), "overlap w");
+                CHECK_OK(velri_plan_bind_weight_host(plan, sb, bias, m * sizeof(float)), "overlap b");
+                CHECK_OK(velri_plan_bind_weight_host(plan, sws, w_scale, m * sizeof(float)), "overlap ws");
+
+                velri_slot *slot = nullptr;
+                CHECK_OK(velri_slot_create(plan, &slot), "overlap slot");
+                memset(shared, 0, (rows + 1U) * row_bytes);
+                memcpy(shared + row_bytes, x_orig, rows * k);
+                CHECK_OK(velri_slot_bind_host(slot, sx, shared + row_bytes, rows * k), "overlap bx");
+                CHECK_OK(velri_slot_bind_host(slot, sy, shared, rows * row_bytes), "overlap by");
+                CHECK_OK(velri_slot_bind_host(slot, sxs, x_scale, rows * sizeof(float)), "overlap bxs");
+                CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "overlap run");
+
+                double err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y_ref, shared, rows, m, ys);
+                CHECK(err == 0.0, "W8A8 overlapping x/y must preserve row-by-row direct order");
+
+                velri_slot_destroy(slot);
+                velri_plan_destroy(plan);
+            }
+            free(shared); free(y_ref); free(w_scale); free(x_scale); free(bias); free(w); free(x_orig);
+            velri_graph_destroy(g);
         }
-        for (size_t r = 0U; r < rows; ++r) {
-            x_scale[r] = 1.0f / (float)(1U << (r % 3U));
-        }
-        velri_linear_desc desc = velri_desc_w8a8_f32();
-        ref_linear_run(&desc, rows, m, k, x_orig, k, x_scale, w, k, w_scale, bias, y_ref, ys);
-
-        for (unsigned packed = 0U; packed < 2U; ++packed) {
-            velri_plan *plan = nullptr;
-            uint32_t flags = packed ? VELRI_PLAN_PACK_WEIGHTS : 0U;
-            CHECK_OK(velri_plan_prepare_ex(ctx, g, nullptr, flags, &plan), "overlap plan");
-            CHECK_OK(velri_plan_bind_weight_host(plan, sw, w, m * k), "overlap w");
-            CHECK_OK(velri_plan_bind_weight_host(plan, sb, bias, m * sizeof(float)), "overlap b");
-            CHECK_OK(velri_plan_bind_weight_host(plan, sws, w_scale, m * sizeof(float)), "overlap ws");
-
-            velri_slot *slot = nullptr;
-            CHECK_OK(velri_slot_create(plan, &slot), "overlap slot");
-            memset(shared, 0, (rows + 1U) * row_bytes);
-            memcpy(shared + row_bytes, x_orig, rows * k);
-            CHECK_OK(velri_slot_bind_host(slot, sx, shared + row_bytes, rows * k), "overlap bx");
-            CHECK_OK(velri_slot_bind_host(slot, sy, shared, rows * row_bytes), "overlap by");
-            CHECK_OK(velri_slot_bind_host(slot, sxs, x_scale, rows * sizeof(float)), "overlap bxs");
-            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "overlap run");
-
-            double err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y_ref, shared, rows, m, ys);
-            CHECK(err == 0.0, "W8A8 overlapping x/y must preserve row-by-row direct order");
-
-            velri_slot_destroy(slot);
-            velri_plan_destroy(plan);
-        }
-        free(shared); free(y_ref); free(w_scale); free(x_scale); free(bias); free(w); free(x_orig);
-        velri_graph_destroy(g);
+        velri_context_destroy(ctx);
     }
-    velri_context_destroy(ctx);
+}
+
+typedef const velri_backend_vtable *(*test_backend_getter)(void);
+extern const test_backend_getter k_velri_builtin_backends[];
+
+static void verify_cpu_batch_preaccept_and_options(void) {
+    /* Option parser must reject leading whitespace, sign prefixes, and negative strings. */
+    CHECK(velri_backend_validate_option("cpu", "threads", " -0", nullptr, 0U) == VELRI_ERR_INVALID,
+          "cpu threads rejects leading whitespace + negative zero");
+    CHECK(velri_backend_validate_option("cpu", "threads", " 4", nullptr, 0U) == VELRI_ERR_INVALID,
+          "cpu threads rejects leading whitespace");
+    CHECK(velri_backend_validate_option("cpu", "threads", "+4", nullptr, 0U) == VELRI_ERR_INVALID,
+          "cpu threads rejects leading plus");
+    CHECK(velri_backend_validate_option("cpu", "reserve-cores", " -1", nullptr, 0U) ==
+              VELRI_ERR_INVALID,
+          "cpu reserve-cores rejects leading whitespace + negative value");
+    CHECK(velri_backend_validate_option("cpu", "prefill-chunk-size", " -1", nullptr, 0U) ==
+              VELRI_ERR_INVALID,
+          "cpu prefill-chunk-size rejects leading whitespace + negative value");
+
+    const velri_backend_vtable *cpu_vt = nullptr;
+    for (size_t i = 0U; k_velri_builtin_backends[i] != nullptr; ++i) {
+        const velri_backend_vtable *vt = k_velri_builtin_backends[i]();
+        if (vt && vt->name && strcmp(vt->name, "cpu") == 0) {
+            cpu_vt = vt;
+            break;
+        }
+    }
+    CHECK(cpu_vt != nullptr && cpu_vt->submit_batch != nullptr, "cpu builtin vtable available");
+
+    velri_backend_device *bad_dev = nullptr;
+    CHECK(cpu_vt->open_device(0U, nullptr, 1U, &bad_dev) == VELRI_ERR_INVALID,
+          "cpu open_device rejects null opts with num_opts > 0");
+    CHECK(cpu_vt->open_device(0U, nullptr, 0U, nullptr) == VELRI_ERR_INVALID,
+          "cpu open_device rejects null out_dev with VELRI_ERR_INVALID");
+    CHECK(cpu_vt->open_device(1U, nullptr, 0U, &bad_dev) == VELRI_ERR_NOT_FOUND,
+          "cpu open_device rejects invalid local_index with VELRI_ERR_NOT_FOUND");
+
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(cpu_vt->open_device(0U, nullptr, 0U, &dev), "cpu open_device");
+
+    /* Partial-batch pre-accept contract: invalid or unsupported item 1 must fail BEFORE item 0
+     * mutates outputs or persistent state. */
+    float in0[4] = {21.0f, 21.0f, 21.0f, 21.0f};
+    float out0[4] = {7.0f, 7.0f, 7.0f, 7.0f};
+    float sr_in[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+    float sr_out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint16_t sw_f16_dst[16] = {0};
+
+    velri_resolved_op op0 = {
+        .kind = VELRI_OP_VEC_AXPBY,
+        .num_inputs = 1U,
+        .num_outputs = 1U,
+        .input_present = {true},
+        .inputs = {{.storage_id = 0U, .dtype = VELRI_DTYPE_F32, .rank = 1U,
+                    .dims = {4U}, .strides = {1U}, .byte_offset = 0U}},
+        .outputs = {{.storage_id = 1U, .dtype = VELRI_DTYPE_F32, .rank = 1U,
+                     .dims = {4U}, .strides = {1U}, .byte_offset = 0U}},
+        .raw = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                .attr.axpby = {.alpha = 2.0f, .beta = 0.0f}},
+    };
+    velri_resolved_op op1_slice = {
+        .kind = VELRI_OP_SLICE_READ,
+        .num_inputs = 1U,
+        .num_outputs = 1U,
+        .input_present = {true},
+        .inputs = {{.storage_id = 2U, .dtype = VELRI_DTYPE_F32, .rank = 2U,
+                    .dims = {2U, 4U}, .strides = {4U, 1U}, .byte_offset = 0U}},
+        .outputs = {{.storage_id = 3U, .dtype = VELRI_DTYPE_F32, .rank = 2U,
+                     .dims = {1U, 4U}, .strides = {4U, 1U}, .byte_offset = 0U}},
+        .raw = {.kind = VELRI_OP_SLICE_READ, .num_inputs = 1U, .num_outputs = 1U,
+                .dynamic_seq = true,
+                .attr.slice_read = {.row_offset = 1U, .from_end = false}},
+    };
+    velri_resolved_op op1_f16_write = {
+        .kind = VELRI_OP_SLICE_WRITE,
+        .num_inputs = 1U,
+        .num_outputs = 1U,
+        .input_present = {true},
+        .inputs = {{.storage_id = 2U, .dtype = VELRI_DTYPE_F32, .rank = 2U,
+                    .dims = {1U, 4U}, .strides = {4U, 1U}, .byte_offset = 0U}},
+        .outputs = {{.storage_id = 4U, .dtype = VELRI_DTYPE_F16, .rank = 3U,
+                     .dims = {1U, 4U, 4U}, .strides = {16U, 4U, 1U}, .byte_offset = 0U}},
+        .raw = {.kind = VELRI_OP_SLICE_WRITE, .num_inputs = 1U, .num_outputs = 1U,
+                .dynamic_seq = true},
+    };
+
+    velri_buffer_binding b_in0 = {in0, 0U, sizeof(in0), true};
+    velri_buffer_binding b_out0 = {out0, 0U, sizeof(out0), true};
+    velri_buffer_binding b_srin = {sr_in, 0U, sizeof(sr_in), true};
+    velri_buffer_binding b_srout = {sr_out, 0U, sizeof(sr_out), true};
+    velri_buffer_binding b_f16 = {sw_f16_dst, 0U, sizeof(sw_f16_dst), true};
+
+    velri_step_params bad_sp = {.has_seq_len = true, .seq_len_override = 1U};
+    velri_submit_item batch[2] = {
+        {.op = &op0, .inputs = &b_in0, .num_inputs = 1U, .outputs = &b_out0, .num_outputs = 1U},
+        {.op = &op1_slice, .inputs = &b_srin, .num_inputs = 1U, .outputs = &b_srout,
+         .num_outputs = 1U, .params = &bad_sp},
+    };
+    velri_completion *comp = nullptr;
+    CHECK(cpu_vt->submit_batch(dev, batch, 2U, &comp) == VELRI_ERR_INVALID && comp == nullptr,
+          "submit_batch rejects invalid item 1 pre-accept");
+    for (size_t i = 0U; i < 4U; ++i) {
+        CHECK(out0[i] == 7.0f, "item 0 must not execute when item 1 fails pre-accept validation");
+    }
+
+    batch[1] = (velri_submit_item){
+        .op = &op1_f16_write, .inputs = &b_in0, .num_inputs = 1U,
+        .outputs = &b_f16, .num_outputs = 1U,
+    };
+    CHECK(cpu_vt->submit_batch(dev, batch, 2U, &comp) == VELRI_ERR_UNSUPPORTED && comp == nullptr,
+          "submit_batch rejects unsupported item 1 pre-accept");
+    for (size_t i = 0U; i < 4U; ++i) {
+        CHECK(out0[i] == 7.0f, "item 0 must not execute when item 1 is unsupported");
+    }
+
+    velri_step_params good_sp = {.has_seq_len = true, .seq_len_override = 2U};
+    batch[1] = (velri_submit_item){
+        .op = &op1_slice, .inputs = &b_srin, .num_inputs = 1U,
+        .outputs = &b_srout, .num_outputs = 1U, .params = &good_sp,
+    };
+    CHECK_OK(cpu_vt->submit_batch(dev, batch, 2U, &comp), "valid 2-item batch succeeds");
+    CHECK(comp == nullptr, "sync cpu submit_batch leaves completion null");
+    for (size_t i = 0U; i < 4U; ++i) {
+        CHECK(out0[i] == 42.0f, "valid batch executes item 0");
+        CHECK(sr_out[i] == sr_in[4U + i], "valid batch executes item 1");
+    }
+
+    cpu_vt->close_device(dev);
 }
 
 static void verify_w8a8_weight_packing(velri_context *ctx, velri_device_id dev,
@@ -2843,9 +2976,11 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             free(hx); free(hw); free(hb); free(hy); free(hy_ref);
         }
 
-        /* 18b. Direct un-lowered pure MatOps sequence: SLICE_WRITE + BMM_SEQ_NT + MASK + 3D SOFTMAX + BMM_SEQ_NN */
-        {
-            const uint32_t nh = 4U, nkvh = 2U, dk = 16U, dv = 12U, max_t = 5U, max_ctx = 12U, sw = 4U;
+        /* 18b. Direct un-lowered pure MatOps sequence: SLICE_WRITE + BMM_SEQ_NT + MASK + 3D SOFTMAX + BMM_SEQ_NN
+         * Verified for both causal and non-causal sliding_window > 0 against FP64 attention reference. */
+        for (int is_causal = 1; is_causal >= 0; --is_causal) {
+            const bool causal = (is_causal != 0);
+            const uint32_t nh = 4U, nkvh = 2U, dk = 16U, dv = 12U, max_t = 8U, max_ctx = 12U, sw = 4U;
             const size_t q_dim = (size_t)nh * dk, k_dim = (size_t)nkvh * dk, v_dim = (size_t)nkvh * dv;
             const size_t o_dim = (size_t)nh * dv;
             velri_graph *g = nullptr;
@@ -2878,7 +3013,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                                          .scale = 1.0f / sqrtf((float)dk), .dynamic_kv = true}},
                 {.kind = VELRI_OP_MASK, .num_inputs = 1U, .num_outputs = 1U,
                  .inputs = {vsc}, .outputs = {vsc}, .dynamic_seq = true,
-                 .attr.mask = {.sliding_window = sw, .causal = true}},
+                 .attr.mask = {.sliding_window = sw, .causal = causal}},
                 {.kind = VELRI_OP_SOFTMAX, .num_inputs = 1U, .num_outputs = 1U,
                  .inputs = {vsc}, .outputs = {vsc}, .dynamic_seq = true,
                  .attr.softmax = {.dynamic_kv = true}},
@@ -2906,29 +3041,29 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             CHECK_OK(velri_slot_bind_host(slot, sv, hv, max_t * v_dim * sizeof(float)), "v");
             CHECK_OK(velri_slot_bind_host(slot, so, ho, max_t * o_dim * sizeof(float)), "o");
 
-            uint64_t rng = 0x5E001234ULL;
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hq, 4U * q_dim, &rng, 0.5f);
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hk, 4U * k_dim, &rng, 0.5f);
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hv, 4U * v_dim, &rng, 0.5f);
-            velri_step_params sp1 = {.has_seq_len = true, .seq_len_override = 4U, .has_kv_len = true, .kv_len_override = 0U};
+            uint64_t rng = 0x5E001234ULL ^ (uint64_t)is_causal;
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hq, 6U * q_dim, &rng, 0.5f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hk, 6U * k_dim, &rng, 0.5f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hv, 6U * v_dim, &rng, 0.5f);
+            velri_step_params sp1 = {.has_seq_len = true, .seq_len_override = 6U, .has_kv_len = true, .kv_len_override = 0U};
             CHECK_OK(velri_slot_run(slot, &sp1, nullptr), "raw matops prefill");
-            velri_ref_attention_ex_f32(4U, nh, nkvh, dk, dv, 0U, max_ctx, 0.0f, sw, true,
+            velri_ref_attention_ex_f32(6U, nh, nkvh, dk, dv, 0U, max_ctx, 0.0f, sw, causal,
                                        hq, q_dim, hk, k_dim, hv, v_dim,
                                        hkc_ref, (size_t)max_ctx * dk, dk,
                                        hvc_ref, (size_t)max_ctx * dv, dv, ho_ref, o_dim);
-            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, 4U, o_dim, o_dim) <= 5e-5,
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, 6U, o_dim, o_dim) <= 5e-5,
                   "direct un-lowered pure MatOps prefill matches FP64 attention ref");
 
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hq, q_dim, &rng, 0.5f);
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hk, k_dim, &rng, 0.5f);
-            velri_test_fill_dtype(VELRI_DTYPE_F32, hv, v_dim, &rng, 0.5f);
-            velri_step_params sp2 = {.has_seq_len = true, .seq_len_override = 1U, .has_kv_len = true, .kv_len_override = 4U};
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hq, 2U * q_dim, &rng, 0.5f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hk, 2U * k_dim, &rng, 0.5f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hv, 2U * v_dim, &rng, 0.5f);
+            velri_step_params sp2 = {.has_seq_len = true, .seq_len_override = 2U, .has_kv_len = true, .kv_len_override = 6U};
             CHECK_OK(velri_slot_run(slot, &sp2, nullptr), "raw matops decode");
-            velri_ref_attention_ex_f32(1U, nh, nkvh, dk, dv, 4U, max_ctx, 0.0f, sw, true,
+            velri_ref_attention_ex_f32(2U, nh, nkvh, dk, dv, 6U, max_ctx, 0.0f, sw, causal,
                                        hq, q_dim, hk, k_dim, hv, v_dim,
                                        hkc_ref, (size_t)max_ctx * dk, dk,
                                        hvc_ref, (size_t)max_ctx * dv, dv, ho_ref, o_dim);
-            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, 1U, o_dim, o_dim) <= 5e-5,
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, 2U, o_dim, o_dim) <= 5e-5,
                   "direct un-lowered pure MatOps decode matches FP64 attention ref");
 
             velri_slot_destroy(slot);
@@ -3095,6 +3230,7 @@ int main(void) {
     printf("=== Velri-lib Unified Kernel Correctness Suite ===\n");
 
     if (velri_builtin_backend_exists("cpu")) {
+        verify_cpu_batch_preaccept_and_options();
         const char *vars[3] = {"base", "avx2", "avx512"};
         const char *vnames[3] = {"cpu:base", "cpu:avx2", "cpu:avx512"};
         size_t nvars = 1U;
