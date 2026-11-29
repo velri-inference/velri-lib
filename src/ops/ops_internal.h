@@ -24,7 +24,8 @@ enum {
     /* Cross-language (C <-> Slang) FWHT sign-vector modes. */
     VELRI_FWHT_SUH_NONE = 0U,
     VELRI_FWHT_SUH_F32  = 1U,
-    VELRI_FWHT_SUH_F16  = 2U
+    VELRI_FWHT_SUH_F16  = 2U,
+    VELRI_FWHT_MAX_ODD_Q = 512U
 };
 
 typedef enum {

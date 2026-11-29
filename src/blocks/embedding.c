@@ -31,8 +31,34 @@ velri_tensor velri_block_embedding(velri_builder *b, const velri_embedding_spec 
     const size_t dim_tok[2] = {spec->vocab_size, spec->dim};
 
     token_ids = velri_b_input(b, VELRI_DTYPE_I32, 1U, dim_ids);
-    velri_tensor token_w = velri_b_weight(b, spec->token_weight, spec->dtype, 2U, dim_tok);
-    x = velri_b_embedding(b, token_w, token_ids, 0U, spec->max_seq_len);
+    if (!token_ids.valid) {
+        goto cleanup;
+    }
+    bool custom_handled = false;
+    if (b->custom_gather_fn && spec->dtype == VELRI_DTYPE_F32) {
+        velri_tensor custom_x = VELRI_TENSOR_NONE;
+        if (b->custom_gather_fn(b, spec->token_weight, token_ids, spec->max_seq_len,
+                                spec->vocab_size, spec->dim, b->custom_gather_user, &custom_x)) {
+            if (b->err != VELRI_OK) {
+                goto cleanup;
+            }
+            if (!custom_x.valid || custom_x.rank != 2U || custom_x.dtype != spec->dtype ||
+                custom_x.dims[0] != spec->max_seq_len || custom_x.dims[1] != spec->dim ||
+                !custom_x.is_seq_dynamic || custom_x.strides[1] != 1U ||
+                (spec->max_seq_len > 1U && custom_x.strides[0] != spec->dim)) {
+                velri_b_set_error(b, VELRI_ERR_INVALID);
+                goto cleanup;
+            }
+            x = custom_x;
+            custom_handled = true;
+        } else if (b->err != VELRI_OK) {
+            goto cleanup;
+        }
+    }
+    if (!custom_handled) {
+        velri_tensor token_w = velri_b_weight(b, spec->token_weight, spec->dtype, 2U, dim_tok);
+        x = velri_b_embedding(b, token_w, token_ids, 0U, spec->max_seq_len);
+    }
     if (b->err != VELRI_OK) {
         goto cleanup;
     }

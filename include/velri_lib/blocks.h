@@ -93,7 +93,27 @@ typedef velri_status (*velri_placement_resolve_checked_fn)(
     const char *scope_path, int32_t layer_idx, void *user, velri_device_id *out_store,
     velri_device_id *out_compute);
 
-typedef struct {
+typedef struct velri_builder velri_builder;
+
+/* Optional external linear projection hook: if `logical_weight_name` uses a custom
+ * weight representation (registered via `velri_context_register_ext_op`), the callback
+ * emits the required operations into `b` (writing `[T, out_dim]` F32 into `out_or_none`
+ * if valid, or allocating a new F32 scratch tensor), stores it in `*out_result`, and
+ * returns `true`. Returning `false` falls back to built-in dense/W8A8 linear projections. */
+typedef bool (*velri_custom_linear_fn)(velri_builder *b, const char *logical_weight_name,
+                                       const char *bias_name_or_null, velri_tensor x_f32,
+                                       velri_tensor out_or_none, size_t out_dim, bool is_tied,
+                                       void *user, velri_tensor *out_result);
+
+/* Optional external token-embedding gather hook: if `logical_weight_name` uses a custom
+ * weight representation, emits the gather operations into `b` returning a contiguous
+ * `[max_seq_len, dim]` F32 tensor (`is_seq_dynamic = true`) in `*out_result` and returns
+ * `true`. Returning `false` falls back to built-in dense `VELRI_OP_GATHER`. */
+typedef bool (*velri_custom_gather_fn)(velri_builder *b, const char *logical_weight_name,
+                                       velri_tensor ids, size_t max_seq_len, size_t vocab_size,
+                                       size_t dim, void *user, velri_tensor *out_result);
+
+struct velri_builder {
     velri_graph *graph;
     velri_manifest *manifest; /* Optional; when non-null, named weights/states/IO are recorded */
     velri_status err;
@@ -111,7 +131,11 @@ typedef struct {
     uint32_t layer_depth;
     uint32_t skipped_layer_pushes;
     velri_placement_resolve_checked_fn resolve_checked_fn;
-} velri_builder;
+    velri_custom_linear_fn custom_linear_fn;
+    void *custom_linear_user;
+    velri_custom_gather_fn custom_gather_fn;
+    void *custom_gather_user;
+};
 
 void velri_b_init(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
                   velri_device_id default_store_dev, velri_device_id default_compute_dev,
@@ -119,6 +143,8 @@ void velri_b_init(velri_builder *b, velri_graph *graph, velri_manifest *manifest
 void velri_b_init_checked(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
                           velri_device_id default_store_dev, velri_device_id default_compute_dev,
                           velri_placement_resolve_checked_fn resolve_fn, void *resolve_user);
+void velri_b_set_custom_linear(velri_builder *b, velri_custom_linear_fn fn, void *user);
+void velri_b_set_custom_gather(velri_builder *b, velri_custom_gather_fn fn, void *user);
 velri_status velri_b_status(const velri_builder *b);
 void velri_b_set_error(velri_builder *b, velri_status err);
 
@@ -164,6 +190,12 @@ velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                             velri_tensor bias_or_none);
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
                                  velri_tensor bias_or_none, velri_tensor out);
+velri_tensor velri_b_fwht(velri_builder *b, velri_tensor x, velri_tensor suh_or_none,
+                          size_t block_size, size_t padded_cols, bool inverse);
+velri_tensor velri_b_custom_op(velri_builder *b, velri_ext_op_id ext_op_id,
+                               const velri_tensor *inputs, uint32_t num_inputs,
+                               velri_tensor out, const void *params, uint32_t params_size,
+                               bool dynamic_seq);
 velri_tensor velri_b_batched_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                                     velri_tensor bias_or_none, uint32_t n_heads, uint32_t n_groups,
                                     uint32_t in_dim, uint32_t out_dim, bool weight_transposed);

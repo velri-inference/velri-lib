@@ -89,6 +89,8 @@ enum {
     PIPE_MASK_F32,
     PIPE_SOFTMAX_F32,
     PIPE_FWHT_F32,
+    PIPE_ORTHO_DCT_FWHT_F32,
+    PIPE_ORTHO_HADAMARD_STRIDED_F32,
     PIPE_QUANTIZE_ROW_F32_I8,
     PIPE_RMS_QUANT,
     PIPE_ADD_RMS_QUANT,
@@ -118,6 +120,7 @@ enum {
     PIPE_GEMM_COOPMAT_W8A8_128_K128,
     PIPE_GEMM_COOPMAT_F16_64,
     PIPE_GEMM_F32_AS_F16,
+    PIPE_GEMM_F32X_F16W,
     PIPE_GEMM_COOPMAT_BF16_64,
     PIPE_GEMM_COOPMAT_W8A8_64,
     PIPE_GEMM_COOPMAT_W8A8_64_K128,
@@ -283,6 +286,8 @@ struct velri_prepared_op {
     int stage2_decode_pipe_id;      /* SDPA: stage 2 decode/wide pipeline */
     bool short_w8a8;
     bool flash_prefill;             /* Eligible layout; final addresses checked when encoding. */
+    bool is_custom;
+    uint32_t custom_builtin_mask;
     int stage2_prefill_pipe_id;     /* SDPA: PIPE_ATTENTION_PREFILL_F32 */
     int stage2_splitkv_pipe_id;     /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
@@ -293,8 +298,16 @@ struct velri_prepared_op {
 typedef enum {
     VK_SPLITK_NONE = 0,
     VK_SPLITK_GEMM = 1,
-    VK_SPLITK_ATTN = 2
+    VK_SPLITK_ATTN = 2,
+    VK_SPLITK_EXT_SCRATCH = 3
 } vk_splitk_kind;
+
+typedef struct {
+    uint64_t code_hash;
+    size_t bytes;
+    char entry[VELRI_EXT_OP_NAME_MAX];
+    VkPipeline pipe;
+} vk_ext_pipe_entry;
 
 typedef struct {
     VkPipeline pipe;
@@ -347,6 +360,9 @@ struct velri_backend_device {
     VkQueue queue;
     VkPipelineLayout pipe_layout;
     VkPipeline pipes[PIPE_COUNT];
+    vk_ext_pipe_entry *ext_pipes;
+    uint32_t num_ext_pipes;
+    uint32_t cap_ext_pipes;
 
     velri_os_mutex *mtx;
     velri_os_cond *slot_cv;
@@ -415,6 +431,18 @@ static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, bool f16
         return PIPE_PREFILL_FA2_F32;
     }
     return dev->allow_f16_attention_matmul ? PIPE_PREFILL_FA2_F16KV : PIPE_PREFILL_FA2_COMP_F16KV;
+}
+
+static inline void velri_vk_factor_large_p2(uint32_t p2, uint32_t *out_b1, uint32_t *out_b2) {
+    /* Split p2 = b1 * b2 with balanced powers of 2 so max(b1, b2) * q fits max_wg_count[0]. */
+    uint32_t bits = 0U;
+    for (uint32_t v = p2; v > 1U; v >>= 1U) {
+        bits++;
+    }
+    uint32_t b1 = 1U << (bits / 2U);
+    uint32_t b2 = p2 / b1;
+    *out_b1 = b1;
+    *out_b2 = b2;
 }
 
 static inline uint32_t velri_vk_effective_splitkv_len(uint32_t kv_pos, uint32_t max_ctx,
@@ -488,6 +516,9 @@ uint32_t velri_vk_fuse_decode(velri_backend_device *dev, const velri_submit_item
 
 /* pipeline.c */
 VkPipeline velri_vk_get_pipe_locked(velri_backend_device *dev, int id);
+VkPipeline velri_vk_get_ext_pipe_locked(velri_backend_device *dev,
+                                        const velri_ext_spirv_shader *sh);
+void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spirv_caps *out);
 bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *out_part_stride,
                             size_t *out_bytes);
 uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,

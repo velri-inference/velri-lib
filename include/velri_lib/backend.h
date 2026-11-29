@@ -1,6 +1,7 @@
 #ifndef VELRI_LIB_BACKEND_H
 #define VELRI_LIB_BACKEND_H
 
+#include "velri_lib/ext_op.h"
 #include "velri_lib/types.h"
 #include <stdatomic.h>
 
@@ -99,7 +100,8 @@ typedef enum {
     VELRI_OP_QUANTIZE_ROW = 11,
     VELRI_OP_GATHER = 12,
     VELRI_OP_SLICE_READ = 13,
-    VELRI_OP_SLICE_WRITE = 14
+    VELRI_OP_SLICE_WRITE = 14,
+    VELRI_OP_CUSTOM = 15
 } velri_op_kind;
 
 typedef enum {
@@ -160,8 +162,9 @@ typedef struct {
             float beta;
         } axpby;
         struct {
-            size_t block_size;
+            size_t block_size; /* >0 => block-wise FWHT (16..256); 0 => full Kronecker Inner-DCT */
             velri_dtype suh_dtype;
+            bool inverse; /* false => forward R_K (activations); true => R_K^T (weights) */
         } fwht;
         struct {
             size_t pos_offset; /* Used when inputs[1] (`indices`) is absent (contiguous slice gather) */
@@ -170,10 +173,15 @@ typedef struct {
             size_t row_offset; /* 0 with from_end=true => last active row */
             bool from_end;
         } slice_read;
+        struct {
+            velri_ext_op_id ext_op_id;
+            uint32_t params_size; /* <= VELRI_EXT_OP_PARAMS_MAX */
+            alignas(8) uint8_t params[VELRI_EXT_OP_PARAMS_MAX];
+        } custom;
     } attr;
 } velri_op_desc;
 
-typedef struct {
+typedef struct velri_resolved_op {
     velri_op_kind kind;
     uint32_t num_inputs;
     uint32_t num_outputs;
@@ -181,6 +189,7 @@ typedef struct {
     velri_tensor_view inputs[VELRI_OP_MAX_INPUTS];
     velri_tensor_view outputs[VELRI_OP_MAX_OUTPUTS];
     velri_op_desc raw;
+    const velri_ext_op_desc *ext_op; /* Non-null for resolved VELRI_OP_CUSTOM */
 } velri_resolved_op;
 
 /* ---- Semantic Graph Regions (Optional Backend Lowering Hints over Pure MatOps) ---- */

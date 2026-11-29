@@ -52,10 +52,12 @@ static inline bool velri_blocks_format_layer_prefix(velri_builder *b,
 }
 
 /* Prepared once for projections that share the same unmodified activation. In
- * W8A8, values are signed bytes and scale contains one float per sequence row. */
+ * W8A8, values are signed bytes and scale contains one float per sequence row,
+ * while f32_values retains the original F32 activation for mixed quantized projections. */
 typedef struct {
     velri_tensor values;
     velri_tensor scale;
+    velri_tensor f32_values;
 } velri_projection_input;
 
 velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_tensor x,

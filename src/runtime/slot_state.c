@@ -65,6 +65,109 @@ static velri_status zero_device_arena(velri_context *ctx, velri_device_id d, voi
     return VELRI_OK;
 }
 
+static bool apply_view_byte_offset(const void *base_ptr, size_t base_bytes, size_t byte_offset,
+                                   const void **out_ptr, size_t *out_bytes) {
+    if (!base_ptr || byte_offset > base_bytes) {
+        return false;
+    }
+    *out_ptr = (const uint8_t *)base_ptr + byte_offset;
+    *out_bytes = base_bytes - byte_offset;
+    return true;
+}
+
+static bool plan_storage_needs_bind_snapshot(const velri_plan *plan, velri_storage_id storage_id) {
+    for (uint32_t s = 0U; s < plan->num_steps; ++s) {
+        const velri_launch_step *st = &plan->steps[s];
+        if (st->kind != VELRI_STEP_OP || st->u.op.is_region) {
+            continue;
+        }
+        const velri_resolved_op *op = &st->u.op.resolved;
+        if (op->kind != VELRI_OP_CUSTOM || !op->ext_op || !op->ext_op->validate_bind ||
+            op->ext_op->validate_bind_mask == 0U) {
+            continue;
+        }
+        for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+            if (op->input_present[i] &&
+                (op->ext_op->validate_bind_mask & (1U << i)) != 0U &&
+                op->inputs[i].storage_id == storage_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static velri_status validate_custom_weight_bind(const velri_plan *plan,
+                                                velri_storage_id storage_id,
+                                                const void *host_ptr, size_t byte_size) {
+    const velri_plan *owner = plan->weight_owner ? plan->weight_owner : plan;
+    for (uint32_t s = 0U; s < plan->num_steps; ++s) {
+        const velri_launch_step *st = &plan->steps[s];
+        if (st->kind != VELRI_STEP_OP || st->u.op.is_region) {
+            continue;
+        }
+        const velri_resolved_op *op = &st->u.op.resolved;
+        if (op->kind != VELRI_OP_CUSTOM || !op->ext_op || !op->ext_op->validate_bind) {
+            continue;
+        }
+        for (uint32_t matched_idx = 0U; matched_idx < op->num_inputs; ++matched_idx) {
+            if (!op->input_present[matched_idx] ||
+                (op->ext_op->weight_storage_mask & (1U << matched_idx)) == 0U ||
+                op->inputs[matched_idx].storage_id != storage_id) {
+                continue;
+            }
+            velri_ext_bind_check_ctx bctx;
+            memset(&bctx, 0, sizeof(bctx));
+            bctx.op = op;
+            bctx.binding_input_idx = matched_idx;
+            bctx.user_data = op->ext_op->user_data;
+            for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+                if (!op->input_present[i] ||
+                    (op->ext_op->weight_storage_mask & (1U << i)) == 0U) {
+                    continue;
+                }
+                velri_storage_id sid = op->inputs[i].storage_id;
+                const void *raw_ptr = nullptr;
+                size_t raw_bytes = 0U;
+                if (sid == storage_id) {
+                    raw_ptr = host_ptr;
+                    raw_bytes = byte_size;
+                } else {
+                    velri_storage_id owner_sid =
+                        (plan->weight_owner && plan->weight_peer_sid &&
+                         sid < plan->num_user_storages)
+                            ? plan->weight_peer_sid[sid]
+                            : sid;
+                    if (owner_sid < owner->num_user_storages &&
+                        owner->weight_bindings[owner_sid].is_bound) {
+                        const velri_plan_weight_binding *wb = &owner->weight_bindings[owner_sid];
+                        if (wb->bind_snapshot) {
+                            raw_ptr = wb->bind_snapshot;
+                            raw_bytes = wb->bind_snapshot_bytes;
+                        } else if (wb->host_ptr &&
+                                   owner->ctx->devices[owner->storages[owner_sid].device_id]
+                                       .caps.is_host_memory) {
+                            raw_ptr = wb->host_ptr;
+                            raw_bytes = wb->bound_bytes;
+                        }
+                    }
+                }
+                if (raw_ptr) {
+                    if (!apply_view_byte_offset(raw_ptr, raw_bytes, op->inputs[i].byte_offset,
+                                                &bctx.host_ptrs[i], &bctx.byte_sizes[i])) {
+                        return VELRI_ERR_INVALID;
+                    }
+                }
+            }
+            velri_status vst = op->ext_op->validate_bind(&bctx);
+            if (vst != VELRI_OK) {
+                return vst;
+            }
+        }
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id storage_id,
                                          const void *host_ptr, size_t byte_size) {
     velri_status st = validate_host_bind(plan, storage_id, host_ptr, byte_size, true);
@@ -72,6 +175,10 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
         return st;
     }
     if (plan->weight_owner) {
+        st = validate_custom_weight_bind(plan, storage_id, host_ptr, byte_size);
+        if (st != VELRI_OK) {
+            return st;
+        }
         uint32_t peer_sid = plan->weight_peer_sid ? plan->weight_peer_sid[storage_id] : UINT32_MAX;
         if (peer_sid == UINT32_MAX) {
             return VELRI_ERR_INVALID;
@@ -79,17 +186,21 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
         return velri_plan_bind_weight_host(plan->weight_owner, peer_sid, host_ptr, byte_size);
     }
 
+    st = validate_custom_weight_bind(plan, storage_id, host_ptr, byte_size);
+    if (st != VELRI_OK) {
+        return st;
+    }
+
     const velri_plan_storage *ps = &plan->storages[storage_id];
     velri_plan_weight_binding *wb = &plan->weight_bindings[storage_id];
     velri_device_entry *de = &plan->ctx->devices[ps->device_id];
     if (wb->packed_mem) {
         de->vt->pack_weight(de->dev, &ps->packing, host_ptr, wb->packed_mem);
+        wb->host_ptr = nullptr;
         wb->bound_bytes = ps->packing.bytes;
         wb->is_bound = true;
         return VELRI_OK;
     }
-    wb->host_ptr = host_ptr;
-    wb->bound_bytes = byte_size;
 
     if (!de->caps.is_host_memory) {
         velri_buffer_binding dst = {
@@ -103,6 +214,25 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
             wb->is_bound = false;
             return st;
         }
+        wb->host_ptr = nullptr;
+        wb->bound_bytes = byte_size;
+        free(wb->bind_snapshot);
+        wb->bind_snapshot = nullptr;
+        wb->bind_snapshot_bytes = 0U;
+        if (byte_size <= (size_t)VELRI_EXT_BIND_SNAPSHOT_MAX &&
+            plan_storage_needs_bind_snapshot(plan, storage_id)) {
+            uint8_t *snap = (uint8_t *)malloc(byte_size);
+            if (!snap) {
+                wb->is_bound = false;
+                return VELRI_ERR_NOMEM;
+            }
+            memcpy(snap, host_ptr, byte_size);
+            wb->bind_snapshot = snap;
+            wb->bind_snapshot_bytes = byte_size;
+        }
+    } else {
+        wb->host_ptr = host_ptr;
+        wb->bound_bytes = byte_size;
     }
     wb->is_bound = true;
     return VELRI_OK;

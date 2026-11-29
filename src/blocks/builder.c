@@ -231,6 +231,22 @@ void velri_b_init_checked(velri_builder *b, velri_graph *graph, velri_manifest *
     }
 }
 
+void velri_b_set_custom_linear(velri_builder *b, velri_custom_linear_fn fn, void *user) {
+    if (!b) {
+        return;
+    }
+    b->custom_linear_fn = fn;
+    b->custom_linear_user = user;
+}
+
+void velri_b_set_custom_gather(velri_builder *b, velri_custom_gather_fn fn, void *user) {
+    if (!b) {
+        return;
+    }
+    b->custom_gather_fn = fn;
+    b->custom_gather_user = user;
+}
+
 velri_status velri_b_status(const velri_builder *b) {
     return b ? b->err : VELRI_ERR_INVALID;
 }
@@ -524,7 +540,7 @@ velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_ten
         return (velri_projection_input){0};
     }
     if (w_dtype != VELRI_DTYPE_I8) {
-        return (velri_projection_input){.values = x};
+        return (velri_projection_input){.values = x, .f32_values = x};
     }
     if (!x.valid || x.rank != 2U || x.dtype != VELRI_DTYPE_F32) {
         velri_b_set_error(b, VELRI_ERR_INVALID);
@@ -545,7 +561,7 @@ velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_ten
     if (!emit_op(b, &op)) {
         return (velri_projection_input){0};
     }
-    return (velri_projection_input){.values = q, .scale = scale};
+    return (velri_projection_input){.values = q, .scale = scale, .f32_values = x};
 }
 
 velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
@@ -614,6 +630,72 @@ velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
     return velri_b_linear_into(b, x, w, bias_or_none, out);
 }
 
+velri_tensor velri_b_fwht(velri_builder *b, velri_tensor x, velri_tensor suh_or_none,
+                          size_t block_size, size_t padded_cols, bool inverse) {
+    if (!b || b->err != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    if (!x.valid || x.rank != 2U || x.dtype != VELRI_DTYPE_F32) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return VELRI_TENSOR_NONE;
+    }
+    size_t out_cols = (padded_cols > 0U) ? padded_cols : x.dims[1];
+    if (block_size != 1U && out_cols < x.dims[1]) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return VELRI_TENSOR_NONE;
+    }
+    const size_t out_dims[2] = {x.dims[0], out_cols};
+    velri_tensor out = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, out_dims);
+    if (!out.valid) {
+        return VELRI_TENSOR_NONE;
+    }
+    out.is_seq_dynamic = x.is_seq_dynamic;
+
+    velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_FWHT, suh_or_none.valid ? 2U : 1U, 1U);
+    op.dynamic_seq = x.is_seq_dynamic;
+    op.inputs[0] = x.view_id;
+    if (suh_or_none.valid) {
+        op.inputs[1] = suh_or_none.view_id;
+        op.attr.fwht.suh_dtype = suh_or_none.dtype;
+    }
+    op.outputs[0] = out.view_id;
+    op.attr.fwht.block_size = block_size;
+    op.attr.fwht.inverse = inverse;
+
+    return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
+}
+
+velri_tensor velri_b_custom_op(velri_builder *b, velri_ext_op_id ext_op_id,
+                               const velri_tensor *inputs, uint32_t num_inputs,
+                               velri_tensor out, const void *params, uint32_t params_size,
+                               bool dynamic_seq) {
+    if (!b || b->err != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    if (!inputs || num_inputs == 0U || num_inputs > VELRI_OP_MAX_INPUTS || !out.valid ||
+        params_size > VELRI_EXT_OP_PARAMS_MAX || (params_size > 0U && !params)) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return VELRI_TENSOR_NONE;
+    }
+
+    velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_CUSTOM, num_inputs, 1U);
+    op.dynamic_seq = dynamic_seq;
+    for (uint32_t i = 0U; i < num_inputs; ++i) {
+        if (inputs[i].valid) {
+            op.inputs[i] = inputs[i].view_id;
+        }
+    }
+    op.outputs[0] = out.view_id;
+    op.attr.custom.ext_op_id = ext_op_id;
+    op.attr.custom.params_size = params_size;
+    if (params_size > 0U) {
+        memcpy(op.attr.custom.params, params, params_size);
+    }
+
+    out.is_seq_dynamic = dynamic_seq;
+    return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
+}
+
 velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input input, const char *prefix,
                                   const char *proj_name, velri_dtype w_dtype, size_t out_dim,
                                   bool has_bias) {
@@ -625,6 +707,30 @@ velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input input
         !proj_name || proj_name[0] == '\0') {
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
+    }
+
+    if (b->custom_linear_fn) {
+        char w_name[VELRI_MANIFEST_NAME_MAX];
+        if (!velri_blocks_format_name(b, w_name, prefix, proj_name, ".weight")) {
+            return VELRI_TENSOR_NONE;
+        }
+        char b_name[VELRI_MANIFEST_NAME_MAX];
+        const char *bias_arg = nullptr;
+        if (has_bias) {
+            if (!velri_blocks_format_name(b, b_name, prefix, proj_name, ".bias")) {
+                return VELRI_TENSOR_NONE;
+            }
+            bias_arg = b_name;
+        }
+        velri_tensor qx = input.f32_values.valid ? input.f32_values : x;
+        velri_tensor custom_out = VELRI_TENSOR_NONE;
+        if (b->custom_linear_fn(b, w_name, bias_arg, qx, VELRI_TENSOR_NONE, out_dim, false,
+                                b->custom_linear_user, &custom_out)) {
+            return (b->err == VELRI_OK) ? custom_out : VELRI_TENSOR_NONE;
+        }
+        if (b->err != VELRI_OK) {
+            return VELRI_TENSOR_NONE;
+        }
     }
 
     velri_dtype act_dtype = velri_blocks_linear_out_dtype(x.dtype, w_dtype);

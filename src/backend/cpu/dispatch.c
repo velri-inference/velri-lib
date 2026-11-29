@@ -1,6 +1,8 @@
 #include "backend.h"
 #include "w8a8_layout.h"
 
+#include <string.h>
+
 /*
  * CPU Backend Execution Dispatch over Slang AOT Kernels and `velri_pool`.
  *
@@ -52,7 +54,33 @@ typedef struct {
     float attn_scale;
     velri_linear_mode linear_mode;
     uint32_t linear_flags;
+    uint32_t host_isa_mask;
 } cpu_dispatch_ctx;
+
+static bool cpu_custom_outputs_overlap(const velri_submit_item *item) {
+    const velri_resolved_op *op = item->op;
+    for (uint32_t o = 0U; o < op->num_outputs; ++o) {
+        const cpu_span y_span = cpu_output_span(item, o);
+        if (!y_span.bytes) {
+            return true;
+        }
+        for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+            if (!op->input_present[i]) {
+                continue;
+            }
+            if (cpu_spans_overlap(y_span, cpu_input_span(item, i))) {
+                return true;
+            }
+        }
+        for (uint32_t o2 = o + 1U; o2 < op->num_outputs; ++o2) {
+            const cpu_span y2_span = cpu_output_span(item, o2);
+            if (!y2_span.bytes || cpu_spans_overlap(y_span, y2_span)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 /* Physical host bindings can overlap even when the graph uses separate storage IDs.
    Keep the direct tile traversal when writes could change a later input read. */
@@ -145,6 +173,25 @@ static void worker_sdpa_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
             c->active_rows, reg->raw.attr.sdpa.n_heads, reg->raw.attr.sdpa.n_kv_heads, dk, dv,
             c->kv_pos, c->attn_scale, reg->raw.attr.sdpa.sliding_window,
             reg->raw.attr.sdpa.causal ? 1U : 0U);
+}
+
+static void worker_custom(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
+    const velri_resolved_op *op = c->op;
+    velri_ext_host_exec_ctx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    hctx.op = op;
+    hctx.active_rows = c->active_rows;
+    hctx.host_isa_mask = c->host_isa_mask;
+    hctx.user_data = op->ext_op->user_data;
+    for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+        if (op->input_present[i]) {
+            hctx.inputs[i] = velri_binding_cptr(&c->in_b[i]);
+        }
+    }
+    for (uint32_t o = 0U; o < op->num_outputs; ++o) {
+        hctx.outputs[o] = velri_binding_ptr(&c->out_b[o]);
+    }
+    op->ext_op->host_exec(&hctx, wid, nw);
 }
 
 static void worker_linear(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
@@ -541,9 +588,19 @@ static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
         const uint8_t *suh = (suh_mode != VELRI_FWHT_SUH_NONE)
                                  ? (const uint8_t *)velri_binding_cptr(&c->in_b[1])
                                  : (const uint8_t *)x;
-        vt->fwht_f32(x, (uint32_t)op->inputs[0].strides[0], suh, suh_mode,
-                     (float *)velri_binding_ptr(&c->out_b[0]), (uint32_t)op->outputs[0].strides[0],
-                     r0, r1, (uint32_t)op->inputs[0].dims[1], (uint32_t)op->raw.attr.fwht.block_size);
+        uint32_t bs = (uint32_t)op->raw.attr.fwht.block_size;
+        uint32_t x_cols = (uint32_t)op->inputs[0].dims[1];
+        uint32_t y_cols = (uint32_t)op->outputs[0].dims[1];
+        if (bs == 0U || bs == 1U || x_cols != y_cols || op->raw.attr.fwht.inverse) {
+            velri_cpu_ortho_fwht_f32(x, (uint32_t)op->inputs[0].strides[0], x_cols, suh, suh_mode,
+                                     (float *)velri_binding_ptr(&c->out_b[0]),
+                                     (uint32_t)op->outputs[0].strides[0], y_cols, r0, r1, bs,
+                                     op->raw.attr.fwht.inverse);
+        } else {
+            vt->fwht_f32(x, (uint32_t)op->inputs[0].strides[0], suh, suh_mode,
+                         (float *)velri_binding_ptr(&c->out_b[0]),
+                         (uint32_t)op->outputs[0].strides[0], r0, r1, x_cols, bs);
+        }
         break;
     }
     case VELRI_OP_QUANTIZE_ROW: {
@@ -640,6 +697,9 @@ static void cpu_op_worker(void *vctx, size_t wid, size_t nw) {
     case VELRI_OP_SLICE_READ:
     case VELRI_OP_SLICE_WRITE:
         worker_gather_slice(c, wid, nw);
+        break;
+    case VELRI_OP_CUSTOM:
+        worker_custom(c, wid, nw);
         break;
     default:
         break;
@@ -890,6 +950,22 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
         work_units = work;
         break;
     }
+    case VELRI_OP_CUSTOM:
+        if (!op->ext_op || !op->ext_op->host_exec) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        ctx->host_isa_mask = 0U;
+        if (dev->resolved_variant == CPU_ISA_AVX2) {
+            ctx->host_isa_mask = VELRI_EXT_HOST_ISA_AVX2;
+        } else if (dev->resolved_variant == CPU_ISA_AVX512) {
+            ctx->host_isa_mask = VELRI_EXT_HOST_ISA_AVX2 | VELRI_EXT_HOST_ISA_AVX512;
+        }
+        work_units = cpu_custom_outputs_overlap(item) ? 1U : 2U;
+        break;
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

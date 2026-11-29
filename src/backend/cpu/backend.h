@@ -254,6 +254,12 @@ void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw);
 uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit_item *items,
                                   uint32_t rem, cpu_fused_ctx *out);
 
+/* ortho.c */
+void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
+                              const uint8_t *suh, uint32_t suh_mode, float *y, uint32_t y_stride,
+                              uint32_t y_cols, uint32_t r0, uint32_t r1, uint32_t block_size,
+                              bool inverse);
+
 /* dispatch.c */
 velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item *item,
                               velri_completion **out_completion);

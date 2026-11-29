@@ -619,6 +619,15 @@ static void release_logical_device(velri_backend_device *dev) {
                 dev->vkDestroyPipeline(dev->device, dev->pipes[i], nullptr);
             }
         }
+        for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
+            if (dev->ext_pipes[i].pipe && dev->vkDestroyPipeline) {
+                dev->vkDestroyPipeline(dev->device, dev->ext_pipes[i].pipe, nullptr);
+            }
+        }
+        free(dev->ext_pipes);
+        dev->ext_pipes = nullptr;
+        dev->num_ext_pipes = 0U;
+        dev->cap_ext_pipes = 0U;
         if (dev->pipe_layout && dev->vkDestroyPipelineLayout) {
             dev->vkDestroyPipelineLayout(dev->device, dev->pipe_layout, nullptr);
         }

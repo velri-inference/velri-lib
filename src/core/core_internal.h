@@ -62,6 +62,13 @@ typedef struct {
     velri_device_caps caps;
 } velri_device_entry;
 
+typedef struct {
+    char name[VELRI_EXT_OP_NAME_MAX];
+    char entry_names[VELRI_EXT_OP_MAX_SHADERS][VELRI_EXT_OP_NAME_MAX];
+    velri_ext_spirv_shader shaders[VELRI_EXT_OP_MAX_SHADERS];
+    velri_ext_op_desc desc;
+} velri_ext_op_entry;
+
 struct velri_context {
     _Atomic uint32_t refcount;
     _Atomic uint64_t total_allocs;
@@ -69,7 +76,12 @@ struct velri_context {
     uint32_t num_backends;
     velri_device_entry devices[VELRI_MAX_DEVICES];
     uint32_t num_devices;
+    velri_os_mutex *ext_ops_mtx;
+    velri_ext_op_entry ext_ops[VELRI_EXT_OP_MAX_REGISTERED];
+    _Atomic uint32_t num_ext_ops;
 };
+
+const velri_ext_op_desc *velri_context_get_ext_op(const velri_context *ctx, velri_ext_op_id id);
 
 void velri_context_retain(velri_context *ctx);
 void velri_context_release(velri_context *ctx);
@@ -130,6 +142,8 @@ typedef struct {
     const void *host_ptr;
     size_t bound_bytes;
     void *packed_mem;
+    uint8_t *bind_snapshot;
+    size_t bind_snapshot_bytes;
     bool is_bound;
 } velri_plan_weight_binding;
 

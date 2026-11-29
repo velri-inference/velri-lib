@@ -32,7 +32,8 @@ typedef enum {
     VELRI_DTYPE_F16 = 2,
     VELRI_DTYPE_BF16 = 3,
     VELRI_DTYPE_I8 = 4,
-    VELRI_DTYPE_I32 = 5
+    VELRI_DTYPE_I32 = 5,
+    VELRI_DTYPE_U8 = 6
 } velri_dtype;
 
 typedef enum {
@@ -60,22 +61,28 @@ typedef struct {
 } velri_linear_desc;
 
 static inline velri_linear_desc velri_desc_f32(void) {
-    return (velri_linear_desc){VELRI_DTYPE_F32, VELRI_DTYPE_F32, VELRI_DTYPE_F32, false, false};
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F32, .w_dtype = VELRI_DTYPE_F32, .y_dtype = VELRI_DTYPE_F32};
 }
 static inline velri_linear_desc velri_desc_f64(void) {
-    return (velri_linear_desc){VELRI_DTYPE_F64, VELRI_DTYPE_F64, VELRI_DTYPE_F64, false, false};
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F64, .w_dtype = VELRI_DTYPE_F64, .y_dtype = VELRI_DTYPE_F64};
 }
 static inline velri_linear_desc velri_desc_f16(velri_dtype y_dtype) {
-    return (velri_linear_desc){VELRI_DTYPE_F16, VELRI_DTYPE_F16, y_dtype, false, false};
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F16, .w_dtype = VELRI_DTYPE_F16, .y_dtype = y_dtype};
 }
 static inline velri_linear_desc velri_desc_bf16(velri_dtype y_dtype) {
-    return (velri_linear_desc){VELRI_DTYPE_BF16, VELRI_DTYPE_BF16, y_dtype, false, false};
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_BF16, .w_dtype = VELRI_DTYPE_BF16, .y_dtype = y_dtype};
 }
 static inline velri_linear_desc velri_desc_f32x_bf16w(void) {
-    return (velri_linear_desc){VELRI_DTYPE_F32, VELRI_DTYPE_BF16, VELRI_DTYPE_F32, false, false};
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F32, .w_dtype = VELRI_DTYPE_BF16, .y_dtype = VELRI_DTYPE_F32};
 }
 static inline velri_linear_desc velri_desc_w8a8_f32(void) {
-    return (velri_linear_desc){VELRI_DTYPE_I8, VELRI_DTYPE_I8, VELRI_DTYPE_F32, true, true};
+    return (velri_linear_desc){
+        .x_dtype = VELRI_DTYPE_I8,
+        .w_dtype = VELRI_DTYPE_I8,
+        .y_dtype = VELRI_DTYPE_F32,
+        .has_x_scale = true,
+        .has_w_scale = true,
+    };
 }
 
 /* Query element storage size in bytes (returns 0 for unknown enum values). */

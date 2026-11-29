@@ -247,7 +247,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             bool bucket_ok = true;
             for (uint32_t i = 0U; i < count; ++i) {
                 if (velri_vk_encode_item_locked(dev, &items[i], (uint64_t)cg->step_bda, true,
-                                                b_splits, &enc[i]) != VELRI_OK) {
+                                                b_splits, &enc[i]) != VELRI_OK ||
+                    enc[i].splitk_kind == VK_SPLITK_EXT_SCRATCH) {
                     bucket_ok = false;
                     break;
                 }

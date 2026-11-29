@@ -207,6 +207,11 @@ velri_status velri_context_create(const velri_context_config *cfg, velri_context
     }
     atomic_init(&ctx->refcount, 1U);
     atomic_init(&ctx->total_allocs, 0U);
+    atomic_init(&ctx->num_ext_ops, 0U);
+    if (!velri_os_mutex_create(&ctx->ext_ops_mtx)) {
+        free(ctx);
+        return VELRI_ERR_NOMEM;
+    }
 
     const velri_backend_option *opts = cfg ? cfg->options : nullptr;
     uint32_t num_opts = cfg ? cfg->num_options : 0U;
@@ -255,6 +260,7 @@ void velri_context_release(velri_context *ctx) {
             e->vt->close_device(e->dev);
         }
     }
+    velri_os_mutex_destroy(ctx->ext_ops_mtx);
     free(ctx);
 }
 
@@ -301,4 +307,133 @@ velri_status velri_context_find_device(const velri_context *ctx, const char *bac
         }
     }
     return VELRI_ERR_NOT_FOUND;
+}
+
+static bool ext_op_desc_matches(const velri_ext_op_entry *a, const velri_ext_op_desc *b) {
+    const velri_ext_op_desc *ad = &a->desc;
+    if (ad->user_data != b->user_data || ad->flags != b->flags ||
+        ad->weight_storage_mask != b->weight_storage_mask ||
+        ad->validate_bind_mask != b->validate_bind_mask || ad->validate_op != b->validate_op ||
+        ad->validate_bind != b->validate_bind || ad->host_query != b->host_query ||
+        ad->host_exec != b->host_exec || ad->spirv_query != b->spirv_query ||
+        ad->spirv_encode != b->spirv_encode || ad->num_spirv_shaders != b->num_spirv_shaders) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < ad->num_spirv_shaders; ++i) {
+        const velri_ext_spirv_shader *sa = &a->shaders[i];
+        const velri_ext_spirv_shader *sb = &b->spirv_shaders[i];
+        if (sa->spirv_words != sb->spirv_words || sa->spirv_bytes != sb->spirv_bytes ||
+            sa->req_caps != sb->req_caps || strcmp(sa->entry_name, sb->entry_name) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+velri_status velri_context_register_ext_op(velri_context *ctx, const velri_ext_op_desc *desc,
+                                           velri_ext_op_id *out_id) {
+    if (!ctx || !desc || !desc->name || desc->name[0] == '\0' ||
+        strlen(desc->name) >= VELRI_EXT_OP_NAME_MAX || !desc->validate_op) {
+        return VELRI_ERR_INVALID;
+    }
+    if ((desc->flags & ~(uint32_t)VELRI_EXT_OP_FLAG_DYNAMIC_SEQ) != 0U ||
+        desc->weight_storage_mask >= (1U << VELRI_OP_MAX_INPUTS) ||
+        (desc->validate_bind_mask & ~desc->weight_storage_mask) != 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!desc->host_exec && !desc->spirv_encode) {
+        return VELRI_ERR_INVALID;
+    }
+    if ((desc->host_query && !desc->host_exec) || (desc->spirv_query && !desc->spirv_encode)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (desc->spirv_encode) {
+        if (!desc->spirv_shaders || desc->num_spirv_shaders == 0U ||
+            desc->num_spirv_shaders > VELRI_EXT_OP_MAX_SHADERS) {
+            return VELRI_ERR_INVALID;
+        }
+        for (uint32_t i = 0U; i < desc->num_spirv_shaders; ++i) {
+            const velri_ext_spirv_shader *sh = &desc->spirv_shaders[i];
+            if (!sh->entry_name || sh->entry_name[0] == '\0' ||
+                strlen(sh->entry_name) >= VELRI_EXT_OP_NAME_MAX || !sh->spirv_words ||
+                sh->spirv_bytes < 20U || (sh->spirv_bytes & 3U) != 0U ||
+                sh->spirv_words[0] != 0x07230203U ||
+                (sh->req_caps & ~(uint32_t)VELRI_EXT_SPIRV_CAP_ALL_MASK) != 0U) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    } else if (desc->spirv_shaders || desc->num_spirv_shaders != 0U) {
+        return VELRI_ERR_INVALID;
+    }
+
+    velri_os_mutex_lock(ctx->ext_ops_mtx);
+    uint32_t n = atomic_load_explicit(&ctx->num_ext_ops, memory_order_relaxed);
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (strcmp(ctx->ext_ops[i].name, desc->name) == 0) {
+            bool same = ext_op_desc_matches(&ctx->ext_ops[i], desc);
+            velri_os_mutex_unlock(ctx->ext_ops_mtx);
+            if (!same) {
+                return VELRI_ERR_BUSY;
+            }
+            if (out_id) {
+                *out_id = i;
+            }
+            return VELRI_OK;
+        }
+    }
+    if (n >= VELRI_EXT_OP_MAX_REGISTERED) {
+        velri_os_mutex_unlock(ctx->ext_ops_mtx);
+        return VELRI_ERR_NOMEM;
+    }
+
+    velri_ext_op_entry *ent = &ctx->ext_ops[n];
+    memset(ent, 0, sizeof(*ent));
+    snprintf(ent->name, sizeof(ent->name), "%s", desc->name);
+    ent->desc = *desc;
+    ent->desc.name = ent->name;
+    if (desc->spirv_encode) {
+        for (uint32_t i = 0U; i < desc->num_spirv_shaders; ++i) {
+            snprintf(ent->entry_names[i], sizeof(ent->entry_names[i]), "%s",
+                     desc->spirv_shaders[i].entry_name);
+            ent->shaders[i] = desc->spirv_shaders[i];
+            ent->shaders[i].entry_name = ent->entry_names[i];
+        }
+        ent->desc.spirv_shaders = ent->shaders;
+    } else {
+        ent->desc.spirv_shaders = nullptr;
+        ent->desc.num_spirv_shaders = 0U;
+    }
+    atomic_store_explicit(&ctx->num_ext_ops, n + 1U, memory_order_release);
+    velri_os_mutex_unlock(ctx->ext_ops_mtx);
+
+    if (out_id) {
+        *out_id = n;
+    }
+    return VELRI_OK;
+}
+
+velri_status velri_context_find_ext_op(const velri_context *ctx, const char *name,
+                                       velri_ext_op_id *out_id) {
+    if (!ctx || !name || name[0] == '\0' || !out_id) {
+        return VELRI_ERR_INVALID;
+    }
+    uint32_t n = atomic_load_explicit(&ctx->num_ext_ops, memory_order_acquire);
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (strcmp(ctx->ext_ops[i].name, name) == 0) {
+            *out_id = i;
+            return VELRI_OK;
+        }
+    }
+    return VELRI_ERR_NOT_FOUND;
+}
+
+const velri_ext_op_desc *velri_context_get_ext_op(const velri_context *ctx, velri_ext_op_id id) {
+    if (!ctx) {
+        return nullptr;
+    }
+    uint32_t n = atomic_load_explicit(&ctx->num_ext_ops, memory_order_acquire);
+    if (id >= n) {
+        return nullptr;
+    }
+    return &ctx->ext_ops[id].desc;
 }

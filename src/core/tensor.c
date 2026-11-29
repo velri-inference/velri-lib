@@ -12,6 +12,7 @@ size_t velri_dtype_bytes(velri_dtype dtype) {
     case VELRI_DTYPE_BF16:
         return 2U;
     case VELRI_DTYPE_I8:
+    case VELRI_DTYPE_U8:
         return 1U;
     default:
         return 0U;
@@ -29,6 +30,8 @@ size_t velri_dtype_align(velri_dtype dtype) {
         return alignof(uint16_t);
     case VELRI_DTYPE_I8:
         return alignof(int8_t);
+    case VELRI_DTYPE_U8:
+        return alignof(uint8_t);
     case VELRI_DTYPE_I32:
         return alignof(int32_t);
     default:

@@ -96,5 +96,13 @@ velri_status velri_cpu_query_operation(const velri_backend_device *dev,
         op->inputs[1].dtype != VELRI_DTYPE_F32) {
         return VELRI_ERR_UNSUPPORTED;
     }
+    if (op->kind == VELRI_OP_CUSTOM) {
+        if (!op->ext_op || !op->ext_op->host_exec) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        if (op->ext_op->host_query) {
+            return op->ext_op->host_query(op, op->ext_op->user_data);
+        }
+    }
     return VELRI_OK;
 }

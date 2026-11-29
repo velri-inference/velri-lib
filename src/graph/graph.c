@@ -148,9 +148,31 @@ velri_status velri_graph_add_op(velri_graph *graph, const velri_op_desc *op,
 
     velri_resolved_op resolved;
     velri_graph_resolve_node(graph, op, &resolved);
-    st = velri_op_validate(&resolved);
-    if (st != VELRI_OK) {
-        return st;
+    if (resolved.kind == VELRI_OP_CUSTOM) {
+        if (resolved.num_inputs == 0U || resolved.num_outputs == 0U ||
+            resolved.raw.attr.custom.params_size > VELRI_EXT_OP_PARAMS_MAX ||
+            resolved.outputs[0].rank == 0U || resolved.outputs[0].dims[0] == 0U ||
+            resolved.outputs[0].dims[0] > (size_t)UINT32_MAX) {
+            return VELRI_ERR_INVALID;
+        }
+        for (uint32_t o = 0U; o < resolved.num_outputs; ++o) {
+            for (uint32_t i = 0U; i < resolved.num_inputs; ++i) {
+                if (resolved.input_present[i] &&
+                    velri_tensor_view_overlaps(&resolved.inputs[i], &resolved.outputs[o])) {
+                    return VELRI_ERR_INVALID;
+                }
+            }
+            for (uint32_t o2 = o + 1U; o2 < resolved.num_outputs; ++o2) {
+                if (velri_tensor_view_overlaps(&resolved.outputs[o], &resolved.outputs[o2])) {
+                    return VELRI_ERR_INVALID;
+                }
+            }
+        }
+    } else {
+        st = velri_op_validate(&resolved);
+        if (st != VELRI_OK) {
+            return st;
+        }
     }
 
     void *buf = nullptr;

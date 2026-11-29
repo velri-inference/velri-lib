@@ -147,6 +147,8 @@ void velri_plan_release(velri_plan *plan) {
         }
         if (!plan->weight_owner) {
             for (uint32_t i = 0U; plan->weight_bindings && i < plan->num_user_storages; ++i) {
+                free(plan->weight_bindings[i].bind_snapshot);
+                plan->weight_bindings[i].bind_snapshot = nullptr;
                 void *packed = plan->weight_bindings[i].packed_mem;
                 if (packed) {
                     velri_device_entry *de = &plan->ctx->devices[plan->storages[i].device_id];

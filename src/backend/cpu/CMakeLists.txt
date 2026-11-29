@@ -339,6 +339,7 @@ set(_cpu_c_sources
     "${_cpu_dir}/memory.c"
     "${_cpu_dir}/pipeline.c"
     "${_cpu_dir}/lowering.c"
+    "${_cpu_dir}/ortho.c"
     "${_cpu_dir}/dispatch.c"
 )
 set_source_files_properties(${_cpu_c_sources} PROPERTIES INCLUDE_DIRECTORIES "${_cpu_dir}")

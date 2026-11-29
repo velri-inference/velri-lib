@@ -24,10 +24,11 @@ static const velri_op_meta k_op_meta[] = {
     [VELRI_OP_GATHER]         = {1U, 2U, 1U, 0x1U, 0x0U, true,  true},
     [VELRI_OP_SLICE_READ]     = {1U, 1U, 1U, 0x1U, 0x0U, true,  false},
     [VELRI_OP_SLICE_WRITE]    = {1U, 1U, 1U, 0x1U, 0x1U, true,  false},
+    [VELRI_OP_CUSTOM]         = {1U, VELRI_OP_MAX_INPUTS, 1U, 0x0U, 0x0U, false, true},
 };
 
-static_assert(sizeof(k_op_meta) / sizeof(k_op_meta[0]) == 15U,
-              "k_op_meta must cover all 15 pure MatOp velri_op_kind values");
+static_assert(sizeof(k_op_meta) / sizeof(k_op_meta[0]) == 16U,
+              "k_op_meta must cover all velri_op_kind values");
 
 const velri_op_meta *velri_op_get_meta(velri_op_kind kind) {
     unsigned int idx = (unsigned int)kind;
@@ -216,18 +217,22 @@ static velri_status validate_norm_op(const velri_resolved_op *op, float eps, boo
 }
 
 static velri_status validate_linear(const velri_resolved_op *op) {
+    const velri_linear_desc *d = &op->raw.attr.linear.desc;
+    velri_linear_mode mode = velri_linear_classify(d);
+    if (mode == VELRI_LIN_UNSUPPORTED) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (op->num_inputs > 5U) {
+        return VELRI_ERR_INVALID;
+    }
     const velri_tensor_view *x = &op->inputs[0];
     const velri_tensor_view *w = &op->inputs[1];
     const velri_tensor_view *y = &op->outputs[0];
-    const velri_linear_desc *d = &op->raw.attr.linear.desc;
     if (!is_unit_inner_2d(x) || !is_unit_inner_2d(w) || !is_unit_inner_2d(y)) {
         return VELRI_ERR_INVALID;
     }
     if (x->dtype != d->x_dtype || w->dtype != d->w_dtype || y->dtype != d->y_dtype) {
         return VELRI_ERR_INVALID;
-    }
-    if (velri_linear_classify(d) == VELRI_LIN_UNSUPPORTED) {
-        return VELRI_ERR_UNSUPPORTED;
     }
     if (x->dims[1] != w->dims[1] || x->dims[0] != y->dims[0] || w->dims[0] != y->dims[1]) {
         return VELRI_ERR_INVALID;
@@ -397,19 +402,39 @@ static velri_status validate_fwht(const velri_resolved_op *op) {
     const velri_tensor_view *x = &op->inputs[0];
     const velri_tensor_view *y = &op->outputs[0];
     size_t bs = op->raw.attr.fwht.block_size;
-    if (bs != 16U && bs != 32U && bs != 64U && bs != 128U && bs != 256U) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
-    if (x->dtype != VELRI_DTYPE_F32 || !check_same_2d(x, y) ||
-        !velri_tensor_view_no_partial_overlap(x, y) || (x->dims[1] % bs) != 0U) {
+    if (!is_unit_inner_2d(x) || !is_unit_inner_2d(y) || x->dtype != VELRI_DTYPE_F32 ||
+        y->dtype != VELRI_DTYPE_F32 || x->dims[0] != y->dims[0] ||
+        (bs != 1U && y->dims[1] < x->dims[1])) {
         return VELRI_ERR_INVALID;
+    }
+    if (x->dims[1] == y->dims[1] && bs != 0U) {
+        if (!velri_tensor_view_no_partial_overlap(x, y)) {
+            return VELRI_ERR_INVALID;
+        }
+    } else if (velri_tensor_view_overlaps(x, y)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (bs == 0U) {
+        size_t k = y->dims[1];
+        size_t p2 = k & (~k + 1U);
+        size_t q = k / p2;
+        if (p2 < 32U || q > (size_t)VELRI_FWHT_MAX_ODD_Q) {
+            return VELRI_ERR_INVALID;
+        }
+    } else {
+        if (bs != 1U && bs != 16U && bs != 32U && bs != 64U && bs != 128U && bs != 256U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        if ((y->dims[1] % bs) != 0U) {
+            return VELRI_ERR_INVALID;
+        }
     }
     if (op->num_inputs > 1U && op->input_present[1]) {
         velri_dtype sdt = op->raw.attr.fwht.suh_dtype;
         if (sdt != VELRI_DTYPE_F32 && sdt != VELRI_DTYPE_F16) {
             return VELRI_ERR_UNSUPPORTED;
         }
-        if (!check_opt_1d_param(op, 1U, sdt, x->dims[1], y)) {
+        if (!check_opt_1d_param(op, 1U, sdt, y->dims[1], y)) {
             return VELRI_ERR_INVALID;
         }
     }
@@ -483,7 +508,9 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
         return VELRI_ERR_UNSUPPORTED;
     }
     if (op->num_inputs < meta->min_inputs || op->num_inputs > meta->max_inputs ||
-        op->num_outputs != meta->num_outputs) {
+        (op->kind == VELRI_OP_CUSTOM
+             ? (op->num_outputs == 0U || op->num_outputs > VELRI_OP_MAX_OUTPUTS)
+             : (op->num_outputs != meta->num_outputs))) {
         return VELRI_ERR_INVALID;
     }
     for (uint32_t i = 0U; i < op->num_inputs; ++i) {
@@ -556,6 +583,30 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     }
     case VELRI_OP_SLICE_WRITE:
         return validate_slice_write(op);
+    case VELRI_OP_CUSTOM:
+        if (!op->ext_op || !op->ext_op->validate_op ||
+            op->raw.attr.custom.params_size > VELRI_EXT_OP_PARAMS_MAX ||
+            op->outputs[0].rank == 0U || op->outputs[0].dims[0] == 0U ||
+            !fits_u32(op->outputs[0].dims[0])) {
+            return VELRI_ERR_INVALID;
+        }
+        if (op->raw.dynamic_seq && (op->ext_op->flags & VELRI_EXT_OP_FLAG_DYNAMIC_SEQ) == 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        for (uint32_t o = 0U; o < op->num_outputs; ++o) {
+            for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+                if (op->input_present[i] &&
+                    velri_tensor_view_overlaps(&op->inputs[i], &op->outputs[o])) {
+                    return VELRI_ERR_INVALID;
+                }
+            }
+            for (uint32_t o2 = o + 1U; o2 < op->num_outputs; ++o2) {
+                if (velri_tensor_view_overlaps(&op->outputs[o], &op->outputs[o2])) {
+                    return VELRI_ERR_INVALID;
+                }
+            }
+        }
+        return op->ext_op->validate_op(op, op->ext_op->user_data);
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

@@ -461,6 +461,26 @@ static velri_status lower_graph_node(velri_plan_builder *pb, const velri_graph *
                                      weight_shadow_cache *wcache) {
     velri_resolved_op resolved;
     velri_graph_resolve_node(graph, &node->desc, &resolved);
+    if (resolved.kind == VELRI_OP_CUSTOM) {
+        const velri_ext_op_desc *ext =
+            velri_context_get_ext_op(pb->plan->ctx, resolved.raw.attr.custom.ext_op_id);
+        if (!ext) {
+            return VELRI_ERR_NOT_FOUND;
+        }
+        resolved.ext_op = ext;
+        for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) {
+            if ((ext->weight_storage_mask & (1U << i)) != 0U) {
+                if (i >= resolved.num_inputs || !resolved.input_present[i] ||
+                    graph->storages[resolved.inputs[i].storage_id].kind != VELRI_STORAGE_WEIGHT) {
+                    return VELRI_ERR_INVALID;
+                }
+            }
+        }
+        velri_status vst = velri_op_validate(&resolved);
+        if (vst != VELRI_OK) {
+            return vst;
+        }
+    }
 
     velri_device_id chosen_dev = 0U;
     velri_status st = select_node_device(pb->plan->ctx, &resolved, node->device_id,

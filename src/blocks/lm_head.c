@@ -86,6 +86,45 @@ velri_tensor velri_block_lm_head(velri_builder *b, velri_tensor x, const velri_l
         }
     }
 
+    velri_dtype out_dtype = velri_blocks_linear_out_dtype(h.dtype, spec->dtype);
+    const size_t dim_logits[2] = {h.dims[0], spec->vocab_size};
+    logits = velri_b_output(b, out_dtype, 2U, dim_logits);
+    if (!logits.valid) {
+        goto cleanup;
+    }
+    logits.is_seq_dynamic = h.is_seq_dynamic;
+
+    const char *custom_w_name = spec->tie_to ? spec->tie_to : spec->weight_name;
+    if (custom_w_name && b->custom_linear_fn && out_dtype == VELRI_DTYPE_F32) {
+        char b_name[VELRI_MANIFEST_NAME_MAX];
+        const char *bias_arg = nullptr;
+        if (spec->has_bias) {
+            if (!format_lm_head_bias_name(b, b_name, spec->weight_name)) {
+                goto cleanup;
+            }
+            bias_arg = b_name;
+        }
+        velri_tensor custom_out = VELRI_TENSOR_NONE;
+        if (b->custom_linear_fn(b, custom_w_name, bias_arg, h, logits, spec->vocab_size,
+                                spec->tie_to != nullptr, b->custom_linear_user, &custom_out)) {
+            if (b->err != VELRI_OK) {
+                goto cleanup;
+            }
+            if (!custom_out.valid || custom_out.storage_id != logits.storage_id ||
+                custom_out.view_id != logits.view_id || custom_out.dtype != out_dtype ||
+                custom_out.rank != 2U || custom_out.dims[0] != h.dims[0] ||
+                custom_out.dims[1] != spec->vocab_size) {
+                velri_b_set_error(b, VELRI_ERR_INVALID);
+                goto cleanup;
+            }
+            out = custom_out;
+            goto cleanup;
+        }
+        if (b->err != VELRI_OK) {
+            goto cleanup;
+        }
+    }
+
     const size_t dim_w[2] = {spec->vocab_size, spec->dim};
     velri_tensor lm_head_w =
         velri_b_weight_tied(b, spec->weight_name, spec->tie_to, spec->dtype, 2U, dim_w);
@@ -93,7 +132,6 @@ velri_tensor velri_block_lm_head(velri_builder *b, velri_tensor x, const velri_l
         goto cleanup;
     }
 
-    velri_dtype out_dtype = velri_blocks_linear_out_dtype(h.dtype, spec->dtype);
     velri_tensor lm_head_b = VELRI_TENSOR_NONE;
     if (spec->has_bias) {
         char b_name[VELRI_MANIFEST_NAME_MAX];
@@ -107,12 +145,6 @@ velri_tensor velri_block_lm_head(velri_builder *b, velri_tensor x, const velri_l
         }
     }
 
-    const size_t dim_logits[2] = {h.dims[0], spec->vocab_size};
-    logits = velri_b_output(b, out_dtype, 2U, dim_logits);
-    if (!logits.valid) {
-        goto cleanup;
-    }
-    logits.is_seq_dynamic = h.is_seq_dynamic;
     velri_projection_input input = velri_blocks_projection_input(b, h, spec->dtype);
     const char *scale_base = spec->weight_name ? spec->weight_name : spec->tie_to;
     velri_tensor scale = velri_blocks_weight_scale(b, nullptr, scale_base, "_scale", lm_head_w);
