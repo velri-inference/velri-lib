@@ -8,14 +8,17 @@
 #include "os.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #if defined(__linux__)
-#include <errno.h>
 #include <sched.h>
-#include <stdio.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -652,3 +655,176 @@ void velri_os_cpu_relax(void) {
 }
 
 size_t velri_os_ctz64(uint64_t x) { return x ? (size_t)__builtin_ctzll(x) : 64U; }
+
+/* ---- Persistent Per-User Binary Cache Files ---- */
+
+static bool cache_filename_valid(const char *filename) {
+    if (!filename || filename[0] == '\0' || filename[0] == '.') {
+        return false;
+    }
+    for (const char *p = filename; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
+    const char *explicit_dir = getenv("VELRI_CACHE_DIR");
+    if (explicit_dir && explicit_dir[0] != '\0') {
+        int n = snprintf(out, cap, "%s", explicit_dir);
+        if (n <= 0 || (size_t)n >= cap) {
+            return false;
+        }
+        if (create_dirs) {
+            (void)mkdir(out, 0700);
+        }
+        return true;
+    }
+
+    char base[512];
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(base, sizeof(base), "%s", xdg);
+        if (n <= 0 || (size_t)n >= sizeof(base)) {
+            return false;
+        }
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') {
+            return false;
+        }
+        int n = snprintf(base, sizeof(base), "%s/.cache", home);
+        if (n <= 0 || (size_t)n >= sizeof(base)) {
+            return false;
+        }
+    }
+    if (create_dirs) {
+        (void)mkdir(base, 0700);
+    }
+    int n = snprintf(out, cap, "%s/velri", base);
+    if (n <= 0 || (size_t)n >= cap) {
+        return false;
+    }
+    if (create_dirs) {
+        (void)mkdir(out, 0700);
+    }
+    return true;
+}
+
+bool velri_os_cache_read(const char *filename, size_t max_bytes, void **out_data,
+                         size_t *out_bytes) {
+    if (!out_data || !out_bytes) {
+        return false;
+    }
+    *out_data = nullptr;
+    *out_bytes = 0U;
+    if (!cache_filename_valid(filename) || max_bytes == 0U) {
+        return false;
+    }
+
+    char dir[640];
+    if (!resolve_cache_dir(dir, sizeof(dir), false)) {
+        return false;
+    }
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, filename);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        close(fd);
+        return false;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
+    size_t got = 0U;
+    while (got < sz) {
+        ssize_t r = read(fd, buf + got, sz - got);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            close(fd);
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != sz) {
+        free(buf);
+        return false;
+    }
+    *out_data = buf;
+    *out_bytes = sz;
+    return true;
+}
+
+bool velri_os_cache_write_atomic(const char *filename, const void *data, size_t bytes) {
+    if (!cache_filename_valid(filename) || !data || bytes == 0U) {
+        return false;
+    }
+    char dir[640];
+    if (!resolve_cache_dir(dir, sizeof(dir), true)) {
+        return false;
+    }
+    char path[1024];
+    char tmp_path[1120];
+    static _Atomic uint32_t g_tmp_seq = 0U;
+    uint32_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1U, memory_order_relaxed);
+    int n1 = snprintf(path, sizeof(path), "%s/%s", dir, filename);
+    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.tmp.%ld.%u", dir, filename,
+                      (long)getpid(), (unsigned)seq);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(path) || n2 <= 0 || (size_t)n2 >= sizeof(tmp_path)) {
+        return false;
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    const uint8_t *src = (const uint8_t *)data;
+    size_t written = 0U;
+    while (written < bytes) {
+        ssize_t w = write(fd, src + written, bytes - written);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            (void)unlink(tmp_path);
+            return false;
+        }
+        if (w == 0) {
+            close(fd);
+            (void)unlink(tmp_path);
+            return false;
+        }
+        written += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
+}

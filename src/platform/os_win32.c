@@ -7,6 +7,7 @@
 
 #include <malloc.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -274,4 +275,143 @@ size_t velri_os_ctz64(uint64_t x) {
 #else
     return (size_t)__builtin_ctzll(x);
 #endif
+}
+
+/* ---- Persistent Per-User Binary Cache Files ---- */
+
+static bool cache_filename_valid(const char *filename) {
+    if (!filename || filename[0] == '\0' || filename[0] == '.') {
+        return false;
+    }
+    for (const char *p = filename; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
+    char base[512];
+    DWORD got = GetEnvironmentVariableA("VELRI_CACHE_DIR", base, (DWORD)sizeof(base));
+    if (got > 0U && got < (DWORD)sizeof(base)) {
+        int n = snprintf(out, cap, "%s", base);
+        if (n <= 0 || (size_t)n >= cap) {
+            return false;
+        }
+        if (create_dirs) {
+            (void)CreateDirectoryA(out, nullptr);
+        }
+        return true;
+    }
+    got = GetEnvironmentVariableA("LOCALAPPDATA", base, (DWORD)sizeof(base));
+    if (got == 0U || got >= (DWORD)sizeof(base)) {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s\\velri", base);
+    if (n <= 0 || (size_t)n >= cap) {
+        return false;
+    }
+    if (create_dirs) {
+        (void)CreateDirectoryA(out, nullptr);
+    }
+    return true;
+}
+
+bool velri_os_cache_read(const char *filename, size_t max_bytes, void **out_data,
+                         size_t *out_bytes) {
+    if (!out_data || !out_bytes) {
+        return false;
+    }
+    *out_data = nullptr;
+    *out_bytes = 0U;
+    if (!cache_filename_valid(filename) || max_bytes == 0U) {
+        return false;
+    }
+    char dir[640];
+    if (!resolve_cache_dir(dir, sizeof(dir), false)) {
+        return false;
+    }
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s\\%s", dir, filename);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0 ||
+        (uint64_t)fsz.QuadPart > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        return false;
+    }
+    size_t sz = (size_t)fsz.QuadPart;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) {
+        CloseHandle(h);
+        return false;
+    }
+    size_t got = 0U;
+    while (got < sz) {
+        size_t rem = sz - got;
+        DWORD req = (rem > (size_t)MAXDWORD) ? MAXDWORD : (DWORD)rem;
+        DWORD nread = 0U;
+        if (!ReadFile(h, buf + got, req, &nread, nullptr) || nread == 0U) {
+            free(buf);
+            CloseHandle(h);
+            return false;
+        }
+        got += (size_t)nread;
+    }
+    CloseHandle(h);
+    *out_data = buf;
+    *out_bytes = sz;
+    return true;
+}
+
+bool velri_os_cache_write_atomic(const char *filename, const void *data, size_t bytes) {
+    if (!cache_filename_valid(filename) || !data || bytes == 0U) {
+        return false;
+    }
+    char dir[640];
+    if (!resolve_cache_dir(dir, sizeof(dir), true)) {
+        return false;
+    }
+    char path[1024];
+    char tmp_path[1120];
+    static _Atomic uint32_t g_tmp_seq = 0U;
+    uint32_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1U, memory_order_relaxed);
+    int n1 = snprintf(path, sizeof(path), "%s\\%s", dir, filename);
+    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s\\.%s.tmp.%lu.%u", dir, filename,
+                      (unsigned long)GetCurrentProcessId(), (unsigned)seq);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(path) || n2 <= 0 || (size_t)n2 >= sizeof(tmp_path)) {
+        return false;
+    }
+    HANDLE h = CreateFileA(tmp_path, GENERIC_WRITE, 0U, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const uint8_t *src = (const uint8_t *)data;
+    size_t written = 0U;
+    while (written < bytes) {
+        size_t rem = bytes - written;
+        DWORD req = (rem > (size_t)MAXDWORD) ? MAXDWORD : (DWORD)rem;
+        DWORD nw = 0U;
+        if (!WriteFile(h, src + written, req, &nw, nullptr) || nw == 0U) {
+            CloseHandle(h);
+            (void)DeleteFileA(tmp_path);
+            return false;
+        }
+        written += (size_t)nw;
+    }
+    CloseHandle(h);
+    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
+        (void)DeleteFileA(tmp_path);
+        return false;
+    }
+    return true;
 }

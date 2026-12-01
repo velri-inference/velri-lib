@@ -24,7 +24,9 @@ enum {
     VK_UPLOAD_RING_SLOTS      = 4U,
     VK_UPLOAD_SLOT_MAX_BYTES  = 16U * 1024U * 1024U,
     VK_UPLOAD_UMA_SLOT_BYTES  = 4U * 1024U * 1024U,
+    VK_UPLOAD_PREWARM_MIN_BYTES = 4U * 1024U * 1024U,
     VK_UPLOAD_PACK_ALIGN      = 64U,
+    VK_PIPE_CACHE_MAX_BYTES   = 64U * 1024U * 1024U,
     VK_MAX_PC_BYTES           = 128U,
     VK_MAX_DISPATCH_STAGES    = 3U,
     VK_MIN_BUF_ALIGN_BYTES    = 16U,
@@ -209,6 +211,9 @@ enum {
     X(vkDestroyShaderModule)                         \
     X(vkCreatePipelineLayout)                        \
     X(vkDestroyPipelineLayout)                       \
+    X(vkCreatePipelineCache)                         \
+    X(vkDestroyPipelineCache)                        \
+    X(vkGetPipelineCacheData)                        \
     X(vkCreateComputePipelines)                      \
     X(vkDestroyPipeline)                             \
     X(vkCmdBindPipeline)                             \
@@ -349,10 +354,6 @@ typedef struct {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
-    VkBuffer buf;
-    VkDeviceMemory mem;
-    void *map;
-    size_t cap;
     size_t used;
     VkBuffer last_dst_buf;
     size_t last_dst_end;
@@ -378,6 +379,10 @@ struct velri_backend_device {
     VkDevice device;
     VkQueue queue;
     VkPipelineLayout pipe_layout;
+    VkPipelineCache pipe_cache;
+    char pipe_cache_file[128];
+    size_t pipe_cache_saved_bytes;
+    bool pipe_cache_dirty;
     VkPipeline pipes[PIPE_COUNT];
     vk_ext_pipe_entry *ext_pipes;
     uint32_t num_ext_pipes;
@@ -396,7 +401,11 @@ struct velri_backend_device {
     void *stage_map;
     size_t stage_cap;
 
-    /* Pipelined write-combined async upload ring (lazily allocated per slot under `mtx`). */
+    /* Pipelined write-combined async upload ring (single contiguous buffer sliced across slots). */
+    VkBuffer upload_buf;
+    VkDeviceMemory upload_mem;
+    void *upload_map;
+    size_t upload_slot_cap;
     vk_upload_slot upload_ring[VK_UPLOAD_RING_SLOTS];
     uint32_t upload_cur;
 
@@ -508,6 +517,7 @@ static inline void velri_vk_release_completion_locked(velri_backend_device *dev,
 velri_status velri_vk_activate_locked(velri_backend_device *dev);
 velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *out_pool,
                                     VkCommandBuffer *out_cmd, VkFence *out_fence);
+void velri_vk_save_pipe_cache_locked(velri_backend_device *dev);
 const velri_backend_vtable *velri_backend_vulkan_vtable(void);
 
 /* memory.c */

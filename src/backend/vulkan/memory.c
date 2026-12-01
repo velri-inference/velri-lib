@@ -290,15 +290,6 @@ velri_status velri_vk_init_staging_buffer(velri_backend_device *dev) {
 /* ---- 2b. Pipelined Write-Combined Async Upload Ring ---- */
 
 static void destroy_upload_slot_locked(velri_backend_device *dev, vk_upload_slot *s) {
-    if (s->map && s->mem && dev->vkUnmapMemory) {
-        dev->vkUnmapMemory(dev->device, s->mem);
-    }
-    if (s->buf && dev->vkDestroyBuffer) {
-        dev->vkDestroyBuffer(dev->device, s->buf, nullptr);
-    }
-    if (s->mem && dev->vkFreeMemory) {
-        dev->vkFreeMemory(dev->device, s->mem, nullptr);
-    }
     if (s->fence && dev->vkDestroyFence) {
         dev->vkDestroyFence(dev->device, s->fence, nullptr);
     }
@@ -315,15 +306,31 @@ void velri_vk_destroy_upload_ring_locked(velri_backend_device *dev) {
     for (uint32_t i = 0U; i < VK_UPLOAD_RING_SLOTS; ++i) {
         destroy_upload_slot_locked(dev, &dev->upload_ring[i]);
     }
+    if (dev->upload_map && dev->upload_mem && dev->vkUnmapMemory) {
+        dev->vkUnmapMemory(dev->device, dev->upload_mem);
+    }
+    if (dev->upload_buf && dev->vkDestroyBuffer) {
+        dev->vkDestroyBuffer(dev->device, dev->upload_buf, nullptr);
+    }
+    if (dev->upload_mem && dev->vkFreeMemory) {
+        dev->vkFreeMemory(dev->device, dev->upload_mem, nullptr);
+    }
+    dev->upload_buf = VK_NULL_HANDLE;
+    dev->upload_mem = VK_NULL_HANDLE;
+    dev->upload_map = nullptr;
+    dev->upload_slot_cap = 0U;
     dev->upload_cur = 0U;
 }
 
 /* Uploads are write-only from the CPU, so prefer uncached write-combined host memory
  * (`HOST_VISIBLE | HOST_COHERENT` without `HOST_CACHED`) to avoid CPU cache pollution
  * and maximize PCIe DMA throughput; fall back to any coherent host memory (e.g. UMA). */
-static velri_status bind_upload_slot_memory(velri_backend_device *dev, vk_upload_slot *s) {
+static velri_status bind_upload_ring_memory_locked(velri_backend_device *dev, VkBuffer buf,
+                                                   VkDeviceMemory *out_mem, void **out_map) {
+    *out_mem = VK_NULL_HANDLE;
+    *out_map = nullptr;
     VkMemoryRequirements req;
-    dev->vkGetBufferMemoryRequirements(dev->device, s->buf, &req);
+    dev->vkGetBufferMemoryRequirements(dev->device, buf, &req);
     const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t available = req.memoryTypeBits;
@@ -358,59 +365,82 @@ static velri_status bind_upload_slot_memory(velri_backend_device *dev, vk_upload
             dev->vkFreeMemory(dev->device, memory, nullptr);
             continue;
         }
-        if (dev->vkBindBufferMemory(dev->device, s->buf, memory, 0) != VK_SUCCESS) {
+        if (dev->vkBindBufferMemory(dev->device, buf, memory, 0) != VK_SUCCESS) {
             dev->vkUnmapMemory(dev->device, memory);
             dev->vkFreeMemory(dev->device, memory, nullptr);
             break;
         }
-        s->mem = memory;
-        s->map = mapped;
+        *out_mem = memory;
+        *out_map = mapped;
         return VELRI_OK;
     }
     return st;
 }
 
-static velri_status ensure_upload_slot_locked(velri_backend_device *dev, uint32_t idx) {
-    vk_upload_slot *s = &dev->upload_ring[idx];
-    if (s->buf != VK_NULL_HANDLE) {
+/* Allocate all `VK_UPLOAD_RING_SLOTS` slices in one contiguous host-mapped buffer and pre-fault
+ * every 4 KiB page so weight streaming hits peak PCIe DMA speed from byte 0 with zero lazy
+ * `vkAllocateMemory` stalls or cold PTE faults during the first 64 MiB. */
+static velri_status ensure_upload_ring_locked(velri_backend_device *dev) {
+    if (dev->upload_buf != VK_NULL_HANDLE) {
         return VELRI_OK;
     }
-    velri_status st = velri_vk_init_cmd_slot(dev, &s->pool, &s->cmd, &s->fence);
-    if (st != VELRI_OK) {
-        return st;
-    }
-
-    const size_t max_sz = dev->caps.is_uma ? VK_UPLOAD_UMA_SLOT_BYTES : VK_UPLOAD_SLOT_MAX_BYTES;
-    static const size_t k_sizes[] = {
+    const size_t max_slot = dev->caps.is_uma ? VK_UPLOAD_UMA_SLOT_BYTES : VK_UPLOAD_SLOT_MAX_BYTES;
+    static const size_t k_slot_sizes[] = {
         VK_UPLOAD_SLOT_MAX_BYTES, VK_UPLOAD_UMA_SLOT_BYTES, 1U * 1024U * 1024U, 256U * 1024U
     };
-    for (size_t i = 0U; i < sizeof(k_sizes) / sizeof(k_sizes[0]); ++i) {
-        size_t sz = k_sizes[i];
-        if (sz > max_sz) {
+
+    velri_status st = VELRI_ERR_NOMEM;
+    for (size_t i = 0U; i < sizeof(k_slot_sizes) / sizeof(k_slot_sizes[0]); ++i) {
+        size_t slot_sz = k_slot_sizes[i];
+        if (slot_sz > max_slot) {
             continue;
         }
+        size_t total_sz = slot_sz * (size_t)VK_UPLOAD_RING_SLOTS;
+        VkBuffer buf = VK_NULL_HANDLE;
         VkBufferCreateInfo b_ci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = (VkDeviceSize)sz,
+            .size = (VkDeviceSize)total_sz,
             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         };
-        if (dev->vkCreateBuffer(dev->device, &b_ci, nullptr, &s->buf) != VK_SUCCESS) {
+        if (dev->vkCreateBuffer(dev->device, &b_ci, nullptr, &buf) != VK_SUCCESS) {
             continue;
         }
-        st = bind_upload_slot_memory(dev, s);
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *map = nullptr;
+        st = bind_upload_ring_memory_locked(dev, buf, &mem, &map);
         if (st == VELRI_OK) {
-            s->cap = sz;
-            return VELRI_OK;
-        }
-        dev->vkDestroyBuffer(dev->device, s->buf, nullptr);
-        s->buf = VK_NULL_HANDLE;
-        if (st == VELRI_ERR_UNSUPPORTED) {
+            dev->upload_buf = buf;
+            dev->upload_mem = mem;
+            dev->upload_map = map;
+            dev->upload_slot_cap = slot_sz;
             break;
         }
+        dev->vkDestroyBuffer(dev->device, buf, nullptr);
+        if (st == VELRI_ERR_UNSUPPORTED) {
+            return st;
+        }
     }
-    destroy_upload_slot_locked(dev, s);
-    return (st == VELRI_OK) ? VELRI_ERR_NOMEM : st;
+    if (dev->upload_buf == VK_NULL_HANDLE) {
+        return (st == VELRI_OK) ? VELRI_ERR_NOMEM : st;
+    }
+
+    for (uint32_t i = 0U; i < VK_UPLOAD_RING_SLOTS; ++i) {
+        vk_upload_slot *s = &dev->upload_ring[i];
+        st = velri_vk_init_cmd_slot(dev, &s->pool, &s->cmd, &s->fence);
+        if (st != VELRI_OK) {
+            velri_vk_destroy_upload_ring_locked(dev);
+            return st;
+        }
+    }
+
+    /* Pre-fault every 4 KiB page of the mapped staging ring upfront. */
+    size_t total_sz = dev->upload_slot_cap * (size_t)VK_UPLOAD_RING_SLOTS;
+    volatile uint8_t *vp = (volatile uint8_t *)dev->upload_map;
+    for (size_t off = 0U; off < total_sz; off += 4096U) {
+        vp[off] = 0U;
+    }
+    return VELRI_OK;
 }
 
 static velri_status submit_upload_slot_locked(velri_backend_device *dev, vk_upload_slot *s) {
@@ -565,6 +595,10 @@ velri_status velri_vk_alloc(velri_backend_device *dev, size_t bytes, size_t alig
     vk_buf *buf = nullptr;
     velri_os_mutex_lock(dev->mtx);
     velri_status st = velri_vk_alloc_buf_locked(dev, bytes, align, &buf);
+    if (st == VELRI_OK && arena_kind == VELRI_ARENA_WEIGHT &&
+        bytes >= VK_UPLOAD_PREWARM_MIN_BYTES) {
+        (void)ensure_upload_ring_locked(dev);
+    }
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) {
         return st;
@@ -607,17 +641,19 @@ void velri_vk_record_readback(velri_backend_device *dev, VkCommandBuffer cmd, Vk
 static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const vk_buf *vb,
                                               size_t dst_offset, const void *src_ram,
                                               size_t bytes) {
+    velri_status st = ensure_upload_ring_locked(dev);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    const size_t slot_cap = dev->upload_slot_cap;
     size_t done = 0U;
     while (done < bytes) {
-        velri_status st = ensure_upload_slot_locked(dev, dev->upload_cur);
-        if (st != VELRI_OK) {
-            return st;
-        }
-        vk_upload_slot *s = &dev->upload_ring[dev->upload_cur];
+        uint32_t cur_idx = dev->upload_cur;
+        vk_upload_slot *s = &dev->upload_ring[cur_idx];
         size_t slot_off = 0U;
         if (s->recording && s->used > 0U) {
             slot_off = (s->used + (VK_UPLOAD_PACK_ALIGN - 1U)) & ~(size_t)(VK_UPLOAD_PACK_ALIGN - 1U);
-            if (slot_off >= s->cap) {
+            if (slot_off >= slot_cap) {
                 st = submit_upload_slot_locked(dev, s);
                 if (st != VELRI_OK) {
                     return st;
@@ -633,12 +669,13 @@ static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const v
             slot_off = 0U;
         }
 
-        size_t avail = s->cap - slot_off;
+        size_t avail = slot_cap - slot_off;
         size_t chunk = bytes - done;
         if (chunk > avail) {
             chunk = avail;
         }
-        memcpy((uint8_t *)s->map + slot_off, (const uint8_t *)src_ram + done, chunk);
+        size_t ring_off = (size_t)cur_idx * slot_cap + slot_off;
+        memcpy((uint8_t *)dev->upload_map + ring_off, (const uint8_t *)src_ram + done, chunk);
         /* Guard against WAW hazards if consecutive batched uploads overwrite an earlier range. */
         if (s->used > 0U &&
             (s->last_dst_buf != vb->buffer || dst_offset + done < s->last_dst_end)) {
@@ -652,18 +689,18 @@ static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const v
                                       0U, nullptr);
         }
         VkBufferCopy region = {
-            .srcOffset = (VkDeviceSize)slot_off,
+            .srcOffset = (VkDeviceSize)ring_off,
             .dstOffset = (VkDeviceSize)(dst_offset + done),
             .size = (VkDeviceSize)chunk,
         };
-        dev->vkCmdCopyBuffer(s->cmd, s->buf, vb->buffer, 1U, &region);
+        dev->vkCmdCopyBuffer(s->cmd, dev->upload_buf, vb->buffer, 1U, &region);
         s->used = slot_off + chunk;
         s->last_dst_buf = vb->buffer;
         s->last_dst_end = dst_offset + done + chunk;
         done += chunk;
 
         /* Immediately dispatch filled slots so GPU PCIe DMA overlaps the next CPU copy. */
-        if (s->used >= s->cap) {
+        if (s->used >= slot_cap) {
             st = submit_upload_slot_locked(dev, s);
             if (st != VELRI_OK) {
                 return st;
@@ -758,6 +795,7 @@ velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size
     }
 
     velri_os_mutex_lock(dev->mtx);
+    velri_vk_save_pipe_cache_locked(dev);
     velri_status st = velri_vk_flush_uploads_locked(dev, false);
     if (st == VELRI_OK) {
         st = xfer_begin_locked(dev);

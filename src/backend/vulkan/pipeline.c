@@ -142,12 +142,13 @@ VkPipeline velri_vk_get_pipe_locked(velri_backend_device *dev, int id) {
     };
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult res =
-        dev->vkCreateComputePipelines(dev->device, VK_NULL_HANDLE, 1U, &p_ci, nullptr, &pipe);
+        dev->vkCreateComputePipelines(dev->device, dev->pipe_cache, 1U, &p_ci, nullptr, &pipe);
     dev->vkDestroyShaderModule(dev->device, sm, nullptr);
     if (res != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
     dev->pipes[id] = pipe;
+    dev->pipe_cache_dirty = true;
     return pipe;
 }
 
@@ -227,7 +228,7 @@ VkPipeline velri_vk_get_ext_pipe_locked(velri_backend_device *dev,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult res =
-        dev->vkCreateComputePipelines(dev->device, VK_NULL_HANDLE, 1U, &p_ci, nullptr, &pipe);
+        dev->vkCreateComputePipelines(dev->device, dev->pipe_cache, 1U, &p_ci, nullptr, &pipe);
     dev->vkDestroyShaderModule(dev->device, sm, nullptr);
     if (res != VK_SUCCESS) {
         return VK_NULL_HANDLE;
@@ -238,6 +239,7 @@ VkPipeline velri_vk_get_ext_pipe_locked(velri_backend_device *dev,
     ent->bytes = sh->spirv_bytes;
     snprintf(ent->entry, sizeof(ent->entry), "%s", sh->entry_name);
     ent->pipe = pipe;
+    dev->pipe_cache_dirty = true;
     return pipe;
 }
 

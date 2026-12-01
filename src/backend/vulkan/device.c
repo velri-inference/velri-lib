@@ -597,11 +597,80 @@ velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *ou
 
 /* ---- 2. Device Lifecycle ---- */
 
+static void format_pipe_cache_filename(const VkPhysicalDeviceProperties *props, char *out,
+                                       size_t cap) {
+    char uuid_hex[VK_UUID_SIZE * 2U + 1U];
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0U; i < VK_UUID_SIZE; ++i) {
+        uint8_t b = props->pipelineCacheUUID[i];
+        uuid_hex[i * 2U] = k_hex[b >> 4U];
+        uuid_hex[i * 2U + 1U] = k_hex[b & 0x0FU];
+    }
+    uuid_hex[VK_UUID_SIZE * 2U] = '\0';
+    snprintf(out, cap, "vk_pipe_cache_%04x_%04x_%08x_%s.bin", (unsigned)props->vendorID,
+             (unsigned)props->deviceID, (unsigned)props->driverVersion, uuid_hex);
+}
+
+static void init_pipeline_cache(velri_backend_device *dev) {
+    void *init_data = nullptr;
+    size_t init_bytes = 0U;
+    if (dev->pipe_cache_file[0] != '\0') {
+        (void)velri_os_cache_read(dev->pipe_cache_file, VK_PIPE_CACHE_MAX_BYTES, &init_data,
+                                  &init_bytes);
+    }
+    VkPipelineCacheCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = init_bytes,
+        .pInitialData = init_data,
+    };
+    VkResult res = dev->vkCreatePipelineCache(dev->device, &ci, nullptr, &dev->pipe_cache);
+    free(init_data);
+    if (res != VK_SUCCESS && init_bytes > 0U) {
+        ci.initialDataSize = 0U;
+        ci.pInitialData = nullptr;
+        init_bytes = 0U;
+        res = dev->vkCreatePipelineCache(dev->device, &ci, nullptr, &dev->pipe_cache);
+    }
+    if (res == VK_SUCCESS) {
+        dev->pipe_cache_saved_bytes = init_bytes;
+        dev->pipe_cache_dirty = false;
+    } else {
+        dev->pipe_cache = VK_NULL_HANDLE;
+        dev->pipe_cache_saved_bytes = 0U;
+        dev->pipe_cache_dirty = false;
+    }
+}
+
+void velri_vk_save_pipe_cache_locked(velri_backend_device *dev) {
+    if (!dev || !dev->device || !dev->pipe_cache || !dev->pipe_cache_dirty ||
+        dev->pipe_cache_file[0] == '\0' || !dev->vkGetPipelineCacheData) {
+        return;
+    }
+    dev->pipe_cache_dirty = false;
+    size_t sz = 0U;
+    if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, nullptr) != VK_SUCCESS ||
+        sz == 0U || sz > VK_PIPE_CACHE_MAX_BYTES || sz == dev->pipe_cache_saved_bytes) {
+        return;
+    }
+    void *buf = malloc(sz);
+    if (!buf) {
+        return;
+    }
+    if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, buf) == VK_SUCCESS &&
+        sz > 0U && sz != dev->pipe_cache_saved_bytes) {
+        if (velri_os_cache_write_atomic(dev->pipe_cache_file, buf, sz)) {
+            dev->pipe_cache_saved_bytes = sz;
+        }
+    }
+    free(buf);
+}
+
 static void release_logical_device(velri_backend_device *dev) {
     if (dev->device) {
         if (dev->queue && dev->vkQueueWaitIdle) {
             dev->vkQueueWaitIdle(dev->queue);
         }
+        velri_vk_save_pipe_cache_locked(dev);
         velri_vk_free_buf_locked(dev, dev->splitk_buf);
         dev->splitk_buf = nullptr;
         velri_vk_free_all_step_slabs_locked(dev);
@@ -629,6 +698,10 @@ static void release_logical_device(velri_backend_device *dev) {
         dev->ext_pipes = nullptr;
         dev->num_ext_pipes = 0U;
         dev->cap_ext_pipes = 0U;
+        if (dev->pipe_cache && dev->vkDestroyPipelineCache) {
+            dev->vkDestroyPipelineCache(dev->device, dev->pipe_cache, nullptr);
+            dev->pipe_cache = VK_NULL_HANDLE;
+        }
         if (dev->pipe_layout && dev->vkDestroyPipelineLayout) {
             dev->vkDestroyPipelineLayout(dev->device, dev->pipe_layout, nullptr);
         }
@@ -704,6 +777,7 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
         return VELRI_ERR_NOMEM;
     }
 
+    init_pipeline_cache(dev);
     return velri_vk_init_staging_buffer(dev);
 }
 
@@ -857,6 +931,8 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &props2);
     dev->inst.vkGetPhysicalDeviceMemoryProperties(dev->phys, &dev->mem_props);
     populate_device_caps(dev, &props2, &sg_props);
+    format_pipe_cache_filename(&props2.properties, dev->pipe_cache_file,
+                               sizeof(dev->pipe_cache_file));
     dev->caps.preferred_prefill_chunk = prefill_chunk;
 
     st = probe_features_and_coopmat(dev, &props2.properties.limits, &dev->features);

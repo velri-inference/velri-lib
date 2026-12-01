@@ -88,4 +88,11 @@ void velri_os_caller_guard_leave(const velri_os_affinity_guard *guard);
 void velri_os_cpu_relax(void);
 size_t velri_os_ctz64(uint64_t x);
 
+/* ---- Persistent Per-User Binary Cache Files (Pipeline / Kernel Caches) ---- */
+/* Read `<cache_dir>/velri/<filename>` (capped at `max_bytes`). Caller frees `*out_data` via `free`. */
+bool velri_os_cache_read(const char *filename, size_t max_bytes, void **out_data,
+                         size_t *out_bytes);
+/* Atomically write `<cache_dir>/velri/<filename>` via temp file + rename. */
+bool velri_os_cache_write_atomic(const char *filename, const void *data, size_t bytes);
+
 #endif /* VELRI_PLATFORM_OS_H */
