@@ -605,6 +605,7 @@ static void release_logical_device(velri_backend_device *dev) {
         velri_vk_free_buf_locked(dev, dev->splitk_buf);
         dev->splitk_buf = nullptr;
         velri_vk_free_all_step_slabs_locked(dev);
+        velri_vk_destroy_upload_ring_locked(dev);
         if (dev->stage_map && dev->vkUnmapMemory) {
             dev->vkUnmapMemory(dev->device, dev->stage_mem);
         }

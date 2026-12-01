@@ -21,6 +21,10 @@ enum {
     VK_CMD_RING_SIZE          = 8U,
     VK_MAPPED_IO_MAX_BYTES    = 256U * 1024U, /* Limit use of CPU-visible device memory. */
     VK_STAGE_MAX_BYTES        = 4U * 1024U * 1024U,
+    VK_UPLOAD_RING_SLOTS      = 4U,
+    VK_UPLOAD_SLOT_MAX_BYTES  = 16U * 1024U * 1024U,
+    VK_UPLOAD_UMA_SLOT_BYTES  = 4U * 1024U * 1024U,
+    VK_UPLOAD_PACK_ALIGN      = 64U,
     VK_MAX_PC_BYTES           = 128U,
     VK_MAX_DISPATCH_STAGES    = 3U,
     VK_MIN_BUF_ALIGN_BYTES    = 16U,
@@ -341,6 +345,21 @@ typedef struct {
     VkBool32 shader_int8;
 } vk_probed_feats;
 
+typedef struct {
+    VkCommandPool pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void *map;
+    size_t cap;
+    size_t used;
+    VkBuffer last_dst_buf;
+    size_t last_dst_end;
+    bool recording; /* `cmd` is open and holds >= 1 batched `vkCmdCopyBuffer` */
+    bool pending;   /* submitted to `dev->queue`; wait `fence` before reusing slot */
+} vk_upload_slot;
+
 struct velri_backend_device {
     vk_inst_loader inst;
 #define DECL_DEV_FIELD(NAME) PFN_##NAME NAME;
@@ -368,7 +387,7 @@ struct velri_backend_device {
     velri_os_cond *slot_cv;
     bool splitk_busy;
 
-    /* Dedicated transfer command buffer + bounded staging buffer (under `mtx`). */
+    /* Dedicated readback/zero transfer slot + cached readback staging (under `mtx`). */
     VkCommandPool xfer_pool;
     VkCommandBuffer xfer_cmd;
     VkFence xfer_fence;
@@ -376,6 +395,10 @@ struct velri_backend_device {
     VkDeviceMemory stage_mem;
     void *stage_map;
     size_t stage_cap;
+
+    /* Pipelined write-combined async upload ring (lazily allocated per slot under `mtx`). */
+    vk_upload_slot upload_ring[VK_UPLOAD_RING_SLOTS];
+    uint32_t upload_cur;
 
     /* Async compute submission ring (0-alloc hot path). */
     struct velri_completion ring[VK_CMD_RING_SIZE];
@@ -500,6 +523,8 @@ velri_status velri_vk_alloc_step_slot_locked(velri_backend_device *dev, vk_step_
 void velri_vk_free_step_slot_locked(vk_step_slab *slab, uint32_t slot);
 void velri_vk_free_all_step_slabs_locked(velri_backend_device *dev);
 velri_status velri_vk_init_staging_buffer(velri_backend_device *dev);
+void velri_vk_destroy_upload_ring_locked(velri_backend_device *dev);
+velri_status velri_vk_flush_uploads_locked(velri_backend_device *dev, bool wait_all);
 velri_status velri_vk_alloc(velri_backend_device *dev, size_t bytes, size_t align,
                             velri_arena_kind arena_kind, void **out_mem_handle);
 void velri_vk_free(velri_backend_device *dev, void *mem_handle);

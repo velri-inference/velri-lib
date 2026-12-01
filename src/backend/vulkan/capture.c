@@ -396,7 +396,8 @@ velri_status velri_vk_replay_graph(velri_backend_device *dev, velri_captured_gra
         .commandBufferCount = 1U,
         .pCommandBuffers = &target_cmd,
     };
-    if (dev->vkResetFences(dev->device, 1U, &graph->fence) != VK_SUCCESS ||
+    if (velri_vk_flush_uploads_locked(dev, false) != VELRI_OK ||
+        dev->vkResetFences(dev->device, 1U, &graph->fence) != VK_SUCCESS ||
         dev->vkQueueSubmit(dev->queue, 1U, &si, graph->fence) != VK_SUCCESS) {
         velri_vk_release_completion_locked(dev, &graph->comp);
         velri_os_mutex_unlock(dev->mtx);

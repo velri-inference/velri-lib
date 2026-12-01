@@ -238,6 +238,106 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
     return VELRI_OK;
 }
 
+typedef struct {
+    velri_device_entry *de;
+    void *slab_mem;
+    size_t slab_bytes;
+    size_t base_offset;
+    size_t total_bytes;
+    size_t written;
+} weight_stream_write_ctx;
+
+static velri_status weight_stream_write_chunk(void *raw_ctx, size_t dst_offset, const void *data,
+                                              size_t bytes) {
+    weight_stream_write_ctx *c = (weight_stream_write_ctx *)raw_ctx;
+    if (!c || (bytes > 0U && !data)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (dst_offset != c->written || dst_offset > c->total_bytes ||
+        bytes > c->total_bytes - dst_offset) {
+        return VELRI_ERR_INVALID;
+    }
+    if (bytes == 0U) {
+        return VELRI_OK;
+    }
+    velri_buffer_binding dst = {
+        .mem_handle = c->slab_mem,
+        .byte_offset = c->base_offset + dst_offset,
+        .byte_size = c->slab_bytes,
+        .is_host_ptr = false,
+    };
+    velri_status st = c->de->vt->copy_from_ram(c->de->dev, &dst, data, bytes);
+    if (st == VELRI_OK) {
+        c->written += bytes;
+    }
+    return st;
+}
+
+velri_status velri_plan_bind_weight_stream(velri_plan *plan, velri_storage_id storage_id,
+                                           size_t byte_size, velri_weight_stream_fn stream_fn,
+                                           void *user_ctx) {
+    if (!plan || !stream_fn || storage_id >= plan->num_user_storages) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_plan_storage *ps0 = &plan->storages[storage_id];
+    if (ps0->kind != VELRI_STORAGE_WEIGHT || byte_size != ps0->byte_size) {
+        return VELRI_ERR_INVALID;
+    }
+    if (plan->weight_owner) {
+        if (plan_storage_needs_bind_snapshot(plan, storage_id)) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        velri_status st = validate_custom_weight_bind(plan, storage_id, nullptr, byte_size);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        uint32_t peer_sid = plan->weight_peer_sid ? plan->weight_peer_sid[storage_id] : UINT32_MAX;
+        if (peer_sid == UINT32_MAX) {
+            return VELRI_ERR_INVALID;
+        }
+        return velri_plan_bind_weight_stream(plan->weight_owner, peer_sid, byte_size, stream_fn,
+                                             user_ctx);
+    }
+
+    const velri_plan_storage *ps = &plan->storages[storage_id];
+    velri_plan_weight_binding *wb = &plan->weight_bindings[storage_id];
+    velri_device_entry *de = &plan->ctx->devices[ps->device_id];
+    if (wb->packed_mem || de->caps.is_host_memory ||
+        plan_storage_needs_bind_snapshot(plan, storage_id)) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+
+    velri_status st = validate_custom_weight_bind(plan, storage_id, nullptr, byte_size);
+    if (st != VELRI_OK) {
+        return st;
+    }
+
+    weight_stream_write_ctx wctx = {
+        .de = de,
+        .slab_mem = plan->weight_slabs[ps->device_id][ps->slab_idx],
+        .slab_bytes = plan->weight_slab_bytes[ps->device_id][ps->slab_idx],
+        .base_offset = ps->arena_offset,
+        .total_bytes = ps->byte_size,
+        .written = 0U,
+    };
+    wb->is_bound = false;
+    st = stream_fn(user_ctx, ps->byte_size, weight_stream_write_chunk, &wctx);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (wctx.written != ps->byte_size) {
+        return VELRI_ERR_INVALID;
+    }
+
+    wb->host_ptr = nullptr;
+    wb->bound_bytes = byte_size;
+    free(wb->bind_snapshot);
+    wb->bind_snapshot = nullptr;
+    wb->bind_snapshot_bytes = 0U;
+    wb->is_bound = true;
+    return VELRI_OK;
+}
+
 static void state_group_retain(velri_state_group *sg) {
     if (sg) {
         velri_ref_inc(&sg->refcount);

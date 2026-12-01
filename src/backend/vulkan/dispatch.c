@@ -1552,13 +1552,16 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
             dev->vkResetFences(dev->device, 1U, &slot->fence) != VK_SUCCESS) {
             st = VELRI_ERR_EXEC;
         } else {
-            VkSubmitInfo si = {
-                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                .commandBufferCount = 1U,
-                .pCommandBuffers = &slot->cmd,
-            };
-            if (dev->vkQueueSubmit(dev->queue, 1U, &si, slot->fence) != VK_SUCCESS) {
-                st = VELRI_ERR_EXEC;
+            st = velri_vk_flush_uploads_locked(dev, false);
+            if (st == VELRI_OK) {
+                VkSubmitInfo si = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .commandBufferCount = 1U,
+                    .pCommandBuffers = &slot->cmd,
+                };
+                if (dev->vkQueueSubmit(dev->queue, 1U, &si, slot->fence) != VK_SUCCESS) {
+                    st = VELRI_ERR_EXEC;
+                }
             }
         }
     }
