@@ -24,6 +24,11 @@ public bool is_ptr_aligned16<T, let A : Access>(Ptr<T, A> p) {
     return (uint(addr) & 15u) == 0u;
 }
 
+public bool is_ptr_aligned8<T, let A : Access>(Ptr<T, A> p) {
+    uint64_t addr = spirv_asm { result : $$uint64_t = OpConvertPtrToU $p; };
+    return (uint(addr) & 7u) == 0u;
+}
+
 public bool is_ptr_aligned4<T, let A : Access>(Ptr<T, A> p) {
     uint64_t addr = spirv_asm { result : $$uint64_t = OpConvertPtrToU $p; };
     return (uint(addr) & 3u) == 0u;

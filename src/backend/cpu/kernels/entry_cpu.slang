@@ -365,10 +365,10 @@ import flash_sdpa;
     Ptr<float, Access.Read> bias, uint has_bias,
     Ptr<float> y, uint y_stride,
     uint w0, uint w1, uint n_heads, uint n_groups,
-    uint in_dim, uint out_dim, uint weight_transposed)
+    uint in_dim, uint out_dim, uint weight_transposed, float scale)
 {
     batched_linear_rows_cpu(x, x_stride, w, w_stride, bias, has_bias, y, y_stride,
-                            w0, w1, n_heads, n_groups, in_dim, out_dim, weight_transposed);
+                            w0, w1, n_heads, n_groups, in_dim, out_dim, weight_transposed, scale);
 }
 
 [DllExport] export __extern_cpp void VSYM(bmm_seq_nt_f32)(

@@ -670,6 +670,25 @@ static bool cache_filename_valid(const char *filename) {
     return true;
 }
 
+static void mkdir_parents_posix(const char *path) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    char tmp[1024];
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        return;
+    }
+    for (size_t i = 1U; tmp[i] != '\0'; ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            (void)mkdir(tmp, 0700);
+            tmp[i] = '/';
+        }
+    }
+    (void)mkdir(tmp, 0700);
+}
+
 static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
     const char *explicit_dir = getenv("VELRI_CACHE_DIR");
     if (explicit_dir && explicit_dir[0] != '\0') {
@@ -678,7 +697,7 @@ static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
             return false;
         }
         if (create_dirs) {
-            (void)mkdir(out, 0700);
+            mkdir_parents_posix(out);
         }
         return true;
     }
@@ -700,15 +719,12 @@ static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
             return false;
         }
     }
-    if (create_dirs) {
-        (void)mkdir(base, 0700);
-    }
     int n = snprintf(out, cap, "%s/velri", base);
     if (n <= 0 || (size_t)n >= cap) {
         return false;
     }
     if (create_dirs) {
-        (void)mkdir(out, 0700);
+        mkdir_parents_posix(out);
     }
     return true;
 }

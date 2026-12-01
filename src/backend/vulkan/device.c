@@ -250,6 +250,9 @@ static void populate_device_caps(velri_backend_device *dev,
                                  const VkPhysicalDeviceProperties2 *props2,
                                  const VkPhysicalDeviceSubgroupProperties *sg_props) {
     dev->subgroup_size = sg_props->subgroupSize;
+    if ((sg_props->supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0U) {
+        dev->caps_mask |= VK_CAP_SUBGROUP_VOTE;
+    }
     dev->max_wg_count[0] = props2->properties.limits.maxComputeWorkGroupCount[0];
     dev->max_wg_count[1] = props2->properties.limits.maxComputeWorkGroupCount[1];
     dev->max_wg_count[2] = props2->properties.limits.maxComputeWorkGroupCount[2];
@@ -611,12 +614,26 @@ static void format_pipe_cache_filename(const VkPhysicalDeviceProperties *props, 
              (unsigned)props->deviceID, (unsigned)props->driverVersion, uuid_hex);
 }
 
+static uint64_t fnv1a_64_bytes(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static void init_pipeline_cache(velri_backend_device *dev) {
     void *init_data = nullptr;
     size_t init_bytes = 0U;
+    uint64_t init_hash = 0ULL;
     if (dev->pipe_cache_file[0] != '\0') {
-        (void)velri_os_cache_read(dev->pipe_cache_file, VK_PIPE_CACHE_MAX_BYTES, &init_data,
-                                  &init_bytes);
+        if (velri_os_cache_read(dev->pipe_cache_file, VK_PIPE_CACHE_MAX_BYTES, &init_data,
+                                &init_bytes) &&
+            init_bytes > 0U) {
+            init_hash = fnv1a_64_bytes(init_data, init_bytes);
+        }
     }
     VkPipelineCacheCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -629,14 +646,17 @@ static void init_pipeline_cache(velri_backend_device *dev) {
         ci.initialDataSize = 0U;
         ci.pInitialData = nullptr;
         init_bytes = 0U;
+        init_hash = 0ULL;
         res = dev->vkCreatePipelineCache(dev->device, &ci, nullptr, &dev->pipe_cache);
     }
     if (res == VK_SUCCESS) {
         dev->pipe_cache_saved_bytes = init_bytes;
+        dev->pipe_cache_saved_hash = init_hash;
         dev->pipe_cache_dirty = false;
     } else {
         dev->pipe_cache = VK_NULL_HANDLE;
         dev->pipe_cache_saved_bytes = 0U;
+        dev->pipe_cache_saved_hash = 0ULL;
         dev->pipe_cache_dirty = false;
     }
 }
@@ -646,10 +666,9 @@ void velri_vk_save_pipe_cache_locked(velri_backend_device *dev) {
         dev->pipe_cache_file[0] == '\0' || !dev->vkGetPipelineCacheData) {
         return;
     }
-    dev->pipe_cache_dirty = false;
     size_t sz = 0U;
     if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, nullptr) != VK_SUCCESS ||
-        sz == 0U || sz > VK_PIPE_CACHE_MAX_BYTES || sz == dev->pipe_cache_saved_bytes) {
+        sz == 0U || sz > VK_PIPE_CACHE_MAX_BYTES) {
         return;
     }
     void *buf = malloc(sz);
@@ -657,9 +676,14 @@ void velri_vk_save_pipe_cache_locked(velri_backend_device *dev) {
         return;
     }
     if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, buf) == VK_SUCCESS &&
-        sz > 0U && sz != dev->pipe_cache_saved_bytes) {
-        if (velri_os_cache_write_atomic(dev->pipe_cache_file, buf, sz)) {
+        sz > 0U) {
+        uint64_t h = fnv1a_64_bytes(buf, sz);
+        if (sz == dev->pipe_cache_saved_bytes && h == dev->pipe_cache_saved_hash) {
+            dev->pipe_cache_dirty = false;
+        } else if (velri_os_cache_write_atomic(dev->pipe_cache_file, buf, sz)) {
             dev->pipe_cache_saved_bytes = sz;
+            dev->pipe_cache_saved_hash = h;
+            dev->pipe_cache_dirty = false;
         }
     }
     free(buf);

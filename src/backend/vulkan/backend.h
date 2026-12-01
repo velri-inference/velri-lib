@@ -73,7 +73,8 @@ enum {
     VK_CAP_F16_KV   = 1U << 8,
     VK_CAP_SHARED_32K = 1U << 9,
     VK_CAP_NV_ATTENTION = 1U << 10,
-    VK_CAP_SHARED_48K = 1U << 11
+    VK_CAP_SHARED_48K = 1U << 11,
+    VK_CAP_SUBGROUP_VOTE = 1U << 12
 };
 
 enum {
@@ -382,6 +383,7 @@ struct velri_backend_device {
     VkPipelineCache pipe_cache;
     char pipe_cache_file[128];
     size_t pipe_cache_saved_bytes;
+    uint64_t pipe_cache_saved_hash;
     bool pipe_cache_dirty;
     VkPipeline pipes[PIPE_COUNT];
     vk_ext_pipe_entry *ext_pipes;
@@ -442,6 +444,7 @@ static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
     size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
     return rows >= 64U && dev->subgroup_size == 32U &&
+           (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U &&
            reg->raw.attr.sdpa.head_dim_k == 64U && velri_region_sdpa_dv(reg) == 64U &&
            (q->strides[0] & 3U) == 0U &&
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;

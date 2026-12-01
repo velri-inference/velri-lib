@@ -7,7 +7,7 @@ public void batched_linear_rows_cpu(
     Ptr<float, Access.Read> bias, uint has_bias,
     Ptr<float> y, uint y_stride,
     uint w0, uint w1, uint n_heads, uint n_groups,
-    uint in_dim, uint out_dim, uint weight_transposed)
+    uint in_dim, uint out_dim, uint weight_transposed, float scale)
 {
     if (n_heads == 0u || n_groups == 0u || in_dim == 0u || out_dim == 0u) {
         return;
@@ -32,7 +32,7 @@ public void batched_linear_rows_cpu(
         uint64_t b_base = uint64_t(g) * m64;
 
         if (weight_transposed == 0u) {
-            // Y = X @ W^T + bias, W is [G * out_dim, in_dim]
+            // Y = scale * (X @ W^T) + bias, W is [G * out_dim, in_dim]
             Ptr<float, Access.Read> w_grp = w + (uint64_t(g) * m64) * ws64;
             uint m = 0u;
             for (; m < out_dim4; m += 4u) {
@@ -48,6 +48,10 @@ public void batched_linear_rows_cpu(
                     a2 += xv * w2p[k];
                     a3 += xv * w3p[k];
                 }
+                a0 *= scale;
+                a1 *= scale;
+                a2 *= scale;
+                a3 *= scale;
                 if (has_bias != 0u) {
                     a0 += bias[b_base + uint64_t(m + 0u)];
                     a1 += bias[b_base + uint64_t(m + 1u)];
@@ -65,21 +69,16 @@ public void batched_linear_rows_cpu(
                 for (uint k = 0u; k < in_dim; ++k) {
                     acc += x_ptr[k] * wm[k];
                 }
+                acc *= scale;
                 if (has_bias != 0u) {
                     acc += bias[b_base + uint64_t(m)];
                 }
                 y_ptr[m] = acc;
             }
         } else {
-            // Y = X @ W + bias, W is [G * in_dim, out_dim] (unit-stride AXPY across out_dim)
-            if (has_bias != 0u) {
-                for (uint m = 0u; m < out_dim; ++m) {
-                    y_ptr[m] = bias[b_base + uint64_t(m)];
-                }
-            } else {
-                for (uint m = 0u; m < out_dim; ++m) {
-                    y_ptr[m] = 0.0f;
-                }
+            // Y = scale * (X @ W) + bias, W is [G * in_dim, out_dim] (unit-stride AXPY across out_dim)
+            for (uint m = 0u; m < out_dim; ++m) {
+                y_ptr[m] = 0.0f;
             }
             Ptr<float, Access.Read> w_grp = w + (uint64_t(g) * k64) * ws64;
             uint k = 0u;
@@ -106,6 +105,15 @@ public void batched_linear_rows_cpu(
                 Ptr<float, Access.Read> wkp = w_grp + uint64_t(k) * ws64;
                 for (uint m = 0u; m < out_dim; ++m) {
                     y_ptr[m] += xk * wkp[m];
+                }
+            }
+            if (has_bias != 0u) {
+                for (uint m = 0u; m < out_dim; ++m) {
+                    y_ptr[m] = y_ptr[m] * scale + bias[b_base + uint64_t(m)];
+                }
+            } else if (scale != 1.0f) {
+                for (uint m = 0u; m < out_dim; ++m) {
+                    y_ptr[m] *= scale;
                 }
             }
         }

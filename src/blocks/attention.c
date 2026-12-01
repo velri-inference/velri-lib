@@ -328,7 +328,7 @@ velri_tensor velri_block_latent_attention(velri_builder *b, velri_tensor x, velr
     if (!validate_attention_common(b, x, spec, &q_dim, &kv_dim, &qkv_dim)) {
         return VELRI_TENSOR_NONE;
     }
-    if (spec->rope.enabled || spec->f16_kv) {
+    if (spec->rope.enabled || spec->f16_kv || b->custom_linear_fn != nullptr) {
         velri_b_set_error(b, VELRI_ERR_UNSUPPORTED);
         return VELRI_TENSOR_NONE;
     }

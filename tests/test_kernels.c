@@ -2901,14 +2901,17 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             const char *name;
             uint32_t max_t, active_t, nh, ng, in_d, out_d;
             bool transposed, has_bias;
+            float scale;
             uint64_t seed;
-        } cases[4] = {
-            {"blin_nn_gqa_nobias", 8U, 5U, 6U, 2U, 64U, 300U, true, false, 0xB1000001ULL},
-            {"blin_nt_gqa_bias", 8U, 5U, 6U, 2U, 300U, 64U, false, true, 0xB1000002ULL},
-            {"blin_nn_mha_bias", 4U, 1U, 4U, 4U, 33U, 129U, true, true, 0xB1000003ULL},
-            {"blin_nt_shared_nobias", 6U, 4U, 4U, 1U, 131U, 49U, false, false, 0xB1000004ULL},
+        } cases[6] = {
+            {"blin_nn_gqa_nobias", 8U, 5U, 6U, 2U, 64U, 300U, true, false, 1.0f, 0xB1000001ULL},
+            {"blin_nt_gqa_bias", 8U, 5U, 6U, 2U, 300U, 64U, false, true, 1.0f, 0xB1000002ULL},
+            {"blin_nn_mha_bias", 4U, 1U, 4U, 4U, 33U, 129U, true, true, 1.0f, 0xB1000003ULL},
+            {"blin_nt_shared_nobias", 6U, 4U, 4U, 1U, 131U, 49U, false, false, 1.0f, 0xB1000004ULL},
+            {"blin_nt_scaled_bias", 4U, 3U, 4U, 2U, 35U, 27U, false, true, 0.25f, 0xB1000005ULL},
+            {"blin_nn_scaled_bias", 4U, 3U, 4U, 2U, 27U, 35U, true, true, 0.25f, 0xB1000006ULL},
         };
-        for (int ci = 0; ci < 4; ++ci) {
+        for (int ci = 0; ci < 6; ++ci) {
             uint32_t max_t = cases[ci].max_t, act_t = cases[ci].active_t;
             uint32_t nh = cases[ci].nh, ng = cases[ci].ng;
             uint32_t in_d = cases[ci].in_d, out_d = cases[ci].out_d;
@@ -2949,7 +2952,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                 .attr.batched_matmul = {
                     .layout = VELRI_BMM_PACKED_2D,
                     .n_heads = nh, .n_groups = ng, .in_dim = in_d, .out_dim = out_d,
-                    .scale = 1.0f, .b_transposed = cases[ci].transposed,
+                    .scale = cases[ci].scale, .b_transposed = cases[ci].transposed,
                 },
             };
             CHECK_OK(velri_graph_add_op(g, &op, dev, nullptr), cases[ci].name);
@@ -2966,7 +2969,19 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             CHECK_OK(velri_slot_run(slot, &sp, nullptr), cases[ci].name);
             CHECK(velri_slot_last_run_allocs(slot) == 0U, "blin 0 allocs");
             velri_ref_batched_linear_f32(act_t, nh, ng, in_d, out_d, cases[ci].transposed,
-                                         hx, xs, hw, ws, hb, hy_ref, ys);
+                                         hx, xs, hw, ws, nullptr, hy_ref, ys);
+            uint32_t hpg = nh / ng;
+            for (uint32_t t = 0U; t < act_t; ++t) {
+                for (uint32_t h = 0U; h < nh; ++h) {
+                    uint32_t g_idx = h / hpg;
+                    for (uint32_t m = 0U; m < out_d; ++m) {
+                        size_t off = (size_t)t * ys + (size_t)h * out_d + m;
+                        float v = hy_ref[off] * cases[ci].scale;
+                        if (hb) v += hb[(size_t)g_idx * out_d + m];
+                        hy_ref[off] = v;
+                    }
+                }
+            }
             CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hy_ref, hy, act_t, y_cols, ys) <= 1e-4,
                   cases[ci].name);
 

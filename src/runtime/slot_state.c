@@ -219,8 +219,11 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
         free(wb->bind_snapshot);
         wb->bind_snapshot = nullptr;
         wb->bind_snapshot_bytes = 0U;
-        if (byte_size <= (size_t)VELRI_EXT_BIND_SNAPSHOT_MAX &&
-            plan_storage_needs_bind_snapshot(plan, storage_id)) {
+        if (plan_storage_needs_bind_snapshot(plan, storage_id)) {
+            if (byte_size > (size_t)VELRI_EXT_BIND_SNAPSHOT_MAX) {
+                wb->is_bound = false;
+                return VELRI_ERR_OVERFLOW;
+            }
             uint8_t *snap = (uint8_t *)malloc(byte_size);
             if (!snap) {
                 wb->is_bound = false;

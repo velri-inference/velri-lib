@@ -291,6 +291,26 @@ static bool cache_filename_valid(const char *filename) {
     return true;
 }
 
+static void mkdir_parents_win32(const char *path) {
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    char tmp[1024];
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        return;
+    }
+    for (size_t i = 1U; tmp[i] != '\0'; ++i) {
+        if ((tmp[i] == '\\' || tmp[i] == '/') && !(i == 2U && tmp[1] == ':')) {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+            (void)CreateDirectoryA(tmp, nullptr);
+            tmp[i] = saved;
+        }
+    }
+    (void)CreateDirectoryA(tmp, nullptr);
+}
+
 static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
     char base[512];
     DWORD got = GetEnvironmentVariableA("VELRI_CACHE_DIR", base, (DWORD)sizeof(base));
@@ -300,7 +320,7 @@ static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
             return false;
         }
         if (create_dirs) {
-            (void)CreateDirectoryA(out, nullptr);
+            mkdir_parents_win32(out);
         }
         return true;
     }
@@ -313,7 +333,7 @@ static bool resolve_cache_dir(char *out, size_t cap, bool create_dirs) {
         return false;
     }
     if (create_dirs) {
-        (void)CreateDirectoryA(out, nullptr);
+        mkdir_parents_win32(out);
     }
     return true;
 }

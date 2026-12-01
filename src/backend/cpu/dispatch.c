@@ -390,7 +390,8 @@ static void worker_batched_matmul(const cpu_dispatch_ctx *c, size_t wid, size_t 
             bias ? VELRI_EP_FLAG_BIAS : 0U, (float *)velri_binding_ptr(&c->out_b[0]),
             (uint32_t)op->outputs[0].strides[0], w0, w1, op->raw.attr.batched_matmul.n_heads,
             op->raw.attr.batched_matmul.n_groups, op->raw.attr.batched_matmul.in_dim,
-            op->raw.attr.batched_matmul.out_dim, op->raw.attr.batched_matmul.b_transposed ? 1U : 0U);
+            op->raw.attr.batched_matmul.out_dim, op->raw.attr.batched_matmul.b_transposed ? 1U : 0U,
+            sc);
         break;
     }
     case VELRI_BMM_SEQ_NT: {

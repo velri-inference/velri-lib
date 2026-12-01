@@ -785,32 +785,34 @@ velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size
     if (bytes == 0U) {
         return VELRI_OK;
     }
-    /* `vk_buf` size is always a multiple of 16 bytes; round fill size up to 4 bytes safely. */
-    size_t fill_sz = 0U;
-    if (velri_align_up_overflow(bytes, 4U, &fill_sz)) {
-        return VELRI_ERR_OVERFLOW;
-    }
-    if (fill_sz > vb->size) {
-        fill_sz = vb->size;
-    }
+    /* `vkCmdFillBuffer` requires 4-byte-aligned size; zero any 1-3 trailing bytes exactly. */
+    size_t fill_sz = bytes & ~(size_t)3U;
+    size_t tail = bytes - fill_sz;
 
     velri_os_mutex_lock(dev->mtx);
     velri_vk_save_pipe_cache_locked(dev);
     velri_status st = velri_vk_flush_uploads_locked(dev, false);
-    if (st == VELRI_OK) {
+    if (st == VELRI_OK && fill_sz > 0U) {
         st = xfer_begin_locked(dev);
+        if (st == VELRI_OK) {
+            dev->vkCmdFillBuffer(dev->xfer_cmd, vb->buffer, 0U, (VkDeviceSize)fill_sz, 0U);
+            VkMemoryBarrier post_bar = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            };
+            dev->vkCmdPipelineBarrier(dev->xfer_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &post_bar, 0U,
+                                      nullptr, 0U, nullptr);
+            st = xfer_end_submit_locked(dev);
+        }
     }
-    if (st == VELRI_OK) {
-        dev->vkCmdFillBuffer(dev->xfer_cmd, vb->buffer, 0U, (VkDeviceSize)fill_sz, 0U);
-        VkMemoryBarrier post_bar = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        };
-        dev->vkCmdPipelineBarrier(dev->xfer_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &post_bar, 0U,
-                                  nullptr, 0U, nullptr);
-        st = xfer_end_submit_locked(dev);
+    if (st == VELRI_OK && tail > 0U) {
+        static const uint8_t k_zero_tail[4] = {0U, 0U, 0U, 0U};
+        st = vk_upload_from_ram_locked(dev, vb, fill_sz, k_zero_tail, tail);
+        if (st == VELRI_OK) {
+            st = velri_vk_flush_uploads_locked(dev, false);
+        }
     }
     velri_os_mutex_unlock(dev->mtx);
     return st;

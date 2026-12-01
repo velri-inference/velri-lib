@@ -99,7 +99,13 @@ void kv_append_plane(Ptr<float, Access.Read> src, Ptr<CacheScalar> dst,
                      uint head_stride, uint row_stride, uint t, uint64_t pos64, uint idx) {
     uint total_dim = n_kv_heads * head_dim;
     if ((head_dim & 3u) == 0u && ((in_stride | head_stride | row_stride) & 3u) == 0u &&
-        is_ptr_aligned16(src) && is_ptr_aligned4(dst)) {
+        is_ptr_aligned16(src) &&
+#ifdef VELRI_F16_KV
+        is_ptr_aligned8(dst)
+#else
+        is_ptr_aligned4(dst)
+#endif
+    ) {
         uint total_dim4 = total_dim >> 2u;
         if (idx < total_dim4) {
             uint d4_cnt = head_dim >> 2u;

@@ -116,7 +116,7 @@ typedef struct {
                            float, uint32_t, uint32_t))                                             \
     X(batched_linear_f32, (const float *, uint32_t, const float *, uint32_t, const float *,        \
                            uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
-                           uint32_t, uint32_t, uint32_t))                                          \
+                           uint32_t, uint32_t, uint32_t, float))                                   \
     X(bmm_seq_nt_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t, float *,        \
                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,       \
                        uint32_t, float))                                                           \
