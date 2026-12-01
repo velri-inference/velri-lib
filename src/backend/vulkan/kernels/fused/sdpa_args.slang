@@ -49,7 +49,8 @@ public struct SplitKvArgs {
     public Ptr<CacheScalar, Access.Read> k_cache;
     public Ptr<CacheScalar, Access.Read> v_cache;
     public Ptr<float> partials; // per (h, sp): [m, l, unnormalized_acc[0..d_v-1]], stride = part_stride
-    public Ptr<uint, Access.Read> step_params; // optional [seq_len, pos_offset, kv_pos] for captured graphs
+    public Ptr<uint, Access.Read> step_params;    // optional [seq_len, pos_offset, kv_pos] for captured graphs
+    public Ptr<uint, Access.Read> indirect_entry; // optional vk_sdpa_indirect_entry (word 9 = runtime n_splits)
     public uint n_heads;
     public uint n_kv_heads;
     public uint d_k;

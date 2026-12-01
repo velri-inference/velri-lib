@@ -349,37 +349,41 @@ struct SplitKReduceArgs {
     uint y_stride;
     uint split_k;
     uint flags;
+    uint grid_x;
+    uint pad;
 };
 
 void splitk_reduce_impl<let IS_QUANT : int, Ep : IEpilogue>(
     SplitKReduceArgs a, uint3 gtid, uint3 gid)
 {
-    uint idx = gid.x * kRowWgSize + gtid.x;
     uint64_t slice_u4 = uint64_t(a.rows) * uint64_t(a.part_stride_u4);
-    if (uint64_t(idx) >= slice_u4) return;
-
-    uint gr = idx / a.part_stride_u4;
-    uint c_u4 = idx - gr * a.part_stride_u4;
-    uint gc = c_u4 << 2u;
-
-    float4 fv;
-    if (IS_QUANT != 0) {
-        int4 iv = int4(0);
-        for (uint s = 0u; s < a.split_k; ++s) {
-            iv += int4(load_a16(a.partials + uint64_t(s) * slice_u4 + uint64_t(idx)));
-        }
-        fv = float4(iv);
-    } else {
-        fv = float4(0.0f);
-        for (uint s = 0u; s < a.split_k; ++s) {
-            fv += asfloat(load_a16(a.partials + uint64_t(s) * slice_u4 + uint64_t(idx)));
-        }
-    }
-
+    uint64_t stride = uint64_t(a.grid_x > 0u ? a.grid_x : 1u) * uint64_t(kRowWgSize);
     EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
     bool y_vec = is_ptr_aligned16(a.y) && ((a.y_stride & 3u) == 0u);
-    Ptr<float> yr = a.y + uint64_t(gr) * uint64_t(a.y_stride);
-    store_epilogue_f32x4<Ep>(yr, gr, gc, a.m, y_vec, fv, ep);
+
+    for (uint64_t idx = uint64_t(gid.x) * uint64_t(kRowWgSize) + uint64_t(gtid.x);
+         idx < slice_u4; idx += stride) {
+        uint gr = uint(idx / uint64_t(a.part_stride_u4));
+        uint c_u4 = uint(idx - uint64_t(gr) * uint64_t(a.part_stride_u4));
+        uint gc = c_u4 << 2u;
+
+        float4 fv;
+        if (IS_QUANT != 0) {
+            int4 iv = int4(0);
+            for (uint s = 0u; s < a.split_k; ++s) {
+                iv += int4(load_a16(a.partials + uint64_t(s) * slice_u4 + idx));
+            }
+            fv = float4(iv);
+        } else {
+            fv = float4(0.0f);
+            for (uint s = 0u; s < a.split_k; ++s) {
+                fv += asfloat(load_a16(a.partials + uint64_t(s) * slice_u4 + idx));
+            }
+        }
+
+        Ptr<float> yr = a.y + uint64_t(gr) * uint64_t(a.y_stride);
+        store_epilogue_f32x4<Ep>(yr, gr, gc, a.m, y_vec, fv, ep);
+    }
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]

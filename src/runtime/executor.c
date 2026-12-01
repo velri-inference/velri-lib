@@ -2,13 +2,16 @@
 #include <string.h>
 
 /*
- * Runtime Launch-Graph Executor, Binding Resolution, and Persistent Graph Capture/Replay.
+ * Runtime Launch-Graph Executor, O(1) Hot-Path Validation & Binding Resolution,
+ * Demand-Driven Slice Transfers, Zero-Copy Host UVA Binding, Double-Buffered Async
+ * Weight Prefetch, Persistent Graph Capture/Replay, and Real Backend Allocation Telemetry.
  * Zero hot-path heap/device allocations during `velri_slot_run`.
  */
 
-velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
-                                                        uint32_t plan_storage_idx,
-                                                        size_t view_byte_offset) {
+velri_buffer_binding velri_slot_resolve_storage_binding_for_dev(const velri_slot *slot,
+                                                                uint32_t plan_storage_idx,
+                                                                size_t view_byte_offset,
+                                                                velri_device_id consumer_dev) {
     const velri_plan *plan = slot->plan;
     const velri_plan_storage *ps = &plan->storages[plan_storage_idx];
     const velri_device_entry *de = &plan->ctx->devices[ps->device_id];
@@ -17,13 +20,12 @@ velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
 
     switch (ps->arena_kind) {
     case VELRI_ARENA_SCRATCH:
-    case VELRI_ARENA_STATE:
     case VELRI_ARENA_IO: {
-        velri_slot_arena_id aid = (ps->arena_kind == VELRI_ARENA_SCRATCH)
-                                      ? VELRI_SLOT_ARENA_SCRATCH
-                                      : (ps->arena_kind == VELRI_ARENA_STATE)
-                                            ? VELRI_SLOT_ARENA_STATE
-                                            : VELRI_SLOT_ARENA_IO;
+        velri_slot_arena_id aid = VELRI_SLOT_ARENA_SCRATCH;
+        if (ps->arena_kind == VELRI_ARENA_IO) {
+            aid = (ps->kind == VELRI_STORAGE_INPUT) ? VELRI_SLOT_ARENA_INPUT
+                                                    : VELRI_SLOT_ARENA_OUTPUT;
+        }
         b.mem_handle = slot->arenas[aid][ps->device_id];
         b.byte_offset = ps->arena_offset + view_byte_offset;
         b.byte_size = plan->slot_arena_bytes[aid][ps->device_id];
@@ -31,12 +33,51 @@ velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
         return b;
     }
 
-    case VELRI_ARENA_WEIGHT:
-        b.mem_handle = plan->weight_slabs[ps->device_id][ps->slab_idx];
+    case VELRI_ARENA_STATE: {
+        const velri_slab_list *sl = &slot->state_group->slabs[ps->device_id];
+        if (consumer_dev == ps->device_id) {
+            if (de->caps.is_host_memory) {
+                b.mem_handle =
+                    sl->host_ptrs ? sl->host_ptrs[ps->slab_idx] : sl->handles[ps->slab_idx];
+                b.is_host_ptr = true;
+            } else {
+                b.mem_handle = sl->handles[ps->slab_idx];
+                b.is_host_ptr = false;
+            }
+            b.byte_offset = ps->arena_offset + view_byte_offset;
+            b.byte_size = sl->bytes[ps->slab_idx];
+            return b;
+        }
+        /* Zero-copy UVA access to a host-memory STATE slab from a direct-access accelerator. */
+        if (sl->owner_devs && sl->owner_devs[ps->slab_idx] == consumer_dev) {
+            b.mem_handle = sl->handles[ps->slab_idx];
+            b.byte_offset = ps->arena_offset + view_byte_offset;
+            b.byte_size = sl->bytes[ps->slab_idx];
+            b.is_host_ptr = false;
+            return b;
+        }
+        if (slot->peer_state_uva_handles[ps->device_id] &&
+            ps->slab_idx < slot->peer_state_uva_counts[ps->device_id] &&
+            slot->peer_state_uva_handles[ps->device_id][ps->slab_idx] &&
+            slot->peer_state_uva_devs[ps->device_id][ps->slab_idx] == consumer_dev) {
+            size_t base_off = slot->peer_state_uva_offsets[ps->device_id][ps->slab_idx];
+            b.mem_handle = slot->peer_state_uva_handles[ps->device_id][ps->slab_idx];
+            b.byte_offset = base_off + ps->arena_offset + view_byte_offset;
+            b.byte_size = base_off + sl->bytes[ps->slab_idx];
+            b.is_host_ptr = false;
+            return b;
+        }
+        return b;
+    }
+
+    case VELRI_ARENA_WEIGHT: {
+        const velri_slab_list *wsl = &plan->weight_slabs[ps->device_id];
+        b.mem_handle = wsl->handles[ps->slab_idx];
         b.byte_offset = ps->arena_offset + view_byte_offset;
-        b.byte_size = plan->weight_slab_bytes[ps->device_id][ps->slab_idx];
+        b.byte_size = wsl->bytes[ps->slab_idx];
         b.is_host_ptr = false;
         return b;
+    }
 
     case VELRI_ARENA_NONE:
     default:
@@ -49,6 +90,15 @@ velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
             plan->weight_owner ? plan->weight_peer_sid[plan_storage_idx] : plan_storage_idx;
         const velri_plan_weight_binding *wb = &wplan->weight_bindings[widx];
         if (!wb->is_bound) {
+            return b;
+        }
+        if (consumer_dev != ps->device_id && consumer_dev < VELRI_MAX_DEVICES &&
+            wb->uva_handles[consumer_dev] != nullptr) {
+            size_t uoff = wb->uva_offsets[consumer_dev];
+            b.mem_handle = wb->uva_handles[consumer_dev];
+            b.byte_offset = uoff + view_byte_offset;
+            b.byte_size = uoff + ps->byte_size;
+            b.is_host_ptr = false;
             return b;
         }
         b.mem_handle = wb->packed_mem ? wb->packed_mem : (void *)wb->host_ptr;
@@ -66,54 +116,181 @@ velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
     return b;
 }
 
-velri_status velri_slot_copy_host_to_storage(const velri_slot *slot, uint32_t storage_id,
-                                             const void *src_host) {
+velri_buffer_binding velri_slot_resolve_storage_binding(const velri_slot *slot,
+                                                        uint32_t plan_storage_idx,
+                                                        size_t view_byte_offset) {
+    return velri_slot_resolve_storage_binding_for_dev(
+        slot, plan_storage_idx, view_byte_offset, slot->plan->storages[plan_storage_idx].device_id);
+}
+
+velri_status velri_slot_copy_host_to_storage_range(const velri_slot *slot, uint32_t storage_id,
+                                                   size_t byte_offset, const void *src_host,
+                                                   size_t byte_size) {
     const velri_plan *plan = slot->plan;
     const velri_plan_storage *ps = &plan->storages[storage_id];
     velri_device_entry *de = &plan->ctx->devices[ps->device_id];
-    velri_buffer_binding dst = velri_slot_resolve_storage_binding(slot, storage_id, 0U);
-    if (de->caps.is_host_memory) {
-        if (ps->byte_size > 0U) {
-            memcpy(velri_binding_ptr(&dst), src_host, ps->byte_size);
-        }
+    if (byte_size == 0U) {
         return VELRI_OK;
     }
-    return de->vt->copy_from_ram(de->dev, &dst, src_host, ps->byte_size);
+    velri_buffer_binding dst = velri_slot_resolve_storage_binding(slot, storage_id, byte_offset);
+    if (de->caps.is_host_memory) {
+        memcpy(velri_binding_ptr(&dst), src_host, byte_size);
+        return VELRI_OK;
+    }
+    return de->vt->copy_from_ram(de->dev, &dst, src_host, byte_size);
+}
+
+velri_status velri_slot_copy_storage_to_host_range(const velri_slot *slot, uint32_t storage_id,
+                                                   size_t byte_offset, void *dst_host,
+                                                   size_t byte_size) {
+    const velri_plan *plan = slot->plan;
+    const velri_plan_storage *ps = &plan->storages[storage_id];
+    velri_device_entry *de = &plan->ctx->devices[ps->device_id];
+    if (byte_size == 0U) {
+        return VELRI_OK;
+    }
+    velri_buffer_binding src = velri_slot_resolve_storage_binding(slot, storage_id, byte_offset);
+    if (de->caps.is_host_memory) {
+        memcpy(dst_host, velri_binding_cptr(&src), byte_size);
+        return VELRI_OK;
+    }
+    return de->vt->copy_to_ram(de->dev, dst_host, &src, byte_size);
+}
+
+velri_status velri_slot_copy_host_to_storage(const velri_slot *slot, uint32_t storage_id,
+                                             const void *src_host) {
+    return velri_slot_copy_host_to_storage_range(slot, storage_id, 0U, src_host,
+                                                 slot->plan->storages[storage_id].byte_size);
 }
 
 velri_status velri_slot_copy_storage_to_host(const velri_slot *slot, uint32_t storage_id,
                                              void *dst_host) {
-    const velri_plan *plan = slot->plan;
-    const velri_plan_storage *ps = &plan->storages[storage_id];
-    velri_device_entry *de = &plan->ctx->devices[ps->device_id];
-    velri_buffer_binding src = velri_slot_resolve_storage_binding(slot, storage_id, 0U);
-    if (de->caps.is_host_memory) {
-        if (ps->byte_size > 0U) {
-            memcpy(dst_host, velri_binding_cptr(&src), ps->byte_size);
-        }
-        return VELRI_OK;
-    }
-    return de->vt->copy_to_ram(de->dev, dst_host, &src, ps->byte_size);
+    return velri_slot_copy_storage_to_host_range(slot, storage_id, 0U, dst_host,
+                                                 slot->plan->storages[storage_id].byte_size);
 }
 
+/* Exact O(1) dynamic step-parameter validation using bounds precomputed at plan prepare. */
 static velri_status validate_dynamic_params(const velri_plan *plan,
                                             const velri_step_params *params) {
     velri_status st = velri_validate_step_params_header(params);
     if (st != VELRI_OK || !params) {
         return st;
     }
-    for (uint32_t s = 0U; s < plan->num_steps; ++s) {
-        const velri_launch_step *step = &plan->steps[s];
-        if (step->kind != VELRI_STEP_OP) {
-            continue;
+    const velri_plan_dyn_bounds *b = &plan->dyn_bounds;
+
+    if (params->has_seq_len) {
+        if (b->has_dyn_seq && params->seq_len_override > b->min_dyn_seq_rows) {
+            return VELRI_ERR_INVALID;
         }
-        st = step->u.op.is_region
-                 ? velri_region_validate_step_params(&step->u.op.region, params)
-                 : velri_op_validate_step_params(&step->u.op.resolved, params);
+        if (b->has_slice_read_dyn && params->seq_len_override <= b->max_slice_read_row_offset) {
+            return VELRI_ERR_INVALID;
+        }
+    }
+
+    if (velri_step_is_paged_batch(params)) {
+        if (b->has_kv_dyn || b->has_kv_static) {
+            size_t max_phys = 0U;
+            st = velri_step_paged_max_phys_kv_end(params, &max_phys);
+            if (st != VELRI_OK) {
+                return st;
+            }
+            if (b->has_kv_dyn && max_phys > b->min_kv_dyn_limit) {
+                return VELRI_ERR_INVALID;
+            }
+            if (b->has_kv_static && max_phys > b->min_kv_static_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        if (b->has_rope_dyn || b->has_rope_static || b->has_gather_dyn || b->has_gather_static) {
+            size_t max_pos = 0U;
+            st = velri_step_paged_max_pos_end(params, &max_pos);
+            if (st != VELRI_OK) {
+                return st;
+            }
+            if (b->has_rope_dyn && max_pos > b->min_rope_dyn_pos_limit) {
+                return VELRI_ERR_INVALID;
+            }
+            if (b->has_gather_dyn && max_pos > b->min_gather_dyn_pos_limit) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        return VELRI_OK;
+    }
+
+    if (b->has_kv_dyn || b->has_kv_static) {
+        uint32_t kv_pos = 0U;
+        st = velri_op_resolve_kv_pos(params, &kv_pos);
         if (st != VELRI_OK) {
             return st;
         }
+        if (b->has_kv_dyn) {
+            if (params->has_seq_len) {
+                size_t kv_end = 0U;
+                if (velri_add_overflow_size((size_t)kv_pos, params->seq_len_override, &kv_end)) {
+                    return VELRI_ERR_OVERFLOW;
+                }
+                if (kv_end > b->min_kv_dyn_limit) {
+                    return VELRI_ERR_INVALID;
+                }
+            } else if ((size_t)kv_pos > b->min_kv_dyn_static_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        if (b->has_kv_static && (size_t)kv_pos > b->min_kv_static_slack) {
+            return VELRI_ERR_INVALID;
+        }
     }
+
+    if (b->has_rope_dyn) {
+        if (params->has_pos_offset && params->has_seq_len) {
+            size_t end_pos = 0U;
+            if (velri_add_overflow_size(params->pos_offset_override, params->seq_len_override,
+                                        &end_pos)) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            if (end_pos > b->min_rope_dyn_pos_limit) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (params->has_pos_offset) {
+            if (params->pos_offset_override > b->min_rope_dyn_pos_static_rows_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (params->has_seq_len) {
+            if (params->seq_len_override > b->min_rope_dyn_static_pos_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    }
+    if (b->has_rope_static && params->has_pos_offset &&
+        params->pos_offset_override > b->min_rope_static_pos_slack) {
+        return VELRI_ERR_INVALID;
+    }
+
+    if (b->has_gather_dyn) {
+        if (params->has_pos_offset && params->has_seq_len) {
+            size_t end_pos = 0U;
+            if (velri_add_overflow_size(params->pos_offset_override, params->seq_len_override,
+                                        &end_pos)) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            if (end_pos > b->min_gather_dyn_pos_limit) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (params->has_pos_offset) {
+            if (params->pos_offset_override > b->min_gather_dyn_pos_static_rows_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (params->has_seq_len) {
+            if (params->seq_len_override > b->min_gather_dyn_static_pos_slack) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    }
+    if (b->has_gather_static && params->has_pos_offset &&
+        params->pos_offset_override > b->min_gather_static_pos_slack) {
+        return VELRI_ERR_INVALID;
+    }
+
     return VELRI_OK;
 }
 
@@ -122,6 +299,7 @@ static bool populate_batch_items(velri_slot *slot, uint32_t first_step, uint32_t
     const velri_plan *plan = slot->plan;
     for (uint32_t k = 0U; k < count; ++k) {
         const velri_launch_step *step = &plan->steps[first_step + k];
+        const velri_device_id dev_id = step->u.op.device_id;
         const bool is_reg = step->u.op.is_region;
         const velri_resolved_op *op = is_reg ? nullptr : &step->u.op.resolved;
         const velri_resolved_region *reg = is_reg ? &step->u.op.region : nullptr;
@@ -134,16 +312,16 @@ static bool populate_batch_items(velri_slot *slot, uint32_t first_step, uint32_t
         memset(slot->batch_out[k], 0, sizeof(slot->batch_out[k]));
         for (uint32_t i = 0U; i < n_in; ++i) {
             if (in_present[i]) {
-                slot->batch_in[k][i] = velri_slot_resolve_storage_binding(
-                    slot, step->u.op.in_storage_idx[i], in_views[i].byte_offset);
+                slot->batch_in[k][i] = velri_slot_resolve_storage_binding_for_dev(
+                    slot, step->u.op.in_storage_idx[i], in_views[i].byte_offset, dev_id);
                 if (!slot->batch_in[k][i].mem_handle) {
                     return false;
                 }
             }
         }
         for (uint32_t o = 0U; o < n_out; ++o) {
-            slot->batch_out[k][o] = velri_slot_resolve_storage_binding(
-                slot, step->u.op.out_storage_idx[o], out_views[o].byte_offset);
+            slot->batch_out[k][o] = velri_slot_resolve_storage_binding_for_dev(
+                slot, step->u.op.out_storage_idx[o], out_views[o].byte_offset, dev_id);
             if (!slot->batch_out[k][o].mem_handle) {
                 return false;
             }
@@ -199,10 +377,12 @@ void velri_slot_capture_decode_graphs(velri_slot *slot) {
         if (de->vt->capture_graph && populate_batch_items(slot, s, batch->count, &cap_params)) {
             velri_slot_captured_batch cb = {.device_id = dev_id};
             velri_status st;
-            if (plan->readback.bytes && s + batch->count == plan->num_steps) {
+            if ((plan->readback.bytes > 0U || plan->readback_argmax_count > 0U) &&
+                s + batch->count == plan->num_steps) {
                 const velri_capture_readback rb = {
-                    .io_arena = slot->arenas[VELRI_SLOT_ARENA_IO][dev_id],
+                    .io_arena = slot->arenas[VELRI_SLOT_ARENA_OUTPUT][dev_id],
                     .range = plan->readback,
+                    .argmax_count = plan->readback_argmax_count,
                 };
                 st = de->vt->capture_graph(de->dev, slot->batch_items, batch->count, &rb,
                                            &cb.readback, &cb.graph);
@@ -218,35 +398,299 @@ void velri_slot_capture_decode_graphs(velri_slot *slot) {
     }
 }
 
-static velri_status run_ram_transfer(velri_slot *slot, const velri_launch_step *step) {
+/* Copy `[offset .. offset + bytes)` between two resolved device bindings using bounded chunked
+ * RAM staging (<= 16 MiB) for device-to-device transfers and optional async DMA for uploads. */
+static velri_status copy_binding_range(velri_slot *slot, velri_device_entry *src_de,
+                                       const velri_buffer_binding *src_base,
+                                       velri_device_entry *dst_de,
+                                       const velri_buffer_binding *dst_base, size_t offset,
+                                       size_t bytes, bool async_upload) {
+    if (bytes == 0U) {
+        return VELRI_OK;
+    }
+    velri_buffer_binding src_b = *src_base;
+    velri_buffer_binding dst_b = *dst_base;
+    src_b.byte_offset += offset;
+    dst_b.byte_offset += offset;
+
+    slot->last_run_transfer_bytes += (uint64_t)bytes;
+
+    if (src_b.is_host_ptr && dst_b.is_host_ptr) {
+        memcpy(velri_binding_ptr(&dst_b), velri_binding_cptr(&src_b), bytes);
+        return VELRI_OK;
+    }
+    if (src_b.is_host_ptr) {
+        if (async_upload && dst_de->vt->copy_from_ram_async) {
+            return dst_de->vt->copy_from_ram_async(dst_de->dev, &dst_b, velri_binding_cptr(&src_b),
+                                                   bytes);
+        }
+        return dst_de->vt->copy_from_ram(dst_de->dev, &dst_b, velri_binding_cptr(&src_b), bytes);
+    }
+    if (dst_b.is_host_ptr) {
+        return src_de->vt->copy_to_ram(src_de->dev, velri_binding_ptr(&dst_b), &src_b, bytes);
+    }
+
+    size_t cap = slot->ram_staging_cap;
+    if (!slot->ram_staging || cap == 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t done = 0U;
+    while (done < bytes) {
+        size_t chunk = bytes - done;
+        if (chunk > cap) {
+            chunk = cap;
+        }
+        velri_buffer_binding s_chunk = src_b;
+        velri_buffer_binding d_chunk = dst_b;
+        s_chunk.byte_offset += done;
+        d_chunk.byte_offset += done;
+        velri_status st = src_de->vt->copy_to_ram(src_de->dev, slot->ram_staging, &s_chunk, chunk);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        st = dst_de->vt->copy_from_ram(dst_de->dev, &d_chunk, slot->ram_staging, chunk);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        done += chunk;
+    }
+    return VELRI_OK;
+}
+
+static velri_status copy_ring_token_span(velri_slot *slot, velri_device_entry *src_de,
+                                         const velri_buffer_binding *src_b,
+                                         velri_device_entry *dst_de,
+                                         const velri_buffer_binding *dst_b, size_t start_tok,
+                                         size_t count_tok, size_t cap_tok, size_t tok_bytes,
+                                         bool ring_wrap) {
+    if (count_tok == 0U || cap_tok == 0U || tok_bytes == 0U) {
+        return VELRI_OK;
+    }
+    if (count_tok > cap_tok) {
+        count_tok = cap_tok;
+    }
+    if (!ring_wrap) {
+        if (start_tok >= cap_tok) {
+            return VELRI_OK;
+        }
+        if (count_tok > cap_tok - start_tok) {
+            count_tok = cap_tok - start_tok;
+        }
+        return copy_binding_range(slot, src_de, src_b, dst_de, dst_b, start_tok * tok_bytes,
+                                  count_tok * tok_bytes, false);
+    }
+    size_t s0 = start_tok % cap_tok;
+    size_t n0 = cap_tok - s0;
+    if (n0 > count_tok) {
+        n0 = count_tok;
+    }
+    velri_status st = copy_binding_range(slot, src_de, src_b, dst_de, dst_b, s0 * tok_bytes,
+                                         n0 * tok_bytes, false);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    size_t n1 = count_tok - n0;
+    if (n1 > 0U) {
+        st = copy_binding_range(slot, src_de, src_b, dst_de, dst_b, 0U, n1 * tok_bytes, false);
+    }
+    return st;
+}
+
+static velri_status run_ram_transfer(velri_slot *slot, const velri_launch_step *step,
+                                     const velri_step_params *eff_params) {
     const velri_plan *plan = slot->plan;
     velri_device_entry *src_de = &plan->ctx->devices[step->u.transfer.src_device_id];
     velri_device_entry *dst_de = &plan->ctx->devices[step->u.transfer.dst_device_id];
 
-    velri_buffer_binding src_b =
-        velri_slot_resolve_storage_binding(slot, step->u.transfer.src_plan_storage_idx, 0U);
-    velri_buffer_binding dst_b =
-        velri_slot_resolve_storage_binding(slot, step->u.transfer.dst_plan_storage_idx, 0U);
-    size_t n = step->u.transfer.byte_size;
+    velri_buffer_binding src_b = velri_slot_resolve_storage_binding_for_dev(
+        slot, step->u.transfer.src_plan_storage_idx, 0U, step->u.transfer.src_device_id);
+    velri_buffer_binding dst_b = velri_slot_resolve_storage_binding_for_dev(
+        slot, step->u.transfer.dst_plan_storage_idx, 0U, step->u.transfer.dst_device_id);
+    size_t full_bytes = step->u.transfer.byte_size;
 
-    if (src_b.is_host_ptr && dst_b.is_host_ptr) {
-        if (n > 0U) {
-            memcpy(velri_binding_ptr(&dst_b), velri_binding_cptr(&src_b), n);
+    switch (step->u.transfer.slice_kind) {
+    case VELRI_XFER_DYNAMIC_ROWS: {
+        size_t rows = (step->u.transfer.is_dynamic_seq && eff_params && eff_params->has_seq_len)
+                          ? eff_params->seq_len_override
+                          : step->u.transfer.max_rows;
+        size_t bytes = rows * step->u.transfer.row_bytes;
+        if (bytes > full_bytes) {
+            bytes = full_bytes;
+        }
+        return copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b, 0U, bytes, false);
+    }
+
+    case VELRI_XFER_KV_ACTIVE_READ: {
+        if (velri_step_is_paged_batch(eff_params)) {
+            const size_t bsz = (size_t)eff_params->kv_block_size;
+            const size_t row_bytes = step->u.transfer.row_bytes;
+            for (uint32_t s = 0U; s < eff_params->num_seqs; ++s) {
+                const velri_batch_seq_desc *sd = &eff_params->seqs[s];
+                if (sd->kv_len == 0U) continue;
+                uint32_t active_blks = (sd->kv_len + eff_params->kv_block_size - 1U) /
+                                       eff_params->kv_block_size;
+                if (active_blks > sd->num_blocks) active_blks = sd->num_blocks;
+                for (uint32_t j = 0U; j < active_blks; ++j) {
+                    uint32_t blk_id = eff_params->block_table[sd->block_table_off + j];
+                    size_t blk_start_row = (size_t)blk_id * bsz;
+                    size_t rows_in_blk = bsz;
+                    if ((size_t)(j + 1U) * bsz > (size_t)sd->kv_len) {
+                        rows_in_blk = (size_t)sd->kv_len - (size_t)j * bsz;
+                    }
+                    velri_status cst = copy_binding_range(
+                        slot, src_de, &src_b, dst_de, &dst_b, blk_start_row * row_bytes,
+                        rows_in_blk * row_bytes, false);
+                    if (cst != VELRI_OK) return cst;
+                }
+            }
+            return VELRI_OK;
+        }
+        uint32_t kv_pos = 0U;
+        (void)velri_op_resolve_kv_pos(eff_params, &kv_pos);
+        if (kv_pos == 0U) {
+            return VELRI_OK; /* Fresh sequence: 0 historical tokens to transfer! */
+        }
+        size_t sw = (size_t)step->u.transfer.sliding_window;
+        size_t hist_start = (sw > 0U && (size_t)kv_pos + 1U > sw) ? ((size_t)kv_pos + 1U - sw) : 0U;
+        if (hist_start >= (size_t)kv_pos) {
+            return VELRI_OK;
+        }
+        size_t count = (size_t)kv_pos - hist_start;
+        return copy_ring_token_span(slot, src_de, &src_b, dst_de, &dst_b, hist_start, count,
+                                    step->u.transfer.max_rows, step->u.transfer.row_bytes,
+                                    step->u.transfer.ring_kv);
+    }
+
+    case VELRI_XFER_KV_APPEND_WRITE: {
+        if (velri_step_is_paged_batch(eff_params)) {
+            const size_t bsz = (size_t)eff_params->kv_block_size;
+            const uint32_t shift = velri_u32_log2_pow2(eff_params->kv_block_size);
+            const uint32_t mask = eff_params->kv_block_size - 1U;
+            const size_t row_bytes = step->u.transfer.row_bytes;
+            for (uint32_t s = 0U; s < eff_params->num_seqs; ++s) {
+                const velri_batch_seq_desc *sd = &eff_params->seqs[s];
+                uint32_t pos = sd->kv_len;
+                uint32_t rem = sd->seq_len;
+                while (rem > 0U) {
+                    uint32_t blk_idx = pos >> shift;
+                    uint32_t off = pos & mask;
+                    uint32_t take = eff_params->kv_block_size - off;
+                    if (take > rem) take = rem;
+                    uint32_t blk_id = eff_params->block_table[sd->block_table_off + blk_idx];
+                    size_t phys_row = (size_t)blk_id * bsz + (size_t)off;
+                    velri_status cst = copy_binding_range(
+                        slot, src_de, &src_b, dst_de, &dst_b, phys_row * row_bytes,
+                        (size_t)take * row_bytes, false);
+                    if (cst != VELRI_OK) return cst;
+                    pos += take;
+                    rem -= take;
+                }
+            }
+            return VELRI_OK;
+        }
+        uint32_t kv_pos = 0U;
+        (void)velri_op_resolve_kv_pos(eff_params, &kv_pos);
+        size_t active_t =
+            (step->u.transfer.is_dynamic_seq && eff_params && eff_params->has_seq_len)
+                ? eff_params->seq_len_override
+                : (size_t)step->u.transfer.kv_static_rows;
+        return copy_ring_token_span(slot, src_de, &src_b, dst_de, &dst_b, (size_t)kv_pos, active_t,
+                                    step->u.transfer.max_rows, step->u.transfer.row_bytes,
+                                    step->u.transfer.ring_kv);
+    }
+
+    case VELRI_XFER_POS_SLICE_GATHER: {
+        if (velri_step_is_paged_batch(eff_params)) {
+            const size_t row_bytes = step->u.transfer.row_bytes;
+            for (uint32_t s = 0U; s < eff_params->num_seqs; ++s) {
+                const velri_batch_seq_desc *sd = &eff_params->seqs[s];
+                size_t p0 = (size_t)sd->pos_offset;
+                size_t cnt = (size_t)sd->seq_len;
+                if (p0 < step->u.transfer.max_rows) {
+                    if (cnt > step->u.transfer.max_rows - p0) {
+                        cnt = step->u.transfer.max_rows - p0;
+                    }
+                    velri_status cst = copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b,
+                                                          p0 * row_bytes, cnt * row_bytes, false);
+                    if (cst != VELRI_OK) return cst;
+                }
+            }
+            return VELRI_OK;
+        }
+        size_t pos = (eff_params && eff_params->has_pos_offset)
+                         ? eff_params->pos_offset_override
+                         : step->u.transfer.static_pos_offset;
+        size_t active_t =
+            (step->u.transfer.is_dynamic_seq && eff_params && eff_params->has_seq_len)
+                ? eff_params->seq_len_override
+                : (size_t)step->u.transfer.kv_static_rows;
+        if (pos < step->u.transfer.max_rows) {
+            if (active_t > step->u.transfer.max_rows - pos) {
+                active_t = step->u.transfer.max_rows - pos;
+            }
+            return copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b,
+                                      pos * step->u.transfer.row_bytes,
+                                      active_t * step->u.transfer.row_bytes, false);
         }
         return VELRI_OK;
     }
-    if (src_b.is_host_ptr) {
-        return dst_de->vt->copy_from_ram(dst_de->dev, &dst_b, velri_binding_cptr(&src_b), n);
-    }
-    if (dst_b.is_host_ptr) {
-        return src_de->vt->copy_to_ram(src_de->dev, velri_binding_ptr(&dst_b), &src_b, n);
+
+    case VELRI_XFER_INDEXED_GATHER: {
+        uint32_t ids_sid = step->u.transfer.indices_storage_idx;
+        const int32_t *ids_host = nullptr;
+        if (ids_sid < plan->num_user_storages) {
+            const velri_plan_storage *ips = &plan->storages[ids_sid];
+            if (slot->user_bindings && slot->user_bindings[ids_sid].is_bound &&
+                slot->user_bindings[ids_sid].host_ptr) {
+                ids_host = (const int32_t *)((const uint8_t *)slot->user_bindings[ids_sid].host_ptr +
+                                             step->u.transfer.indices_byte_offset);
+            } else if (plan->ctx->devices[ips->device_id].caps.is_host_memory) {
+                velri_buffer_binding ib = velri_slot_resolve_storage_binding(
+                    slot, ids_sid, step->u.transfer.indices_byte_offset);
+                if (ib.is_host_ptr && ib.mem_handle) {
+                    ids_host = (const int32_t *)velri_binding_cptr(&ib);
+                }
+            }
+        }
+        if (ids_host) {
+            size_t active_t =
+                (step->u.transfer.is_dynamic_seq && eff_params && eff_params->has_seq_len)
+                    ? eff_params->seq_len_override
+                    : (size_t)step->u.transfer.kv_static_rows;
+            size_t row_bytes = step->u.transfer.row_bytes;
+            size_t vocab = step->u.transfer.max_rows;
+            for (size_t r = 0U; r < active_t; ++r) {
+                int32_t idx = ids_host[r];
+                if (idx < 0 || (size_t)idx >= vocab) {
+                    continue;
+                }
+                bool dup = false;
+                for (size_t prev = 0U; prev < r; ++prev) {
+                    if (ids_host[prev] == idx) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+                velri_status st = copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b,
+                                                     (size_t)idx * row_bytes, row_bytes, false);
+                if (st != VELRI_OK) {
+                    return st;
+                }
+            }
+            return VELRI_OK;
+        }
+        /* Fallback when indices reside exclusively on a remote device. */
+        return copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b, 0U, full_bytes, false);
     }
 
-    velri_status st = src_de->vt->copy_to_ram(src_de->dev, slot->ram_staging, &src_b, n);
-    if (st != VELRI_OK) {
-        return st;
+    case VELRI_XFER_FULL:
+    default:
+        return copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b, 0U, full_bytes,
+                                  step->u.transfer.async_prefetch);
     }
-    return dst_de->vt->copy_from_ram(dst_de->dev, &dst_b, slot->ram_staging, n);
 }
 
 static velri_status finish_device_submission(velri_device_entry *de, velri_status submit_st,
@@ -266,19 +710,27 @@ static velri_status finish_device_submission(velri_device_entry *de, velri_statu
     return submit_st;
 }
 
-static velri_status run_compute_batch(velri_slot *slot, uint32_t first_step,
-                                      const velri_step_params *params, bool *out_accepted,
-                                      const velri_slot_captured_batch **outputs) {
-    *out_accepted = false;
-    *outputs = nullptr;
+typedef struct {
+    velri_device_entry *de;
+    velri_completion *comp;
+    velri_status submit_st;
+    const velri_slot_captured_batch *replayed_cb;
+    bool used_replay;
+} pending_batch_submit;
+
+static velri_status submit_compute_batch(velri_slot *slot, uint32_t first_step, uint32_t count,
+                                         const velri_step_params *params,
+                                         pending_batch_submit *out) {
+    memset(out, 0, sizeof(*out));
     const velri_plan *plan = slot->plan;
     const velri_launch_batch *batch = &plan->steps[first_step].u.op.batch;
-    uint32_t count = batch->count;
     velri_device_id dev_id = plan->steps[first_step].u.op.device_id;
     velri_device_entry *de = &plan->ctx->devices[dev_id];
+    out->de = de;
 
-    /* Fast path: replay pre-recorded T=1 decode launch graph if captured and accepted. */
-    if (de->vt->replay_graph && slot->captured) {
+    /* Fast path: replay pre-recorded T=1 decode launch graph if captured and full batch runs. */
+    if (!velri_step_is_paged_batch(params) && count == batch->count && de->vt->replay_graph &&
+        slot->captured) {
         const velri_slot_captured_batch *cb = &slot->captured[batch->capture_index];
         bool is_t1 =
             (params && params->has_seq_len) ? (params->seq_len_override == 1U) : batch->static_t1;
@@ -286,12 +738,11 @@ static velri_status run_compute_batch(velri_slot *slot, uint32_t first_step,
             velri_completion *comp = nullptr;
             velri_status r_st = de->vt->replay_graph(de->dev, cb->graph, params, &comp);
             if (r_st != VELRI_ERR_UNSUPPORTED || comp != nullptr) {
-                velri_status fin = finish_device_submission(de, r_st, comp, out_accepted);
-                if (fin == VELRI_OK) {
-                    slot->last_run_graph_replays++;
-                    *outputs = cb;
-                }
-                return fin;
+                out->comp = comp;
+                out->submit_st = r_st;
+                out->replayed_cb = cb;
+                out->used_replay = true;
+                return VELRI_OK;
             }
         }
     }
@@ -304,57 +755,75 @@ static velri_status run_compute_batch(velri_slot *slot, uint32_t first_step,
     velri_status submit_st = (count > 1U && de->vt->submit_batch)
                                  ? de->vt->submit_batch(de->dev, slot->batch_items, count, &comp)
                                  : de->vt->submit(de->dev, &slot->batch_items[0], &comp);
-    return finish_device_submission(de, submit_st, comp, out_accepted);
-}
-
-static velri_status slot_check_bindings(const velri_slot *slot) {
-    const velri_plan *plan = slot->plan;
-    for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-        velri_storage_kind kind = plan->storages[i].kind;
-        if (kind == VELRI_STORAGE_SCRATCH || kind == VELRI_STORAGE_STATE) {
-            continue;
-        }
-        if (kind == VELRI_STORAGE_WEIGHT) {
-            const velri_plan *wplan = plan->weight_owner ? plan->weight_owner : plan;
-            uint32_t widx = plan->weight_owner ? plan->weight_peer_sid[i] : i;
-            if (!wplan->weight_bindings[widx].is_bound) {
-                return VELRI_ERR_INVALID;
-            }
-        } else if (!slot->user_bindings[i].is_bound) {
-            return VELRI_ERR_INVALID;
-        }
-    }
+    out->comp = comp;
+    out->submit_st = submit_st;
     return VELRI_OK;
 }
 
-static velri_status slot_upload_inputs(velri_slot *slot, velri_cancel_token *cancel,
-                                       bool *out_state_mutated) {
+/* O(1) binding check using incrementally maintained unbound counts. */
+static inline velri_status slot_check_bindings(const velri_slot *slot) {
+    const velri_plan *plan = slot->plan;
+    const velri_plan *wplan = plan->weight_owner ? plan->weight_owner : plan;
+    return (wplan->unbound_weight_count == 0U && slot->unbound_io_count == 0U) ? VELRI_OK
+                                                                              : VELRI_ERR_INVALID;
+}
+
+static size_t effective_io_copy_bytes(const velri_plan_storage *ps,
+                                      const velri_step_params *eff_params) {
+    size_t bytes = ps->byte_size;
+    if (eff_params && eff_params->has_seq_len && ps->dyn_row_bytes > 0U) {
+        size_t active_bytes = 0U;
+        if (!velri_mul_overflow_size(eff_params->seq_len_override, ps->dyn_row_bytes,
+                                     &active_bytes) &&
+            active_bytes < bytes) {
+            bytes = active_bytes;
+        }
+    }
+    return bytes;
+}
+
+static velri_status slot_upload_inputs(velri_slot *slot, const velri_step_params *eff_params,
+                                       velri_cancel_token *cancel, bool *out_state_mutated) {
     const velri_plan *plan = slot->plan;
     velri_state_group *sg = slot->state_group;
-    for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-        const velri_plan_storage *ps = &plan->storages[i];
-        const velri_device_entry *de = &plan->ctx->devices[ps->device_id];
-        uint32_t ord = (ps->kind == VELRI_STORAGE_STATE && slot->state_ordinal)
-                           ? slot->state_ordinal[i]
-                           : UINT32_MAX;
-        bool need_state_up = (ps->kind == VELRI_STORAGE_STATE && slot->user_bindings[i].is_bound &&
-                              sg && ord < sg->num_state_storages && !sg->state_initialized[ord]);
-        bool need_input_up = (!de->caps.is_host_memory && ps->kind == VELRI_STORAGE_INPUT);
-        if (!need_input_up && !need_state_up) {
+
+    for (uint32_t k = 0U; k < plan->num_input_sids; ++k) {
+        uint32_t sid = plan->input_sids[k];
+        const velri_plan_storage *ps = &plan->storages[sid];
+        if (plan->ctx->devices[ps->device_id].caps.is_host_memory) {
             continue;
         }
         if (velri_cancel_is_requested(cancel)) {
             return VELRI_ERR_CANCELLED;
         }
-        if (need_state_up) {
-            *out_state_mutated = true;
-            sg->state_clean = false;
-        }
-        velri_status st = velri_slot_copy_host_to_storage(slot, i, slot->user_bindings[i].host_ptr);
+        size_t copy_bytes = effective_io_copy_bytes(ps, eff_params);
+        velri_status st = velri_slot_copy_host_to_storage_range(
+            slot, sid, 0U, slot->user_bindings[sid].host_ptr, copy_bytes);
         if (st != VELRI_OK) {
             return st;
         }
-        if (need_state_up) {
+    }
+
+    if (sg) {
+        for (uint32_t k = 0U; k < plan->num_state_sids; ++k) {
+            uint32_t sid = plan->state_sids[k];
+            if (!slot->user_bindings[sid].is_bound) {
+                continue;
+            }
+            uint32_t ord = slot->state_ordinal ? slot->state_ordinal[sid] : UINT32_MAX;
+            if (ord >= sg->num_state_storages || sg->state_initialized[ord]) {
+                continue;
+            }
+            if (velri_cancel_is_requested(cancel)) {
+                return VELRI_ERR_CANCELLED;
+            }
+            *out_state_mutated = true;
+            sg->state_clean = false;
+            velri_status st =
+                velri_slot_copy_host_to_storage(slot, sid, slot->user_bindings[sid].host_ptr);
+            if (st != VELRI_OK) {
+                return st;
+            }
             sg->state_initialized[ord] = true;
         }
     }
@@ -362,24 +831,27 @@ static velri_status slot_upload_inputs(velri_slot *slot, velri_cancel_token *can
 }
 
 static velri_status slot_download_outputs(const velri_slot *slot,
+                                          const velri_step_params *eff_params,
                                           const velri_slot_captured_batch *outputs) {
     const velri_plan *plan = slot->plan;
-    for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-        const velri_plan_storage *ps = &plan->storages[i];
-        const velri_device_entry *de = &plan->ctx->devices[ps->device_id];
-        if (de->caps.is_host_memory || ps->kind != VELRI_STORAGE_OUTPUT) {
+    for (uint32_t k = 0U; k < plan->num_output_sids; ++k) {
+        uint32_t sid = plan->output_sids[k];
+        const velri_plan_storage *ps = &plan->storages[sid];
+        if (plan->ctx->devices[ps->device_id].caps.is_host_memory) {
             continue;
         }
+        size_t copy_bytes = effective_io_copy_bytes(ps, eff_params);
         if (outputs && outputs->readback && outputs->device_id == ps->device_id &&
             ps->arena_kind == VELRI_ARENA_IO) {
-            if (ps->byte_size > 0U) {
+            if (copy_bytes > 0U) {
                 size_t offset = ps->arena_offset - plan->readback.offset;
                 const uint8_t *src = (const uint8_t *)outputs->readback + offset;
-                memcpy(slot->user_bindings[i].host_ptr, src, ps->byte_size);
+                memcpy(slot->user_bindings[sid].host_ptr, src, copy_bytes);
             }
             continue;
         }
-        velri_status st = velri_slot_copy_storage_to_host(slot, i, slot->user_bindings[i].host_ptr);
+        velri_status st = velri_slot_copy_storage_to_host_range(
+            slot, sid, 0U, slot->user_bindings[sid].host_ptr, copy_bytes);
         if (st != VELRI_OK) {
             return st;
         }
@@ -397,9 +869,11 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
     const velri_plan *plan = slot->plan;
-    uint64_t allocs_before = velri_thread_device_allocs();
+    uint64_t tls_allocs_before = velri_thread_device_allocs();
+    uint64_t dev_allocs_before = velri_context_sum_backend_allocs(plan->ctx);
     slot->last_run_allocs = 0U;
     slot->last_run_graph_replays = 0U;
+    slot->last_run_transfer_bytes = 0U;
 
     bool any_work_accepted = false;
     bool state_mutated = false;
@@ -411,6 +885,9 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
 
     velri_step_params default_params = {0};
     const velri_step_params *eff_params = params ? params : &default_params;
+    if (eff_params->output_argmax_out) {
+        *eff_params->output_argmax_out = -1;
+    }
     st = validate_dynamic_params(plan, eff_params);
     if (st != VELRI_OK) {
         goto finish;
@@ -421,14 +898,17 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
         goto finish;
     }
 
-    st = slot_upload_inputs(slot, cancel, &state_mutated);
+    st = slot_upload_inputs(slot, eff_params, cancel, &state_mutated);
     if (st != VELRI_OK) {
         goto finish;
     }
 
+    const uint32_t step_limit =
+        (eff_params->skip_outputs && plan->state_end_step < plan->num_steps) ? plan->state_end_step
+                                                                             : plan->num_steps;
     const velri_slot_captured_batch *outputs = nullptr;
     uint32_t s = 0U;
-    while (s < plan->num_steps) {
+    while (s < step_limit) {
         if (velri_cancel_is_requested(cancel)) {
             st = VELRI_ERR_CANCELLED;
             goto finish;
@@ -436,7 +916,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
 
         const velri_launch_step *step = &plan->steps[s];
         if (step->kind == VELRI_STEP_RAM_TRANSFER) {
-            st = run_ram_transfer(slot, step);
+            st = run_ram_transfer(slot, step, eff_params);
             if (st != VELRI_OK) {
                 goto finish;
             }
@@ -444,21 +924,80 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
             continue;
         }
 
+        uint32_t batch_count = step->u.op.batch.count;
+        if (s + batch_count > step_limit) {
+            batch_count = step_limit - s;
+        }
+
+        pending_batch_submit psub;
+        st = submit_compute_batch(slot, s, batch_count, eff_params, &psub);
+        if (st != VELRI_OK) {
+            goto finish;
+        }
+        uint32_t next_s = s + batch_count;
+
+        /* Overlap the next disjoint offloaded-weight DMA upload while this compute batch runs. */
+        velri_status prefetch_st = VELRI_OK;
+        if (psub.comp != nullptr && next_s < step_limit &&
+            plan->steps[next_s].kind == VELRI_STEP_RAM_TRANSFER &&
+            plan->steps[next_s].u.transfer.overlap_prev_batch &&
+            !velri_cancel_is_requested(cancel)) {
+            prefetch_st = run_ram_transfer(slot, &plan->steps[next_s], eff_params);
+            next_s++;
+        }
+
         bool accepted = false;
-        st = run_compute_batch(slot, s, eff_params, &accepted, &outputs);
+        st = finish_device_submission(psub.de, psub.submit_st, psub.comp, &accepted);
         if (accepted) {
             any_work_accepted = true;
             mark_needs_reset = true;
         }
+        if (st == VELRI_OK) {
+            if (psub.used_replay) {
+                slot->last_run_graph_replays++;
+                outputs = (eff_params->output_argmax_out != nullptr) ? nullptr : psub.replayed_cb;
+            } else {
+                outputs = nullptr;
+            }
+            st = prefetch_st;
+        }
         if (st != VELRI_OK) {
             goto finish;
         }
-        s += step->u.op.batch.count;
+        s = next_s;
     }
 
-    st = slot_download_outputs(slot, outputs);
-    if (st != VELRI_OK) {
-        mark_needs_reset = true;
+    if (!eff_params->skip_outputs) {
+        bool argmax_done =
+            (eff_params->output_argmax_out != nullptr && *eff_params->output_argmax_out >= 0);
+        if (!argmax_done && !velri_step_is_paged_batch(eff_params) &&
+            eff_params->output_argmax_out != nullptr && plan->num_output_sids == 1U) {
+            uint32_t out_sid = plan->output_sids[0];
+            const velri_plan_storage *ops = &plan->storages[out_sid];
+            velri_device_entry *ode = &plan->ctx->devices[ops->device_id];
+            size_t out_bytes = effective_io_copy_bytes(ops, eff_params);
+            if (!ode->caps.is_host_memory && ode->vt->argmax_f32 && ops->dtype == VELRI_DTYPE_F32 &&
+                out_bytes >= sizeof(float) && (out_bytes % sizeof(float)) == 0U &&
+                (out_bytes / sizeof(float)) <= (size_t)INT32_MAX) {
+                velri_buffer_binding src_b = velri_slot_resolve_storage_binding(slot, out_sid, 0U);
+                velri_status ast = ode->vt->argmax_f32(
+                    ode->dev, &src_b, (uint32_t)(out_bytes / sizeof(float)),
+                    eff_params->output_argmax_out);
+                if (ast == VELRI_OK && *eff_params->output_argmax_out >= 0) {
+                    argmax_done = true;
+                } else if (ast != VELRI_OK && ast != VELRI_ERR_UNSUPPORTED) {
+                    st = ast;
+                    mark_needs_reset = true;
+                    argmax_done = true;
+                }
+            }
+        }
+        if (!argmax_done) {
+            st = slot_download_outputs(slot, eff_params, outputs);
+            if (st != VELRI_OK) {
+                mark_needs_reset = true;
+            }
+        }
     }
 
 finish:
@@ -475,6 +1014,8 @@ finish:
             slot->state_group->state_clean = false;
         }
     }
-    slot->last_run_allocs = velri_thread_device_allocs() - allocs_before;
+    uint64_t tls_delta = velri_thread_device_allocs() - tls_allocs_before;
+    uint64_t dev_delta = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
+    slot->last_run_allocs = (dev_delta > tls_delta) ? dev_delta : tls_delta;
     return st;
 }

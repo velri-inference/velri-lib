@@ -46,8 +46,9 @@ typedef struct {
 /* ---- Named Weight & State Manifest (populated automatically by blocks) ---- */
 
 typedef struct {
-    char name[VELRI_MANIFEST_NAME_MAX];        /* Logical tensor name (e.g. "transformer.wte.weight") */
-    char source_name[VELRI_MANIFEST_NAME_MAX]; /* Canonical weight name for a replica on another device */
+    const char *name;        /* Logical tensor name (e.g. "transformer.wte.weight") */
+    const char *source_name; /* Canonical weight name for a replica on another device ("" if canonical) */
+    uint64_t logical_id;     /* Deterministic 64-bit ID matching storage_desc.logical_id */
     velri_storage_id storage_id;
     velri_view_id view_id;
     velri_dtype dtype;
@@ -57,7 +58,11 @@ typedef struct {
 } velri_manifest_entry;
 
 static inline const char *velri_manifest_weight_source(const velri_manifest_entry *entry) {
-    return entry->source_name[0] ? entry->source_name : entry->name;
+    if (!entry) {
+        return "";
+    }
+    return (entry->source_name && entry->source_name[0]) ? entry->source_name
+                                                         : (entry->name ? entry->name : "");
 }
 
 typedef struct {
@@ -72,7 +77,7 @@ typedef struct {
     uint32_t num_states;
     uint32_t cap_states;
 
-    struct velri_weight_alias *weight_aliases; /* Additional names of existing bindings. */
+    struct velri_manifest_index *index; /* O(1) hash tables, alias table & string arena. */
 } velri_manifest;
 
 void velri_manifest_init(velri_manifest *m);
@@ -172,6 +177,8 @@ velri_tensor velri_b_output(velri_builder *b, velri_dtype dtype, uint32_t rank,
                             const size_t *dims);
 velri_tensor velri_b_state(velri_builder *b, const char *name, velri_dtype dtype, uint32_t rank,
                            const size_t *dims);
+velri_tensor velri_b_state_ex(velri_builder *b, const char *name, velri_dtype dtype, uint32_t rank,
+                              const size_t *dims, uint32_t storage_flags);
 velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,
                              const size_t *dims);
 velri_tensor velri_b_subview_2d_cols(velri_builder *b, velri_tensor base, size_t col_offset,
@@ -279,8 +286,10 @@ typedef struct {
     uint32_t n_kv_heads;
     uint32_t head_dim;
     uint32_t max_ctx;
+    uint32_t kv_cache_capacity;   /* Optional explicit physical KV rows for paged pool (0 => max_ctx) */
     uint32_t sliding_window;
-    float scale;                /* 0.0f => 1.0f / sqrt(head_dim) */
+    uint32_t kv_ring_step_tokens; /* Optional max step tokens for ring-KV sizing (0 => x.dims[0]) */
+    float scale;                  /* 0.0f => 1.0f / sqrt(head_dim) */
     bool causal;
     bool fused_qkv;
     bool qkv_bias;              /* Bias on Q/K/V projection (or fused QKV) */
@@ -335,8 +344,10 @@ typedef struct {
     uint32_t head_dim_k;     /* Key/query dim d_k (1..VELRI_ATTN_MAX_HEAD_DIM) */
     uint32_t head_dim_v;     /* Value/output dim d_v (0 => head_dim_k) */
     uint32_t sliding_window;
+    uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
     float scale;             /* 0.0f => 1.0f / sqrt(head_dim_k) */
     bool causal;
+    bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
     bool inplace_q;          /* Write output in-place into `q` when head_dim_k == head_dim_v */
 } velri_attention_core_spec;
 

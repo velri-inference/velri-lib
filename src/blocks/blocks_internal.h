@@ -51,19 +51,23 @@ static inline bool velri_blocks_format_layer_prefix(velri_builder *b,
     return true;
 }
 
-/* Prepared once for projections that share the same unmodified activation. In
- * W8A8, values are signed bytes and scale contains one float per sequence row,
- * while f32_values retains the original F32 activation for mixed quantized projections. */
+/* Prepared lazily for projections that share the same unmodified activation.
+ * For W8A8 weights, QUANTIZE_ROW is deferred until the first non-custom linear
+ * consumes the input so `custom_linear_fn` never leaves a dead quantization op. */
 typedef struct {
     velri_tensor values;
     velri_tensor scale;
     velri_tensor f32_values;
+    velri_dtype target_w_dtype;
+    bool quantized;
 } velri_projection_input;
 
 velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_tensor x,
                                                      velri_dtype w_dtype);
-velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input input, const char *prefix,
-                                  const char *name, velri_dtype w_dtype, size_t out_dim, bool bias);
+bool velri_blocks_materialize_projection_input(velri_builder *b, velri_projection_input *input);
+velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input *input,
+                                  const char *prefix, const char *name, velri_dtype w_dtype,
+                                  size_t out_dim, bool bias);
 velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
                                       velri_tensor bias, velri_tensor weight_scale, velri_tensor out);
 
@@ -73,6 +77,10 @@ velri_tensor velri_blocks_tensor_from_view(const velri_tensor_view *v, velri_vie
 velri_tensor velri_blocks_alloc_tensor(velri_builder *b, velri_storage_kind kind,
                                        velri_device_id device_id, velri_dtype dtype, uint32_t rank,
                                        const size_t *dims);
+velri_tensor velri_blocks_alloc_tensor_ex(velri_builder *b, velri_storage_kind kind,
+                                          velri_device_id device_id, velri_dtype dtype,
+                                          uint32_t rank, const size_t *dims, uint32_t flags,
+                                          uint64_t logical_id);
 bool velri_blocks_emit_op_on(velri_builder *b, const velri_op_desc *op, velri_device_id dev);
 
 static inline velri_op_desc velri_blocks_init_op_desc(velri_op_kind kind, uint32_t num_inputs,

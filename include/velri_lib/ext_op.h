@@ -9,22 +9,26 @@
 /*
  * Generic External / Custom Operation Plugin ABI for Velri-lib.
  *
- * Allows upper-layer engines or weight-format plugins to register domain-specific
- * operations (e.g. compressed weight codecs, custom dequantized matmuls/gathers)
- * with zero format knowledge inside `velri-lib` and zero hardcoded backend names
- * inside callers:
- *   - Host-memory execution backends invoke `host_exec` directly on their worker pool.
- *   - SPIR-V BDA compute backends lazily compile `spirv_shaders[]` once per device and
- *     record 1..2 compute dispatch stages (optionally chaining built-in mixed-precision
- *     CoopMat GEMM via `VELRI_EXT_SPIRV_BUILTIN_GEMM_F32X_F16W`) into the active command
- *     buffer or captured launch graph.
+ * Strictly separates backend-agnostic op registration (`velri_ext_op_desc`) from
+ * backend-specific execution providers registered by execution-ABI tag via
+ * `velri_context_register_ext_op_provider`:
+ *   - `VELRI_EXT_ABI_HOST_V1`:      host-memory worker-pool execution (`velri_ext_host_provider_v1`)
+ *   - `VELRI_EXT_ABI_SPIRV_BDA_V1`: SPIR-V BDA compute execution (`velri_ext_spirv_provider_v1`)
+ *
+ * Adding a future backend provider ABI (e.g. Metal / CUDA) requires ZERO changes
+ * to `velri_ext_op_desc` or `velri-lib/src/core/`.
  */
 
 typedef uint32_t velri_ext_op_id;
 
+#define VELRI_EXT_ABI_HOST_V1 "velri.ext.host.v1"
+#define VELRI_EXT_ABI_SPIRV_BDA_V1 "velri.ext.spirv_bda.v1"
+
 enum {
     VELRI_EXT_OP_INVALID_ID = 0xFFFFFFFFU,
     VELRI_EXT_OP_MAX_REGISTERED = 64U,
+    VELRI_EXT_OP_MAX_PROVIDERS = 8U,
+    VELRI_EXT_PROVIDER_ABI_MAX = 64U,
     VELRI_EXT_OP_MAX_SHADERS = 4U,
     VELRI_EXT_OP_PARAMS_MAX = 64U,
     VELRI_EXT_OP_NAME_MAX = 64U,
@@ -45,7 +49,7 @@ enum {
     VELRI_EXT_SPIRV_CAP_COOPMAT_F16 = 1U << 1,
     VELRI_EXT_SPIRV_CAP_ALL_MASK = VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16,
 
-    /* Built-in compute stage bitmask reported by `spirv_query(..., out_builtin_mask)`. */
+    /* Built-in compute stage bitmask reported by `velri_ext_spirv_provider_v1.query`. */
     VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W = 1U << 0,
 
     /* `velri_ext_gemm_f32x_f16w_args.flags` */
@@ -58,6 +62,66 @@ enum {
 
 struct velri_resolved_op;
 struct velri_context;
+
+/* ---- Core Backend-Agnostic External Operation Descriptor ---- */
+
+/* Host pointers passed to `validate_bind` are already offset by `op->inputs[i].byte_offset`
+ * with `byte_sizes[i]` set to the remaining bytes from that offset. On non-host devices,
+ * only the currently bound input and previously bound inputs in `validate_bind_mask`
+ * (<= VELRI_EXT_BIND_SNAPSHOT_MAX bytes, snapshotted by the plan) are non-null. */
+typedef struct {
+    const struct velri_resolved_op *op;
+    const void *host_ptrs[6];
+    size_t byte_sizes[6];
+    uint32_t binding_input_idx; /* Input index currently being bound */
+    void *user_data;
+} velri_ext_bind_check_ctx;
+
+typedef struct velri_ext_op_desc {
+    const char *name; /* Unique plugin operation name (< 64 bytes, copied by value) */
+    void *user_data;
+    uint32_t flags;               /* Bitmask of VELRI_EXT_OP_FLAG_* */
+    uint32_t weight_storage_mask; /* Bit i => inputs[i] MUST have VELRI_STORAGE_WEIGHT */
+    uint32_t validate_bind_mask;  /* Subset of weight_storage_mask to snapshot for cross-input validate_bind */
+
+    /* Required structural validator invoked during plan preparation. */
+    velri_status (*validate_op)(const struct velri_resolved_op *op, void *user_data);
+
+    /* Optional host weight validator invoked in `velri_plan_bind_weight_host` BEFORE upload. */
+    velri_status (*validate_bind)(const velri_ext_bind_check_ctx *ctx);
+} velri_ext_op_desc;
+
+/* Register a backend-agnostic custom op on `ctx`, then attach one or more execution providers
+ * with `velri_context_register_ext_op_provider`. Re-registering identical descriptors/providers
+ * is idempotent and returns `VELRI_OK`. */
+velri_status velri_context_register_ext_op(struct velri_context *ctx,
+                                           const velri_ext_op_desc *desc,
+                                           velri_ext_op_id *out_id);
+velri_status velri_context_register_ext_op_provider(struct velri_context *ctx, velri_ext_op_id id,
+                                                    const char *provider_abi,
+                                                    const void *provider_ptr, size_t provider_size);
+velri_status velri_context_find_ext_op(const struct velri_context *ctx, const char *name,
+                                       velri_ext_op_id *out_id);
+const void *velri_ext_op_find_provider(const velri_ext_op_desc *ext, const char *provider_abi,
+                                       size_t *out_size);
+
+/* ---- Execution Provider ABI 1: Host-Memory Worker Pool (`VELRI_EXT_ABI_HOST_V1`) ---- */
+
+typedef struct {
+    const struct velri_resolved_op *op;
+    const void *inputs[6];
+    void *outputs[3];
+    uint32_t active_rows;
+    uint32_t host_isa_mask; /* Bitmask of VELRI_EXT_HOST_ISA_* */
+    void *user_data;
+} velri_ext_host_exec_ctx;
+
+typedef struct {
+    velri_status (*query)(const struct velri_resolved_op *op, void *user_data);
+    void (*exec)(const velri_ext_host_exec_ctx *ctx, size_t worker_id, size_t num_workers);
+} velri_ext_host_provider_v1;
+
+/* ---- Execution Provider ABI 2: SPIR-V BDA Compute (`VELRI_EXT_ABI_SPIRV_BDA_V1`) ---- */
 
 typedef struct {
     uint64_t x;
@@ -73,15 +137,6 @@ typedef struct {
     uint32_t flags; /* Bitmask of VELRI_EXT_GEMM_FLAG_* */
     uint32_t pad;
 } velri_ext_gemm_f32x_f16w_args;
-
-typedef struct {
-    const struct velri_resolved_op *op;
-    const void *inputs[6];
-    void *outputs[3];
-    uint32_t active_rows;
-    uint32_t host_isa_mask; /* Bitmask of VELRI_EXT_HOST_ISA_* */
-    void *user_data;
-} velri_ext_host_exec_ctx;
 
 typedef struct {
     const char *entry_name; /* SPIR-V entry point name (typically "main", < 64 bytes) */
@@ -110,58 +165,20 @@ typedef struct {
 } velri_ext_spirv_encode_ctx;
 
 typedef struct {
-    uint32_t shader_index; /* 0..num_spirv_shaders-1 or VELRI_EXT_SPIRV_BUILTIN_* */
+    uint32_t shader_index; /* 0..num_shaders-1 or VELRI_EXT_SPIRV_BUILTIN_* */
     uint32_t gx, gy, gz;
     uint32_t push_const_size; /* Must be a multiple of 4 and <= caps.max_push_const_bytes */
     alignas(8) uint8_t push_const[VELRI_EXT_SPIRV_MAX_PC_BYTES];
 } velri_ext_spirv_stage;
 
-/* Host pointers passed to `validate_bind` are already offset by `op->inputs[i].byte_offset`
- * with `byte_sizes[i]` set to the remaining bytes from that offset. On non-host devices,
- * only the currently bound input and previously bound inputs in `validate_bind_mask`
- * (<= VELRI_EXT_BIND_SNAPSHOT_MAX bytes, snapshotted by the plan) are non-null. */
 typedef struct {
-    const struct velri_resolved_op *op;
-    const void *host_ptrs[6];
-    size_t byte_sizes[6];
-    uint32_t binding_input_idx; /* Input index currently being bound */
-    void *user_data;
-} velri_ext_bind_check_ctx;
-
-typedef struct velri_ext_op_desc {
-    const char *name; /* Unique plugin operation name (< 64 bytes, copied by value) */
-    void *user_data;
-    uint32_t flags;               /* Bitmask of VELRI_EXT_OP_FLAG_* */
-    uint32_t weight_storage_mask; /* Bit i => inputs[i] MUST have VELRI_STORAGE_WEIGHT */
-    uint32_t validate_bind_mask;  /* Subset of weight_storage_mask to snapshot for cross-input validate_bind */
-
-    /* Required structural validator invoked during plan preparation. */
-    velri_status (*validate_op)(const struct velri_resolved_op *op, void *user_data);
-
-    /* Optional host weight validator invoked in `velri_plan_bind_weight_host` BEFORE upload. */
-    velri_status (*validate_bind)(const velri_ext_bind_check_ctx *ctx);
-
-    /* Optional host-memory compute provider (used by any host-memory backend). */
-    velri_status (*host_query)(const struct velri_resolved_op *op, void *user_data);
-    void (*host_exec)(const velri_ext_host_exec_ctx *ctx, size_t worker_id, size_t num_workers);
-
-    /* Optional SPIR-V BDA compute provider (used by any SPIR-V compute backend). */
-    const velri_ext_spirv_shader *spirv_shaders;
-    uint32_t num_spirv_shaders;
-    velri_status (*spirv_query)(const struct velri_resolved_op *op,
-                                const velri_ext_spirv_caps *caps, size_t *out_scratch_bytes,
-                                uint32_t *out_builtin_mask, void *user_data);
-    velri_status (*spirv_encode)(const velri_ext_spirv_encode_ctx *ctx,
-                                 velri_ext_spirv_stage out_stages[VELRI_EXT_SPIRV_MAX_STAGES],
-                                 uint32_t *out_num_stages, size_t *out_scratch_used_bytes);
-} velri_ext_op_desc;
-
-/* Register a custom operation plugin on `ctx`. Descriptor metadata & names are copied by
- * value; `spirv_shaders[i].spirv_words` arrays must remain valid for the lifetime of `ctx`. */
-velri_status velri_context_register_ext_op(struct velri_context *ctx,
-                                           const velri_ext_op_desc *desc,
-                                           velri_ext_op_id *out_id);
-velri_status velri_context_find_ext_op(const struct velri_context *ctx, const char *name,
-                                       velri_ext_op_id *out_id);
+    const velri_ext_spirv_shader *shaders; /* Must remain valid for lifetime of `ctx` */
+    uint32_t num_shaders;
+    velri_status (*query)(const struct velri_resolved_op *op, const velri_ext_spirv_caps *caps,
+                          size_t *out_scratch_bytes, uint32_t *out_builtin_mask, void *user_data);
+    velri_status (*encode)(const velri_ext_spirv_encode_ctx *ctx,
+                           velri_ext_spirv_stage out_stages[VELRI_EXT_SPIRV_MAX_STAGES],
+                           uint32_t *out_num_stages, size_t *out_scratch_used_bytes);
+} velri_ext_spirv_provider_v1;
 
 #endif /* VELRI_LIB_EXT_OP_H */

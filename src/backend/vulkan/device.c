@@ -1,14 +1,28 @@
 #include "backend.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /*
- * Vulkan 1.3 Instance Loader, Physical/Logical Device Selection, Capability Probing,
- * and Device Lifecycle Management.
+ * Vulkan 1.3 Shared Refcounted Instance Loader, Physical/Logical Device Selection,
+ * Capability Probing (including subgroupSizeControl & vendor CU count), and Lifecycle Management.
  */
+
+static atomic_flag g_vk_inst_lock = ATOMIC_FLAG_INIT;
+static vk_inst_loader g_vk_shared_inst;
+static uint32_t g_vk_shared_inst_refs = 0U;
+
+static void vk_inst_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_vk_inst_lock, memory_order_acquire)) {
+    }
+}
+
+static void vk_inst_unlock(void) {
+    atomic_flag_clear_explicit(&g_vk_inst_lock, memory_order_release);
+}
 
 static velri_os_lib *velri_vk_dlopen(void) {
     static const char *const k_vk_libs[] = {
@@ -36,7 +50,7 @@ static bool has_ext(const VkExtensionProperties *exts, uint32_t count, const cha
     return false;
 }
 
-static void vk_inst_destroy(vk_inst_loader *L) {
+static void vk_inst_destroy_raw(vk_inst_loader *L) {
     if (L->instance && L->vkDestroyInstance) {
         L->vkDestroyInstance(L->instance, nullptr);
     }
@@ -44,7 +58,7 @@ static void vk_inst_destroy(vk_inst_loader *L) {
     memset(L, 0, sizeof(*L));
 }
 
-static velri_status vk_inst_init(vk_inst_loader *L) {
+static velri_status vk_inst_init_raw(vk_inst_loader *L) {
     memset(L, 0, sizeof(*L));
     L->dl = velri_vk_dlopen();
     if (!L->dl) {
@@ -52,7 +66,7 @@ static velri_status vk_inst_init(vk_inst_loader *L) {
     }
     void *sym = velri_os_dlsym(L->dl, "vkGetInstanceProcAddr");
     if (!sym) {
-        vk_inst_destroy(L);
+        vk_inst_destroy_raw(L);
         return VELRI_ERR_UNSUPPORTED;
     }
     memcpy(&L->vkGetInstanceProcAddr, &sym, sizeof(L->vkGetInstanceProcAddr));
@@ -60,7 +74,7 @@ static velri_status vk_inst_init(vk_inst_loader *L) {
     PFN_vkVoidFunction p_ci = L->vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     memcpy(&L->vkCreateInstance, &p_ci, sizeof(L->vkCreateInstance));
     if (!L->vkCreateInstance) {
-        vk_inst_destroy(L);
+        vk_inst_destroy_raw(L);
         return VELRI_ERR_UNSUPPORTED;
     }
 
@@ -77,7 +91,7 @@ static velri_status vk_inst_init(vk_inst_loader *L) {
         .pApplicationInfo = &app,
     };
     if (L->vkCreateInstance(&ci, nullptr, &L->instance) != VK_SUCCESS) {
-        vk_inst_destroy(L);
+        vk_inst_destroy_raw(L);
         return VELRI_ERR_UNSUPPORTED;
     }
 
@@ -91,7 +105,7 @@ static velri_status vk_inst_init(vk_inst_loader *L) {
     VK_INST_FUNCS(LOAD_REQ_INST)
 #undef LOAD_REQ_INST
     if (!ok) {
-        vk_inst_destroy(L);
+        vk_inst_destroy_raw(L);
         return VELRI_ERR_UNSUPPORTED;
     }
 
@@ -102,14 +116,46 @@ static velri_status vk_inst_init(vk_inst_loader *L) {
     return VELRI_OK;
 }
 
+static velri_status vk_inst_acquire(vk_inst_loader *out) {
+    memset(out, 0, sizeof(*out));
+    vk_inst_lock();
+    velri_status st = VELRI_OK;
+    if (g_vk_shared_inst_refs == 0U) {
+        st = vk_inst_init_raw(&g_vk_shared_inst);
+    }
+    if (st == VELRI_OK) {
+        g_vk_shared_inst_refs++;
+        *out = g_vk_shared_inst;
+    }
+    vk_inst_unlock();
+    return st;
+}
+
+static void vk_inst_release(vk_inst_loader *L) {
+    if (!L || !L->instance) {
+        return;
+    }
+    vk_inst_lock();
+    if (g_vk_shared_inst_refs > 0U) {
+        g_vk_shared_inst_refs--;
+        if (g_vk_shared_inst_refs == 0U) {
+            vk_inst_destroy_raw(&g_vk_shared_inst);
+        }
+    }
+    vk_inst_unlock();
+    memset(L, 0, sizeof(*L));
+}
+
 typedef struct {
     VkPhysicalDevice phys;
     uint32_t queue_family;
+    uint32_t xfer_queue_family;
+    bool has_dedicated_xfer_queue;
     bool is_discrete;
 } vk_eligible_phys;
 
 static bool probe_phys_device(const vk_inst_loader *L, VkPhysicalDevice phys, uint32_t *out_qf,
-                              bool *out_discrete) {
+                              uint32_t *out_xfer_qf, bool *out_has_xfer, bool *out_discrete) {
     VkPhysicalDeviceSubgroupProperties sg = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
     };
@@ -133,17 +179,21 @@ static bool probe_phys_device(const vk_inst_loader *L, VkPhysicalDevice phys, ui
         return false;
     }
 
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    };
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &f13,
     };
     VkPhysicalDeviceFeatures2 f2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &f12,
     };
     L->vkGetPhysicalDeviceFeatures2(phys, &f2);
-    /* All production shaders use 64-bit device-address arithmetic. */
     if (!f2.features.shaderInt64 || !f12.bufferDeviceAddress || !f12.vulkanMemoryModel ||
-        !f12.vulkanMemoryModelDeviceScope || !f12.scalarBlockLayout) {
+        !f12.vulkanMemoryModelDeviceScope || !f12.scalarBlockLayout ||
+        !f12.timelineSemaphore || !f13.synchronization2) {
         return false;
     }
 
@@ -158,12 +208,16 @@ static bool probe_phys_device(const vk_inst_loader *L, VkPhysicalDevice phys, ui
     }
     L->vkGetPhysicalDeviceQueueFamilyProperties(phys, &nqf, qfs);
     uint32_t qf = UINT32_MAX;
+    uint32_t xqf = UINT32_MAX;
     for (uint32_t q = 0U; q < nqf; ++q) {
-        if (qfs[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-            qf = q;
-            if (!(qfs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                break;
+        VkQueueFlags fl = qfs[q].queueFlags;
+        if (fl & VK_QUEUE_COMPUTE_BIT) {
+            if (qf == UINT32_MAX || !(fl & VK_QUEUE_GRAPHICS_BIT)) {
+                qf = q;
             }
+        } else if ((fl & VK_QUEUE_TRANSFER_BIT) && !(fl & VK_QUEUE_GRAPHICS_BIT) &&
+                   xqf == UINT32_MAX) {
+            xqf = q;
         }
     }
     free(qfs);
@@ -172,6 +226,8 @@ static bool probe_phys_device(const vk_inst_loader *L, VkPhysicalDevice phys, ui
     }
 
     *out_qf = qf;
+    *out_has_xfer = (xqf != UINT32_MAX && xqf != qf);
+    *out_xfer_qf = *out_has_xfer ? xqf : qf;
     *out_discrete = (p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     return true;
 }
@@ -201,12 +257,15 @@ static velri_status collect_eligible_devices(const vk_inst_loader *L, vk_eligibl
     for (int pass = 0; pass < 2; ++pass) {
         bool want_discrete = (pass == 0);
         for (uint32_t i = 0U; i < ndev; ++i) {
-            uint32_t qf = 0U;
-            bool disc = false;
-            if (probe_phys_device(L, raw[i], &qf, &disc) && disc == want_discrete) {
+            uint32_t qf = 0U, xqf = 0U;
+            bool has_xfer = false, disc = false;
+            if (probe_phys_device(L, raw[i], &qf, &xqf, &has_xfer, &disc) &&
+                disc == want_discrete) {
                 elig[n++] = (vk_eligible_phys){
                     .phys = raw[i],
                     .queue_family = qf,
+                    .xfer_queue_family = xqf,
+                    .has_dedicated_xfer_queue = has_xfer,
                     .is_discrete = disc,
                 };
             }
@@ -230,25 +289,39 @@ static velri_status velri_vk_enumerate_devices(uint32_t *out_count) {
     }
     *out_count = 0U;
     vk_inst_loader L;
-    if (vk_inst_init(&L) != VELRI_OK) {
+    if (vk_inst_acquire(&L) != VELRI_OK) {
         return VELRI_OK; /* No Vulkan runtime installed => 0 devices */
     }
     vk_eligible_phys *list = nullptr;
     uint32_t count = 0U;
     velri_status st = collect_eligible_devices(&L, &list, &count);
     free(list);
-    vk_inst_destroy(&L);
+    vk_inst_release(&L);
     if (st == VELRI_OK) {
         *out_count = count;
     }
     return st;
 }
 
-/* ---- 2. Device Helpers ---- */
+/* ---- 2. Device Capability Probing ---- */
+
+static uint32_t estimate_target_wgs(const VkPhysicalDeviceProperties *props, uint64_t total_vram) {
+    const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    if (props->deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        return (total_vram >= 8ULL * gib) ? 64U : 32U;
+    }
+    if (total_vram >= 32ULL * gib) return 256U;
+    if (total_vram >= 20ULL * gib) return 192U;
+    if (total_vram >= 12ULL * gib) return 140U;
+    if (total_vram >= 6ULL * gib)  return 96U;
+    return 64U;
+}
 
 static void populate_device_caps(velri_backend_device *dev,
                                  const VkPhysicalDeviceProperties2 *props2,
-                                 const VkPhysicalDeviceSubgroupProperties *sg_props) {
+                                 const VkPhysicalDeviceSubgroupProperties *sg_props,
+                                 const VkPhysicalDeviceVulkan11Properties *props11,
+                                 const VkPhysicalDeviceVulkan13Properties *props13) {
     dev->subgroup_size = sg_props->subgroupSize;
     if ((sg_props->supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0U) {
         dev->caps_mask |= VK_CAP_SUBGROUP_VOTE;
@@ -256,6 +329,7 @@ static void populate_device_caps(velri_backend_device *dev,
     dev->max_wg_count[0] = props2->properties.limits.maxComputeWorkGroupCount[0];
     dev->max_wg_count[1] = props2->properties.limits.maxComputeWorkGroupCount[1];
     dev->max_wg_count[2] = props2->properties.limits.maxComputeWorkGroupCount[2];
+    dev->max_memory_alloc_count = props2->properties.limits.maxMemoryAllocationCount;
 
     memset(&dev->caps, 0, sizeof(dev->caps));
     snprintf(dev->caps.backend_name, sizeof(dev->caps.backend_name), "%s", "vulkan");
@@ -289,6 +363,7 @@ static void populate_device_caps(velri_backend_device *dev,
     dev->caps.mem_total_known = (total_vram > 0ULL);
     dev->caps.mem_total_bytes =
         (total_vram > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)total_vram;
+    dev->target_wgs = estimate_target_wgs(&props2->properties, total_vram);
 
     size_t min_align = 256U;
     size_t drv_align = (size_t)props2->properties.limits.minStorageBufferOffsetAlignment;
@@ -296,12 +371,53 @@ static void populate_device_caps(velri_backend_device *dev,
         min_align <<= 1U;
     }
     dev->caps.min_align_bytes = min_align;
-    dev->caps.max_readback_bytes = VK_MAPPED_IO_MAX_BYTES;
+    dev->caps.max_alloc_bytes =
+        (props11->maxMemoryAllocationSize > (VkDeviceSize)SIZE_MAX)
+            ? SIZE_MAX
+            : (size_t)props11->maxMemoryAllocationSize;
+    dev->caps.max_buffer_bytes =
+        (props13->maxBufferSize > (VkDeviceSize)SIZE_MAX)
+            ? SIZE_MAX
+            : (size_t)props13->maxBufferSize;
+    dev->caps.max_readback_bytes = VK_READBACK_MAX_BYTES;
+    dev->caps.supports_async_transfer = dev->has_dedicated_xfer_queue;
+
+    /* Probe host-visible coherent heap budget for zero-copy Vulkan UVA direct host access. */
+    uint64_t cached_host_heap = 0ULL;
+    uint64_t coherent_host_heap = 0ULL;
+    const VkMemoryPropertyFlags host_coh =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0U; i < dev->mem_props.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags pf = dev->mem_props.memoryTypes[i].propertyFlags;
+        if ((pf & host_coh) != host_coh) {
+            continue;
+        }
+        uint32_t hidx = dev->mem_props.memoryTypes[i].heapIndex;
+        if (hidx >= dev->mem_props.memoryHeapCount) {
+            continue;
+        }
+        uint64_t hsz = (uint64_t)dev->mem_props.memoryHeaps[hidx].size;
+        if ((pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && hsz > cached_host_heap) {
+            cached_host_heap = hsz;
+        }
+        if (hsz > coherent_host_heap) {
+            coherent_host_heap = hsz;
+        }
+    }
+    uint64_t host_budget = cached_host_heap ? cached_host_heap : coherent_host_heap;
+    if (dev->enable_uva && host_budget > 0ULL) {
+        dev->caps.supports_direct_host_access = true;
+        dev->caps.direct_host_budget_bytes =
+            (host_budget > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)host_budget;
+    }
+
     snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info), "vulkan1.3-sg%u",
              dev->subgroup_size);
 }
 
-static velri_status probe_features_and_coopmat(velri_backend_device *dev, const VkPhysicalDeviceLimits *limits,
+static velri_status probe_features_and_coopmat(velri_backend_device *dev,
+                                               const VkPhysicalDeviceLimits *limits,
+                                               const VkPhysicalDeviceVulkan13Properties *props13,
                                                vk_probed_feats *out_feats) {
     uint32_t max_smem = limits->maxComputeSharedMemorySize;
     uint32_t nexts = 0U;
@@ -329,7 +445,68 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev, const 
 #else
     bool ext_bf16 = false;
 #endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    bool ext_host_ptr = has_ext(exts, nexts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#else
+    bool ext_host_ptr = false;
+#endif
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME
+    bool ext_amd_cores = has_ext(exts, nexts, VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME);
+#else
+    bool ext_amd_cores = false;
+#endif
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+    dev->ext_memory_budget = has_ext(exts, nexts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+#endif
     free(exts);
+
+#ifdef VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME
+    if (ext_amd_cores) {
+        VkPhysicalDeviceShaderCorePropertiesAMD sc = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD,
+        };
+        VkPhysicalDeviceProperties2 p2_sc = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &sc,
+        };
+        dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_sc);
+        uint64_t cus = (uint64_t)sc.shaderEngineCount * (uint64_t)sc.shaderArraysPerEngineCount *
+                       (uint64_t)sc.computeUnitsPerShaderArray;
+        if (cus > 0ULL) {
+            uint64_t wgs = cus * 2ULL;
+            if (wgs < 32ULL) wgs = 32ULL;
+            if (wgs > 512ULL) wgs = 512ULL;
+            dev->target_wgs = (uint32_t)wgs;
+        }
+    }
+#else
+    (void)ext_amd_cores;
+#endif
+
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    if (ext_host_ptr) {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+        };
+        VkPhysicalDeviceProperties2 p2_hp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &hp,
+        };
+        dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_hp);
+        if (hp.minImportedHostPointerAlignment > 0U &&
+            hp.minImportedHostPointerAlignment <= (VkDeviceSize)SIZE_MAX &&
+            velri_is_pow2((size_t)hp.minImportedHostPointerAlignment)) {
+            dev->ext_external_memory_host = true;
+            dev->min_host_ptr_align = (size_t)hp.minImportedHostPointerAlignment;
+            if (dev->enable_uva && dev->caps.supports_direct_host_access) {
+                dev->caps.supports_host_ptr_import = true;
+                dev->caps.host_ptr_import_align = dev->min_host_ptr_align;
+            }
+        }
+    }
+#else
+    (void)ext_host_ptr;
+#endif
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR f_cm = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
@@ -375,6 +552,25 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev, const 
     out_feats->storage_8bit = f12.storageBuffer8BitAccess;
     out_feats->shader_float16 = f12.shaderFloat16;
     out_feats->shader_int8 = f12.shaderInt8;
+    out_feats->subgroup_size_control = VK_FALSE;
+    out_feats->compute_full_subgroups = VK_FALSE;
+
+    /* Force Wave32 on AMD RDNA (default Wave64) / Intel Xe (default Wave16) via Vulkan 1.3
+     * subgroupSizeControl so CoopMat, FA2, and Wave32 decode fusions unlock across vendors. */
+    if (dev->subgroup_size != 32U && f13.subgroupSizeControl == VK_TRUE &&
+        (props13->requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U &&
+        props13->minSubgroupSize <= 32U && props13->maxSubgroupSize >= 32U) {
+        dev->force_subgroup_32 = true;
+        dev->compute_full_subgroups = (f13.computeFullSubgroups == VK_TRUE);
+        dev->subgroup_size = 32U;
+        out_feats->subgroup_size_control = VK_TRUE;
+        out_feats->compute_full_subgroups = f13.computeFullSubgroups;
+        snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info),
+                 "vulkan1.3-sg32ctl-wgs%u", dev->target_wgs);
+    } else {
+        snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info),
+                 "vulkan1.3-sg%u-wgs%u", dev->subgroup_size, dev->target_wgs);
+    }
 
     if (f2.features.shaderInt16 && f11.storageBuffer16BitAccess) {
         dev->caps_mask |= VK_CAP_INT16;
@@ -461,11 +657,16 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev, const 
 static velri_status create_logical_device(velri_backend_device *dev,
                                           const vk_probed_feats *feats) {
     bool enable_cm = (dev->caps_mask & (VK_CAP_CM_F16 | VK_CAP_CM_BF16 | VK_CAP_CM_I8)) != 0U;
-    const char *en_exts[4];
+    const char *en_exts[8];
     uint32_t n_en_exts = 0U;
     if (enable_cm) {
         en_exts[n_en_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
     }
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    if (dev->caps.supports_host_ptr_import) {
+        en_exts[n_en_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    }
+#endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
     bool enable_bf16 = (dev->caps_mask & (VK_CAP_BF16_EXT | VK_CAP_CM_BF16)) != 0U;
     if (enable_bf16) {
@@ -501,6 +702,9 @@ static velri_status create_logical_device(velri_backend_device *dev,
     VkPhysicalDeviceVulkan13Features en13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .pNext = enable_cm ? (void *)&en_cm : bf16_next,
+        .subgroupSizeControl = feats->subgroup_size_control,
+        .computeFullSubgroups = feats->compute_full_subgroups,
+        .synchronization2 = VK_TRUE,
         .shaderIntegerDotProduct = (dev->caps_mask & VK_CAP_INT_DOT) ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan12Features en12 = {
@@ -510,6 +714,7 @@ static velri_status create_logical_device(velri_backend_device *dev,
         .shaderFloat16 = feats->shader_float16,
         .shaderInt8 = feats->shader_int8,
         .scalarBlockLayout = VK_TRUE,
+        .timelineSemaphore = VK_TRUE,
         .vulkanMemoryModel = VK_TRUE,
         .vulkanMemoryModelDeviceScope = VK_TRUE,
         .bufferDeviceAddress = VK_TRUE,
@@ -529,17 +734,25 @@ static velri_status create_logical_device(velri_backend_device *dev,
     };
 
     float qprio = 1.0f;
-    VkDeviceQueueCreateInfo q_ci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = dev->queue_family,
-        .queueCount = 1U,
-        .pQueuePriorities = &qprio,
+    VkDeviceQueueCreateInfo q_cis[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = dev->queue_family,
+            .queueCount = 1U,
+            .pQueuePriorities = &qprio,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = dev->xfer_queue_family,
+            .queueCount = 1U,
+            .pQueuePriorities = &qprio,
+        },
     };
     VkDeviceCreateInfo dev_ci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &en2,
-        .queueCreateInfoCount = 1U,
-        .pQueueCreateInfos = &q_ci,
+        .queueCreateInfoCount = dev->has_dedicated_xfer_queue ? 2U : 1U,
+        .pQueueCreateInfos = q_cis,
         .enabledExtensionCount = n_en_exts,
         .ppEnabledExtensionNames = en_exts,
     };
@@ -560,19 +773,38 @@ static velri_status create_logical_device(velri_backend_device *dev,
         return VELRI_ERR_UNSUPPORTED;
     }
 
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    if (dev->caps.supports_host_ptr_import) {
+        PFN_vkVoidFunction p_hp =
+            dev->inst.vkGetDeviceProcAddr(dev->device, "vkGetMemoryHostPointerPropertiesEXT");
+        memcpy(&dev->vkGetMemoryHostPointerPropertiesEXT, &p_hp,
+               sizeof(dev->vkGetMemoryHostPointerPropertiesEXT));
+        if (!dev->vkGetMemoryHostPointerPropertiesEXT) {
+            dev->caps.supports_host_ptr_import = false;
+            dev->caps.host_ptr_import_align = 0U;
+        }
+    }
+#endif
+
     dev->vkGetDeviceQueue(dev->device, dev->queue_family, 0U, &dev->queue);
+    if (dev->has_dedicated_xfer_queue) {
+        dev->vkGetDeviceQueue(dev->device, dev->xfer_queue_family, 0U, &dev->xfer_queue);
+    } else {
+        dev->xfer_queue = dev->queue;
+    }
     return VELRI_OK;
 }
 
-velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *out_pool,
-                                    VkCommandBuffer *out_cmd, VkFence *out_fence) {
+velri_status velri_vk_init_cmd_slot_on(velri_backend_device *dev, uint32_t queue_family,
+                                       VkCommandPool *out_pool, VkCommandBuffer *out_cmd,
+                                       VkFence *out_fence) {
     *out_pool = VK_NULL_HANDLE;
     *out_cmd = VK_NULL_HANDLE;
     *out_fence = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo cp_ci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = dev->queue_family,
+        .queueFamilyIndex = queue_family,
     };
     if (dev->vkCreateCommandPool(dev->device, &cp_ci, nullptr, out_pool) != VK_SUCCESS) {
         return VELRI_ERR_NOMEM;
@@ -598,7 +830,12 @@ velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *ou
     return VELRI_OK;
 }
 
-/* ---- 2. Device Lifecycle ---- */
+velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *out_pool,
+                                    VkCommandBuffer *out_cmd, VkFence *out_fence) {
+    return velri_vk_init_cmd_slot_on(dev, dev->queue_family, out_pool, out_cmd, out_fence);
+}
+
+/* ---- 3. Device Lifecycle & Off-Mutex Pipeline Cache Persistence ---- */
 
 static void format_pipe_cache_filename(const VkPhysicalDeviceProperties *props, char *out,
                                        size_t cap) {
@@ -661,32 +898,56 @@ static void init_pipeline_cache(velri_backend_device *dev) {
     }
 }
 
-void velri_vk_save_pipe_cache_locked(velri_backend_device *dev) {
-    if (!dev || !dev->device || !dev->pipe_cache || !dev->pipe_cache_dirty ||
+void velri_vk_save_pipe_cache(velri_backend_device *dev) {
+    if (!dev || !dev->device || !dev->pipe_cache || !dev->pipe_mtx ||
         dev->pipe_cache_file[0] == '\0' || !dev->vkGetPipelineCacheData) {
         return;
     }
+    void *buf = nullptr;
     size_t sz = 0U;
-    if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, nullptr) != VK_SUCCESS ||
-        sz == 0U || sz > VK_PIPE_CACHE_MAX_BYTES) {
+    size_t prev_bytes = 0U;
+    uint64_t prev_hash = 0ULL;
+    char cache_file[128];
+
+    velri_os_mutex_lock(dev->pipe_mtx);
+    if (!dev->pipe_cache_dirty) {
+        velri_os_mutex_unlock(dev->pipe_mtx);
         return;
     }
-    void *buf = malloc(sz);
-    if (!buf) {
-        return;
-    }
-    if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, buf) == VK_SUCCESS &&
-        sz > 0U) {
-        uint64_t h = fnv1a_64_bytes(buf, sz);
-        if (sz == dev->pipe_cache_saved_bytes && h == dev->pipe_cache_saved_hash) {
-            dev->pipe_cache_dirty = false;
-        } else if (velri_os_cache_write_atomic(dev->pipe_cache_file, buf, sz)) {
-            dev->pipe_cache_saved_bytes = sz;
-            dev->pipe_cache_saved_hash = h;
-            dev->pipe_cache_dirty = false;
+    if (dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, nullptr) == VK_SUCCESS &&
+        sz > 0U && sz <= VK_PIPE_CACHE_MAX_BYTES) {
+        buf = malloc(sz);
+        if (buf &&
+            dev->vkGetPipelineCacheData(dev->device, dev->pipe_cache, &sz, buf) != VK_SUCCESS) {
+            free(buf);
+            buf = nullptr;
+            sz = 0U;
         }
     }
+    prev_bytes = dev->pipe_cache_saved_bytes;
+    prev_hash = dev->pipe_cache_saved_hash;
+    memcpy(cache_file, dev->pipe_cache_file, sizeof(cache_file));
+    velri_os_mutex_unlock(dev->pipe_mtx);
+
+    if (!buf || sz == 0U) {
+        free(buf);
+        return;
+    }
+
+    uint64_t h = fnv1a_64_bytes(buf, sz);
+    bool wrote_or_same = (sz == prev_bytes && h == prev_hash);
+    if (!wrote_or_same) {
+        wrote_or_same = velri_os_cache_write_atomic(cache_file, buf, sz);
+    }
     free(buf);
+
+    if (wrote_or_same) {
+        velri_os_mutex_lock(dev->pipe_mtx);
+        dev->pipe_cache_saved_bytes = sz;
+        dev->pipe_cache_saved_hash = h;
+        dev->pipe_cache_dirty = false;
+        velri_os_mutex_unlock(dev->pipe_mtx);
+    }
 }
 
 static void release_logical_device(velri_backend_device *dev) {
@@ -694,11 +955,33 @@ static void release_logical_device(velri_backend_device *dev) {
         if (dev->queue && dev->vkQueueWaitIdle) {
             dev->vkQueueWaitIdle(dev->queue);
         }
-        velri_vk_save_pipe_cache_locked(dev);
-        velri_vk_free_buf_locked(dev, dev->splitk_buf);
-        dev->splitk_buf = nullptr;
+        if (dev->has_dedicated_xfer_queue && dev->xfer_queue && dev->vkQueueWaitIdle) {
+            dev->vkQueueWaitIdle(dev->xfer_queue);
+        }
+        velri_vk_save_pipe_cache(dev);
+
+        velri_vk_free_splitk_pool_locked(dev);
+        velri_vk_free_buf_locked(dev, dev->argmax_part_buf);
+        dev->argmax_part_buf = nullptr;
+        velri_vk_free_buf_locked(dev, dev->argmax_out_buf);
+        dev->argmax_out_buf = nullptr;
         velri_vk_free_all_step_slabs_locked(dev);
         velri_vk_destroy_upload_ring_locked(dev);
+
+        for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
+            velri_vk_free_buf_locked(dev, dev->ring[i].arg_buf);
+            dev->ring[i].arg_buf = nullptr;
+            free(dev->ring[i].enc_scratch);
+            dev->ring[i].enc_scratch = nullptr;
+            dev->ring[i].enc_scratch_cap = 0U;
+            if (dev->ring[i].fence && dev->vkDestroyFence) {
+                dev->vkDestroyFence(dev->device, dev->ring[i].fence, nullptr);
+            }
+            if (dev->ring[i].pool && dev->vkDestroyCommandPool) {
+                dev->vkDestroyCommandPool(dev->device, dev->ring[i].pool, nullptr);
+            }
+        }
+
         if (dev->stage_map && dev->vkUnmapMemory) {
             dev->vkUnmapMemory(dev->device, dev->stage_mem);
         }
@@ -708,10 +991,17 @@ static void release_logical_device(velri_backend_device *dev) {
         if (dev->stage_mem && dev->vkFreeMemory) {
             dev->vkFreeMemory(dev->device, dev->stage_mem, nullptr);
         }
+        dev->stage_map = nullptr;
+        dev->stage_buf = VK_NULL_HANDLE;
+        dev->stage_mem = VK_NULL_HANDLE;
+
+        velri_vk_free_all_mem_blocks_locked(dev);
+
         for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) {
             if (dev->pipes[i] && dev->vkDestroyPipeline) {
                 dev->vkDestroyPipeline(dev->device, dev->pipes[i], nullptr);
             }
+            dev->pipes[i] = VK_NULL_HANDLE;
         }
         for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
             if (dev->ext_pipes[i].pipe && dev->vkDestroyPipeline) {
@@ -729,25 +1019,25 @@ static void release_logical_device(velri_backend_device *dev) {
         if (dev->pipe_layout && dev->vkDestroyPipelineLayout) {
             dev->vkDestroyPipelineLayout(dev->device, dev->pipe_layout, nullptr);
         }
-        for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
-            if (dev->ring[i].fence && dev->vkDestroyFence) {
-                dev->vkDestroyFence(dev->device, dev->ring[i].fence, nullptr);
-            }
-            if (dev->ring[i].pool && dev->vkDestroyCommandPool) {
-                dev->vkDestroyCommandPool(dev->device, dev->ring[i].pool, nullptr);
-            }
-        }
         if (dev->xfer_fence && dev->vkDestroyFence) {
             dev->vkDestroyFence(dev->device, dev->xfer_fence, nullptr);
         }
         if (dev->xfer_pool && dev->vkDestroyCommandPool) {
             dev->vkDestroyCommandPool(dev->device, dev->xfer_pool, nullptr);
         }
+        if (dev->xfer_timeline && dev->vkDestroySemaphore) {
+            dev->vkDestroySemaphore(dev->device, dev->xfer_timeline, nullptr);
+        }
+        if (dev->compute_timeline && dev->vkDestroySemaphore) {
+            dev->vkDestroySemaphore(dev->device, dev->compute_timeline, nullptr);
+        }
         if (dev->vkDestroyDevice) {
             dev->vkDestroyDevice(dev->device, nullptr);
         }
     }
-    free(dev->enc_scratch);
+    free(dev->capture_scratch);
+    dev->capture_scratch = nullptr;
+    dev->capture_scratch_cap = 0U;
 }
 
 static void velri_vk_close_device(velri_backend_device *dev) {
@@ -756,8 +1046,10 @@ static void velri_vk_close_device(velri_backend_device *dev) {
     }
     release_logical_device(dev);
     velri_os_cond_destroy(dev->slot_cv);
+    velri_os_mutex_destroy(dev->readback_mtx);
+    velri_os_mutex_destroy(dev->pipe_mtx);
     velri_os_mutex_destroy(dev->mtx);
-    vk_inst_destroy(&dev->inst);
+    vk_inst_release(&dev->inst);
     free(dev);
 }
 
@@ -767,24 +1059,36 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
         return st;
     }
 
-    st = velri_vk_init_cmd_slot(dev, &dev->xfer_pool, &dev->xfer_cmd, &dev->xfer_fence);
+    VkSemaphoreTypeCreateInfo stype = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0ULL,
+    };
+    VkSemaphoreCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &stype,
+    };
+    if (dev->vkCreateSemaphore(dev->device, &sci, nullptr, &dev->xfer_timeline) != VK_SUCCESS ||
+        dev->vkCreateSemaphore(dev->device, &sci, nullptr, &dev->compute_timeline) != VK_SUCCESS) {
+        return VELRI_ERR_NOMEM;
+    }
+    dev->xfer_timeline_val = 0ULL;
+    dev->compute_waited_xfer_val = 0ULL;
+    dev->compute_timeline_val = 0ULL;
+
+    st = velri_vk_init_cmd_slot_on(dev, dev->xfer_queue_family, &dev->xfer_pool, &dev->xfer_cmd,
+                                   &dev->xfer_fence);
     if (st != VELRI_OK) {
         return st;
     }
     for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
+        dev->ring[i].splitk_pool_idx = -1;
         st = velri_vk_init_cmd_slot(dev, &dev->ring[i].pool, &dev->ring[i].cmd,
                                     &dev->ring[i].fence);
         if (st != VELRI_OK) {
             return st;
         }
     }
-
-    dev->enc_scratch =
-        (vk_encoded_dispatch *)calloc(VK_ENC_SCRATCH_INIT_CAP, sizeof(*dev->enc_scratch));
-    if (!dev->enc_scratch) {
-        return VELRI_ERR_NOMEM;
-    }
-    dev->enc_scratch_cap = VK_ENC_SCRATCH_INIT_CAP;
 
     VkPushConstantRange pcr = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -805,8 +1109,6 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
     return velri_vk_init_staging_buffer(dev);
 }
 
-/* Called before publishing the device or under its mutex. A failed activation releases
- * everything it acquired, so a later prepare or allocation may retry. */
 velri_status velri_vk_activate_locked(velri_backend_device *dev) {
     if (dev->device) {
         return VELRI_OK;
@@ -816,13 +1118,17 @@ velri_status velri_vk_activate_locked(velri_backend_device *dev) {
         release_logical_device(dev);
         dev->device = VK_NULL_HANDLE;
         dev->queue = VK_NULL_HANDLE;
+        dev->xfer_queue = VK_NULL_HANDLE;
+        dev->xfer_timeline = VK_NULL_HANDLE;
+        dev->compute_timeline = VK_NULL_HANDLE;
         dev->pipe_layout = VK_NULL_HANDLE;
         dev->xfer_pool = VK_NULL_HANDLE;
         dev->xfer_cmd = VK_NULL_HANDLE;
         dev->xfer_fence = VK_NULL_HANDLE;
         memset(dev->ring, 0, sizeof(dev->ring));
-        dev->enc_scratch = nullptr;
-        dev->enc_scratch_cap = 0U;
+        for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
+            dev->ring[i].splitk_pool_idx = -1;
+        }
     }
     return st;
 }
@@ -857,7 +1163,8 @@ static velri_status velri_vk_validate_option(const char *key, const char *value,
         uint32_t v = 0U;
         if (!parse_vk_u32(value, &v) || v == 0U) {
             if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.vulkan.prefill-chunk-size must be a positive integer");
+                snprintf(err_msg, err_cap,
+                         "backends.vulkan.prefill-chunk-size must be a positive integer");
             }
             return VELRI_ERR_INVALID;
         }
@@ -873,11 +1180,11 @@ static velri_status velri_vk_validate_option(const char *key, const char *value,
         }
         return VELRI_OK;
     }
-    if (strcmp(key, "defer-secondary-devices") == 0) {
+    if (strcmp(key, "defer-secondary-devices") == 0 || strcmp(key, "uva") == 0) {
         bool b = false;
         if (!parse_vk_bool(value, &b)) {
             if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.vulkan.defer-secondary-devices must be true or false");
+                snprintf(err_msg, err_cap, "backends.vulkan.%s must be true or false", key);
             }
             return VELRI_ERR_INVALID;
         }
@@ -899,6 +1206,7 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     bool defer_secondary = true;
     bool allow_f16_matmul = false;
     bool allow_f16_attention = false;
+    bool enable_uva = true;
     uint32_t prefill_chunk = 0U;
     for (uint32_t i = 0U; i < num_opts; ++i) {
         velri_status vst = velri_vk_validate_option(opts[i].key, opts[i].value, nullptr, 0U);
@@ -917,6 +1225,8 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
             allow_f16_matmul = (bits == 16U);
         } else if (strcmp(opts[i].key, "defer-secondary-devices") == 0) {
             (void)parse_vk_bool(opts[i].value, &defer_secondary);
+        } else if (strcmp(opts[i].key, "uva") == 0) {
+            (void)parse_vk_bool(opts[i].value, &enable_uva);
         }
     }
 
@@ -924,9 +1234,15 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     if (!dev) {
         return VELRI_ERR_NOMEM;
     }
+    for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
+        dev->ring[i].splitk_pool_idx = -1;
+    }
     dev->allow_f16_matmul = allow_f16_matmul;
     dev->allow_f16_attention_matmul = allow_f16_attention;
-    velri_status st = vk_inst_init(&dev->inst);
+    dev->enable_uva = enable_uva;
+    dev->target_wgs = VK_DEFAULT_TARGET_WGS;
+
+    velri_status st = vk_inst_acquire(&dev->inst);
     if (st != VELRI_OK) {
         free(dev);
         return st;
@@ -942,11 +1258,21 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     }
     dev->phys = list[local_index].phys;
     dev->queue_family = list[local_index].queue_family;
+    dev->xfer_queue_family = list[local_index].xfer_queue_family;
+    dev->has_dedicated_xfer_queue = list[local_index].has_dedicated_xfer_queue;
     dev->local_index = local_index;
     free(list);
 
+    VkPhysicalDeviceVulkan13Properties props13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+    };
+    VkPhysicalDeviceVulkan11Properties props11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
+        .pNext = &props13,
+    };
     VkPhysicalDeviceSubgroupProperties sg_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = &props11,
     };
     VkPhysicalDeviceProperties2 props2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -954,24 +1280,23 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     };
     dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &props2);
     dev->inst.vkGetPhysicalDeviceMemoryProperties(dev->phys, &dev->mem_props);
-    populate_device_caps(dev, &props2, &sg_props);
+    populate_device_caps(dev, &props2, &sg_props, &props11, &props13);
     format_pipe_cache_filename(&props2.properties, dev->pipe_cache_file,
                                sizeof(dev->pipe_cache_file));
     dev->caps.preferred_prefill_chunk = prefill_chunk;
 
-    st = probe_features_and_coopmat(dev, &props2.properties.limits, &dev->features);
+    st = probe_features_and_coopmat(dev, &props2.properties.limits, &props13, &dev->features);
     if (st != VELRI_OK) {
         velri_vk_close_device(dev);
         return st;
     }
 
-    if (!velri_os_mutex_create(&dev->mtx) || !velri_os_cond_create(&dev->slot_cv)) {
+    if (!velri_os_mutex_create(&dev->mtx) || !velri_os_mutex_create(&dev->pipe_mtx) ||
+        !velri_os_mutex_create(&dev->readback_mtx) || !velri_os_cond_create(&dev->slot_cv)) {
         velri_vk_close_device(dev);
         return VELRI_ERR_NOMEM;
     }
 
-    /* Keep the primary Vulkan device eager. Additional enumerated devices acquire their
-     * queues, pipelines and transfer resources when a plan actually selects them. */
     if (local_index == 0U || !defer_secondary) {
         st = velri_vk_activate_locked(dev);
         if (st != VELRI_OK) {
@@ -992,10 +1317,39 @@ static velri_status velri_vk_query_caps(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+static bool velri_vk_option_compatible(const char *key, const char *active_or_null,
+                                       const char *requested) {
+    if (!key || !requested) {
+        return false;
+    }
+    if (strcmp(key, "prefill-chunk-size") == 0) {
+        return true;
+    }
+    if (strcmp(key, "defer-secondary-devices") == 0 || strcmp(key, "uva") == 0) {
+        bool req_b = false;
+        if (!parse_vk_bool(requested, &req_b)) {
+            return false;
+        }
+        bool act_b = true;
+        if (active_or_null && !parse_vk_bool(active_or_null, &act_b)) {
+            return false;
+        }
+        return act_b == req_b;
+    }
+    if (active_or_null) {
+        return strcmp(active_or_null, requested) == 0;
+    }
+    if (strcmp(key, "prefill-attention-bits") == 0 || strcmp(key, "prefill-matmul-bits") == 0) {
+        return strcmp(requested, "32") == 0;
+    }
+    return false;
+}
+
 static const velri_backend_vtable g_vk_vtable = {
     .name = "vulkan",
     .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
     .validate_option = velri_vk_validate_option,
+    .option_compatible = velri_vk_option_compatible,
     .enumerate_devices = velri_vk_enumerate_devices,
     .open_device = velri_vk_open_device,
     .query_caps = velri_vk_query_caps,
@@ -1005,12 +1359,15 @@ static const velri_backend_vtable g_vk_vtable = {
     .copy_to_ram = velri_vk_copy_to_ram,
     .copy_from_ram = velri_vk_copy_from_ram,
     .zero_mem = velri_vk_zero_mem,
+    .query_alloc_count = velri_vk_query_alloc_count,
     .describe_weight_pack = nullptr,
     .pack_weight = nullptr,
     .query_operation = velri_vk_query_operation,
+    .query_region = velri_vk_query_region,
     .prepare_op = velri_vk_prepare_op,
     .prepare_region = velri_vk_prepare_region,
     .destroy_prepared_op = velri_vk_destroy_prepared_op,
+    .plan_extend_lifetimes = velri_vk_plan_extend_lifetimes,
     .submit = velri_vk_submit,
     .submit_batch = velri_vk_submit_batch,
     .wait = velri_vk_wait,
@@ -1018,6 +1375,10 @@ static const velri_backend_vtable g_vk_vtable = {
     .capture_graph = velri_vk_capture_graph,
     .destroy_captured_graph = velri_vk_destroy_captured_graph,
     .replay_graph = velri_vk_replay_graph,
+    .alloc_shared_host = velri_vk_alloc_shared_host,
+    .import_host_ptr = velri_vk_import_host_ptr,
+    .copy_from_ram_async = velri_vk_copy_from_ram_async,
+    .argmax_f32 = velri_vk_argmax_f32,
 };
 
 const velri_backend_vtable *velri_backend_vulkan_vtable(void) { return &g_vk_vtable; }

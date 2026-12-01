@@ -22,7 +22,8 @@ struct RopeArgs<T : IElement> {
 
 void rope_gpu_impl<T : IElement, VIO : IVecIO128<T>>(RopeArgs<T> a, uint3 gid, uint3 gtid) {
     uint half_rot = a.rotary_dim >> 1u;
-    uint eff_pos = step_word_or(a.step_params, 1u, a.pos_offset, a.cos_tbl);
+    bool per_tok_pos = (a.mode & 4u) != 0u;
+    uint eff_pos = per_tok_pos ? 0u : step_word_or(a.step_params, 1u, a.pos_offset, a.cos_tbl);
     if ((a.mode & 2u) != 0u) {
         uint v_elems = VIO.kElems;
         uint n_vec = half_rot / v_elems;
@@ -32,7 +33,8 @@ void rope_gpu_impl<T : IElement, VIO : IVecIO128<T>>(RopeArgs<T> a, uint3 gid, u
         uint t = pair / a.n_heads;
         if (t >= a.n_tokens) return;
         uint h = pair - t * a.n_heads;
-        uint64_t cs_off = (uint64_t(eff_pos) + uint64_t(t)) * uint64_t(half_rot);
+        uint64_t tok_pos = per_tok_pos ? uint64_t(a.step_params[t]) : (uint64_t(eff_pos) + uint64_t(t));
+        uint64_t cs_off = tok_pos * uint64_t(half_rot);
         Ptr<T.Storage, Access.Read> xh = a.x + uint64_t(t) * uint64_t(a.tok_sx) + uint64_t(h) * uint64_t(a.head_sx);
         Ptr<T.Storage> yh = a.y + uint64_t(t) * uint64_t(a.tok_sy) + uint64_t(h) * uint64_t(a.head_sy);
 
@@ -66,7 +68,8 @@ void rope_gpu_impl<T : IElement, VIO : IVecIO128<T>>(RopeArgs<T> a, uint3 gid, u
     uint t = gid.y;
     uint h = gid.x * 8u + grp;
     if (t >= a.n_tokens || h >= a.n_heads) return;
-    uint64_t cs_off = (uint64_t(eff_pos) + uint64_t(t)) * uint64_t(half_rot);
+    uint64_t tok_pos = per_tok_pos ? uint64_t(a.step_params[t]) : (uint64_t(eff_pos) + uint64_t(t));
+    uint64_t cs_off = tok_pos * uint64_t(half_rot);
     Ptr<T.Storage, Access.Read> xh = a.x + uint64_t(t) * uint64_t(a.tok_sx) + uint64_t(h) * uint64_t(a.head_sx);
     Ptr<T.Storage> yh = a.y + uint64_t(t) * uint64_t(a.tok_sy) + uint64_t(h) * uint64_t(a.head_sy);
 

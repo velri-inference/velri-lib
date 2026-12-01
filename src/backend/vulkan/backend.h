@@ -13,38 +13,46 @@
 #include <vulkan/vulkan.h>
 
 /*
- * Internal shared types, ABI push-constant layouts, named tuning/hardware constants,
- * and cross-TU interfaces for the built-in Vulkan 1.3 Compute Backend.
+ * Internal shared types, ABI push-constant & host-BDA slab layouts, named tuning/hardware
+ * constants, and cross-TU interfaces for the built-in Vulkan 1.3 Compute Backend.
  */
 
 enum {
-    VK_CMD_RING_SIZE          = 8U,
-    VK_MAPPED_IO_MAX_BYTES    = 256U * 1024U, /* Limit use of CPU-visible device memory. */
-    VK_STAGE_MAX_BYTES        = 4U * 1024U * 1024U,
-    VK_UPLOAD_RING_SLOTS      = 4U,
-    VK_UPLOAD_SLOT_MAX_BYTES  = 16U * 1024U * 1024U,
-    VK_UPLOAD_UMA_SLOT_BYTES  = 4U * 1024U * 1024U,
-    VK_UPLOAD_PREWARM_MIN_BYTES = 4U * 1024U * 1024U,
-    VK_UPLOAD_PACK_ALIGN      = 64U,
-    VK_PIPE_CACHE_MAX_BYTES   = 64U * 1024U * 1024U,
-    VK_MAX_PC_BYTES           = 128U,
-    VK_MAX_DISPATCH_STAGES    = 3U,
-    VK_MIN_BUF_ALIGN_BYTES    = 16U,
-    VK_GEMM_F32_SMEM_BYTES    = 2U * 2U * 8U * 33U * 16U, /* 16896 B */
-    VK_COOPMAT_128_SMEM_BYTES = 2U * 128U * 5U * 16U,     /* 20480 B */
-    VK_TARGET_WGS             = 140U,
-    VK_SHORT_GEMM_TARGET_WGS  = 512U,
-    VK_MIXED_GEMM_MIN_ROWS    = 64U,
-    VK_GEMV_WG_SIZE           = 128U,
-    VK_ROW_WG_SIZE            = 256U,
-    VK_SPLITKV_MIN_KV_LEN     = 256U,
-    VK_SPLITKV_TILE_MIN_KV_LEN = 128U,
-    VK_SPLITKV_SLICED_MIN_KV_LEN = 257U,
-    VK_SPLITKV_MAX_SPLITS     = 64U,
-    VK_SPLITKV_BUCKETS        = 6U,    /* Power-of-2 buckets: {2, 4, 8, 16, 32, 64} */
-    VK_STEP_SLAB_SLOTS        = 1024U, /* 64 KiB shared host-BDA slab = 1024 captured batches */
-    VK_ENC_SCRATCH_INIT_CAP   = 2048U,
-    VK_ENC_SCRATCH_MAX_PREPARE_CAP = 32768U
+    VK_CMD_RING_SIZE              = 8U,
+    VK_SPLITK_POOL_SIZE           = 4U,
+    VK_MAPPED_IO_MAX_BYTES        = 256U * 1024U,       /* Keep BAR allocation small for inputs. */
+    VK_READBACK_MAX_BYTES         = 4U * 1024U * 1024U, /* Covers 262k-vocab F32 logits (~1 MiB). */
+    VK_STAGE_MAX_BYTES            = 4U * 1024U * 1024U,
+    VK_UPLOAD_RING_SLOTS          = 4U,
+    VK_UPLOAD_SLOT_MAX_BYTES      = 16U * 1024U * 1024U,
+    VK_UPLOAD_UMA_SLOT_BYTES      = 4U * 1024U * 1024U,
+    VK_UPLOAD_PREWARM_MIN_BYTES   = 4U * 1024U * 1024U,
+    VK_UPLOAD_PACK_ALIGN          = 64U,
+    VK_PIPE_CACHE_MAX_BYTES       = 64U * 1024U * 1024U,
+    VK_MAX_PC_BYTES               = 128U,
+    VK_MAX_DISPATCH_STAGES        = 4U,
+    VK_MIN_BUF_ALIGN_BYTES        = 16U,
+    VK_GEMM_F32_SMEM_BYTES        = 2U * 2U * 8U * 33U * 16U, /* 16896 B */
+    VK_COOPMAT_128_SMEM_BYTES     = 2U * 128U * 5U * 16U,     /* 20480 B */
+    VK_DEFAULT_TARGET_WGS         = 140U,
+    VK_SHORT_GEMM_TARGET_WGS      = 512U,
+    VK_MIXED_GEMM_MIN_ROWS        = 64U,
+    VK_GEMV_WG_SIZE               = 128U,
+    VK_ROW_WG_SIZE                = 256U,
+    VK_SPLITKV_MIN_KV_LEN         = 256U,
+    VK_SPLITKV_TILE_MIN_KV_LEN    = 128U,
+    VK_SPLITKV_SLICED_MIN_KV_LEN  = 257U,
+    VK_SPLITKV_MAX_SPLITS         = 64U,
+    VK_SDPA_INDIRECT_ENTRY_UINTS  = 12U,
+    VK_SDPA_INDIRECT_ENTRY_BYTES  = 48U,
+    VK_ARGMAX_MAX_STAGE0_WGS      = 256U,
+    VK_ARG_BUF_INIT_BYTES         = 64U * 1024U,
+    VK_STEP_SLAB_SLOTS            = 1024U, /* 64 KiB shared host-BDA slab = 1024 captured batches */
+    VK_ENC_SCRATCH_INIT_CAP       = 1024U,
+    VK_ENC_SCRATCH_MAX_PREPARE_CAP = 32768U,
+    VK_SUBALLOC_DEV_BLOCK_BYTES   = 32U * 1024U * 1024U,
+    VK_SUBALLOC_HOST_BLOCK_BYTES  = 8U * 1024U * 1024U,
+    VK_SUBALLOC_BAR_BLOCK_BYTES   = 4U * 1024U * 1024U
 };
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
@@ -58,22 +66,213 @@ typedef struct {
 } vk_gpu_step_params;
 static_assert(sizeof(vk_gpu_step_params) == 64, "vk_gpu_step_params size mismatch");
 
+/* ---- Host-BDA Argument Slabs (mirror Slang structs with -fvk-use-c-layout) ---- */
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t qw;
+    alignas(8) uint64_t kw;
+    alignas(8) uint64_t vw;
+    alignas(8) uint64_t q_bias;
+    alignas(8) uint64_t k_bias;
+    alignas(8) uint64_t v_bias;
+    alignas(8) uint64_t q;
+    alignas(8) uint64_t k;
+    alignas(8) uint64_t v;
+    alignas(8) uint64_t c;
+    alignas(8) uint64_t s;
+    alignas(8) uint64_t k_cache;
+    alignas(8) uint64_t v_cache;
+    alignas(8) uint64_t step;
+    alignas(8) uint64_t norm_weight;
+    alignas(8) uint64_t norm_y;
+    alignas(4) uint32_t k4;
+    alignas(4) uint32_t q_heads;
+    alignas(4) uint32_t kv_heads;
+    alignas(4) uint32_t head_dim;
+    alignas(4) uint32_t max_ctx;
+    alignas(4) uint32_t pos;
+    alignas(4) uint32_t kv_pos;
+    alignas(4) uint32_t w_fmt;
+    alignas(4) uint32_t flags;
+    alignas(4) float eps;
+    alignas(4) uint32_t pad;
+} vk_qkv_slab_args;
+static_assert(sizeof(vk_qkv_slab_args) == 184);
+static_assert(offsetof(vk_qkv_slab_args, k4) == 136);
+static_assert(offsetof(vk_qkv_slab_args, eps) == 172);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t gate_w;
+    alignas(8) uint64_t up_w;
+    alignas(8) uint64_t gate_bias;
+    alignas(8) uint64_t up_bias;
+    alignas(8) uint64_t up;
+    alignas(8) uint64_t y;
+    alignas(8) uint64_t norm_weight;
+    alignas(8) uint64_t norm_y;
+    alignas(4) uint32_t m;
+    alignas(4) uint32_t k4;
+    alignas(4) uint32_t w_stride_bytes;
+    alignas(4) uint32_t w_fmt;
+    alignas(4) uint32_t flags;
+    alignas(4) float clamp_limit;
+    alignas(4) float eps;
+    alignas(4) uint32_t pad;
+} vk_gated_gemv_slab_args;
+static_assert(sizeof(vk_gated_gemv_slab_args) == 104);
+static_assert(offsetof(vk_gated_gemv_slab_args, m) == 72);
+static_assert(offsetof(vk_gated_gemv_slab_args, eps) == 96);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t gate_w;
+    alignas(8) uint64_t up_w;
+    alignas(8) uint64_t x_scale;
+    alignas(8) uint64_t gate_scale;
+    alignas(8) uint64_t up_scale;
+    alignas(8) uint64_t gate_bias;
+    alignas(8) uint64_t up_bias;
+    alignas(8) uint64_t up;
+    alignas(8) uint64_t y;
+    alignas(4) uint32_t m;
+    alignas(4) uint32_t k16;
+    alignas(4) float clamp_limit;
+    alignas(4) uint32_t flags;
+} vk_gated_w8_slab_args;
+static_assert(sizeof(vk_gated_w8_slab_args) == 96);
+static_assert(offsetof(vk_gated_w8_slab_args, m) == 80);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t norm_w;
+    alignas(8) uint64_t norm_y;
+    alignas(8) uint64_t x_i8;
+    alignas(8) uint64_t x_scale;
+    alignas(8) uint64_t gate_w;
+    alignas(8) uint64_t up_w;
+    alignas(8) uint64_t gate_scale;
+    alignas(8) uint64_t up_scale;
+    alignas(8) uint64_t gate_bias;
+    alignas(8) uint64_t up_bias;
+    alignas(8) uint64_t up;
+    alignas(8) uint64_t y;
+    alignas(4) uint32_t m;
+    alignas(4) uint32_t k16;
+    alignas(4) float eps;
+    alignas(4) float clamp_limit;
+    alignas(4) uint32_t flags;
+    alignas(4) uint32_t pad;
+} vk_rms_gated_w8_slab_args;
+static_assert(sizeof(vk_rms_gated_w8_slab_args) == 128);
+static_assert(offsetof(vk_rms_gated_w8_slab_args, m) == 104);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t qw;
+    alignas(8) uint64_t kw;
+    alignas(8) uint64_t vw;
+    alignas(8) uint64_t x_scale;
+    alignas(8) uint64_t q_scale;
+    alignas(8) uint64_t k_scale;
+    alignas(8) uint64_t v_scale;
+    alignas(8) uint64_t q_bias;
+    alignas(8) uint64_t k_bias;
+    alignas(8) uint64_t v_bias;
+    alignas(8) uint64_t q;
+    alignas(8) uint64_t k;
+    alignas(8) uint64_t v;
+    alignas(8) uint64_t cos_tbl;
+    alignas(8) uint64_t sin_tbl;
+    alignas(8) uint64_t step;
+    alignas(4) uint32_t q_rows;
+    alignas(4) uint32_t kv_rows;
+    alignas(4) uint32_t k16;
+    alignas(4) uint32_t half_dim;
+    alignas(4) uint32_t pos;
+    alignas(4) uint32_t pad;
+} vk_qkv_rope_w8_slab_args;
+static_assert(sizeof(vk_qkv_rope_w8_slab_args) == 160);
+static_assert(offsetof(vk_qkv_rope_w8_slab_args, q_rows) == 136);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t norm_w;
+    alignas(8) uint64_t norm_y;
+    alignas(8) uint64_t x_i8;
+    alignas(8) uint64_t x_scale;
+    alignas(8) uint64_t qw;
+    alignas(8) uint64_t kw;
+    alignas(8) uint64_t vw;
+    alignas(8) uint64_t q_scale;
+    alignas(8) uint64_t k_scale;
+    alignas(8) uint64_t v_scale;
+    alignas(8) uint64_t q_bias;
+    alignas(8) uint64_t k_bias;
+    alignas(8) uint64_t v_bias;
+    alignas(8) uint64_t q;
+    alignas(8) uint64_t k;
+    alignas(8) uint64_t v;
+    alignas(8) uint64_t cos_tbl;
+    alignas(8) uint64_t sin_tbl;
+    alignas(8) uint64_t step;
+    alignas(4) uint32_t q_pairs;
+    alignas(4) uint32_t kv_pairs;
+    alignas(4) uint32_t k16;
+    alignas(4) uint32_t half_dim;
+    alignas(4) uint32_t pos;
+    alignas(4) uint32_t flags;
+    alignas(4) float eps;
+    alignas(4) uint32_t pad;
+} vk_rms_qkv_w8_slab_args;
+static_assert(sizeof(vk_rms_qkv_w8_slab_args) == 192);
+static_assert(offsetof(vk_rms_qkv_w8_slab_args, q_pairs) == 160);
+
+typedef struct {
+    uint32_t bt_off;
+    uint32_t kv_len_before;
+    uint32_t local_t;
+    uint32_t seq_len;
+} vk_paged_tok_desc;
+static_assert(sizeof(vk_paged_tok_desc) == 16);
+
+typedef struct {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t d_k;
+    uint32_t d_v;
+    uint32_t max_ctx;
+    uint32_t sliding_window;
+    uint32_t min_len;
+    uint32_t split_limit;
+    uint32_t group_heads;
+    uint32_t target_wgs;
+    uint32_t keys_per_split;
+    uint32_t max_splits_cap;
+    uint32_t can_slice_decode;
+    uint32_t allow_reduce_slice;
+    uint32_t causal;
+    uint32_t pad;
+} vk_sdpa_layer_desc;
+static_assert(sizeof(vk_sdpa_layer_desc) == 64);
+
 /* ---- Capability Bitmask & Pipeline IDs ---- */
 
 enum {
-    VK_CAP_NONE     = 0U,
-    VK_CAP_INT16    = 1U << 0,
-    VK_CAP_F16_I8   = 1U << 1,
-    VK_CAP_INT_DOT  = 1U << 2,
-    VK_CAP_F32_GEMM = 1U << 3,
-    VK_CAP_BF16_EXT = 1U << 4,
-    VK_CAP_CM_F16   = 1U << 5,
-    VK_CAP_CM_BF16  = 1U << 6,
-    VK_CAP_CM_I8    = 1U << 7,
-    VK_CAP_F16_KV   = 1U << 8,
-    VK_CAP_SHARED_32K = 1U << 9,
-    VK_CAP_NV_ATTENTION = 1U << 10,
-    VK_CAP_SHARED_48K = 1U << 11,
+    VK_CAP_NONE          = 0U,
+    VK_CAP_INT16         = 1U << 0,
+    VK_CAP_F16_I8        = 1U << 1,
+    VK_CAP_INT_DOT       = 1U << 2,
+    VK_CAP_F32_GEMM      = 1U << 3,
+    VK_CAP_BF16_EXT      = 1U << 4,
+    VK_CAP_CM_F16        = 1U << 5,
+    VK_CAP_CM_BF16       = 1U << 6,
+    VK_CAP_CM_I8         = 1U << 7,
+    VK_CAP_F16_KV        = 1U << 8,
+    VK_CAP_SHARED_32K    = 1U << 9,
+    VK_CAP_NV_ATTENTION  = 1U << 10,
+    VK_CAP_SHARED_48K    = 1U << 11,
     VK_CAP_SUBGROUP_VOTE = 1U << 12
 };
 
@@ -99,6 +298,7 @@ enum {
     PIPE_ORTHO_DCT_FWHT_F32,
     PIPE_ORTHO_HADAMARD_STRIDED_F32,
     PIPE_QUANTIZE_ROW_F32_I8,
+    PIPE_ARGMAX_F32,
     PIPE_RMS_QUANT,
     PIPE_ADD_RMS_QUANT,
     PIPE_GATED_SILU_QUANT,
@@ -112,9 +312,10 @@ enum {
     PIPE_GEMV_RESIDUAL_F32,
     PIPE_GEMV_F16,
     PIPE_GEMV_BF16,
+    PIPE_GEMV_F32X_F16W,
+    PIPE_GEMV_F32X_BF16W,
     PIPE_GEMV_W8A8,
     PIPE_QUANT_GEMV_W8A8,
-    PIPE_QUANT_GEMV_W8A8_8K,
     PIPE_GEMM_F32,
     PIPE_GEMM_F32_128x256,
     PIPE_GEMM_SHORT_F32,
@@ -128,12 +329,17 @@ enum {
     PIPE_GEMM_COOPMAT_F16_64,
     PIPE_GEMM_F32_AS_F16,
     PIPE_GEMM_F32X_F16W,
+    PIPE_GEMM_F32X_F16W_128,
+    PIPE_GEMM_F32X_BF16W,
+    PIPE_GEMM_F32X_BF16W_128,
     PIPE_GEMM_COOPMAT_BF16_64,
     PIPE_GEMM_COOPMAT_W8A8_64,
     PIPE_GEMM_COOPMAT_W8A8_64_K128,
     PIPE_GEMM_COOPMAT_W8A8_128x64,
     PIPE_GEMM_SHORT_W8A8,
     PIPE_EMBEDDING_F32,
+    PIPE_EMBEDDING_F16_F32,
+    PIPE_EMBEDDING_BF16_F32,
     PIPE_COPY_LAST_ROW_F32,
     PIPE_KV_APPEND_F32,
     PIPE_KV_APPEND_F16KV,
@@ -147,17 +353,15 @@ enum {
     PIPE_PREFILL_FA2_F16KV,
     PIPE_PREFILL_FA2_COMP_F16KV,
     PIPE_PREFILL_COOP_NV_F16KV,
-    PIPE_PREFILL_TILE_F32,
-    PIPE_PREFILL_SPLIT_F32,
-    PIPE_PREFILL_SPLIT_F16KV,
-    PIPE_PREFILL_MERGE_F32,
     PIPE_ATTENTION_WIDE_F32,
     PIPE_ATTENTION_WIDE_F16KV,
     PIPE_ATTENTION_SPLITKV_F32,
     PIPE_ATTENTION_SPLITKV_F16KV,
     PIPE_ATTENTION_SPLITKV_REDUCE_F32,
     PIPE_ATTENTION_GROUPED_F16KV,
-    PIPE_ATTENTION_MERGE64_F32,
+    PIPE_ATTENTION_PAGED_F32,
+    PIPE_ATTENTION_PAGED_F16KV,
+    PIPE_SDPA_INDIRECT_SETUP,
     PIPE_BATCHED_LINEAR_NT_F32,
     PIPE_BATCHED_LINEAR_NN_F32,
     PIPE_BMM_SEQ_NT_F32,
@@ -199,6 +403,11 @@ enum {
     X(vkDestroyFence)                                \
     X(vkWaitForFences)                               \
     X(vkResetFences)                                 \
+    X(vkCreateSemaphore)                             \
+    X(vkDestroySemaphore)                            \
+    X(vkWaitSemaphores)                              \
+    X(vkGetSemaphoreCounterValue)                    \
+    X(vkQueueSubmit2)                                \
     X(vkCreateBuffer)                                \
     X(vkDestroyBuffer)                               \
     X(vkGetBufferMemoryRequirements)                 \
@@ -220,6 +429,7 @@ enum {
     X(vkCmdBindPipeline)                             \
     X(vkCmdPushConstants)                            \
     X(vkCmdDispatch)                                 \
+    X(vkCmdDispatchIndirect)                         \
     X(vkCmdPipelineBarrier)                          \
     X(vkCmdCopyBuffer)                               \
     X(vkCmdFillBuffer)
@@ -237,12 +447,43 @@ typedef struct {
 } vk_inst_loader;
 
 typedef struct {
+    size_t offset;
+    size_t size;
+} vk_block_span;
+
+typedef struct vk_mem_block {
+    VkDeviceMemory memory;
+    uint32_t mem_type;
+    bool has_bda;
+    bool is_host_visible;
+    size_t size;
+    void *host_map;
+    vk_block_span *free_spans;
+    uint32_t num_free;
+    uint32_t cap_free;
+    uint32_t live_allocs;
+    struct vk_mem_block *next;
+} vk_mem_block;
+
+typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory;
     VkDeviceAddress bda;
     size_t size;
-    void *host_map; /* Persistent host mapping for writable slot IO or cached readback. */
+    void *host_map;        /* Persistent host mapping for writable IO, UMA, or UVA shared host. */
+    vk_mem_block *sub_block;
+    size_t sub_offset;
+    size_t sub_size;
+    bool is_shared_host;   /* True => HOST_VISIBLE | HOST_COHERENT (+ CACHED) BDA shared with CPU. */
+    bool is_imported_host; /* True => imported via VK_EXT_external_memory_host (skip vkUnmapMemory). */
 } vk_buf;
+
+typedef struct {
+    vk_buf *buf;
+    size_t used;
+    size_t cap;
+    bool failed;
+} vk_arg_writer;
 
 typedef struct vk_step_slab {
     vk_buf *buf;
@@ -250,12 +491,72 @@ typedef struct vk_step_slab {
     struct vk_step_slab *next;
 } vk_step_slab;
 
+typedef enum {
+    VK_SPLITK_NONE        = 0,
+    VK_SPLITK_GEMM        = 1,
+    VK_SPLITK_ATTN        = 2,
+    VK_SPLITK_EXT_SCRATCH = 3
+} vk_splitk_kind;
+
+typedef struct {
+    VkPipeline pipe;
+    uint32_t gx, gy, gz;
+    VkBuffer indirect_buf;
+    VkDeviceSize indirect_offset;
+    bool is_indirect;
+    uint32_t pc_size;
+    alignas(8) uint8_t pc[VK_MAX_PC_BYTES];
+} vk_dispatch_stage;
+
+static inline void set_dispatch_stage(vk_dispatch_stage *st, VkPipeline pipe, const void *pc,
+                                      size_t pc_size, uint32_t gx, uint32_t gy, uint32_t gz) {
+    st->pipe = pipe;
+    st->gx = gx;
+    st->gy = gy;
+    st->gz = gz;
+    st->indirect_buf = VK_NULL_HANDLE;
+    st->indirect_offset = 0U;
+    st->is_indirect = false;
+    st->pc_size = (uint32_t)pc_size;
+    memcpy(st->pc, pc, pc_size);
+}
+
+static inline void set_indirect_dispatch_stage(vk_dispatch_stage *st, VkPipeline pipe,
+                                               const void *pc, size_t pc_size,
+                                               VkBuffer indirect_buf,
+                                               VkDeviceSize indirect_offset) {
+    st->pipe = pipe;
+    st->gx = 1U;
+    st->gy = 1U;
+    st->gz = 1U;
+    st->indirect_buf = indirect_buf;
+    st->indirect_offset = indirect_offset;
+    st->is_indirect = true;
+    st->pc_size = (uint32_t)pc_size;
+    memcpy(st->pc, pc, pc_size);
+}
+
+typedef struct {
+    vk_dispatch_stage stages[VK_MAX_DISPATCH_STAGES];
+    uint32_t num_stages;
+    vk_splitk_kind splitk_kind;
+    size_t splitk_bytes;
+    uint32_t consumed;       /* Number of consecutive submit items folded into this dispatch (>= 1). */
+    bool fused;              /* True if produced by a multi-op fusion in lowering.c. */
+    bool fused_sdpa_append;  /* True if this dispatch already appended K/V for the next SDPA item. */
+} vk_encoded_dispatch;
+
 struct velri_completion {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    vk_encoded_dispatch *enc_scratch;
+    uint32_t enc_scratch_cap;
+    vk_buf *arg_buf;
+    int splitk_pool_idx;     /* -1 if none; 0..VK_SPLITK_POOL_SIZE-1 if holding a pooled buffer. */
+    int32_t *pending_argmax_out;
+    const vk_buf *argmax_out_buf;
     bool in_use;
-    bool uses_splitk;
     bool is_captured_graph;
     bool waited;
 };
@@ -263,24 +564,22 @@ struct velri_completion {
 struct velri_captured_graph {
     VkCommandPool pool;
     VkCommandBuffer cmd;
-    VkCommandBuffer splitkv_cmds[VK_SPLITKV_BUCKETS]; /* Pre-recorded buckets for n_splits={2,4,8,16,32,64} */
+    VkCommandBuffer tail_readback_cmd;
+    VkCommandBuffer tail_argmax_cmd;
     VkFence fence;
     struct velri_completion comp;
     vk_step_slab *step_slab;
     uint32_t step_slot;
     VkDeviceAddress step_bda;
     vk_gpu_step_params *step_map;
-    vk_buf *readback; /* Private coherent staging for the final batch of this slot. */
-    bool splitkv_possible;
-    bool splitkv_uniform;
-    uint32_t splitkv_min_len;
-    uint32_t splitkv_nh;
-    uint32_t splitkv_dv;
-    uint32_t splitkv_max_ctx;
-    uint32_t splitkv_sw;
-    uint32_t splitkv_max_splits;
-    uint32_t splitkv_limit;
-    uint64_t splitkv_buf_gen;
+    vk_buf *readback;       /* Private coherent staging for full-logits readback (<= 4 MiB). */
+    vk_buf *argmax_part;    /* Private device partials for GPU greedy argmax. */
+    vk_buf *argmax_out;     /* Private coherent 16 B host-mapped result for GPU greedy argmax. */
+    vk_buf *arg_buf;        /* Private host-BDA slab buffer for fused decode projection args. */
+    vk_buf *splitkv_buf;    /* Private Split-KV partials buffer (zero cross-slot contention). */
+    vk_buf *layer_desc_buf; /* Private host-BDA array of vk_sdpa_layer_desc. */
+    vk_buf *indirect_buf;   /* Private device STORAGE|INDIRECT|BDA buffer (48 B per SDPA layer). */
+    uint32_t num_sdpa_layers;
     bool require_explicit_pos_offset;
     uint32_t default_pos_offset;
     bool has_pos_bound;
@@ -291,26 +590,19 @@ struct velri_captured_graph {
 
 struct velri_prepared_op {
     int pipe_id;
-    int alt_pipe_id;                /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
-    int reduce_pipe_id;             /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
-    int stage2_decode_pipe_id;      /* SDPA: stage 2 decode/wide pipeline */
+    int alt_pipe_id;                   /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
+    int reduce_pipe_id;                /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
+    int stage2_decode_pipe_id;         /* SDPA: stage 2 decode/wide pipeline */
     bool short_w8a8;
-    bool flash_prefill;             /* Eligible layout; final addresses checked when encoding. */
+    bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
     uint32_t custom_builtin_mask;
-    int stage2_prefill_pipe_id;     /* SDPA: PIPE_ATTENTION_PREFILL_F32 */
-    int stage2_splitkv_pipe_id;     /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
+    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_PREFILL_F32 */
+    int stage2_splitkv_pipe_id;        /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;
     size_t splitk_bytes;
 };
-
-typedef enum {
-    VK_SPLITK_NONE = 0,
-    VK_SPLITK_GEMM = 1,
-    VK_SPLITK_ATTN = 2,
-    VK_SPLITK_EXT_SCRATCH = 3
-} vk_splitk_kind;
 
 typedef struct {
     uint64_t code_hash;
@@ -320,35 +612,13 @@ typedef struct {
 } vk_ext_pipe_entry;
 
 typedef struct {
-    VkPipeline pipe;
-    uint32_t gx, gy, gz;
-    uint32_t pc_size;
-    alignas(8) uint8_t pc[VK_MAX_PC_BYTES];
-} vk_dispatch_stage;
-
-static inline void set_dispatch_stage(vk_dispatch_stage *st, VkPipeline pipe, const void *pc,
-                               size_t pc_size, uint32_t gx, uint32_t gy, uint32_t gz) {
-    st->pipe = pipe;
-    st->gx = gx;
-    st->gy = gy;
-    st->gz = gz;
-    st->pc_size = (uint32_t)pc_size;
-    memcpy(st->pc, pc, pc_size);
-}
-
-typedef struct {
-    vk_dispatch_stage stages[VK_MAX_DISPATCH_STAGES];
-    uint32_t num_stages;
-    vk_splitk_kind splitk_kind;
-    size_t splitk_bytes;
-} vk_encoded_dispatch;
-
-typedef struct {
     VkBool32 shader_int16;
     VkBool32 storage_16bit;
     VkBool32 storage_8bit;
     VkBool32 shader_float16;
     VkBool32 shader_int8;
+    VkBool32 subgroup_size_control;
+    VkBool32 compute_full_subgroups;
 } vk_probed_feats;
 
 typedef struct {
@@ -357,10 +627,16 @@ typedef struct {
     VkFence fence;
     size_t used;
     VkBuffer last_dst_buf;
-    size_t last_dst_end;
+    size_t dst_min_start;
+    size_t dst_max_end;
     bool recording; /* `cmd` is open and holds >= 1 batched `vkCmdCopyBuffer` */
-    bool pending;   /* submitted to `dev->queue`; wait `fence` before reusing slot */
+    bool pending;   /* submitted to `dev->xfer_queue`; wait `fence` before reusing slot */
 } vk_upload_slot;
+
+typedef struct {
+    vk_buf *buf;
+    bool in_use;
+} vk_splitk_pool_entry;
 
 struct velri_backend_device {
     vk_inst_loader inst;
@@ -371,14 +647,31 @@ struct velri_backend_device {
     VkPhysicalDevice phys;
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t queue_family;
+    uint32_t xfer_queue_family;
+    bool has_dedicated_xfer_queue;
     uint32_t local_index;
     uint32_t subgroup_size;
+    bool force_subgroup_32;
+    bool compute_full_subgroups;
+    uint32_t target_wgs;
     uint32_t max_wg_count[3];
+    uint32_t max_memory_alloc_count;
+    uint32_t live_vk_allocs;
+    bool ext_memory_budget;
     uint32_t caps_mask;
     velri_device_caps caps;
 
     VkDevice device;
     VkQueue queue;
+    VkQueue xfer_queue;
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
+#endif
+    VkSemaphore xfer_timeline;
+    uint64_t xfer_timeline_val;
+    uint64_t compute_waited_xfer_val;
+    VkSemaphore compute_timeline;
+    uint64_t compute_timeline_val;
     VkPipelineLayout pipe_layout;
     VkPipelineCache pipe_cache;
     char pipe_cache_file[128];
@@ -390,11 +683,12 @@ struct velri_backend_device {
     uint32_t num_ext_pipes;
     uint32_t cap_ext_pipes;
 
-    velri_os_mutex *mtx;
+    velri_os_mutex *mtx;          /* Serializes queues, ring/pool/block allocation, cmd submission. */
+    velri_os_mutex *pipe_mtx;     /* Serializes shader/pipeline compilation off dev->mtx. */
+    velri_os_mutex *readback_mtx; /* Serializes stage_buf/xfer_cmd without blocking compute. */
     velri_os_cond *slot_cv;
-    bool splitk_busy;
 
-    /* Dedicated readback/zero transfer slot + cached readback staging (under `mtx`). */
+    /* Dedicated readback/zero transfer slot + cached readback staging (under `readback_mtx`). */
     VkCommandPool xfer_pool;
     VkCommandBuffer xfer_cmd;
     VkFence xfer_fence;
@@ -411,49 +705,66 @@ struct velri_backend_device {
     vk_upload_slot upload_ring[VK_UPLOAD_RING_SLOTS];
     uint32_t upload_cur;
 
-    /* Async compute submission ring (0-alloc hot path). */
+    /* Async compute submission ring (0-alloc hot path; per-slot scratch + arg slab). */
     struct velri_completion ring[VK_CMD_RING_SIZE];
 
-    /* Shared Split-K / Split-KV partial buffer (pre-allocated in `velri_vk_prepare_op`). */
-    vk_buf *splitk_buf;
-    uint64_t splitk_buf_gen;
+    /* Pooled Split-K / Split-KV partial buffers (eliminates global splitk_busy stall). */
+    vk_splitk_pool_entry splitk_pool[VK_SPLITK_POOL_SIZE];
+    size_t splitk_high_water;
 
-    /* Shared host-BDA slab pool for captured-graph `vk_gpu_step_params` (avoids per-batch VkDeviceMemory). */
+    /* Persistent scratch buffers for standalone `velri_vk_argmax_f32` (0-alloc hot path). */
+    vk_buf *argmax_part_buf;
+    vk_buf *argmax_out_buf;
+
+    /* Coalescing block sub-allocator for small/medium Vulkan buffers. */
+    vk_mem_block *mem_blocks;
+
+    /* Shared host-BDA slab pool for captured-graph `vk_gpu_step_params`. */
     vk_step_slab *step_slabs;
 
-    /* Pre-allocated batch-encoding scratch under `mtx` (eliminates stack cap & hot-path allocs). */
-    vk_encoded_dispatch *enc_scratch;
-    uint32_t enc_scratch_cap;
+    /* Scratch used during `capture_graph` (under `mtx`). */
+    vk_encoded_dispatch *capture_scratch;
+    uint32_t capture_scratch_cap;
     uint32_t live_prepared_ops;
+
     /* Backend-private options parsed from `backends.vulkan.*`. */
     bool allow_f16_matmul;
     bool allow_f16_attention_matmul;
+    bool enable_uva;
+    bool ext_external_memory_host;
+    size_t min_host_ptr_align;
     vk_probed_feats features;
 };
 
+static inline uint32_t velri_vk_clamp_gx(const velri_backend_device *dev, uint32_t gx) {
+    if (gx == 0U) return 1U;
+    return (gx > dev->max_wg_count[0]) ? dev->max_wg_count[0] : gx;
+}
+
 static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uint32_t rows,
-                                             uint32_t cols) {
+                                            uint32_t cols) {
     return rows >= VK_MIXED_GEMM_MIN_ROWS &&
            velri_div_ceil_u32(cols, 64U) <= dev->max_wg_count[0] &&
            velri_div_ceil_u32(rows, 64U) <= dev->max_wg_count[1];
 }
 
-// Q-tiled FlashAttention-2 (64 queries/WG x 32 keys, head_dim == 64) on KHR CoopMat.
+/* Q-tiled FlashAttention-2 (64 queries/WG, D in {64, 128, 256}) on KHR CoopMat. */
 static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
                                      const velri_resolved_region *reg, uint32_t rows) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
+    uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    uint32_t dv = velri_region_sdpa_dv(reg);
     size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
-    return rows >= 64U && dev->subgroup_size == 32U &&
-           (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U &&
-           reg->raw.attr.sdpa.head_dim_k == 64U && velri_region_sdpa_dv(reg) == 64U &&
-           (q->strides[0] & 3U) == 0U &&
+    return rows >= 32U && !reg->raw.attr.sdpa.ring_kv && dev->subgroup_size == 32U &&
+           (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U && dk == dv &&
+           (dk == 64U || dk == 128U || dk == 256U) && (q->strides[0] & 3U) == 0U &&
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
 }
 
-// The NV matrix loads consume complete 32-row KV and query tiles (head_dim == 64).
+/* The NV matrix loads consume complete 32-row KV and query tiles (head_dim == 64). */
 static inline bool velri_vk_nv_prefill_shape(const velri_resolved_region *reg) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
-    size_t capacity = k->dims[1];
+    size_t capacity = k->dims[0];
     return capacity >= 1536U && (capacity & 31U) == 0U && reg->raw.attr.sdpa.causal &&
            !reg->raw.attr.sdpa.sliding_window && k->dtype == VELRI_DTYPE_F16 &&
            reg->raw.attr.sdpa.head_dim_k == 64U && velri_region_sdpa_dv(reg) == 64U &&
@@ -469,7 +780,6 @@ static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, bool f16
 }
 
 static inline void velri_vk_factor_large_p2(uint32_t p2, uint32_t *out_b1, uint32_t *out_b2) {
-    /* Split p2 = b1 * b2 with balanced powers of 2 so max(b1, b2) * q fits max_wg_count[0]. */
     uint32_t bits = 0U;
     for (uint32_t v = p2; v > 1U; v >>= 1U) {
         bits++;
@@ -502,15 +812,34 @@ static inline void velri_vk_record_compute_barrier(velri_backend_device *dev,
 static inline void velri_vk_release_completion_locked(velri_backend_device *dev,
                                                       struct velri_completion *comp) {
     bool wake = !comp->is_captured_graph;
-    if (comp->uses_splitk) {
-        dev->splitk_busy = false;
-        comp->uses_splitk = false;
+    if (comp->splitk_pool_idx >= 0 && comp->splitk_pool_idx < (int)VK_SPLITK_POOL_SIZE) {
+        dev->splitk_pool[comp->splitk_pool_idx].in_use = false;
+        comp->splitk_pool_idx = -1;
         wake = true;
     }
+    comp->pending_argmax_out = nullptr;
+    comp->argmax_out_buf = nullptr;
     comp->in_use = false;
     comp->waited = false;
     if (wake) {
         velri_os_cond_broadcast(dev->slot_cv);
+    }
+}
+
+/* Decode 16-byte argmax output [bits(val), idx, bad, 0] into *out_index (-1 on invalid/NaN/-INF). */
+static inline void velri_vk_decode_argmax_result(const void *host_map, int32_t *out_index) {
+    if (!out_index) return;
+    if (!host_map) {
+        *out_index = -1;
+        return;
+    }
+    uint32_t res[4];
+    memcpy(res, host_map, sizeof(res));
+    if (res[2] != 0U || res[1] == UINT32_MAX || res[0] == 0xFF800000U ||
+        res[1] > (uint32_t)INT32_MAX) {
+        *out_index = -1;
+    } else {
+        *out_index = (int32_t)res[1];
     }
 }
 
@@ -520,13 +849,24 @@ static inline void velri_vk_release_completion_locked(velri_backend_device *dev,
 velri_status velri_vk_activate_locked(velri_backend_device *dev);
 velri_status velri_vk_init_cmd_slot(velri_backend_device *dev, VkCommandPool *out_pool,
                                     VkCommandBuffer *out_cmd, VkFence *out_fence);
-void velri_vk_save_pipe_cache_locked(velri_backend_device *dev);
+velri_status velri_vk_init_cmd_slot_on(velri_backend_device *dev, uint32_t queue_family,
+                                       VkCommandPool *out_pool, VkCommandBuffer *out_cmd,
+                                       VkFence *out_fence);
+void velri_vk_save_pipe_cache(velri_backend_device *dev);
 const velri_backend_vtable *velri_backend_vulkan_vtable(void);
 
 /* memory.c */
 velri_status velri_vk_alloc_buf_locked(velri_backend_device *dev, size_t bytes, size_t align,
                                        vk_buf **out_buf);
+velri_status velri_vk_alloc_indirect_buf_locked(velri_backend_device *dev, size_t bytes,
+                                                vk_buf **out_buf);
+velri_status velri_vk_alloc_arg_buf_locked(velri_backend_device *dev, size_t bytes,
+                                           vk_buf **out_buf);
+velri_status velri_vk_ensure_arg_buf_locked(velri_backend_device *dev, vk_buf **buf_ptr,
+                                            size_t min_bytes);
+void *velri_vk_arg_writer_alloc(vk_arg_writer *w, size_t bytes, uint64_t *out_bda);
 void velri_vk_free_buf_locked(velri_backend_device *dev, vk_buf *b);
+void velri_vk_free_all_mem_blocks_locked(velri_backend_device *dev);
 void velri_vk_record_readback(velri_backend_device *dev, VkCommandBuffer cmd, VkBuffer src,
                               velri_io_range range, VkBuffer dst);
 velri_status velri_vk_alloc_readback_locked(velri_backend_device *dev, size_t bytes, vk_buf **out);
@@ -535,9 +875,19 @@ velri_status velri_vk_alloc_step_slot_locked(velri_backend_device *dev, vk_step_
                                              vk_gpu_step_params **out_map);
 void velri_vk_free_step_slot_locked(vk_step_slab *slab, uint32_t slot);
 void velri_vk_free_all_step_slabs_locked(velri_backend_device *dev);
+velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t target_bytes,
+                                            size_t fallback_bytes, bool required);
+velri_status velri_vk_splitk_acquire_locked(velri_backend_device *dev, size_t min_bytes,
+                                            int *out_idx, vk_buf **out_buf);
+void velri_vk_free_splitk_pool_locked(velri_backend_device *dev);
 velri_status velri_vk_init_staging_buffer(velri_backend_device *dev);
 void velri_vk_destroy_upload_ring_locked(velri_backend_device *dev);
 velri_status velri_vk_flush_uploads_locked(velri_backend_device *dev, bool wait_all);
+velri_status velri_vk_submit_compute_multi_locked(velri_backend_device *dev,
+                                                  const VkCommandBuffer *cmds, uint32_t num_cmds,
+                                                  VkFence fence);
+velri_status velri_vk_submit_compute_locked(velri_backend_device *dev, VkCommandBuffer cmd,
+                                            VkFence fence);
 velri_status velri_vk_alloc(velri_backend_device *dev, size_t bytes, size_t align,
                             velri_arena_kind arena_kind, void **out_mem_handle);
 void velri_vk_free(velri_backend_device *dev, void *mem_handle);
@@ -545,17 +895,29 @@ velri_status velri_vk_copy_to_ram(velri_backend_device *dev, void *dst_ram,
                                   const velri_buffer_binding *src, size_t bytes);
 velri_status velri_vk_copy_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
                                     const void *src_ram, size_t bytes);
+velri_status velri_vk_copy_from_ram_async(velri_backend_device *dev,
+                                          const velri_buffer_binding *dst, const void *src_ram,
+                                          size_t bytes);
+velri_status velri_vk_alloc_shared_host(velri_backend_device *dev, size_t bytes, size_t align,
+                                        void **out_mem_handle, void **out_host_ptr);
+velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *host_ptr,
+                                      size_t bytes, bool read_only, void **out_mem_handle,
+                                      size_t *out_base_offset);
 velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
+uint64_t velri_vk_query_alloc_count(const velri_backend_device *dev);
 
 /* lowering.c */
-uint32_t velri_vk_fuse_decode(velri_backend_device *dev, const velri_submit_item *items,
-                              const vk_encoded_dispatch *encoded, uint32_t count,
-                              vk_encoded_dispatch *out);
+void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
+                                    const velri_lifetime_step *steps, uint32_t num_steps,
+                                    uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
+uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
+                                 uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
+                                 vk_encoded_dispatch *out);
 
 /* pipeline.c */
-VkPipeline velri_vk_get_pipe_locked(velri_backend_device *dev, int id);
-VkPipeline velri_vk_get_ext_pipe_locked(velri_backend_device *dev,
-                                        const velri_ext_spirv_shader *sh);
+VkPipeline velri_vk_get_pipe(velri_backend_device *dev, int id);
+void velri_vk_precompile_pipes(velri_backend_device *dev, const int *ids, size_t count);
+VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spirv_shader *sh);
 void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spirv_caps *out);
 bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *out_part_stride,
                             size_t *out_bytes);
@@ -565,25 +927,30 @@ bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, u
                                uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
 bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
                              uint32_t *out_part_stride, size_t *out_bytes);
-uint32_t velri_vk_prefill_splits(const velri_backend_device *dev, const velri_resolved_region *reg,
-                                 uint32_t rows, uint32_t keys, size_t *out_bytes);
 uint32_t velri_vk_splitkv_min_len(const velri_backend_device *dev, const velri_resolved_region *reg);
 /* Each group stays within the Q heads sharing one KV head. */
-static inline uint32_t velri_vk_decode_group_size(uint32_t queries_per_kv) {
-    if (queries_per_kv % 4U == 0U) return 4U;
-    if (queries_per_kv % 3U == 0U) return 3U;
+static inline uint32_t velri_vk_decode_group_size(uint32_t queries_per_kv, uint32_t d_k) {
+    if (d_k == 256U) {
+        return (queries_per_kv % 2U == 0U) ? 2U : 1U;
+    }
+    if (d_k == 64U || d_k == 128U) {
+        if (queries_per_kv % 4U == 0U) return 4U;
+        if (queries_per_kv % 3U == 0U) return 3U;
+        if (queries_per_kv % 2U == 0U) return 2U;
+    }
     return 1U;
 }
-
 uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_resolved_region *reg);
 uint32_t velri_vk_choose_split_kv(uint32_t n_heads, uint32_t d_v, uint32_t kv_len,
-                                  uint32_t min_len, uint32_t split_limit);
+                                  uint32_t min_len, uint32_t split_limit, uint32_t base_target_wgs);
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan);
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            const velri_resolved_region *reg,
                                            struct velri_prepared_op *out_plan);
 velri_status velri_vk_query_operation(const velri_backend_device *dev, const velri_resolved_op *op);
+velri_status velri_vk_query_region(const velri_backend_device *dev,
+                                   const velri_resolved_region *reg);
 velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
                                  velri_prepared_op **out_prepared);
 velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_resolved_region *reg,
@@ -591,13 +958,27 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
 void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared);
 
 /* dispatch.c */
-velri_status velri_vk_encode_item_locked(velri_backend_device *dev, const velri_submit_item *item,
-                                         uint64_t step_params_bda, bool allow_splitk,
-                                         uint32_t force_splitkv, vk_encoded_dispatch *out);
-velri_status velri_vk_ensure_enc_scratch_locked(velri_backend_device *dev, uint32_t count);
-void velri_vk_record_encoded_batch(velri_backend_device *dev, VkCommandBuffer cmd,
-                                   const velri_submit_item *items, const vk_encoded_dispatch *enc,
-                                   uint32_t count);
+bool velri_vk_binding_bda(const velri_buffer_binding *b, uint64_t *out_bda);
+velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *cap, uint32_t count);
+velri_status velri_vk_encode_item(velri_backend_device *dev, const velri_submit_item *item,
+                                  uint64_t step_params_bda, bool allow_splitk, uint64_t splitk_bda,
+                                  size_t splitk_cap, bool skip_kv_append,
+                                  vk_encoded_dispatch *out);
+velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                   uint32_t count, uint64_t step_params_bda, bool allow_splitk,
+                                   uint64_t splitk_bda, size_t splitk_cap, vk_arg_writer *args_w,
+                                   vk_encoded_dispatch *out_enc, uint32_t *out_num_enc,
+                                   size_t *out_max_splitk);
+void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
+                           const vk_dispatch_stage *ds);
+void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuffer cmd,
+                                        const velri_submit_item *items, uint32_t num_items,
+                                        const vk_encoded_dispatch *enc, uint32_t num_enc,
+                                        uint64_t splitk_bda, size_t splitk_cap);
+void velri_vk_record_argmax(velri_backend_device *dev, VkCommandBuffer cmd, uint64_t logits_bda,
+                            uint32_t count, const vk_buf *part_buf, const vk_buf *out_buf);
+velri_status velri_vk_argmax_f32(velri_backend_device *dev, const velri_buffer_binding *src,
+                                 uint32_t count, int32_t *out_index);
 velri_status velri_vk_submit(velri_backend_device *dev, const velri_submit_item *item,
                              velri_completion **out_completion);
 velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit_item *items,

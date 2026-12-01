@@ -14,17 +14,30 @@
 
 enum {
     VELRI_MAX_DEVICES = VELRI_MAX_REPORT_DEVICES,
-    VELRI_MAX_BACKENDS = 16,
-    VELRI_MAX_WEIGHT_SLABS = 64
+    VELRI_MAX_BACKENDS = 16
 };
 
-/* Pack non-host weights into slabs up to 512 MiB each (avoids per-tensor device allocations). */
+/* Preferred slab size for packing non-host WEIGHT and STATE tensors (dynamically grown,
+ * automatically clamped to caps.max_alloc_bytes / caps.max_buffer_bytes). */
 #define VELRI_WEIGHT_SLAB_LIMIT ((size_t)512U * 1024U * 1024U)
+#define VELRI_STATE_SLAB_LIMIT ((size_t)512U * 1024U * 1024U)
+#define VELRI_RAM_STAGING_CAP_BYTES ((size_t)16U * 1024U * 1024U)
+
+typedef struct {
+    void **handles;
+    void **host_ptrs;            /* Optional (UVA-shared STATE slabs): coherent CPU host pointer */
+    velri_device_id *owner_devs; /* Device owning `handles[s]` (differs from home_dev on UVA) */
+    size_t *bytes;
+    size_t *aligns;
+    bool *needs_zero; /* Optional (STATE slabs only): true iff slab contains zero-init states */
+    uint32_t count;
+    uint32_t cap;
+} velri_slab_list;
 
 typedef enum {
     VELRI_SLOT_ARENA_SCRATCH = 0,
-    VELRI_SLOT_ARENA_STATE = 1,
-    VELRI_SLOT_ARENA_IO = 2,
+    VELRI_SLOT_ARENA_INPUT = 1,
+    VELRI_SLOT_ARENA_OUTPUT = 2,
     VELRI_SLOT_ARENA_COUNT = 3
 } velri_slot_arena_id;
 
@@ -63,15 +76,20 @@ typedef struct {
 } velri_device_entry;
 
 typedef struct {
+    char abi[VELRI_EXT_PROVIDER_ABI_MAX];
+    void *data;
+    size_t size;
+} velri_ext_provider_entry;
+
+typedef struct {
+    velri_ext_op_desc desc; /* MUST be first member for velri_ext_op_find_provider() */
     char name[VELRI_EXT_OP_NAME_MAX];
-    char entry_names[VELRI_EXT_OP_MAX_SHADERS][VELRI_EXT_OP_NAME_MAX];
-    velri_ext_spirv_shader shaders[VELRI_EXT_OP_MAX_SHADERS];
-    velri_ext_op_desc desc;
+    velri_ext_provider_entry providers[VELRI_EXT_OP_MAX_PROVIDERS];
+    _Atomic uint32_t num_providers;
 } velri_ext_op_entry;
 
 struct velri_context {
     _Atomic uint32_t refcount;
-    _Atomic uint64_t total_allocs;
     const velri_backend_vtable *backends[VELRI_MAX_BACKENDS];
     uint32_t num_backends;
     velri_device_entry devices[VELRI_MAX_DEVICES];
@@ -88,6 +106,7 @@ void velri_context_release(velri_context *ctx);
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle);
 uint64_t velri_thread_device_allocs(void);
+uint64_t velri_context_sum_backend_allocs(const velri_context *ctx);
 
 /* ---- Operation Graph ---- */
 
@@ -132,10 +151,16 @@ typedef struct {
     velri_device_id device_id;
     size_t byte_size;
     size_t align;
+    uint32_t flags;
+    uint64_t logical_id;
     velri_arena_kind arena_kind;
     uint32_t slab_idx;
     size_t arena_offset;
     velri_weight_packing packing;
+    velri_device_id uva_peer_dev; /* Host STATE UVA accelerator owner (VELRI_INVALID_ID => none) */
+    uint32_t uva_peer_mask;       /* Host WEIGHT bitmask of UVA accelerator consumers */
+    size_t dyn_row_bytes;         /* >0 => axis-0 row byte stride for dynamic IO/transfer slicing */
+    size_t dyn_max_rows;          /* Static max axis-0 rows for `dyn_row_bytes` */
 } velri_plan_storage;
 
 typedef struct {
@@ -144,8 +169,43 @@ typedef struct {
     void *packed_mem;
     uint8_t *bind_snapshot;
     size_t bind_snapshot_bytes;
+    void *uva_handles[VELRI_MAX_DEVICES];
+    size_t uva_offsets[VELRI_MAX_DEVICES];
+    bool uva_imported[VELRI_MAX_DEVICES]; /* True iff zero-copy import_host_ptr succeeded */
     bool is_bound;
 } velri_plan_weight_binding;
+
+typedef struct {
+    uint32_t step_idx;
+    uint32_t input_idx;
+} velri_custom_bind_ref;
+
+typedef struct {
+    bool has_dyn_seq;
+    size_t min_dyn_seq_rows;
+    bool has_slice_read_dyn;
+    size_t max_slice_read_row_offset;
+
+    bool has_kv_dyn;
+    size_t min_kv_dyn_limit;
+    size_t min_kv_dyn_static_slack;
+    bool has_kv_static;
+    size_t min_kv_static_slack;
+
+    bool has_rope_dyn;
+    size_t min_rope_dyn_pos_limit;
+    size_t min_rope_dyn_pos_static_rows_slack;
+    size_t min_rope_dyn_static_pos_slack;
+    bool has_rope_static;
+    size_t min_rope_static_pos_slack;
+
+    bool has_gather_dyn;
+    size_t min_gather_dyn_pos_limit;
+    size_t min_gather_dyn_pos_static_rows_slack;
+    size_t min_gather_dyn_static_pos_slack;
+    bool has_gather_static;
+    size_t min_gather_static_pos_slack;
+} velri_plan_dyn_bounds;
 
 typedef struct {
     uint32_t count;
@@ -153,14 +213,25 @@ typedef struct {
     bool static_t1;
 } velri_launch_batch;
 
+typedef enum {
+    VELRI_XFER_FULL = 0,
+    VELRI_XFER_DYNAMIC_ROWS = 1,
+    VELRI_XFER_KV_ACTIVE_READ = 2,
+    VELRI_XFER_KV_APPEND_WRITE = 3,
+    VELRI_XFER_INDEXED_GATHER = 4,
+    VELRI_XFER_POS_SLICE_GATHER = 5
+} velri_transfer_slice_kind;
+
 typedef struct {
     velri_launch_step_kind kind;
     union {
         struct {
             velri_device_id device_id;
             bool is_region;
-            velri_resolved_op resolved;
-            velri_resolved_region region;
+            union {
+                velri_resolved_op resolved;
+                velri_resolved_region region;
+            };
             velri_prepared_op *prepared;
             uint32_t in_storage_idx[VELRI_OP_MAX_INPUTS];
             uint32_t out_storage_idx[VELRI_OP_MAX_OUTPUTS];
@@ -174,6 +245,19 @@ typedef struct {
             uint32_t src_plan_storage_idx;
             uint32_t dst_plan_storage_idx;
             size_t byte_size;
+            velri_transfer_slice_kind slice_kind;
+            size_t row_bytes;
+            size_t max_rows;
+            uint32_t sliding_window;
+            uint32_t logical_max_ctx;
+            uint32_t kv_static_rows;
+            uint32_t indices_storage_idx;
+            size_t indices_byte_offset;
+            size_t static_pos_offset;
+            bool ring_kv;
+            bool is_dynamic_seq;
+            bool async_prefetch;
+            bool overlap_prev_batch;
         } transfer;
     } u;
 } velri_launch_step;
@@ -187,21 +271,36 @@ struct velri_plan {
 
     velri_plan_weight_binding *weight_bindings;
     velri_plan *weight_owner;
+    bool dry_run;
     bool has_packed_weights;
     uint32_t *weight_peer_sid;
+    uint32_t total_weight_storages;
+    uint32_t unbound_weight_count;
 
-    void *weight_slabs[VELRI_MAX_DEVICES][VELRI_MAX_WEIGHT_SLABS];
-    size_t weight_slab_bytes[VELRI_MAX_DEVICES][VELRI_MAX_WEIGHT_SLABS];
-    size_t weight_slab_align[VELRI_MAX_DEVICES][VELRI_MAX_WEIGHT_SLABS];
-    uint32_t num_weight_slabs[VELRI_MAX_DEVICES];
+    velri_slab_list weight_slabs[VELRI_MAX_DEVICES];
+    velri_slab_list state_slabs[VELRI_MAX_DEVICES];
 
     size_t slot_arena_bytes[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
     size_t slot_arena_align[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
     size_t ram_staging_bytes;
     velri_io_range readback;
+    uint32_t readback_argmax_count; /* >0 => single F32 output eligible for device-side argmax */
+
+    /* Precomputed O(1) hot-path tables (built once at velri_plan_prepare_ex). */
+    uint32_t *input_sids;
+    uint32_t num_input_sids;
+    uint32_t *output_sids;
+    uint32_t num_output_sids;
+    uint32_t *state_sids;
+    uint32_t num_state_sids;
+    uint32_t *custom_bind_offsets; /* [num_user_storages + 1] CSR into custom_bind_refs */
+    velri_custom_bind_ref *custom_bind_refs;
+    uint8_t *weight_needs_snapshot; /* [num_user_storages] */
+    velri_plan_dyn_bounds dyn_bounds;
 
     velri_launch_step *steps;
     uint32_t num_steps;
+    uint32_t state_end_step;
     uint32_t max_batch_len;
     uint32_t num_capture_batches;
     uint32_t dag_total_ops;
@@ -210,7 +309,11 @@ struct velri_plan {
     velri_memory_report report;
 };
 
+void velri_slab_list_free_meta(velri_slab_list *sl);
+
 velri_status velri_plan_prepare_host_weights(velri_plan *plan);
+velri_status velri_plan_ensure_weight_uva(velri_plan *owner, uint32_t storage_id,
+                                          uint32_t dev_mask);
 velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *owner,
                                      velri_storage_kind kind, uint32_t *out_peer_sid);
 void velri_plan_retain(velri_plan *plan);

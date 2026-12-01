@@ -272,6 +272,35 @@ bool velri_tensor_view_is_contiguous(const velri_tensor_view *view) {
     return true;
 }
 
+static bool view_row_slice_info(const velri_tensor_view *v, size_t *out_row_stride_bytes,
+                                size_t *out_row_width_bytes) {
+    if (!v || v->rank < 2U || v->rank > VELRI_MAX_RANK || v->dims[0] <= 1U) {
+        return false;
+    }
+    size_t eb = velri_dtype_bytes(v->dtype);
+    if (eb == 0U) {
+        return false;
+    }
+    size_t inner_elems = 1U;
+    for (uint32_t i = v->rank; i > 1U; --i) {
+        uint32_t d = i - 1U;
+        if (v->dims[d] == 0U || (v->dims[d] > 1U && v->strides[d] != inner_elems)) {
+            return false;
+        }
+        if (velri_mul_overflow_size(inner_elems, v->dims[d], &inner_elems)) {
+            return false;
+        }
+    }
+    size_t row_w = 0U, row_s = 0U;
+    if (velri_mul_overflow_size(inner_elems, eb, &row_w) ||
+        velri_mul_overflow_size(v->strides[0], eb, &row_s) || row_s == 0U || row_w > row_s) {
+        return false;
+    }
+    *out_row_stride_bytes = row_s;
+    *out_row_width_bytes = row_w;
+    return true;
+}
+
 bool velri_tensor_view_overlaps(const velri_tensor_view *a, const velri_tensor_view *b) {
     if (!a || !b || a->storage_id != b->storage_id) {
         return false;
@@ -281,7 +310,22 @@ bool velri_tensor_view_overlaps(const velri_tensor_view *a, const velri_tensor_v
         velri_tensor_view_byte_span(b, &b0, &b1) != VELRI_OK) {
         return true;
     }
-    return (a0 < b1) && (b0 < a1);
+    if (!(a0 < b1 && b0 < a1)) {
+        return false;
+    }
+    /* Stride-aware 2D/3D column-slice disjointness (e.g. Q, K, V subviews inside fused QKV). */
+    size_t a_stride = 0U, a_width = 0U, b_stride = 0U, b_width = 0U;
+    if (view_row_slice_info(a, &a_stride, &a_width) &&
+        view_row_slice_info(b, &b_stride, &b_width) && a_stride == b_stride) {
+        size_t a_mod = a->byte_offset % a_stride;
+        size_t b_mod = b->byte_offset % b_stride;
+        if (a_mod <= a_stride - a_width && b_mod <= b_stride - b_width) {
+            if (a_mod + a_width <= b_mod || b_mod + b_width <= a_mod) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool velri_tensor_view_identical_layout(const velri_tensor_view *a, const velri_tensor_view *b) {

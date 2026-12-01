@@ -1,6 +1,8 @@
 // Shared CPU Grouped Batched Linear kernel (Y = X @ W^T + b and Y = X @ W + b).
 module batched_linear;
 
+import numeric;
+
 public void batched_linear_rows_cpu(
     Ptr<float, Access.Read> x, uint x_stride,
     Ptr<float, Access.Read> w, uint w_stride,
@@ -121,9 +123,9 @@ public void batched_linear_rows_cpu(
 }
 
 // 3D Sequence NT Batched Matmul: S[t, h, j] = scale * dot(A[t, h, :], B[g, j, :])
-public void bmm_seq_nt_cpu(
+public void bmm_seq_nt_cpu<TB : IElement>(
     Ptr<float, Access.Read> a, uint a_stride,
-    Ptr<float, Access.Read> b, uint b_head_stride, uint b_row_stride,
+    Ptr<TB.Storage, Access.Read> b, uint b_head_stride, uint b_row_stride,
     Ptr<float> y, uint y_tok_stride, uint y_head_stride,
     uint w0, uint w1, uint n_heads, uint n_groups,
     uint in_dim, uint active_cols, float scale)
@@ -140,13 +142,13 @@ public void bmm_seq_nt_cpu(
         uint h = work - t * n_heads;
         uint g = h / hpg;
         Ptr<float, Access.Read> ap = a + uint64_t(t) * as64 + uint64_t(h) * k64;
-        Ptr<float, Access.Read> bg = b + uint64_t(g) * bhs64;
+        Ptr<TB.Storage, Access.Read> bg = b + uint64_t(g) * bhs64;
         Ptr<float> yp = y + uint64_t(t) * yts64 + uint64_t(h) * yhs64;
         for (uint j = 0u; j < active_cols; ++j) {
-            Ptr<float, Access.Read> bp = bg + uint64_t(j) * brs64;
+            Ptr<TB.Storage, Access.Read> bp = bg + uint64_t(j) * brs64;
             float acc = 0.0f;
             for (uint k = 0u; k < in_dim; ++k) {
-                acc = fma(ap[k], bp[k], acc);
+                acc = fma(ap[k], TB::toF32(bp[k]), acc);
             }
             yp[j] = acc * scale;
         }
@@ -154,9 +156,9 @@ public void bmm_seq_nt_cpu(
 }
 
 // 3D Sequence NN Batched Matmul: O[t, h, d] = scale * sum_j A[t, h, j] * B[g, j, d]
-public void bmm_seq_nn_cpu(
+public void bmm_seq_nn_cpu<TB : IElement>(
     Ptr<float, Access.Read> a, uint a_tok_stride, uint a_head_stride,
-    Ptr<float, Access.Read> b, uint b_head_stride, uint b_row_stride,
+    Ptr<TB.Storage, Access.Read> b, uint b_head_stride, uint b_row_stride,
     Ptr<float> y, uint y_stride,
     uint w0, uint w1, uint n_heads, uint n_groups,
     uint active_in, uint out_dim, float scale)
@@ -173,7 +175,7 @@ public void bmm_seq_nn_cpu(
         uint h = work - t * n_heads;
         uint g = h / hpg;
         Ptr<float, Access.Read> ap = a + uint64_t(t) * ats64 + uint64_t(h) * ahs64;
-        Ptr<float, Access.Read> bg = b + uint64_t(g) * bhs64;
+        Ptr<TB.Storage, Access.Read> bg = b + uint64_t(g) * bhs64;
         Ptr<float> yp = y + uint64_t(t) * ys64 + uint64_t(h) * m64;
         for (uint d = 0u; d < out_dim; ++d) {
             yp[d] = 0.0f;
@@ -181,9 +183,9 @@ public void bmm_seq_nn_cpu(
         for (uint j = 0u; j < active_in; ++j) {
             float wv = ap[j] * scale;
             if (wv == 0.0f) continue;
-            Ptr<float, Access.Read> bp = bg + uint64_t(j) * brs64;
+            Ptr<TB.Storage, Access.Read> bp = bg + uint64_t(j) * brs64;
             for (uint d = 0u; d < out_dim; ++d) {
-                yp[d] = fma(wv, bp[d], yp[d]);
+                yp[d] = fma(wv, TB::toF32(bp[d]), yp[d]);
             }
         }
     }

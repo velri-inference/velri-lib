@@ -72,6 +72,9 @@ static inline velri_linear_desc velri_desc_f16(velri_dtype y_dtype) {
 static inline velri_linear_desc velri_desc_bf16(velri_dtype y_dtype) {
     return (velri_linear_desc){.x_dtype = VELRI_DTYPE_BF16, .w_dtype = VELRI_DTYPE_BF16, .y_dtype = y_dtype};
 }
+static inline velri_linear_desc velri_desc_f32x_f16w(void) {
+    return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F32, .w_dtype = VELRI_DTYPE_F16, .y_dtype = VELRI_DTYPE_F32};
+}
 static inline velri_linear_desc velri_desc_f32x_bf16w(void) {
     return (velri_linear_desc){.x_dtype = VELRI_DTYPE_F32, .w_dtype = VELRI_DTYPE_BF16, .y_dtype = VELRI_DTYPE_F32};
 }

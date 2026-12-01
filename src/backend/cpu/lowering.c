@@ -2,7 +2,7 @@
 
 /*
  * CPU Backend Region Lowering and Batch Operator Fusion:
- *   - Semantic Region: VELRI_REGION_SDPA (F32 KV) -> tiled Flash SDPA kernel
+ *   - Semantic Region: VELRI_REGION_SDPA (F32 & F16 KV) -> tiled Flash SDPA & FlashDecoding Split-KV
  *   - Batch Fusion:
  *       - VecAxpby(1,1) + RMSNorm (+ optional QuantizeRow) -> fused_add_rmsnorm / add_rms_quant
  *       - RMSNorm + QuantizeRow -> rms_quant
@@ -11,6 +11,23 @@
  * All intermediate observable outputs remain exact; physical span overlap is checked before fusing.
  */
 
+velri_status velri_cpu_query_region(const velri_backend_device *dev,
+                                    const velri_resolved_region *region) {
+    if (!dev || !region) {
+        return VELRI_ERR_INVALID;
+    }
+    velri_status st = velri_region_validate(region);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (region->kind != VELRI_REGION_SDPA ||
+        (region->outputs[1].dtype != VELRI_DTYPE_F32 &&
+         region->outputs[1].dtype != VELRI_DTYPE_F16)) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared) {
@@ -18,19 +35,43 @@ velri_status velri_cpu_prepare_region(velri_backend_device *dev,
         return VELRI_ERR_INVALID;
     }
     *out_prepared = nullptr;
-    velri_status st = velri_region_validate(region);
-    if (st != VELRI_OK) {
-        return st;
-    }
-    if (region->kind != VELRI_REGION_SDPA || region->outputs[1].dtype != VELRI_DTYPE_F32) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
-    return VELRI_OK;
+    return velri_cpu_query_region(dev, region);
 }
 
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {
     (void)dev;
     (void)prepared;
+}
+
+static inline void cpu_touch_lifetime(uint32_t sid, uint32_t step, uint32_t *first_use,
+                                      uint32_t *last_use) {
+    if (step < first_use[sid]) first_use[sid] = step;
+    if (step > last_use[sid]) last_use[sid] = step;
+}
+
+void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
+                                     const velri_lifetime_step *steps, uint32_t num_steps,
+                                     uint32_t step_base, uint32_t *first_use, uint32_t *last_use) {
+    (void)dev;
+    if (!steps || num_steps < 3U || !first_use || !last_use) {
+        return;
+    }
+    /* Keep gated MLP's `up` input disjoint from the following QuantizeRow output so
+     * multi-row ACTIVATION + VEC_MUL + QUANTIZE_ROW fusion has no cross-worker F32/I8 overlap. */
+    for (uint32_t i = 0U; i + 2U < num_steps; ++i) {
+        const velri_lifetime_step *a = &steps[i];
+        const velri_lifetime_step *b = &steps[i + 1U];
+        const velri_lifetime_step *q = &steps[i + 2U];
+        if (a->is_region || b->is_region || q->is_region ||
+            a->op->kind != VELRI_OP_ACTIVATION || b->op->kind != VELRI_OP_VEC_MUL ||
+            q->op->kind != VELRI_OP_QUANTIZE_ROW) {
+            continue;
+        }
+        if (a->out_storage_idx[0] == b->in_storage_idx[0] &&
+            b->out_storage_idx[0] == q->in_storage_idx[0] && b->op->input_present[1]) {
+            cpu_touch_lifetime(b->in_storage_idx[1], step_base + i + 2U, first_use, last_use);
+        }
+    }
 }
 
 void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw) {

@@ -33,9 +33,10 @@ typedef enum {
     VELRI_LIN_F32         = 0,
     VELRI_LIN_F16_F32     = 1,
     VELRI_LIN_BF16_F32    = 2,
-    VELRI_LIN_F32X_BF16W  = 3,
-    VELRI_LIN_F64         = 4,
-    VELRI_LIN_W8A8_F32    = 5
+    VELRI_LIN_F32X_F16W   = 3,
+    VELRI_LIN_F32X_BF16W  = 4,
+    VELRI_LIN_F64         = 5,
+    VELRI_LIN_W8A8_F32    = 6
 } velri_linear_mode;
 
 typedef struct {
@@ -69,6 +70,19 @@ velri_status velri_region_validate_step_params(const velri_resolved_region *regi
                                                const velri_step_params *params);
 bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx);
 
+static inline bool velri_step_is_paged_batch(const velri_step_params *params) {
+    return params != nullptr && params->num_seqs > 0U;
+}
+
+static inline uint32_t velri_u32_log2_pow2(uint32_t v) {
+    uint32_t s = 0U;
+    while (v > 1U) {
+        v >>= 1U;
+        s++;
+    }
+    return s;
+}
+
 static inline velri_status velri_validate_step_params_header(const velri_step_params *params) {
     if (!params) {
         return VELRI_OK;
@@ -87,6 +101,79 @@ static inline velri_status velri_validate_step_params_header(const velri_step_pa
     if (params->has_kv_len && params->kv_len_override > (size_t)UINT32_MAX) {
         return VELRI_ERR_OVERFLOW;
     }
+    if (params->num_seqs > 0U) {
+        if (!params->seqs || !params->block_table || !params->has_seq_len ||
+            params->kv_block_size == 0U ||
+            (params->kv_block_size & (params->kv_block_size - 1U)) != 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        size_t expected_tok = 0U;
+        for (uint32_t b = 0U; b < params->num_seqs; ++b) {
+            const velri_batch_seq_desc *sd = &params->seqs[b];
+            if (sd->seq_len == 0U || (size_t)sd->token_offset != expected_tok) {
+                return VELRI_ERR_INVALID;
+            }
+            if (velri_add_overflow_size(expected_tok, (size_t)sd->seq_len, &expected_tok)) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            size_t kv_end = 0U;
+            if (velri_add_overflow_size((size_t)sd->kv_len, (size_t)sd->seq_len, &kv_end)) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            size_t need_blocks =
+                (kv_end + (size_t)params->kv_block_size - 1U) / (size_t)params->kv_block_size;
+            if ((size_t)sd->num_blocks < need_blocks) {
+                return VELRI_ERR_INVALID;
+            }
+            size_t bt_end = 0U;
+            if (velri_add_overflow_size((size_t)sd->block_table_off, (size_t)sd->num_blocks,
+                                        &bt_end) ||
+                bt_end > (size_t)params->block_table_len) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        if (expected_tok != params->seq_len_override) {
+            return VELRI_ERR_INVALID;
+        }
+    }
+    return VELRI_OK;
+}
+
+static inline velri_status velri_step_paged_max_pos_end(const velri_step_params *params,
+                                                        size_t *out_max_end) {
+    size_t max_end = 0U;
+    for (uint32_t b = 0U; b < params->num_seqs; ++b) {
+        size_t end_p = 0U;
+        if (velri_add_overflow_size((size_t)params->seqs[b].pos_offset,
+                                    (size_t)params->seqs[b].seq_len, &end_p)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        if (end_p > max_end) {
+            max_end = end_p;
+        }
+    }
+    *out_max_end = max_end;
+    return VELRI_OK;
+}
+
+static inline velri_status velri_step_paged_max_phys_kv_end(const velri_step_params *params,
+                                                            size_t *out_max_end) {
+    size_t max_end = 0U;
+    const size_t bsz = (size_t)params->kv_block_size;
+    for (uint32_t b = 0U; b < params->num_seqs; ++b) {
+        const velri_batch_seq_desc *sd = &params->seqs[b];
+        for (uint32_t j = 0U; j < sd->num_blocks; ++j) {
+            uint32_t blk_id = params->block_table[sd->block_table_off + j];
+            size_t end_row = 0U;
+            if (velri_mul_overflow_size((size_t)blk_id + 1U, bsz, &end_row)) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            if (end_row > max_end) {
+                max_end = end_row;
+            }
+        }
+    }
+    *out_max_end = max_end;
     return VELRI_OK;
 }
 
@@ -187,13 +274,23 @@ static inline velri_status velri_op_resolve_rope_step(const velri_resolved_op *o
         return st;
     }
     uint32_t pos = 0U;
-    st = velri_op_resolve_pos_offset(op->raw.attr.rope.pos_offset, params, &pos);
-    if (st != VELRI_OK) {
-        return st;
+    size_t end_pos = 0U;
+    if (velri_step_is_paged_batch(params)) {
+        st = velri_step_paged_max_pos_end(params, &end_pos);
+        if (st != VELRI_OK) {
+            return st;
+        }
+    } else {
+        st = velri_op_resolve_pos_offset(op->raw.attr.rope.pos_offset, params, &pos);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        if (velri_add_overflow_size((size_t)pos, (size_t)active_t, &end_pos)) {
+            return VELRI_ERR_OVERFLOW;
+        }
     }
-    size_t end_pos = 0U, need = 0U;
-    if (velri_add_overflow_size((size_t)pos, (size_t)active_t, &end_pos) ||
-        velri_mul_overflow_size(end_pos, op->raw.attr.rope.rotary_dim / 2U, &need)) {
+    size_t need = 0U;
+    if (velri_mul_overflow_size(end_pos, op->raw.attr.rope.rotary_dim / 2U, &need)) {
         return VELRI_ERR_OVERFLOW;
     }
     size_t ct_n = 0U, st_n = 0U;
@@ -257,12 +354,30 @@ static inline velri_status velri_resolve_kv_window_for(size_t static_rows, bool 
     return VELRI_OK;
 }
 
+static inline size_t velri_op_kv_logical_max_ctx(const velri_resolved_op *op);
+
 static inline velri_status velri_op_resolve_kv_window(const velri_resolved_op *op,
                                                       const velri_step_params *params,
-                                                      size_t max_ctx_sz, uint32_t *out_active_t,
+                                                      size_t phys_cap_sz, uint32_t *out_active_t,
                                                       uint32_t *out_kv_pos, uint32_t *out_kv_end) {
-    return velri_resolve_kv_window_for(velri_op_static_rows(op), velri_op_is_dynamic_seq(op),
-                                       params, max_ctx_sz, out_active_t, out_kv_pos, out_kv_end);
+    size_t logical_max = velri_op_kv_logical_max_ctx(op);
+    if (logical_max < phys_cap_sz) {
+        logical_max = phys_cap_sz;
+    }
+    uint32_t active_t = 0U, kv_pos = 0U, total_end = 0U;
+    velri_status st = velri_resolve_kv_window_for(velri_op_static_rows(op),
+                                                  velri_op_is_dynamic_seq(op), params, logical_max,
+                                                  &active_t, &kv_pos, &total_end);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (out_active_t) *out_active_t = active_t;
+    if (out_kv_pos) *out_kv_pos = kv_pos;
+    if (out_kv_end) {
+        uint32_t cap = (phys_cap_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)phys_cap_sz;
+        *out_kv_end = (total_end < cap) ? total_end : cap;
+    }
+    return VELRI_OK;
 }
 
 static inline bool velri_kv_views_share_prefix(velri_storage_id k_in_sid, size_t k_in_off,
@@ -295,6 +410,40 @@ static inline bool velri_op_attn_is_wide(uint32_t dk, uint32_t dv) {
     return dk > VELRI_ATTN_FAST_HEAD_DIM || dv > VELRI_ATTN_FAST_HEAD_DIM;
 }
 
+static inline size_t velri_region_sdpa_logical_max_ctx(const velri_resolved_region *reg) {
+    if (reg->raw.attr.sdpa.ring_kv && reg->raw.attr.sdpa.max_ctx > 0U) {
+        return (size_t)reg->raw.attr.sdpa.max_ctx;
+    }
+    return reg->outputs[1].dims[0];
+}
+
+static inline size_t velri_op_kv_logical_max_ctx(const velri_resolved_op *op) {
+    switch (op->kind) {
+    case VELRI_OP_SLICE_WRITE:
+        if (op->raw.attr.slice_write.ring_wrap && op->raw.attr.slice_write.max_ctx > 0U) {
+            return (size_t)op->raw.attr.slice_write.max_ctx;
+        }
+        return op->outputs[0].dims[0];
+    case VELRI_OP_MASK:
+        if (op->raw.attr.mask.ring_kv && op->raw.attr.mask.max_ctx > 0U) {
+            return (size_t)op->raw.attr.mask.max_ctx;
+        }
+        return op->inputs[0].dims[2];
+    case VELRI_OP_SOFTMAX:
+        if (op->raw.attr.softmax.ring_kv && op->raw.attr.softmax.max_ctx > 0U) {
+            return (size_t)op->raw.attr.softmax.max_ctx;
+        }
+        return op->inputs[0].dims[2];
+    case VELRI_OP_BATCHED_MATMUL:
+        if (op->raw.attr.batched_matmul.ring_kv && op->raw.attr.batched_matmul.max_ctx > 0U) {
+            return (size_t)op->raw.attr.batched_matmul.max_ctx;
+        }
+        return op->inputs[1].dims[0];
+    default:
+        return 0U;
+    }
+}
+
 static inline velri_status velri_region_resolve_sdpa_step(const velri_resolved_region *reg,
                                                           const velri_step_params *params,
                                                           velri_sdpa_step_args *out) {
@@ -302,17 +451,34 @@ static inline velri_status velri_region_resolve_sdpa_step(const velri_resolved_r
         return VELRI_ERR_INVALID;
     }
     uint32_t active_t = 0U, kv_pos = 0U;
-    size_t max_ctx_sz = reg->outputs[1].dims[1];
-    velri_status st = velri_resolve_kv_window_for(reg->inputs[0].dims[0], true, params, max_ctx_sz,
-                                                  &active_t, &kv_pos, nullptr);
-    if (st != VELRI_OK) {
-        return st;
+    size_t phys_cap = reg->outputs[1].dims[0];
+    if (velri_step_is_paged_batch(params)) {
+        velri_status st = velri_resolve_active_rows_for(reg->inputs[0].dims[0], true, params,
+                                                        &active_t);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        size_t max_phys = 0U;
+        st = velri_step_paged_max_phys_kv_end(params, &max_phys);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        if (max_phys > phys_cap) {
+            return VELRI_ERR_INVALID;
+        }
+    } else {
+        size_t max_ctx_sz = velri_region_sdpa_logical_max_ctx(reg);
+        velri_status st = velri_resolve_kv_window_for(reg->inputs[0].dims[0], true, params,
+                                                      max_ctx_sz, &active_t, &kv_pos, nullptr);
+        if (st != VELRI_OK) {
+            return st;
+        }
     }
     out->active_t = active_t;
     out->kv_pos = kv_pos;
     out->d_k = reg->raw.attr.sdpa.head_dim_k;
     out->d_v = velri_region_sdpa_dv(reg);
-    out->max_ctx = (uint32_t)max_ctx_sz;
+    out->max_ctx = (uint32_t)phys_cap;
     out->scale = velri_region_sdpa_scale(reg);
     return VELRI_OK;
 }

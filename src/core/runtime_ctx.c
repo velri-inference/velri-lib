@@ -195,6 +195,18 @@ velri_status velri_backend_validate_option(const char *backend_name, const char 
     return VELRI_ERR_NOT_FOUND;
 }
 
+bool velri_backend_option_compatible(const char *backend_name, const char *key,
+                                     const char *active_or_null, const char *requested) {
+    if (!backend_name || !key || !requested) {
+        return false;
+    }
+    const velri_backend_vtable *vt = find_builtin_backend(backend_name);
+    if (vt && vt->option_compatible) {
+        return vt->option_compatible(key, active_or_null, requested);
+    }
+    return active_or_null != nullptr && strcmp(active_or_null, requested) == 0;
+}
+
 velri_status velri_context_create(const velri_context_config *cfg, velri_context **out_ctx) {
     if (!out_ctx) {
         return VELRI_ERR_INVALID;
@@ -206,7 +218,6 @@ velri_status velri_context_create(const velri_context_config *cfg, velri_context
         return VELRI_ERR_NOMEM;
     }
     atomic_init(&ctx->refcount, 1U);
-    atomic_init(&ctx->total_allocs, 0U);
     atomic_init(&ctx->num_ext_ops, 0U);
     if (!velri_os_mutex_create(&ctx->ext_ops_mtx)) {
         free(ctx);
@@ -260,6 +271,13 @@ void velri_context_release(velri_context *ctx) {
             e->vt->close_device(e->dev);
         }
     }
+    uint32_t n_ext = atomic_load_explicit(&ctx->num_ext_ops, memory_order_relaxed);
+    for (uint32_t i = 0U; i < n_ext; ++i) {
+        uint32_t np = atomic_load_explicit(&ctx->ext_ops[i].num_providers, memory_order_relaxed);
+        for (uint32_t p = 0U; p < np; ++p) {
+            free(ctx->ext_ops[i].providers[p].data);
+        }
+    }
     velri_os_mutex_destroy(ctx->ext_ops_mtx);
     free(ctx);
 }
@@ -270,12 +288,25 @@ static thread_local uint64_t g_tls_device_allocs = 0U;
 
 uint64_t velri_thread_device_allocs(void) { return g_tls_device_allocs; }
 
+uint64_t velri_context_sum_backend_allocs(const velri_context *ctx) {
+    if (!ctx) {
+        return 0U;
+    }
+    uint64_t total = 0U;
+    for (uint32_t d = 0U; d < ctx->num_devices; ++d) {
+        const velri_device_entry *de = &ctx->devices[d];
+        if (de->vt && de->vt->query_alloc_count && de->dev) {
+            total += de->vt->query_alloc_count(de->dev);
+        }
+    }
+    return total;
+}
+
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle) {
     velri_device_entry *de = &ctx->devices[dev_id];
     velri_status st = de->vt->alloc(de->dev, bytes, align, kind, out_handle);
     if (st == VELRI_OK) {
-        atomic_fetch_add_explicit(&ctx->total_allocs, 1U, memory_order_relaxed);
         g_tls_device_allocs++;
     }
     return st;
@@ -311,23 +342,10 @@ velri_status velri_context_find_device(const velri_context *ctx, const char *bac
 
 static bool ext_op_desc_matches(const velri_ext_op_entry *a, const velri_ext_op_desc *b) {
     const velri_ext_op_desc *ad = &a->desc;
-    if (ad->user_data != b->user_data || ad->flags != b->flags ||
-        ad->weight_storage_mask != b->weight_storage_mask ||
-        ad->validate_bind_mask != b->validate_bind_mask || ad->validate_op != b->validate_op ||
-        ad->validate_bind != b->validate_bind || ad->host_query != b->host_query ||
-        ad->host_exec != b->host_exec || ad->spirv_query != b->spirv_query ||
-        ad->spirv_encode != b->spirv_encode || ad->num_spirv_shaders != b->num_spirv_shaders) {
-        return false;
-    }
-    for (uint32_t i = 0U; i < ad->num_spirv_shaders; ++i) {
-        const velri_ext_spirv_shader *sa = &a->shaders[i];
-        const velri_ext_spirv_shader *sb = &b->spirv_shaders[i];
-        if (sa->spirv_words != sb->spirv_words || sa->spirv_bytes != sb->spirv_bytes ||
-            sa->req_caps != sb->req_caps || strcmp(sa->entry_name, sb->entry_name) != 0) {
-            return false;
-        }
-    }
-    return true;
+    return ad->user_data == b->user_data && ad->flags == b->flags &&
+           ad->weight_storage_mask == b->weight_storage_mask &&
+           ad->validate_bind_mask == b->validate_bind_mask && ad->validate_op == b->validate_op &&
+           ad->validate_bind == b->validate_bind;
 }
 
 velri_status velri_context_register_ext_op(velri_context *ctx, const velri_ext_op_desc *desc,
@@ -339,30 +357,6 @@ velri_status velri_context_register_ext_op(velri_context *ctx, const velri_ext_o
     if ((desc->flags & ~(uint32_t)VELRI_EXT_OP_FLAG_DYNAMIC_SEQ) != 0U ||
         desc->weight_storage_mask >= (1U << VELRI_OP_MAX_INPUTS) ||
         (desc->validate_bind_mask & ~desc->weight_storage_mask) != 0U) {
-        return VELRI_ERR_INVALID;
-    }
-    if (!desc->host_exec && !desc->spirv_encode) {
-        return VELRI_ERR_INVALID;
-    }
-    if ((desc->host_query && !desc->host_exec) || (desc->spirv_query && !desc->spirv_encode)) {
-        return VELRI_ERR_INVALID;
-    }
-    if (desc->spirv_encode) {
-        if (!desc->spirv_shaders || desc->num_spirv_shaders == 0U ||
-            desc->num_spirv_shaders > VELRI_EXT_OP_MAX_SHADERS) {
-            return VELRI_ERR_INVALID;
-        }
-        for (uint32_t i = 0U; i < desc->num_spirv_shaders; ++i) {
-            const velri_ext_spirv_shader *sh = &desc->spirv_shaders[i];
-            if (!sh->entry_name || sh->entry_name[0] == '\0' ||
-                strlen(sh->entry_name) >= VELRI_EXT_OP_NAME_MAX || !sh->spirv_words ||
-                sh->spirv_bytes < 20U || (sh->spirv_bytes & 3U) != 0U ||
-                sh->spirv_words[0] != 0x07230203U ||
-                (sh->req_caps & ~(uint32_t)VELRI_EXT_SPIRV_CAP_ALL_MASK) != 0U) {
-                return VELRI_ERR_INVALID;
-            }
-        }
-    } else if (desc->spirv_shaders || desc->num_spirv_shaders != 0U) {
         return VELRI_ERR_INVALID;
     }
 
@@ -391,18 +385,7 @@ velri_status velri_context_register_ext_op(velri_context *ctx, const velri_ext_o
     snprintf(ent->name, sizeof(ent->name), "%s", desc->name);
     ent->desc = *desc;
     ent->desc.name = ent->name;
-    if (desc->spirv_encode) {
-        for (uint32_t i = 0U; i < desc->num_spirv_shaders; ++i) {
-            snprintf(ent->entry_names[i], sizeof(ent->entry_names[i]), "%s",
-                     desc->spirv_shaders[i].entry_name);
-            ent->shaders[i] = desc->spirv_shaders[i];
-            ent->shaders[i].entry_name = ent->entry_names[i];
-        }
-        ent->desc.spirv_shaders = ent->shaders;
-    } else {
-        ent->desc.spirv_shaders = nullptr;
-        ent->desc.num_spirv_shaders = 0U;
-    }
+    atomic_init(&ent->num_providers, 0U);
     atomic_store_explicit(&ctx->num_ext_ops, n + 1U, memory_order_release);
     velri_os_mutex_unlock(ctx->ext_ops_mtx);
 
@@ -410,6 +393,71 @@ velri_status velri_context_register_ext_op(velri_context *ctx, const velri_ext_o
         *out_id = n;
     }
     return VELRI_OK;
+}
+
+velri_status velri_context_register_ext_op_provider(velri_context *ctx, velri_ext_op_id id,
+                                                    const char *provider_abi,
+                                                    const void *provider_ptr,
+                                                    size_t provider_size) {
+    if (!ctx || !provider_abi || provider_abi[0] == '\0' ||
+        strlen(provider_abi) >= VELRI_EXT_PROVIDER_ABI_MAX || !provider_ptr ||
+        provider_size == 0U) {
+        return VELRI_ERR_INVALID;
+    }
+
+    velri_os_mutex_lock(ctx->ext_ops_mtx);
+    uint32_t n = atomic_load_explicit(&ctx->num_ext_ops, memory_order_relaxed);
+    if (id >= n) {
+        velri_os_mutex_unlock(ctx->ext_ops_mtx);
+        return VELRI_ERR_NOT_FOUND;
+    }
+    velri_ext_op_entry *ent = &ctx->ext_ops[id];
+    uint32_t np = atomic_load_explicit(&ent->num_providers, memory_order_relaxed);
+    for (uint32_t p = 0U; p < np; ++p) {
+        if (strcmp(ent->providers[p].abi, provider_abi) == 0) {
+            bool same = (ent->providers[p].size == provider_size &&
+                         memcmp(ent->providers[p].data, provider_ptr, provider_size) == 0);
+            velri_os_mutex_unlock(ctx->ext_ops_mtx);
+            return same ? VELRI_OK : VELRI_ERR_BUSY;
+        }
+    }
+    if (np >= VELRI_EXT_OP_MAX_PROVIDERS) {
+        velri_os_mutex_unlock(ctx->ext_ops_mtx);
+        return VELRI_ERR_NOMEM;
+    }
+    void *copy = malloc(provider_size);
+    if (!copy) {
+        velri_os_mutex_unlock(ctx->ext_ops_mtx);
+        return VELRI_ERR_NOMEM;
+    }
+    memcpy(copy, provider_ptr, provider_size);
+    snprintf(ent->providers[np].abi, sizeof(ent->providers[np].abi), "%s", provider_abi);
+    ent->providers[np].data = copy;
+    ent->providers[np].size = provider_size;
+    atomic_store_explicit(&ent->num_providers, np + 1U, memory_order_release);
+    velri_os_mutex_unlock(ctx->ext_ops_mtx);
+    return VELRI_OK;
+}
+
+const void *velri_ext_op_find_provider(const velri_ext_op_desc *ext, const char *provider_abi,
+                                       size_t *out_size) {
+    if (out_size) {
+        *out_size = 0U;
+    }
+    if (!ext || !provider_abi || provider_abi[0] == '\0') {
+        return nullptr;
+    }
+    const velri_ext_op_entry *ent = (const velri_ext_op_entry *)ext;
+    uint32_t np = atomic_load_explicit(&ent->num_providers, memory_order_acquire);
+    for (uint32_t p = 0U; p < np; ++p) {
+        if (strcmp(ent->providers[p].abi, provider_abi) == 0) {
+            if (out_size) {
+                *out_size = ent->providers[p].size;
+            }
+            return ent->providers[p].data;
+        }
+    }
+    return nullptr;
 }
 
 velri_status velri_context_find_ext_op(const velri_context *ctx, const char *name,

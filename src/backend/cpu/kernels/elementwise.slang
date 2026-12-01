@@ -32,13 +32,39 @@ public void activation_cpu<A : IActivation>(
 public void mask_scores_cpu(
     Ptr<float, Access.Read> x, uint tsx, uint hsx,
     Ptr<float> y, uint tsy, uint hsy,
-    uint t0, uint t1, uint n_heads, uint kv_pos, uint kv_end,
-    uint sliding_window, uint causal)
+    uint t0, uint t1, uint n_heads, uint kv_pos, uint kv_end, uint total_kv,
+    uint sliding_window, uint causal_flags)
 {
     bool inplace = (Ptr<float, Access.Read>(y) == x) && (tsx == tsy) && (hsx == hsy);
+    bool is_causal = (causal_flags & 1u) != 0u;
+    bool ring_wrapped = ((causal_flags & 2u) != 0u) && (kv_end > 0u) && (total_kv > kv_end);
+    if (ring_wrapped) {
+        uint rem = total_kv % kv_end;
+        uint base = total_kv - rem;
+        for (uint t = t0; t < t1; ++t) {
+            uint q_pos = kv_pos + t;
+            uint max_j = (is_causal && (q_pos + 1u) < total_kv) ? (q_pos + 1u) : total_kv;
+            uint min_j = (sliding_window > 0u && max_j > sliding_window)
+                             ? (max_j - sliding_window)
+                             : 0u;
+            for (uint h = 0u; h < n_heads; ++h) {
+                Ptr<float, Access.Read> xr = x + uint64_t(t) * uint64_t(tsx) + uint64_t(h) * uint64_t(hsx);
+                Ptr<float> yr = y + uint64_t(t) * uint64_t(tsy) + uint64_t(h) * uint64_t(hsy);
+                for (uint s = 0u; s < kv_end; ++s) {
+                    uint logical_j = (s < rem) ? (base + s) : (base - kv_end + s);
+                    if (logical_j < min_j || logical_j >= max_j) {
+                        yr[s] = kNegInfSentinel;
+                    } else if (!inplace) {
+                        yr[s] = xr[s];
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (uint t = t0; t < t1; ++t) {
         uint q_pos = kv_pos + t;
-        uint max_j = (causal != 0u && (q_pos + 1u) < kv_end) ? (q_pos + 1u) : kv_end;
+        uint max_j = (is_causal && (q_pos + 1u) < kv_end) ? (q_pos + 1u) : kv_end;
         uint min_j = (sliding_window > 0u && max_j > sliding_window)
                          ? (max_j - sliding_window)
                          : 0u;
@@ -117,6 +143,43 @@ public void softmax_rows_cpu(
         for (uint c = 0u; c < cols; ++c) {
             yr[c] *= inv_sum;
         }
+    }
+}
+
+public void softmax_chunk_stats_cpu(
+    Ptr<float, Access.Read> xr, uint c0, uint c1,
+    Ptr<float> out_max, Ptr<float> out_sum)
+{
+    float m = kNegInfSentinel;
+    for (uint c = c0; c < c1; ++c) {
+        float v = xr[c];
+        m = select(v > m, v, m);
+    }
+    if (!(m > kNegInfCutoff)) {
+        out_max[0] = kNegInfSentinel;
+        out_sum[0] = 0.0f;
+        return;
+    }
+    float sum = 0.0f;
+    for (uint c = c0; c < c1; ++c) {
+        float v = xr[c];
+        sum += select(v > kNegInfCutoff, fast_expf(v - m), 0.0f);
+    }
+    out_max[0] = m;
+    out_sum[0] = sum;
+}
+
+public void softmax_chunk_norm_cpu(
+    Ptr<float, Access.Read> xr, Ptr<float> yr, uint c0, uint c1,
+    float global_max, float inv_sum)
+{
+    if (!(global_max > kNegInfCutoff) || inv_sum == 0.0f) {
+        for (uint c = c0; c < c1; ++c) yr[c] = 0.0f;
+        return;
+    }
+    for (uint c = c0; c < c1; ++c) {
+        float v = xr[c];
+        yr[c] = select(v > kNegInfCutoff, fast_expf(v - global_max) * inv_sum, 0.0f);
     }
 }
 

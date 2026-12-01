@@ -3,9 +3,7 @@
 
 #include "core_internal.h"
 #include "pool.h"
-#if VELRI_C23_W8A8
 #include "w8a8.h"
-#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -17,7 +15,12 @@
  */
 
 enum {
-    CPU_MIN_ALIGN_BYTES = 64U
+    CPU_MIN_ALIGN_BYTES     = 64U,
+    CPU_FALLBACK_SLOTS      = 4U,
+    CPU_SPLITKV_SLOTS       = 4U,
+    CPU_SPLITKV_SLOT_FLOATS = 131072U, /* 512 KiB per slot (0 hot-path allocs) */
+    CPU_CORR_CACHE_MAX_ROWS = 4096U,
+    CPU_CORR_SLOTS          = 4U
 };
 
 typedef enum {
@@ -39,29 +42,25 @@ typedef struct {
     bool has_avx512_vnni;
 } cpu_isa_info;
 
-#define SLANG_CPU_W8A8_KERNELS(X)                                                                  \
-    X(linear_w8a8_f32, (const int8_t *, uint32_t, const int8_t *, uint32_t, const float *,         \
-                        const float *, const float *, uint32_t, float *, uint32_t, uint32_t,       \
-                        uint32_t, uint32_t, uint32_t, uint32_t))                                   \
-    X(linear_w8a8_f32_packed, (const int8_t *, uint32_t, const int8_t *, const float *,            \
-                               const float *, const float *, uint32_t, float *, uint32_t,          \
-                               uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))                  \
-    X(pack_w8a8, (const int8_t *, uint32_t, uint32_t, uint32_t, int8_t *))
-
-#define SLANG_CPU_COMMON_KERNELS(X)                                                                \
+#define SLANG_CPU_KERNELS(X)                                                                       \
     X(linear_f32, (const float *, uint32_t, const float *, uint32_t, const float *, uint32_t,      \
-                   float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))           \
+                   float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,            \
+                   uint8_t *))                                                                     \
     X(linear_f16_f32, (const uint16_t *, uint32_t, const uint16_t *, uint32_t, const float *,      \
                        uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,        \
-                       uint32_t))                                                                  \
+                       uint32_t, uint8_t *))                                                       \
     X(linear_bf16_f32, (const uint16_t *, uint32_t, const uint16_t *, uint32_t, const float *,     \
                         uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,       \
-                        uint32_t))                                                                 \
+                        uint32_t, uint8_t *))                                                      \
+    X(linear_f32x_f16w, (const float *, uint32_t, const uint16_t *, uint32_t, const float *,       \
+                         uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,      \
+                         uint32_t, uint8_t *))                                                     \
     X(linear_f32x_bf16w, (const float *, uint32_t, const uint16_t *, uint32_t, const float *,      \
                           uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,     \
-                          uint32_t))                                                               \
+                          uint32_t, uint8_t *))                                                    \
     X(linear_f64, (const double *, uint32_t, const double *, uint32_t, const double *, uint32_t,   \
-                   double *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))          \
+                   double *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,           \
+                   uint8_t *))                                                                     \
     X(rmsnorm_f32, (const float *, uint32_t, const float *, uint32_t, float *, uint32_t, uint32_t, \
                     uint32_t, uint32_t, float, uint32_t))                                          \
     X(rmsnorm_bf16, (const uint16_t *, uint32_t, const uint16_t *, uint32_t, uint16_t *, uint32_t, \
@@ -90,10 +89,12 @@ typedef struct {
     X(activation_relu2_f32, (const float *, float *, uint32_t, uint32_t, float))                   \
     X(activation_identity_f32, (const float *, float *, uint32_t, uint32_t, float))                \
     X(mask_scores_f32, (const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t, uint32_t,  \
-                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))               \
+                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))     \
     X(gated_silu_f32, (const float *, const float *, float *, uint32_t, uint32_t, float))          \
     X(gated_gelu_f32, (const float *, const float *, float *, uint32_t, uint32_t, float))          \
     X(softmax_f32, (const float *, uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t))     \
+    X(softmax_chunk_stats_f32, (const float *, uint32_t, uint32_t, float *, float *))              \
+    X(softmax_chunk_norm_f32, (const float *, float *, uint32_t, uint32_t, float, float))          \
     X(vec_axpby_f32, (float, const float *, float, const float *, float *, uint32_t, uint32_t))    \
     X(vec_mul_f32, (const float *, const float *, float *, uint32_t, uint32_t))                    \
     X(fwht_f32, (const float *, uint32_t, const uint8_t *, uint32_t, float *, uint32_t, uint32_t,  \
@@ -102,29 +103,89 @@ typedef struct {
                             uint32_t, uint32_t))                                                   \
     X(embedding_f32, (const float *, uint32_t, const int32_t *, uint32_t, uint32_t, uint32_t,      \
                       float *, uint32_t, uint32_t, uint32_t, uint32_t))                            \
+    X(embedding_f16_f32, (const uint16_t *, uint32_t, const int32_t *, uint32_t, uint32_t,         \
+                          uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t))              \
+    X(embedding_bf16_f32, (const uint16_t *, uint32_t, const int32_t *, uint32_t, uint32_t,        \
+                           uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t))             \
     X(copy_last_row_f32, (const float *, uint32_t, float *, uint32_t, uint32_t))                   \
     X(kv_append_f32, (const float *, uint32_t, const float *, uint32_t, float *, uint32_t,         \
                       uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,         \
-                      uint32_t, uint32_t, uint32_t, uint32_t))                                     \
+                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))                           \
+    X(kv_append_f16kv, (const float *, uint32_t, const float *, uint32_t, uint16_t *, uint32_t,    \
+                        uint32_t, uint16_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
+                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))                         \
     X(attention_small_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t,            \
                             const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t,        \
                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,  \
-                            float, uint32_t, uint32_t))                                            \
+                            float, uint32_t, uint32_t, uint32_t))                                  \
+    X(attention_small_f16kv, (const float *, uint32_t, const uint16_t *, uint32_t, uint32_t,       \
+                              const uint16_t *, uint32_t, uint32_t, float *, uint32_t, uint32_t,   \
+                              uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,          \
+                              uint32_t, float, uint32_t, uint32_t, uint32_t))                      \
     X(attention_wide_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t,             \
                            const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t,         \
                            uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,   \
-                           float, uint32_t, uint32_t))                                             \
+                           float, uint32_t, uint32_t, uint32_t))                                   \
+    X(attention_wide_f16kv, (const float *, uint32_t, const uint16_t *, uint32_t, uint32_t,        \
+                             const uint16_t *, uint32_t, uint32_t, float *, uint32_t, uint32_t,    \
+                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, \
+                             float, uint32_t, uint32_t, uint32_t))                                 \
+    X(attention_splitkv_small_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t,    \
+                                    const float *, uint32_t, uint32_t, float *, uint32_t,          \
+                                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
+                                    uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t,       \
+                                    uint32_t))                                                     \
+    X(attention_splitkv_small_f16kv, (const float *, uint32_t, const uint16_t *, uint32_t,         \
+                                      uint32_t, const uint16_t *, uint32_t, uint32_t, float *,     \
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,  \
+                                      uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,     \
+                                      uint32_t, uint32_t))                                         \
+    X(attention_splitkv_wide_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t,     \
+                                   const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t, \
+                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,     \
+                                   uint32_t, uint32_t, float, uint32_t, uint32_t, uint32_t))       \
+    X(attention_splitkv_wide_f16kv, (const float *, uint32_t, const uint16_t *, uint32_t,          \
+                                     uint32_t, const uint16_t *, uint32_t, uint32_t, float *,      \
+                                     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,   \
+                                     uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,      \
+                                     uint32_t, uint32_t))                                          \
+    X(attention_splitkv_reduce_f32, (const float *, uint32_t, float *, uint32_t, uint32_t,         \
+                                     uint32_t, uint32_t, uint32_t, uint32_t))                      \
+    X(attention_paged_small_f32, (const float *, const float *, uint32_t, uint32_t, const float *, \
+                                  uint32_t, uint32_t, float *, const uint32_t *, uint32_t,         \
+                                  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,      \
+                                  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float,         \
+                                  uint32_t, uint32_t))                                             \
+    X(attention_paged_small_f16kv, (const float *, const uint16_t *, uint32_t, uint32_t,           \
+                                    const uint16_t *, uint32_t, uint32_t, float *,                 \
+                                    const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t,      \
+                                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
+                                    uint32_t, uint32_t, float, uint32_t, uint32_t))                \
+    X(attention_paged_wide_f32, (const float *, const float *, uint32_t, uint32_t, const float *,  \
+                                 uint32_t, uint32_t, float *, const uint32_t *, uint32_t,          \
+                                 uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,       \
+                                 uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float,          \
+                                 uint32_t, uint32_t))                                              \
+    X(attention_paged_wide_f16kv, (const float *, const uint16_t *, uint32_t, uint32_t,            \
+                                   const uint16_t *, uint32_t, uint32_t, float *,                  \
+                                   const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t,       \
+                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,     \
+                                   uint32_t, uint32_t, float, uint32_t, uint32_t))                 \
     X(batched_linear_f32, (const float *, uint32_t, const float *, uint32_t, const float *,        \
                            uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
                            uint32_t, uint32_t, uint32_t, float))                                   \
     X(bmm_seq_nt_f32, (const float *, uint32_t, const float *, uint32_t, uint32_t, float *,        \
                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,       \
                        uint32_t, float))                                                           \
+    X(bmm_seq_nt_f16kv, (const float *, uint32_t, const uint16_t *, uint32_t, uint32_t, float *,   \
+                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,     \
+                         uint32_t, float))                                                         \
     X(bmm_seq_nn_f32, (const float *, uint32_t, uint32_t, const float *, uint32_t, uint32_t,       \
                        float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,        \
-                       uint32_t, float))
-
-#define SLANG_CPU_KERNELS(X) SLANG_CPU_COMMON_KERNELS(X) SLANG_CPU_W8A8_KERNELS(X)
+                       uint32_t, float))                                                           \
+    X(bmm_seq_nn_f16kv, (const float *, uint32_t, uint32_t, const uint16_t *, uint32_t, uint32_t,  \
+                         float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,      \
+                         uint32_t, float))
 
 typedef struct {
 #define FIELD_DEF(NAME, SIG) void (*NAME) SIG;
@@ -136,12 +197,21 @@ struct velri_backend_device {
     velri_pool *pool;
     size_t workers;
     uint32_t preferred_prefill_chunk;
+    velri_pool_affinity affinity;
     cpu_isa_variant resolved_variant;
     const slang_cpu_vtable *vt;
-#if VELRI_C23_W8A8
     const velri_w8a8_kernel *w8a8;
-#endif
-    atomic_flag pool_busy;
+    /* Pre-allocated 64B-aligned fallback scratch slots for single-thread / non-pool execution. */
+    void *fallback_scratch[CPU_FALLBACK_SLOTS];
+    atomic_flag fallback_busy[CPU_FALLBACK_SLOTS];
+    velri_os_mutex *fallback_mtx;
+    void *fallback_shared;
+    /* Pre-allocated FlashDecoding Split-KV partial accumulator slots (nw > 1 only). */
+    float *splitkv_slots[CPU_SPLITKV_SLOTS];
+    atomic_flag splitkv_busy[CPU_SPLITKV_SLOTS];
+    /* Pre-allocated W8A8 row-correction cache slots (keeps submit stack < 2 KiB). */
+    uint32_t *corr_slots[CPU_CORR_SLOTS];
+    atomic_flag corr_busy[CPU_CORR_SLOTS];
 };
 
 static inline void cpu_split_1d(uint32_t total, size_t wid, size_t nw, uint32_t *out0,
@@ -227,8 +297,6 @@ const char *velri_cpu_caps_variant_name(cpu_isa_variant variant);
 /* pipeline.c */
 const slang_cpu_vtable *velri_cpu_resolve_slang_vt(cpu_isa_variant variant);
 bool velri_cpu_is_base_vt(const slang_cpu_vtable *vt);
-bool velri_cpu_is_dot_vt(const slang_cpu_vtable *vt);
-uint32_t velri_cpu_dot_packed_stride(uint32_t depth);
 velri_status velri_cpu_query_operation(const velri_backend_device *dev, const velri_resolved_op *op);
 
 /* memory.c */
@@ -240,16 +308,22 @@ velri_status velri_cpu_copy_to_ram(velri_backend_device *dev, void *dst_ram,
 velri_status velri_cpu_copy_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
                                      const void *src_ram, size_t bytes);
 velri_status velri_cpu_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
+uint64_t velri_cpu_query_alloc_count(const velri_backend_device *dev);
 bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
                                     uint32_t input_idx, velri_weight_packing *out);
 void velri_cpu_pack_weight(const velri_backend_device *dev, const velri_weight_packing *packing,
                            const void *source, void *dst);
 
 /* lowering.c */
+velri_status velri_cpu_query_region(const velri_backend_device *dev,
+                                    const velri_resolved_region *region);
 velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared);
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared);
+void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
+                                     const velri_lifetime_step *steps, uint32_t num_steps,
+                                     uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
 void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw);
 uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit_item *items,
                                   uint32_t rem, cpu_fused_ctx *out);

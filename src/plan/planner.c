@@ -4,8 +4,10 @@
 /*
  * Memory/Placement Planner & Launch-Graph Preparation Orchestrator.
  *
- * Delegates device arena packing to `arenas.c`, coherence & region lowering to `lowering.c`,
- * weight packing to `weight_packing.c`, and scratch/DAG analysis to `schedule.c`.
+ * Delegates coherence & region lowering to `lowering.c`, weight packing to `weight_packing.c`,
+ * dynamic BFD slab packing & hot-table construction to `arenas.c`, and scratch/DAG analysis to
+ * `schedule.c`. Graph lowering executes BEFORE any GPU slab allocation so invalid/unsupported
+ * graphs fail with 0 B device allocations.
  */
 
 static velri_status init_user_storages(velri_plan_builder *pb, const velri_graph *graph,
@@ -39,6 +41,9 @@ static velri_status init_user_storages(velri_plan_builder *pb, const velri_graph
         ps->device_id = sd->device_id;
         ps->byte_size = sd->byte_size;
         ps->align = sd->align;
+        ps->flags = sd->flags;
+        ps->logical_id = sd->logical_id;
+        ps->uva_peer_dev = VELRI_INVALID_ID;
     }
     plan->num_storages = graph->num_storages;
     return VELRI_OK;
@@ -56,16 +61,17 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
         return VELRI_ERR_INVALID;
     }
     *out_plan = nullptr;
-    if ((flags & ~(uint32_t)VELRI_PLAN_PACK_WEIGHTS) != 0U) {
+    if ((flags & ~((uint32_t)VELRI_PLAN_PACK_WEIGHTS | (uint32_t)VELRI_PLAN_DRY_RUN)) != 0U) {
         return VELRI_ERR_INVALID;
     }
 
     bool allow_cpu_fallback = opts ? opts->allow_cpu_fallback : false;
+    bool dry_run = (flags & VELRI_PLAN_DRY_RUN) != 0U;
     velri_plan *share_owner = nullptr;
     if (opts && opts->share_weights_from) {
         share_owner = opts->share_weights_from->weight_owner ? opts->share_weights_from->weight_owner
                                                              : opts->share_weights_from;
-        if (share_owner->ctx != ctx) {
+        if (share_owner->ctx != ctx || (share_owner->dry_run && !dry_run)) {
             return VELRI_ERR_INVALID;
         }
     }
@@ -83,22 +89,24 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
     atomic_init(&plan->refcount, 1U);
     velri_context_retain(ctx);
     plan->ctx = ctx;
+    plan->dry_run = dry_run;
     plan->num_user_storages = graph->num_storages;
 
     velri_plan_builder pb = {.plan = plan, .storage_cap = 0U, .step_cap = 0U};
 
     velri_status st = init_user_storages(&pb, graph, share_owner == nullptr);
+    /* Lower graph BEFORE allocating GPU weight slabs so invalid/unsupported graphs fail with 0 B allocs. */
     if (st == VELRI_OK) {
-        st = velri_plan_pack_weight_slabs(plan, share_owner == nullptr);
+        st = velri_plan_lower_graph(&pb, graph, allow_cpu_fallback);
+    }
+    if (st == VELRI_OK) {
+        st = velri_plan_pack_weight_slabs(plan, !dry_run && share_owner == nullptr);
     }
     if (st == VELRI_OK && share_owner != nullptr) {
         st = velri_plan_bind_shared_weights(plan, share_owner);
     }
     if (st == VELRI_OK) {
         st = velri_plan_pack_state_and_io(plan);
-    }
-    if (st == VELRI_OK) {
-        st = velri_plan_lower_graph(&pb, graph, allow_cpu_fallback);
     }
 
     bool inspect_weights = share_owner ? share_owner->has_packed_weights
@@ -111,6 +119,9 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
     }
     if (st == VELRI_OK) {
         st = velri_plan_analyze_dag(plan);
+    }
+    if (st == VELRI_OK) {
+        st = velri_plan_build_hot_tables(plan);
     }
     if (st != VELRI_OK) {
         velri_plan_release(plan);
@@ -154,21 +165,39 @@ void velri_plan_release(velri_plan *plan) {
                     velri_device_entry *de = &plan->ctx->devices[plan->storages[i].device_id];
                     de->vt->free(de->dev, packed);
                 }
-            }
-            for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
-                velri_device_entry *de = &plan->ctx->devices[d];
-                for (uint32_t s = 0U; s < plan->num_weight_slabs[d]; ++s) {
-                    if (plan->weight_slabs[d][s]) {
-                        de->vt->free(de->dev, plan->weight_slabs[d][s]);
+                for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
+                    if (plan->weight_bindings[i].uva_handles[d]) {
+                        velri_device_entry *ude = &plan->ctx->devices[d];
+                        ude->vt->free(ude->dev, plan->weight_bindings[i].uva_handles[d]);
+                        plan->weight_bindings[i].uva_handles[d] = nullptr;
                     }
                 }
             }
+            for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
+                velri_device_entry *de = &plan->ctx->devices[d];
+                velri_slab_list *wsl = &plan->weight_slabs[d];
+                for (uint32_t s = 0U; s < wsl->count; ++s) {
+                    if (wsl->handles[s]) {
+                        de->vt->free(de->dev, wsl->handles[s]);
+                    }
+                }
+            }
+        }
+        for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
+            velri_slab_list_free_meta(&plan->weight_slabs[d]);
+            velri_slab_list_free_meta(&plan->state_slabs[d]);
         }
         if (plan->weight_owner) {
             velri_plan_release(plan->weight_owner);
         }
         velri_context_release(plan->ctx);
     }
+    free(plan->input_sids);
+    free(plan->output_sids);
+    free(plan->state_sids);
+    free(plan->custom_bind_offsets);
+    free(plan->custom_bind_refs);
+    free(plan->weight_needs_snapshot);
     free(plan->weight_peer_sid);
     free(plan->weight_bindings);
     free(plan->steps);

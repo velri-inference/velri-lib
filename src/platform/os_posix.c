@@ -343,36 +343,107 @@ static size_t collect_physical_cores(const cpu_set_t *allowed, size_t ncpus, siz
     return n_cores;
 }
 
-/* Skip static pinning on hybrid (Intel P+E) or asymmetric (ARM big.LITTLE) topologies
- * where ascending CPU indices can place workers on slower efficiency cores. */
-static bool is_heterogeneous_topology(const int *cores, size_t n_cores) {
-    FILE *atom = fopen("/sys/devices/cpu_atom/cpus", "r");
-    if (atom) {
-        fclose(atom);
-        return true;
+/* Parse a Linux cpulist file (e.g. "0-15,32-47") into `out_set`. */
+static bool read_cpu_list_file(const char *path, size_t ncpus, size_t mask_bytes,
+                               cpu_set_t *out_set) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        return false;
     }
+    CPU_ZERO_S(mask_bytes, out_set);
+    bool any = false;
+    bool ok = true;
+    int separator = EOF;
+    do {
+        unsigned first = 0U, last = 0U;
+        if (fscanf(file, "%u", &first) != 1) {
+            ok = false;
+            break;
+        }
+        last = first;
+        separator = fgetc(file);
+        if (separator == '-') {
+            if (fscanf(file, "%u", &last) != 1 || last < first) {
+                ok = false;
+                break;
+            }
+            separator = fgetc(file);
+        }
+        if ((size_t)last >= ncpus) {
+            ok = false;
+            break;
+        }
+        for (unsigned i = first; i <= last; ++i) {
+            CPU_SET_S(i, mask_bytes, out_set);
+            any = true;
+        }
+    } while (separator == ',');
+    fclose(file);
+    return ok && any;
+}
+
+/* On hybrid Intel (P+E) CPUs, prefer P-cores from `/sys/devices/cpu_core/cpus` when
+ * enough unreserved P-cores exist; on asymmetric ARM big.LITTLE, prefer max-capacity cores. */
+static size_t filter_preferred_cores(const cpu_set_t *allowed, size_t ncpus, size_t mask_bytes,
+                                     const int *all_cores, size_t n_all, int *out_pref) {
+    cpu_set_t *pcores = CPU_ALLOC(ncpus);
+    if (pcores && read_cpu_list_file("/sys/devices/cpu_core/cpus", ncpus, mask_bytes, pcores)) {
+        size_t n_p = 0U;
+        for (size_t i = 0U; i < n_all; ++i) {
+            int c = all_cores[i];
+            if (c >= 0 && (size_t)c < ncpus && CPU_ISSET_S((size_t)c, mask_bytes, allowed) &&
+                CPU_ISSET_S((size_t)c, mask_bytes, pcores)) {
+                out_pref[n_p++] = c;
+            }
+        }
+        CPU_FREE(pcores);
+        return n_p;
+    }
+    if (pcores) {
+        CPU_FREE(pcores);
+    }
+
+    unsigned max_cap = 0U;
     bool have_cap = false;
-    unsigned ref_cap = 0U;
-    for (size_t i = 0U; i < n_cores; ++i) {
+    bool differs = false;
+    unsigned *caps = (unsigned *)calloc(n_all ? n_all : 1U, sizeof(*caps));
+    if (!caps) {
+        return 0U;
+    }
+    for (size_t i = 0U; i < n_all; ++i) {
         char path[96];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cores[i]);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", all_cores[i]);
         FILE *f = fopen(path, "r");
         if (!f) {
             continue;
         }
         unsigned cap = 0U;
         if (fscanf(f, "%u", &cap) == 1) {
+            caps[i] = cap;
             if (!have_cap) {
-                ref_cap = cap;
+                max_cap = cap;
                 have_cap = true;
-            } else if (cap != ref_cap) {
-                fclose(f);
-                return true;
+            } else {
+                if (cap != max_cap) {
+                    differs = true;
+                }
+                if (cap > max_cap) {
+                    max_cap = cap;
+                }
             }
         }
         fclose(f);
     }
-    return false;
+    size_t n_big = 0U;
+    if (have_cap && differs) {
+        for (size_t i = 0U; i < n_all; ++i) {
+            if (caps[i] == max_cap) {
+                out_pref[n_big++] = all_cores[i];
+            }
+        }
+    }
+    free(caps);
+    return n_big;
 }
 
 struct velri_os_pin_plan {
@@ -382,8 +453,6 @@ struct velri_os_pin_plan {
     int *worker_cores;
     cpu_set_t *worker_mask;
     cpu_set_t *reserved_mask;
-    cpu_set_t *saved_mask;
-    cpu_set_t *scratch_mask;
 };
 
 static pthread_mutex_t g_pin_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -418,8 +487,6 @@ static void free_pin_plan_storage(velri_os_pin_plan *plan) {
     }
     if (plan->worker_mask) CPU_FREE(plan->worker_mask);
     if (plan->reserved_mask) CPU_FREE(plan->reserved_mask);
-    if (plan->saved_mask) CPU_FREE(plan->saved_mask);
-    if (plan->scratch_mask) CPU_FREE(plan->scratch_mask);
     free(plan->worker_cores);
     free(plan);
 }
@@ -445,6 +512,14 @@ uint32_t velri_os_available_physical_cores(void) {
 #endif
 }
 
+bool velri_os_pin_supported(void) {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
 #if defined(__linux__)
     if (num_workers <= 1U) {
@@ -457,10 +532,12 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
         return nullptr;
     }
     int *cores = (int *)malloc(ncpus * sizeof(*cores));
+    int *pref_cores = (int *)malloc(ncpus * sizeof(*pref_cores));
     int *free_cores = (int *)malloc(ncpus * sizeof(*free_cores));
     cpu_set_t *siblings = CPU_ALLOC(ncpus);
-    if (!cores || !free_cores || !siblings) {
+    if (!cores || !pref_cores || !free_cores || !siblings) {
         free(cores);
+        free(pref_cores);
         free(free_cores);
         if (siblings) CPU_FREE(siblings);
         CPU_FREE(allowed);
@@ -469,14 +546,36 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
 
     velri_os_pin_plan *plan = nullptr;
     size_t n_cores = collect_physical_cores(allowed, ncpus, mask_bytes, cores, ncpus);
-    if (n_cores >= num_workers && !is_heterogeneous_topology(cores, n_cores)) {
+    const int *cand_cores = cores;
+    size_t n_cand = n_cores;
+    if (n_cores >= num_workers) {
+        /* On hybrid P+E / big.LITTLE topologies, place workers on homogeneous P-cores first. */
+        size_t n_pref =
+            filter_preferred_cores(allowed, ncpus, mask_bytes, cores, n_cores, pref_cores);
+        if (n_pref >= num_workers) {
+            cand_cores = pref_cores;
+            n_cand = n_pref;
+        }
+    }
+    if (n_cand >= num_workers) {
         pthread_mutex_lock(&g_pin_mtx);
         size_t n_free = 0U;
-        for (size_t i = 0U; i < n_cores; ++i) {
-            int c = cores[i];
+        for (size_t i = 0U; i < n_cand; ++i) {
+            int c = cand_cores[i];
             if (!g_reserved_cpus || (size_t)c >= g_reserved_ncpus ||
                 !CPU_ISSET_S((size_t)c, g_reserved_bytes, g_reserved_cpus)) {
                 free_cores[n_free++] = c;
+            }
+        }
+        /* If P-cores alone were already reserved by another pool, fall back to all physical cores. */
+        if (n_free < num_workers && cand_cores != cores && n_cores >= num_workers) {
+            n_free = 0U;
+            for (size_t i = 0U; i < n_cores; ++i) {
+                int c = cores[i];
+                if (!g_reserved_cpus || (size_t)c >= g_reserved_ncpus ||
+                    !CPU_ISSET_S((size_t)c, g_reserved_bytes, g_reserved_cpus)) {
+                    free_cores[n_free++] = c;
+                }
             }
         }
         if (n_free >= num_workers && ensure_reserved_capacity(ncpus)) {
@@ -499,10 +598,7 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
                 p->worker_cores = (int *)malloc(num_workers * sizeof(*p->worker_cores));
                 p->worker_mask = CPU_ALLOC(ncpus);
                 p->reserved_mask = CPU_ALLOC(ncpus);
-                p->saved_mask = CPU_ALLOC(ncpus);
-                p->scratch_mask = CPU_ALLOC(ncpus);
-                bool ok = p->worker_cores && p->worker_mask && p->reserved_mask && p->saved_mask &&
-                          p->scratch_mask;
+                bool ok = p->worker_cores && p->worker_mask && p->reserved_mask;
                 if (ok) {
                     CPU_ZERO_S(mask_bytes, p->worker_mask);
                     CPU_ZERO_S(mask_bytes, p->reserved_mask);
@@ -542,6 +638,7 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
 
     CPU_FREE(siblings);
     free(free_cores);
+    free(pref_cores);
     free(cores);
     CPU_FREE(allowed);
     return plan;
@@ -581,51 +678,60 @@ void velri_os_pin_release(velri_os_pin_plan *plan) {
 #endif
 }
 
-void velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id) {
+bool velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id) {
 #if defined(__linux__)
     if (!plan || worker_id == 0U || worker_id >= plan->num_workers) {
-        return;
+        return false;
     }
     int cpu = plan->worker_cores[worker_id];
     if (cpu < 0 || (size_t)cpu >= plan->ncpus) {
-        return;
+        return false;
     }
     cpu_set_t *target = CPU_ALLOC(plan->ncpus);
     if (!target) {
-        return;
+        return false;
     }
     CPU_ZERO_S(plan->mask_bytes, target);
     CPU_SET_S((size_t)cpu, plan->mask_bytes, target);
-    (void)sched_setaffinity(0, plan->mask_bytes, target);
+    bool ok = (sched_setaffinity(0, plan->mask_bytes, target) == 0);
     CPU_FREE(target);
+    return ok;
 #else
     (void)plan;
     (void)worker_id;
+    return false;
 #endif
 }
 
-void velri_os_caller_guard_enter(velri_os_pin_plan *plan, velri_os_affinity_guard *guard) {
+void velri_os_caller_guard_enter(const velri_os_pin_plan *plan, velri_os_affinity_guard *guard) {
     guard->plan = nullptr;
+    guard->mask_bytes = 0U;
     guard->active = false;
 #if defined(__linux__)
-    if (!plan) {
+    if (!plan || plan->mask_bytes == 0U || plan->mask_bytes > sizeof(guard->saved_words)) {
         return;
     }
-    if (sched_getaffinity(0, plan->mask_bytes, plan->saved_mask) != 0) {
+    memset(guard->saved_words, 0, sizeof(guard->saved_words));
+    cpu_set_t *saved = (cpu_set_t *)guard->saved_words;
+    if (sched_getaffinity(0, plan->mask_bytes, saved) != 0) {
         return;
     }
-    /* Compute overlap = saved_mask & worker_mask; skip syscalls if caller is already disjoint. */
-    CPU_AND_S(plan->mask_bytes, plan->scratch_mask, plan->saved_mask, plan->worker_mask);
-    if (CPU_COUNT_S(plan->mask_bytes, plan->scratch_mask) == 0) {
+    uint64_t scratch_words[16];
+    memset(scratch_words, 0, sizeof(scratch_words));
+    cpu_set_t *scratch = (cpu_set_t *)scratch_words;
+    /* Compute overlap = saved & worker_mask; skip syscalls if caller is already disjoint. */
+    CPU_AND_S(plan->mask_bytes, scratch, saved, plan->worker_mask);
+    if (CPU_COUNT_S(plan->mask_bytes, scratch) == 0) {
         return;
     }
-    /* target = saved_mask & ~worker_mask = saved_mask ^ (saved_mask & worker_mask). */
-    CPU_XOR_S(plan->mask_bytes, plan->scratch_mask, plan->saved_mask, plan->scratch_mask);
-    if (CPU_COUNT_S(plan->mask_bytes, plan->scratch_mask) == 0) {
+    /* target = saved & ~worker_mask = saved ^ (saved & worker_mask). */
+    CPU_XOR_S(plan->mask_bytes, scratch, saved, scratch);
+    if (CPU_COUNT_S(plan->mask_bytes, scratch) == 0) {
         return;
     }
-    if (sched_setaffinity(0, plan->mask_bytes, plan->scratch_mask) == 0) {
+    if (sched_setaffinity(0, plan->mask_bytes, scratch) == 0) {
         guard->plan = plan;
+        guard->mask_bytes = plan->mask_bytes;
         guard->active = true;
     }
 #else
@@ -635,10 +741,10 @@ void velri_os_caller_guard_enter(velri_os_pin_plan *plan, velri_os_affinity_guar
 
 void velri_os_caller_guard_leave(const velri_os_affinity_guard *guard) {
 #if defined(__linux__)
-    if (!guard || !guard->active || !guard->plan) {
+    if (!guard || !guard->active || !guard->plan || guard->mask_bytes == 0U) {
         return;
     }
-    (void)sched_setaffinity(0, guard->plan->mask_bytes, guard->plan->saved_mask);
+    (void)sched_setaffinity(0, guard->mask_bytes, (const cpu_set_t *)guard->saved_words);
 #else
     (void)guard;
 #endif

@@ -20,6 +20,7 @@ velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner)
 velri_status velri_plan_pack_state_and_io(velri_plan *plan);
 void velri_plan_output_readback(velri_plan *plan);
 void velri_plan_compute_memory_report(velri_plan *plan);
+velri_status velri_plan_build_hot_tables(velri_plan *plan);
 
 /* `src/plan/lowering.c` */
 velri_status velri_plan_lower_graph(velri_plan_builder *pb, const velri_graph *graph,

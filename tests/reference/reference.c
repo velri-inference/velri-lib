@@ -487,8 +487,8 @@ void velri_ref_attention_f32(size_t active_t, size_t n_heads, size_t n_kv_heads,
                              float *v_cache, float *out, size_t o_stride) {
     velri_ref_attention_ex_f32(active_t, n_heads, n_kv_heads, head_dim, head_dim, kv_pos, max_ctx,
                                scale, sliding_window, causal, q, q_stride, k_in, k_stride, v_in,
-                               v_stride, k_cache, max_ctx * head_dim, head_dim, v_cache,
-                               max_ctx * head_dim, head_dim, out, o_stride);
+                               v_stride, k_cache, head_dim, n_kv_heads * head_dim, v_cache,
+                               head_dim, n_kv_heads * head_dim, out, o_stride);
 }
 
 void velri_ref_batched_linear_f32(size_t rows, size_t n_heads, size_t n_groups, size_t in_dim,

@@ -78,7 +78,9 @@ velri_status velri_plan_prepare(velri_context *ctx, const velri_graph *graph,
                                 const velri_plan_options *opts, velri_plan **out_plan);
 enum {
     /* Pack dedicated immutable matrices at bind time where the owning backend supports it. */
-    VELRI_PLAN_PACK_WEIGHTS = 1U
+    VELRI_PLAN_PACK_WEIGHTS = 1U,
+    /* Lower graph and compute exact memory/placement report with 0 B device allocations. */
+    VELRI_PLAN_DRY_RUN = 2U
 };
 
 /* Existing prepare() uses flags=0. Shared plans inherit the owner's weight layout. */
@@ -108,12 +110,20 @@ velri_status velri_plan_bind_weight_stream(velri_plan *plan, velri_storage_id st
  * may release the source after a successful bind. Unpacked CPU weights are borrowed. */
 bool velri_plan_weight_is_packed(const velri_plan *plan, velri_storage_id storage_id);
 
+/* True when a host-memory weight was zero-copy imported into an accelerator address space (UVA). */
+bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id storage_id);
+
 velri_status velri_plan_memory_report(const velri_plan *plan, velri_memory_report *out_report);
 uint32_t velri_plan_launch_step_count(const velri_plan *plan);
 velri_status velri_plan_barrier_stats(const velri_plan *plan, uint32_t *out_total_ops,
                                       uint32_t *out_elided_barriers);
 
 /* ---- Execution Slots (Independent, Reusable, 0 B Hot-Path Allocation) ---- */
+
+enum {
+    /* Skip decode launch-graph capture (e.g. for prefill-only slots in dual-plan engines). */
+    VELRI_SLOT_NO_CAPTURE = 1U << 0
+};
 
 velri_status velri_slot_create(velri_plan *plan, velri_slot **out_slot);
 
@@ -122,6 +132,10 @@ velri_status velri_slot_create(velri_plan *plan, velri_slot **out_slot);
  * Slots sharing STATE must not execute concurrently; destruction order is arbitrary (refcounted). */
 velri_status velri_slot_create_shared_state(velri_plan *plan, velri_slot *state_owner,
                                             velri_slot **out_slot);
+
+/* Extended slot creation supporting optional `state_owner` (may be nullptr) and `VELRI_SLOT_*` flags. */
+velri_status velri_slot_create_ex(velri_plan *plan, velri_slot *state_owner, uint32_t flags,
+                                  velri_slot **out_slot);
 void velri_slot_destroy(velri_slot *slot);
 
 /* Bind host buffer to per-slot INPUT, OUTPUT, or STATE storage (use plan API for WEIGHT). */
@@ -131,6 +145,10 @@ velri_status velri_slot_bind_host(velri_slot *slot, velri_storage_id storage_id,
 /* Explicit host <-> device synchronization for resident VELRI_STORAGE_STATE buffers. */
 velri_status velri_slot_sync_state_from_host(velri_slot *slot, velri_storage_id storage_id);
 velri_status velri_slot_sync_state_to_host(velri_slot *slot, velri_storage_id storage_id);
+velri_status velri_slot_sync_state_range_from_host(velri_slot *slot, velri_storage_id storage_id,
+                                                   size_t byte_offset, size_t byte_size);
+velri_status velri_slot_sync_state_range_to_host(velri_slot *slot, velri_storage_id storage_id,
+                                                 size_t byte_offset, size_t byte_size);
 
 /* Execute the prepared launch plan synchronously on this slot with 0 B device/heap allocs. */
 velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
@@ -144,5 +162,8 @@ uint64_t velri_slot_last_run_allocs(const velri_slot *slot);
 
 /* Count of persistent captured launch-graph replays executed during the last `velri_slot_run`. */
 uint64_t velri_slot_last_run_graph_replays(const velri_slot *slot);
+
+/* Total host <-> device transfer bytes moved during the last `velri_slot_run` (0 on UVA hit). */
+uint64_t velri_slot_last_run_transfer_bytes(const velri_slot *slot);
 
 #endif /* VELRI_LIB_GRAPH_H */

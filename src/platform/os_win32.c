@@ -195,14 +195,17 @@ int velri_os_hardware_threads(void) {
 }
 
 uint32_t velri_os_available_physical_cores(void) {
-    /* The legacy affinity mask only describes a single processor group. */
-    USHORT num_groups = 1, group = 0;
-    DWORD_PTR allowed = 0, system_mask = 0;
+    /* Support both single-group (<=64 CPUs) and multi-group (>64 CPUs) Windows systems. */
+    USHORT groups[64];
+    USHORT num_groups = 64U;
     HANDLE process = GetCurrentProcess();
-    if (!GetProcessGroupAffinity(process, &num_groups, &group) || num_groups != 1 ||
-        !GetProcessAffinityMask(process, &allowed, &system_mask)) {
+    if (!GetProcessGroupAffinity(process, &num_groups, groups) || num_groups == 0U) {
         return 0U;
     }
+    DWORD_PTR single_allowed = 0, system_mask = 0;
+    bool use_single_mask = (num_groups == 1U) &&
+                           GetProcessAffinityMask(process, &single_allowed, &system_mask);
+
     DWORD bytes = 0U;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
     if (bytes == 0U) {
@@ -218,12 +221,24 @@ uint32_t velri_os_available_physical_cores(void) {
         for (DWORD offset = 0U; offset < bytes;) {
             const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *entry =
                 (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + offset);
-            for (WORD i = 0; i < entry->Processor.GroupCount; ++i) {
+            bool matched = false;
+            for (WORD i = 0; i < entry->Processor.GroupCount && !matched; ++i) {
                 const GROUP_AFFINITY *mask = &entry->Processor.GroupMask[i];
-                if (mask->Group == group && (mask->Mask & allowed) != 0) {
-                    ++count;
-                    break;
+                if (use_single_mask) {
+                    if (mask->Group == groups[0] && (mask->Mask & single_allowed) != 0) {
+                        matched = true;
+                    }
+                } else {
+                    for (USHORT g = 0U; g < num_groups; ++g) {
+                        if (mask->Group == groups[g] && mask->Mask != 0) {
+                            matched = true;
+                            break;
+                        }
+                    }
                 }
+            }
+            if (matched) {
+                ++count;
             }
             offset += entry->Size;
         }
@@ -232,6 +247,8 @@ uint32_t velri_os_available_physical_cores(void) {
     return count;
 }
 
+bool velri_os_pin_supported(void) { return false; }
+
 velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
     (void)num_workers;
     return nullptr;
@@ -239,14 +256,16 @@ velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers) {
 
 void velri_os_pin_release(velri_os_pin_plan *plan) { (void)plan; }
 
-void velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id) {
+bool velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id) {
     (void)plan;
     (void)worker_id;
+    return false;
 }
 
-void velri_os_caller_guard_enter(velri_os_pin_plan *plan, velri_os_affinity_guard *guard) {
+void velri_os_caller_guard_enter(const velri_os_pin_plan *plan, velri_os_affinity_guard *guard) {
     (void)plan;
     guard->plan = nullptr;
+    guard->mask_bytes = 0U;
     guard->active = false;
 }
 

@@ -20,18 +20,23 @@ groupshared uint4 s_short_ab[(64u + 32u) * kCmShortStrideU4];
 
 // A tile of eight elements occupies one uint4 after packing. With F32 inputs
 // the global tile is twice as large; conversion happens in registers.
-uint4 load_coop_tile<let PACK_F32 : bool>(Ptr<uint4, Access.Read> base, uint64_t tile) {
+uint4 load_coop_tile<let PACK_F32 : bool, let PACK_BF16 : bool = false>(Ptr<uint4, Access.Read> base, uint64_t tile) {
     if (PACK_F32) {
         Ptr<float4, Access.Read> p = Ptr<float4, Access.Read>(base) + tile * 2u;
-        uint4 a = f32tof16(load_a16(p));
-        uint4 b = f32tof16(load_a16(p + 1u));
+        float4 lo = load_a16(p);
+        float4 hi = load_a16(p + 1u);
+        if (PACK_BF16) {
+            return VecIOBF16::pack(lo, hi);
+        }
+        uint4 a = f32tof16(lo);
+        uint4 b = f32tof16(hi);
         return uint4(a.x | (a.y << 16u), a.z | (a.w << 16u),
                      b.x | (b.y << 16u), b.z | (b.w << 16u));
     }
     return load_a16(base + tile);
 }
 
-uint4 load_u4_safe<let ELEM_BYTES : int, let PACK_F32 : bool>(
+uint4 load_u4_safe<let ELEM_BYTES : int, let PACK_F32 : bool, let PACK_BF16 : bool = false>(
     Ptr<uint8_t, Access.Read> base_b, uint row, uint row_lim,
     uint k_elem, uint k_lim, uint stride_elems, bool aligned16)
 {
@@ -40,7 +45,10 @@ uint4 load_u4_safe<let ELEM_BYTES : int, let PACK_F32 : bool>(
         Ptr<float, Access.Read> p = Ptr<float, Access.Read>(base_b) + uint64_t(row) * stride_elems + k_elem;
         uint4 packed = 0u;
         [ForceUnroll] for (uint i = 0u; i < 8u; ++i) {
-            if (i < k_lim - k_elem) packed[i / 2u] |= f32tof16(p[i]) << ((i % 2u) * 16u);
+            if (i < k_lim - k_elem) {
+                uint bits16 = PACK_BF16 ? uint(ElemBF16::fromF32(p[i])) : f32tof16(p[i]);
+                packed[i / 2u] |= bits16 << ((i % 2u) * 16u);
+            }
         }
         return packed;
     }
@@ -212,7 +220,8 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
                        let NTHREADS : int,
                        S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
                        let SHORT_W8A8 : bool = false, let EP_BATCH : int = 1,
-                       let SWIZ_ROWS : uint = 8u, let ALLOW_SPLITK : bool = false>(
+                       let SWIZ_ROWS : uint = 8u, let ALLOW_SPLITK : bool = false,
+                       let PACK_BF16 : bool = false>(
     LinearArgs<TStorageA, TStorageB, float> a, TAcc zero_acc, uint3 gtid, uint3 gid)
 {
     static const bool pack_a_f32 = sizeof(TStorageA) == 4;
@@ -279,9 +288,9 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
             uint s0 = lr0 * S::kStrideU4 + lu0;
 
             [ForceUnroll] for (uint v = 0u; v < kVecA; ++v)
-                S::storeA(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_a_f32>(xp0, uint64_t(v) * x_step_u4 + first_u4));
+                S::storeA(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_a_f32, PACK_BF16>(xp0, uint64_t(v) * x_step_u4 + first_u4));
             [ForceUnroll] for (uint v = 0u; v < kVecB; ++v)
-                S::storeB(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_b_f32>(wp0, uint64_t(v) * w_step_u4 + first_u4));
+                S::storeB(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_b_f32, PACK_BF16>(wp0, uint64_t(v) * w_step_u4 + first_u4));
             GroupMemoryBarrierWithGroupSync();
 
             for (uint kt = 0u; kt < n_iters; ++kt) {
@@ -295,9 +304,9 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
                     if (!split_slice && SHORT_W8A8 && next_tile >= num_k_tiles) next_tile -= num_k_tiles;
                     uint64_t k_u4 = uint64_t(next_tile) * kDepthU4;
                     [ForceUnroll] for (uint v = 0u; v < kVecA; ++v)
-                        pA[v] = load_coop_tile<pack_a_f32>(xp0, uint64_t(v) * x_step_u4 + k_u4);
+                        pA[v] = load_coop_tile<pack_a_f32, PACK_BF16>(xp0, uint64_t(v) * x_step_u4 + k_u4);
                     [ForceUnroll] for (uint v = 0u; v < kVecB; ++v)
-                        pB[v] = load_coop_tile<pack_b_f32>(wp0, uint64_t(v) * w_step_u4 + k_u4);
+                        pB[v] = load_coop_tile<pack_b_f32, PACK_BF16>(wp0, uint64_t(v) * w_step_u4 + k_u4);
                 }
                 [ForceUnroll] for (uint offset = 0u; offset < kDepthU4 - 2u; offset += 2u) {
                     coopmat_mma_step<TMat, TAcc, K_STEP, WG_M, WG_N, WARP_M, WARP_N, S>(
@@ -324,12 +333,12 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
                 [ForceUnroll] for (uint v = 0u; v < kVecA; ++v) {
                     uint lr = lr0 + v * kRowStep;
                     S::storeA(lr * S::kStrideU4 + lu0,
-                              load_u4_safe<ELEM_BYTES, pack_a_f32>(xb, row0 + lr, a.rows, k0 + lu0 * elems_per_u4, a.k, a.x_stride, aligned16));
+                              load_u4_safe<ELEM_BYTES, pack_a_f32, PACK_BF16>(xb, row0 + lr, a.rows, k0 + lu0 * elems_per_u4, a.k, a.x_stride, aligned16));
                 }
                 [ForceUnroll] for (uint v = 0u; v < kVecB; ++v) {
                     uint lr = lr0 + v * kRowStep;
                     S::storeB(lr * S::kStrideU4 + lu0,
-                              load_u4_safe<ELEM_BYTES, pack_b_f32>(wb, col0 + lr, a.m, k0 + lu0 * elems_per_u4, a.k, a.w_stride, aligned16));
+                              load_u4_safe<ELEM_BYTES, pack_b_f32, PACK_BF16>(wb, col0 + lr, a.m, k0 + lu0 * elems_per_u4, a.k, a.w_stride, aligned16));
                 }
                 GroupMemoryBarrierWithGroupSync();
                 [ForceUnroll] for (uint offset = 0u; offset < kDepthU4; offset += 2u) {
@@ -446,6 +455,21 @@ void vk_gemm_f32_as_f16(uniform LinearArgs<float, float, float> a, uint3 tid : S
 [shader("compute")] [numthreads(128, 1, 1)]
 void vk_gemm_f32x_f16w(uniform LinearArgs<float, half, float> a, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     coopmat_gemm_smem<float, half, half, float, EpBias, 16, 2, 0, 64, 64, 2, 2, 128, CoopSmem64, false, 2>(a, 0.0f, tid, gid);
+}
+
+[shader("compute")] [numthreads(128, 1, 1)]
+void vk_gemm_f32x_f16w_128(uniform LinearArgs<float, half, float> a, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_gemm_smem<float, half, half, float, EpBias, 16, 2, 0, 64, 128, 2, 4, 128, CoopSmem64x128_4w, false, 1, 8u>(a, 0.0f, tid, gid);
+}
+
+[shader("compute")] [numthreads(128, 1, 1)]
+void vk_gemm_f32x_bf16w(uniform LinearArgs<float, BFloat16, float> a, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_gemm_smem<float, BFloat16, BFloat16, float, EpBias, 16, 2, 0, 64, 64, 2, 2, 128, CoopSmem64, false, 2, 8u, false, true>(a, 0.0f, tid, gid);
+}
+
+[shader("compute")] [numthreads(128, 1, 1)]
+void vk_gemm_f32x_bf16w_128(uniform LinearArgs<float, BFloat16, float> a, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_gemm_smem<float, BFloat16, BFloat16, float, EpBias, 16, 2, 0, 64, 128, 2, 4, 128, CoopSmem64x128_4w, false, 1, 8u, false, true>(a, 0.0f, tid, gid);
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]

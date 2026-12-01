@@ -19,6 +19,14 @@ public uint step_word_or(Ptr<uint, Access.Read> step, uint index, uint fallback,
     return step != nullptr ? value : fallback;
 }
 
+public uint step_word_or_u16(Ptr<uint, Access.Read> step, uint index, uint fallback,
+                             Ptr<uint16_t, Access.Read> read_only) {
+    Ptr<uint16_t, Access.Read> word = Ptr<uint16_t, Access.Read>(step);
+    uint lo = (step != nullptr ? word + (index << 1u) : read_only)[0];
+    uint hi = (step != nullptr ? word + (index << 1u) + 1u : read_only)[0];
+    return step != nullptr ? (lo | (hi << 16u)) : fallback;
+}
+
 public bool is_ptr_aligned16<T, let A : Access>(Ptr<T, A> p) {
     uint64_t addr = spirv_asm { result : $$uint64_t = OpConvertPtrToU $p; };
     return (uint(addr) & 15u) == 0u;
@@ -159,6 +167,39 @@ public struct VecIOBF16 : IVecIO128<ElemBF16> {
     }
 }
 
+// Capability-free F16/BF16 8-element unpackers (GLSL.std.450 UnpackHalf2x16 / bit-shift:
+// require VK_CAP_NONE, enabling unified F32/F16/BF16 weight decode fusions with zero extra shaders).
+public void unpack_f16x8_u4(uint4 r, out float4 lo, out float4 hi) {
+    lo = float4(f16tof32(r.x & 0xFFFFu), f16tof32(r.x >> 16u),
+                f16tof32(r.y & 0xFFFFu), f16tof32(r.y >> 16u));
+    hi = float4(f16tof32(r.z & 0xFFFFu), f16tof32(r.z >> 16u),
+                f16tof32(r.w & 0xFFFFu), f16tof32(r.w >> 16u));
+}
+
+public void unpack_bf16x8_u4(uint4 r, out float4 lo, out float4 hi) {
+    VecIOBF16::unpack(r, lo, hi);
+}
+
+public float4 load_w4_typed(Ptr<uint8_t, Access.Read> row_bytes, uint i4, uint w_fmt) {
+    if (w_fmt == 0u) {
+        return load_a16(Ptr<float4, Access.Read>(row_bytes) + i4);
+    }
+    uint2 raw = Ptr<uint2, Access.Read>(row_bytes)[i4];
+    if (w_fmt == 1u) {
+        return float4(f16tof32(raw.x & 0xFFFFu), f16tof32(raw.x >> 16u),
+                      f16tof32(raw.y & 0xFFFFu), f16tof32(raw.y >> 16u));
+    }
+    return float4(asfloat((raw.x & 0xFFFFu) << 16u), asfloat(raw.x & 0xFFFF0000u),
+                  asfloat((raw.y & 0xFFFFu) << 16u), asfloat(raw.y & 0xFFFF0000u));
+}
+
+// Generic 16-byte push constant pointing to a full 64-bit-BDA argument block in a persistent host-BDA slab.
+public struct SlabDispatchArgs {
+    public Ptr<uint8_t, Access.Read> slab;
+    public uint grid_x;
+    public uint pad;
+};
+
 public float4 apply_act4<A : IActivation>(float4 v) {
     return float4(A::apply(v.x), A::apply(v.y), A::apply(v.z), A::apply(v.w));
 }
@@ -229,7 +270,7 @@ public uint2 swizzle_tile_2d(uint3 gid, uint grid_x, uint grid_y) {
     return swizzle_tile_rows(gid, grid_x, grid_y, 8u);
 }
 
-// Unified 88-byte C-layout push-constant block shared by GEMV, F32 GEMM, and CoopMat GEMM.
+// Unified 104-byte C-layout push-constant block shared by GEMV, F32 GEMM, and CoopMat GEMM.
 public struct LinearArgs<TXStorage, TWStorage, TYStorage> {
     public Ptr<TXStorage, Access.Read> x;
     public Ptr<TWStorage, Access.Read> w;
@@ -246,4 +287,6 @@ public struct LinearArgs<TXStorage, TWStorage, TYStorage> {
     public uint flags;
     public uint split_k;
     public Ptr<float> residual; // Optional in-place addition after a W8A8 decode projection.
+    public uint grid_x;         // Dispatched workgroup count along X for grid-stride GEMV.
+    public uint pad;
 };

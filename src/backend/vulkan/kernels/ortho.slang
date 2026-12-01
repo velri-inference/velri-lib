@@ -29,6 +29,7 @@ struct OrthoDctFwhtArgs {
 };
 
 groupshared float s_ortho[kOrthoMaxSmem];
+groupshared float s_dct_w[512];
 
 float ortho_load_suh(Ptr<uint8_t, Access.Read> suh, uint suh_mode, uint idx) {
     if (suh_mode == 1u) {
@@ -126,6 +127,27 @@ void vk_ortho_dct_fwht_f32(uniform OrthoDctFwhtArgs a, uint3 gtid : SV_GroupThre
         float c1 = sqrt(2.0f / float(q));
         float pi_over_2q = kPi / (2.0f * float(q));
         uint period = 4u * q;
+        // Stage the q-element DCT weight row once in groupshared (zero inner-loop cos() calls!).
+        bool cached_dct = (q <= 512u);
+        if (cached_dct) {
+            if (!inverse) {
+                float sc = (m == 0u) ? c0 : c1;
+                for (uint n = tid; n < q; n += kOrthoWgSize) {
+                    uint num = (m * (2u * n + 1u)) % period;
+                    s_dct_w[n] = sc * cos(pi_over_2q * float(num));
+                }
+            } else {
+                for (uint k = tid; k < q; k += kOrthoWgSize) {
+                    if (k == 0u) {
+                        s_dct_w[0] = c0;
+                    } else {
+                        uint num = (k * (2u * m + 1u)) % period;
+                        s_dct_w[k] = c1 * cos(pi_over_2q * float(num));
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
         for (uint p = tid; p < a.p2; p += kOrthoWgSize) {
             uint seg = (p_base + p) * q;
             float acc = 0.0f;
@@ -136,20 +158,18 @@ void vk_ortho_dct_fwht_f32(uniform OrthoDctFwhtArgs a, uint3 gtid : SV_GroupThre
                     if (col < a.x_cols) {
                         float xv = xr[col];
                         if (a.suh_mode != 0u) xv *= ortho_load_suh(a.suh, a.suh_mode, col);
-                        uint num = (m * (2u * n + 1u)) % period;
-                        float w = sc * cos(pi_over_2q * float(num));
+                        float w = cached_dct ? s_dct_w[n] : (sc * cos(pi_over_2q * float((m * (2u * n + 1u)) % period)));
                         acc = fma(w, xv, acc);
                     }
                 }
             } else {
                 if (seg < a.x_cols) {
-                    acc = c0 * xr[seg];
+                    acc = (cached_dct ? s_dct_w[0] : c0) * xr[seg];
                 }
                 for (uint k = 1u; k < q; ++k) {
                     uint col = seg + k;
                     if (col < a.x_cols) {
-                        uint num = (k * (2u * m + 1u)) % period;
-                        float w = c1 * cos(pi_over_2q * float(num));
+                        float w = cached_dct ? s_dct_w[k] : (c1 * cos(pi_over_2q * float((k * (2u * m + 1u)) % period)));
                         acc = fma(w, xr[col], acc);
                     }
                 }

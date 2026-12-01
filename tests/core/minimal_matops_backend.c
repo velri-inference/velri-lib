@@ -234,13 +234,16 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
             return VELRI_OK;
         }
         if (op->raw.attr.batched_matmul.layout == VELRI_BMM_SEQ_NT) {
-            size_t cols = op->raw.attr.batched_matmul.dynamic_kv ? (kv_pos_for(p) + rows) : (size_t)out_d;
+            size_t total = kv_pos_for(p) + rows;
+            size_t cols = op->raw.attr.batched_matmul.dynamic_kv
+                              ? (total < (size_t)out_d ? total : (size_t)out_d)
+                              : (size_t)out_d;
             const float *a = (const float *)bind_cptr(&item->inputs[0]);
             const void *b = bind_cptr(&item->inputs[1]);
             float *y = (float *)bind_ptr(&item->outputs[0]);
             velri_dtype bdt = op->inputs[1].dtype;
             size_t ats = op->inputs[0].strides[0];
-            size_t bhs = op->inputs[1].strides[0], brs = op->inputs[1].strides[1];
+            size_t bhs = op->inputs[1].strides[1], brs = op->inputs[1].strides[0];
             size_t yts = op->outputs[0].strides[0], yhs = op->outputs[0].strides[1];
             for (size_t t = 0U; t < rows; ++t) {
                 for (uint32_t h = 0U; h < nh; ++h) {
@@ -259,13 +262,16 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
             return VELRI_OK;
         }
         /* VELRI_BMM_SEQ_NN */
-        size_t inner = op->raw.attr.batched_matmul.dynamic_kv ? (kv_pos_for(p) + rows) : (size_t)in_d;
+        size_t total_nn = kv_pos_for(p) + rows;
+        size_t inner = op->raw.attr.batched_matmul.dynamic_kv
+                           ? (total_nn < (size_t)in_d ? total_nn : (size_t)in_d)
+                           : (size_t)in_d;
         const float *a = (const float *)bind_cptr(&item->inputs[0]);
         const void *b = bind_cptr(&item->inputs[1]);
         float *y = (float *)bind_ptr(&item->outputs[0]);
         velri_dtype bdt = op->inputs[1].dtype;
         size_t ats = op->inputs[0].strides[0], ahs = op->inputs[0].strides[1];
-        size_t bhs = op->inputs[1].strides[0], brs = op->inputs[1].strides[1];
+        size_t bhs = op->inputs[1].strides[1], brs = op->inputs[1].strides[0];
         size_t yts = op->outputs[0].strides[0];
         for (size_t t = 0U; t < rows; ++t) {
             for (uint32_t h = 0U; h < nh; ++h) {
@@ -331,7 +337,9 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t rows = active_rows_for(op, p);
         if (op->inputs[0].rank == 3U) {
             size_t nh = op->inputs[0].dims[1];
-            size_t cols = op->raw.attr.softmax.dynamic_kv ? (kv_pos_for(p) + rows) : op->inputs[0].dims[2];
+            size_t cap = op->inputs[0].dims[2];
+            size_t total_sm = kv_pos_for(p) + rows;
+            size_t cols = op->raw.attr.softmax.dynamic_kv ? (total_sm < cap ? total_sm : cap) : cap;
             size_t xts = op->inputs[0].strides[0], xhs = op->inputs[0].strides[1];
             size_t yts = op->outputs[0].strides[0], yhs = op->outputs[0].strides[1];
             for (size_t t = 0U; t < rows; ++t) {
@@ -350,7 +358,12 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
     case VELRI_OP_MASK: {
         size_t rows = active_rows_for(op, p);
         size_t kv_pos = kv_pos_for(p);
-        size_t kv_end = kv_pos + rows;
+        size_t total_kv = kv_pos + rows;
+        size_t cap = op->inputs[0].dims[2];
+        size_t kv_end = (total_kv < cap) ? total_kv : cap;
+        bool ring_wrapped = op->raw.attr.mask.ring_kv && cap > 0U && total_kv > cap;
+        size_t rem = ring_wrapped ? (total_kv % cap) : 0U;
+        size_t base = ring_wrapped ? (total_kv - rem) : 0U;
         size_t nh = op->inputs[0].dims[1];
         uint32_t sw = op->raw.attr.mask.sliding_window;
         bool causal = op->raw.attr.mask.causal;
@@ -360,11 +373,12 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t yts = op->outputs[0].strides[0], yhs = op->outputs[0].strides[1];
         for (size_t t = 0U; t < rows; ++t) {
             size_t q_pos = kv_pos + t;
-            size_t max_j = causal ? ((q_pos + 1U < kv_end) ? (q_pos + 1U) : kv_end) : kv_end;
+            size_t max_j = causal ? ((q_pos + 1U < total_kv) ? (q_pos + 1U) : total_kv) : total_kv;
             size_t min_j = (sw > 0U && max_j > (size_t)sw) ? (max_j - (size_t)sw) : 0U;
             for (size_t h = 0U; h < nh; ++h) {
                 for (size_t k = 0U; k < kv_end; ++k) {
-                    bool masked = (k < min_j) || (k >= max_j);
+                    size_t lj = ring_wrapped ? ((k < rem) ? (base + k) : (base - cap + k)) : k;
+                    bool masked = (lj < min_j) || (lj >= max_j);
                     y[t * yts + h * yhs + k] = masked ? -1.0e30f : x[t * xts + h * xhs + k];
                 }
             }
@@ -409,10 +423,38 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
                                  ? (const int32_t *)bind_cptr(&item->inputs[1])
                                  : nullptr;
         size_t pos = (p && p->has_pos_offset) ? p->pos_offset_override : op->raw.attr.gather.pos_offset;
-        velri_ref_embedding_f32(op->inputs[0].dims[0], op->outputs[0].dims[1],
-                                active_rows_for(op, p), pos,
-                                (const float *)bind_cptr(&item->inputs[0]), op->inputs[0].strides[0],
-                                ids, (float *)bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+        size_t vocab = op->inputs[0].dims[0];
+        size_t dim = op->outputs[0].dims[1];
+        size_t rows = active_rows_for(op, p);
+        size_t ts = op->inputs[0].strides[0];
+        size_t os = op->outputs[0].strides[0];
+        const void *tbl = bind_cptr(&item->inputs[0]);
+        float *out = (float *)bind_ptr(&item->outputs[0]);
+        velri_dtype tdt = op->inputs[0].dtype;
+        if (tdt == VELRI_DTYPE_F32) {
+            velri_ref_embedding_f32(vocab, dim, rows, pos, (const float *)tbl, ts, ids, out, os);
+        } else {
+            for (size_t r = 0U; r < rows; ++r) {
+                float *dst = out + r * os;
+                bool valid = false;
+                size_t idx = 0U;
+                if (ids) {
+                    int32_t raw_id = ids[r];
+                    valid = (raw_id >= 0 && (size_t)raw_id < vocab);
+                    idx = (size_t)raw_id;
+                } else {
+                    valid = (pos + r < vocab);
+                    idx = pos + r;
+                }
+                if (!valid) {
+                    memset(dst, 0, dim * sizeof(float));
+                } else {
+                    for (size_t c = 0U; c < dim; ++c) {
+                        dst[c] = (float)velri_test_load_f64(tdt, tbl, idx * ts + c);
+                    }
+                }
+            }
+        }
         return VELRI_OK;
     }
 
@@ -429,17 +471,20 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
     case VELRI_OP_SLICE_WRITE: {
         size_t rows = active_rows_for(op, p);
         size_t kv_pos = kv_pos_for(p);
-        size_t nkvh = op->outputs[0].dims[0];
+        size_t cap = op->outputs[0].dims[0];
+        size_t nkvh = op->outputs[0].dims[1];
         size_t d = op->outputs[0].dims[2];
+        bool ring_wrap = op->raw.attr.slice_write.ring_wrap && cap > 0U;
         size_t s_str = op->inputs[0].strides[0];
-        size_t d_hs = op->outputs[0].strides[0], d_rs = op->outputs[0].strides[1];
+        size_t d_hs = op->outputs[0].strides[1], d_rs = op->outputs[0].strides[0];
         const float *src = (const float *)bind_cptr(&item->inputs[0]);
         void *dst = bind_ptr(&item->outputs[0]);
         velri_dtype ddt = op->outputs[0].dtype;
         for (size_t t = 0U; t < rows; ++t) {
+            size_t slot = ring_wrap ? ((kv_pos + t) % cap) : (kv_pos + t);
             for (size_t h = 0U; h < nkvh; ++h) {
                 for (size_t c = 0U; c < d; ++c) {
-                    store_cache_f32(ddt, dst, h * d_hs + (kv_pos + t) * d_rs + c,
+                    store_cache_f32(ddt, dst, h * d_hs + slot * d_rs + c,
                                     src[t * s_str + h * d + c]);
                 }
             }

@@ -1,20 +1,29 @@
 #include "velri_vk_abi.h"
 
+#include <string.h>
+
+/*
+ * Typed Vulkan Batch/Decode Fusion Lowering (ZERO pc[128] mutation, ZERO 32-bit pointer packing).
+ * Matches directly on typed `velri_submit_item` sequences and writes full 64-bit BDA slabs into
+ * the batch's persistent host-BDA `vk_arg_writer`.
+ */
+
 typedef struct {
     uint64_t address;
     size_t bytes;
 } device_span;
 
-/* Input bindings already include their view offsets. Compare physical addresses since
- * distinct public storages can occupy overlapping regions of the same device arena. */
 static device_span bound_span(const velri_buffer_binding *b, const velri_tensor_view *v) {
-    const vk_buf *buf = b->mem_handle;
-    size_t start, end;
+    if (!b || !b->mem_handle || !v) {
+        return (device_span){0};
+    }
+    const vk_buf *buf = (const vk_buf *)b->mem_handle;
+    size_t start = 0U, end = 0U;
     if (velri_tensor_view_byte_span(v, &start, &end) != VELRI_OK || b->byte_offset > buf->size ||
         end - start > buf->size - b->byte_offset) {
         return (device_span){0};
     }
-    return (device_span){buf->bda + b->byte_offset, end - start};
+    return (device_span){(uint64_t)buf->bda + b->byte_offset, end - start};
 }
 
 static device_span input_span(const velri_submit_item *item, uint32_t i) {
@@ -31,768 +40,1408 @@ static bool overlap(device_span a, device_span b) {
                                    : a.address - b.address < b.bytes);
 }
 
-/* Every fused write is observable. Reject writes overlapping the common inputs or
- * other writes, including partial aliases that would permit a cross-workgroup race. */
+/* Every fused write is observable. Reject writes overlapping common inputs or other writes. */
 static bool independent(const device_span *reads, size_t nr, const device_span *writes, size_t nw) {
-    for (size_t i = 0; i < nw; ++i) {
-        for (size_t j = 0; j < nr; ++j) {
-            if (overlap(writes[i], reads[j]))
-                return false;
+    for (size_t i = 0U; i < nw; ++i) {
+        for (size_t j = 0U; j < nr; ++j) {
+            if (overlap(writes[i], reads[j])) return false;
         }
-        for (size_t j = 0; j < i; ++j) {
-            if (overlap(writes[i], writes[j]))
-                return false;
+        for (size_t j = 0U; j < i; ++j) {
+            if (overlap(writes[i], writes[j])) return false;
         }
     }
     return true;
 }
 
-static bool single_stage(const velri_backend_device *dev, const vk_encoded_dispatch *e, int pipe) {
-    return e->num_stages == 1U && e->stages[0].pipe == dev->pipes[pipe];
+static inline bool item_is_op(const velri_submit_item *it, velri_op_kind kind) {
+    return it && !it->region && it->op && it->op->kind == kind;
 }
 
-/* The vectorized dot product reads contiguous float4s in one unbiased F32 row. */
-static bool dense_gemv(const velri_backend_device *dev, const vk_encoded_dispatch *e,
-                       vk_linear_args *a) {
-    if (!single_stage(dev, e, PIPE_GEMV_F32))
+static inline bool item_in_bda(const velri_submit_item *it, uint32_t idx, uint64_t *out) {
+    if (!it || idx >= it->num_inputs || !velri_submit_item_input_present(it, idx) || !it->inputs) {
         return false;
-    memcpy(a, e->stages[0].pc, sizeof(*a));
-    return a->rows == 1U && a->flags == 0U && a->k == a->w_stride && !(a->k & 3U) &&
-           !((a->x | a->w) & 15U);
+    }
+    return velri_vk_binding_bda(&it->inputs[idx], out);
 }
 
-static bool half_rope(const velri_backend_device *dev, const vk_encoded_dispatch *e,
-                      const vk_linear_args *projection, vk_rope_args *rope) {
-    if (!single_stage(dev, e, PIPE_ROPE_F32))
+static inline bool item_out_bda(const velri_submit_item *it, uint32_t idx, uint64_t *out) {
+    if (!it || idx >= it->num_outputs || !it->outputs) {
         return false;
-    memcpy(rope, e->stages[0].pc, sizeof(*rope));
-    return (rope->mode & 1U) == VELRI_ROPE_HALF && rope->n_tokens == 1U &&
-           rope->rotary_dim == rope->head_dim && !(rope->head_dim & 1U) &&
-           rope->head_sx == rope->head_dim && rope->head_sy == rope->head_dim &&
-           (uint64_t)rope->n_heads * rope->head_dim == projection->m && projection->y == rope->x &&
-           rope->x == rope->y;
+    }
+    return velri_vk_binding_bda(&it->outputs[idx], out);
+}
+
+static inline uint32_t clamp_vec4_gx(const velri_backend_device *dev, uint32_t count) {
+    uint32_t need = velri_div_ceil_u32(velri_div_ceil_u32(count, 4U), 256U);
+    return velri_vk_clamp_gx(dev, need);
+}
+
+/* ---- Typed Item Extractors ---- */
+
+typedef struct {
+    uint64_t x, w, y;
+    uint32_t rows, dim, x_stride, y_stride;
+    float eps;
+    bool has_weight, unit_offset;
+    device_span sp_x, sp_w, sp_y;
+} rms_info;
+
+static bool parse_rms_f32(const velri_submit_item *it, bool single_row_only, bool require_weight,
+                          rms_info *out) {
+    if (!item_is_op(it, VELRI_OP_RMSNORM)) return false;
+    const velri_resolved_op *op = it->op;
+    if (op->inputs[0].dtype != VELRI_DTYPE_F32) return false;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows == 0U ||
+        (single_row_only && rows != 1U)) {
+        return false;
+    }
+    bool has_w = (op->num_inputs > 1U && op->input_present[1]);
+    if (require_weight && !has_w) return false;
+    uint64_t xb = 0ULL, wb = 0ULL, yb = 0ULL;
+    if (!item_in_bda(it, 0U, &xb) || !item_out_bda(it, 0U, &yb)) return false;
+    if (has_w && !item_in_bda(it, 1U, &wb)) return false;
+    uint32_t dim = (uint32_t)op->inputs[0].dims[1];
+    uint32_t xs = (uint32_t)op->inputs[0].strides[0];
+    uint32_t ys = (uint32_t)op->outputs[0].strides[0];
+    if (dim == 0U || ((dim | xs | ys) & 3U) != 0U || ((xb | yb) & 15ULL) != 0ULL ||
+        (has_w && (wb & 15ULL) != 0ULL)) {
+        return false;
+    }
+    *out = (rms_info){
+        .x = xb,
+        .w = wb,
+        .y = yb,
+        .rows = rows,
+        .dim = dim,
+        .x_stride = xs,
+        .y_stride = ys,
+        .eps = op->raw.attr.rmsnorm.eps,
+        .has_weight = has_w,
+        .unit_offset = op->raw.attr.rmsnorm.unit_offset,
+        .sp_x = input_span(it, 0U),
+        .sp_w = has_w ? input_span(it, 1U) : (device_span){0},
+        .sp_y = output_span(it, 0U),
+    };
+    return true;
 }
 
 typedef struct {
-    vk_rms_norm_args args;
-    device_span input, weight, output;
-} decode_norm;
+    uint64_t x, x_i8, scale_out;
+    uint32_t rows, k, x_stride, xi8_stride;
+    device_span sp_x, sp_xi8, sp_scale;
+} quant_info;
 
-static bool read_norm(const velri_backend_device *dev, const velri_submit_item *item,
-                      const vk_encoded_dispatch *e, bool allow_multi_row, decode_norm *norm) {
-    if (!single_stage(dev, e, PIPE_RMSNORM_F32))
+static bool parse_quant_row(const velri_submit_item *it, quant_info *out) {
+    if (!item_is_op(it, VELRI_OP_QUANTIZE_ROW)) return false;
+    const velri_resolved_op *op = it->op;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows == 0U) return false;
+    uint64_t xb = 0ULL, qb = 0ULL, sb = 0ULL;
+    if (!item_in_bda(it, 0U, &xb) || !item_out_bda(it, 0U, &qb) || !item_out_bda(it, 1U, &sb)) {
         return false;
-    memcpy(&norm->args, e->stages[0].pc, sizeof(norm->args));
-    const vk_rms_norm_args *n = &norm->args;
-    if ((!allow_multi_row && n->rows != 1U) || n->rows == 0U || n->rows > dev->max_wg_count[0] ||
-        !n->has_weight || n->unit_offset || n->dim > 2048U ||
-        ((n->dim | n->x_stride | n->y_stride) & 3U) || ((n->x | n->w | n->y) & 15U))
-        return false;
-    norm->input = input_span(item, 0);
-    norm->weight = input_span(item, 1);
-    norm->output = output_span(item, 0);
+    }
+    *out = (quant_info){
+        .x = xb,
+        .x_i8 = qb,
+        .scale_out = sb,
+        .rows = rows,
+        .k = (uint32_t)op->inputs[0].dims[1],
+        .x_stride = (uint32_t)op->inputs[0].strides[0],
+        .xi8_stride = (uint32_t)op->outputs[0].strides[0],
+        .sp_x = input_span(it, 0U),
+        .sp_xi8 = output_span(it, 0U),
+        .sp_scale = output_span(it, 1U),
+    };
     return true;
 }
 
-static bool qkv_rope_cache(velri_backend_device *dev, const velri_submit_item *items,
-                           const vk_encoded_dispatch *e, const vk_linear_args *q,
-                           const decode_norm *norm, vk_encoded_dispatch *out) {
-    vk_linear_args k, v;
-    vk_rope_args qr, kr;
-    const bool f16 = e[5].num_stages >= 2U &&
-                     e[5].stages[0].pipe == dev->pipes[PIPE_KV_APPEND_F16KV];
-    if (!items[1].no_barrier_before || !items[2].no_barrier_before || e[5].num_stages < 2U ||
-        (!f16 && e[5].stages[0].pipe != dev->pipes[PIPE_KV_APPEND_F32]) || !dense_gemv(dev, e + 1, &k) ||
-        !dense_gemv(dev, e + 2, &v) || !half_rope(dev, e + 3, q, &qr) ||
-        !half_rope(dev, e + 4, &k, &kr))
-        return false;
+typedef struct {
+    uint64_t x, w, bias, y;
+    uint32_t m, k, w_stride, w_stride_bytes, w_fmt;
+    bool has_bias;
+    device_span sp_x, sp_w, sp_bias, sp_y;
+} dense_lin_info;
 
-    vk_kv_append_args kv;
-    memcpy(&kv, e[5].stages[0].pc, sizeof(kv));
-    if (q->x != k.x || q->x != v.x || q->k != k.k || q->k != v.k || k.m != v.m ||
-        qr.head_dim != kr.head_dim || qr.cos_tbl != kr.cos_tbl || qr.sin_tbl != kr.sin_tbl ||
-        qr.pos_offset != kr.pos_offset || qr.step_params != kr.step_params ||
-        qr.step_params != kv.step_params || kv.rows != 1U || k.y != kv.k_in || v.y != kv.v_in ||
-        kv.same_kv_cache || kv.n_kv_heads != kr.n_heads || kv.d_k != kr.head_dim ||
-        kv.d_v != kr.head_dim || kv.k_row_stride != kr.head_dim || kv.v_row_stride != kr.head_dim ||
-        kv.k_head_stride != (uint64_t)kv.max_ctx * kr.head_dim ||
-        kv.v_head_stride != kv.k_head_stride)
+static bool parse_dense_decode_linear(const velri_submit_item *it, dense_lin_info *out) {
+    if (!item_is_op(it, VELRI_OP_LINEAR)) return false;
+    const velri_resolved_op *op = it->op;
+    uint32_t w_fmt = 0U, elem_bytes = 4U;
+    switch (velri_linear_classify(&op->raw.attr.linear.desc)) {
+    case VELRI_LIN_F32:
+        w_fmt = 0U;
+        elem_bytes = 4U;
+        break;
+    case VELRI_LIN_F32X_F16W:
+        w_fmt = 1U;
+        elem_bytes = 2U;
+        break;
+    case VELRI_LIN_F32X_BF16W:
+        w_fmt = 2U;
+        elem_bytes = 2U;
+        break;
+    default:
         return false;
+    }
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows != 1U) return false;
+    if ((op->num_inputs > 3U && op->input_present[3]) ||
+        (op->num_inputs > 4U && op->input_present[4])) {
+        return false;
+    }
+    bool has_bias = (op->num_inputs > 2U && op->input_present[2]);
+    uint64_t xb = 0ULL, wb = 0ULL, bb = 0ULL, yb = 0ULL;
+    if (!item_in_bda(it, 0U, &xb) || !item_in_bda(it, 1U, &wb) || !item_out_bda(it, 0U, &yb)) {
+        return false;
+    }
+    if (has_bias && !item_in_bda(it, 2U, &bb)) return false;
 
-    const device_span reads[] = {norm ? norm->input : input_span(items, 0),
-                                 input_span(items, 1),
-                                 input_span(items + 1, 1),
-                                 input_span(items + 2, 1),
-                                 input_span(items + 3, 1),
-                                 input_span(items + 3, 2),
-                                 norm ? norm->weight : (device_span){0}};
-    const device_span writes[] = {
-        output_span(items, 0),     output_span(items + 1, 0),
-        output_span(items + 2, 0), output_span(items + 5, 1),
-        output_span(items + 5, 2), norm ? norm->output : (device_span){0}};
-    if (!independent(reads, norm ? 7U : 6U, writes, norm ? 6U : 5U))
+    uint32_t m = (uint32_t)op->inputs[1].dims[0];
+    uint32_t k = (uint32_t)op->inputs[0].dims[1];
+    uint32_t ws = (uint32_t)op->inputs[1].strides[0];
+    uint32_t align_mask = (w_fmt == 0U) ? 3U : 7U;
+    if (m == 0U || k == 0U || ((k | ws) & align_mask) != 0U || ((xb | wb) & 15ULL) != 0ULL) {
         return false;
-    const uint64_t pairs = ((uint64_t)q->m + k.m + v.m) / 2U;
-    if (pairs > UINT32_MAX)
+    }
+    uint64_t ws_bytes = (uint64_t)ws * (uint64_t)elem_bytes;
+    if (ws_bytes > (uint64_t)UINT32_MAX) return false;
+
+    *out = (dense_lin_info){
+        .x = xb,
+        .w = wb,
+        .bias = bb,
+        .y = yb,
+        .m = m,
+        .k = k,
+        .w_stride = ws,
+        .w_stride_bytes = (uint32_t)ws_bytes,
+        .w_fmt = w_fmt,
+        .has_bias = has_bias,
+        .sp_x = input_span(it, 0U),
+        .sp_w = input_span(it, 1U),
+        .sp_bias = has_bias ? input_span(it, 2U) : (device_span){0},
+        .sp_y = output_span(it, 0U),
+    };
+    return true;
+}
+
+typedef struct {
+    uint64_t x, w, bias, x_scale, w_scale, y;
+    uint32_t m, k, x_stride, w_stride, y_stride, flags;
+    bool has_bias;
+    device_span sp_x, sp_w, sp_bias, sp_xs, sp_ws, sp_y;
+} w8_lin_info;
+
+static bool parse_w8_decode_linear(const velri_submit_item *it, bool require_aligned16,
+                                   bool require_packed_k, w8_lin_info *out) {
+    if (!item_is_op(it, VELRI_OP_LINEAR)) return false;
+    const velri_resolved_op *op = it->op;
+    if (velri_linear_classify(&op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32) return false;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows != 1U) return false;
+    bool has_bias = (op->num_inputs > 2U && op->input_present[2]);
+    uint64_t xb = 0ULL, wb = 0ULL, bb = 0ULL, xsb = 0ULL, wsb = 0ULL, yb = 0ULL;
+    if (!item_in_bda(it, 0U, &xb) || !item_in_bda(it, 1U, &wb) || !item_in_bda(it, 3U, &xsb) ||
+        !item_in_bda(it, 4U, &wsb) || !item_out_bda(it, 0U, &yb)) {
         return false;
+    }
+    if (has_bias && !item_in_bda(it, 2U, &bb)) return false;
+    uint32_t m = (uint32_t)op->inputs[1].dims[0];
+    uint32_t k = (uint32_t)op->inputs[0].dims[1];
+    uint32_t ws = (uint32_t)op->inputs[1].strides[0];
+    if (m == 0U || k == 0U) return false;
+    if (require_packed_k && ws != k) return false;
+    if (require_aligned16 && (((k | ws) & 15U) != 0U || ((xb | wb) & 15ULL) != 0ULL)) {
+        return false;
+    }
+    *out = (w8_lin_info){
+        .x = xb,
+        .w = wb,
+        .bias = bb,
+        .x_scale = xsb,
+        .w_scale = wsb,
+        .y = yb,
+        .m = m,
+        .k = k,
+        .x_stride = (uint32_t)op->inputs[0].strides[0],
+        .w_stride = ws,
+        .y_stride = (uint32_t)op->outputs[0].strides[0],
+        .flags = velri_op_linear_epilogue_flags(op),
+        .has_bias = has_bias,
+        .sp_x = input_span(it, 0U),
+        .sp_w = input_span(it, 1U),
+        .sp_bias = has_bias ? input_span(it, 2U) : (device_span){0},
+        .sp_xs = input_span(it, 3U),
+        .sp_ws = input_span(it, 4U),
+        .sp_y = output_span(it, 0U),
+    };
+    return true;
+}
+
+typedef struct {
+    uint64_t a, b, y;
+    uint32_t count;
+    float alpha, beta;
+    bool has_b;
+    device_span sp_a, sp_b, sp_y;
+} axpby_info;
+
+static bool parse_axpby_add_inplace(const velri_submit_item *it, axpby_info *out) {
+    if (!item_is_op(it, VELRI_OP_VEC_AXPBY)) return false;
+    const velri_resolved_op *op = it->op;
+    if (op->raw.attr.axpby.alpha != 1.0f || op->raw.attr.axpby.beta != 1.0f ||
+        op->num_inputs < 2U || !op->input_present[1]) {
+        return false;
+    }
+    uint32_t count = 0U;
+    if (velri_op_effective_elemwise_count(op, &op->inputs[0], it->params, &count) != VELRI_OK ||
+        count == 0U) {
+        return false;
+    }
+    uint64_t ab = 0ULL, bb = 0ULL, yb = 0ULL;
+    if (!item_in_bda(it, 0U, &ab) || !item_in_bda(it, 1U, &bb) || !item_out_bda(it, 0U, &yb) ||
+        ab != yb) {
+        return false;
+    }
+    *out = (axpby_info){
+        .a = ab,
+        .b = bb,
+        .y = yb,
+        .count = count,
+        .alpha = 1.0f,
+        .beta = 1.0f,
+        .has_b = true,
+        .sp_a = input_span(it, 0U),
+        .sp_b = input_span(it, 1U),
+        .sp_y = output_span(it, 0U),
+    };
+    return true;
+}
+
+typedef struct {
+    uint64_t gate, up, y;
+    uint32_t count;
+    uint32_t up_idx;
+    velri_act_kind act_kind;
+    float clamp_limit;
+    device_span sp_gate, sp_up, sp_y;
+} gated_act_info;
+
+static bool parse_gated_act_pair(const velri_submit_item *items, bool allow_gelu,
+                                 gated_act_info *out) {
+    if (!item_is_op(&items[0], VELRI_OP_ACTIVATION) || !item_is_op(&items[1], VELRI_OP_VEC_MUL)) {
+        return false;
+    }
+    const velri_resolved_op *act = items[0].op;
+    const velri_resolved_op *mul = items[1].op;
+    velri_act_kind kind = act->raw.attr.activation.kind;
+    if (kind != VELRI_ACT_SILU && (!allow_gelu || kind != VELRI_ACT_GELU_TANH)) {
+        return false;
+    }
+    /* Match 2-op [ACT, VEC_MUL] only when unclamped (builder emits 3 ops when clamp_limit > 0). */
+    if (act->raw.attr.activation.clamp_limit != 0.0f) {
+        return false;
+    }
+    uint32_t act_n = 0U, mul_n = 0U;
+    if (velri_op_effective_elemwise_count(act, &act->inputs[0], items[0].params, &act_n) != VELRI_OK ||
+        velri_op_effective_elemwise_count(mul, &mul->inputs[0], items[1].params, &mul_n) != VELRI_OK ||
+        act_n == 0U || mul_n != act_n) {
+        return false;
+    }
+    uint64_t gx = 0ULL, gy = 0ULL, ma = 0ULL, mb = 0ULL, my = 0ULL;
+    if (!item_in_bda(&items[0], 0U, &gx) || !item_out_bda(&items[0], 0U, &gy) ||
+        !item_in_bda(&items[1], 0U, &ma) || !item_in_bda(&items[1], 1U, &mb) ||
+        !item_out_bda(&items[1], 0U, &my) || my != gy) {
+        return false;
+    }
+    uint64_t up_bda = 0ULL;
+    uint32_t up_idx = 0U;
+    if (ma == gy) {
+        up_bda = mb;
+        up_idx = 1U;
+    } else if (mb == gy) {
+        up_bda = ma;
+        up_idx = 0U;
+    } else {
+        return false;
+    }
+    *out = (gated_act_info){
+        .gate = gx,
+        .up = up_bda,
+        .y = my,
+        .count = act_n,
+        .up_idx = up_idx,
+        .act_kind = kind,
+        .clamp_limit = 0.0f,
+        .sp_gate = input_span(&items[0], 0U),
+        .sp_up = input_span(&items[1], up_idx),
+        .sp_y = output_span(&items[1], 0U),
+    };
+    return true;
+}
+
+typedef struct {
+    uint64_t cos_tbl, sin_tbl;
+    uint32_t n_heads, head_dim, pos_offset;
+    device_span sp_cos, sp_sin;
+} rope_info;
+
+static bool parse_half_rope_f32(const velri_submit_item *it, uint32_t proj_m, uint64_t proj_y,
+                                rope_info *out) {
+    if (!item_is_op(it, VELRI_OP_ROPE)) return false;
+    const velri_resolved_op *op = it->op;
+    if (op->inputs[0].dtype != VELRI_DTYPE_F32 || op->raw.attr.rope.mode != VELRI_ROPE_HALF) {
+        return false;
+    }
+    uint32_t nt = 0U, pos = 0U;
+    if (velri_op_resolve_rope_step(op, it->params, &nt, &pos) != VELRI_OK || nt != 1U) {
+        return false;
+    }
+    uint32_t nh = (uint32_t)op->inputs[0].dims[1];
+    uint32_t hd = (uint32_t)op->inputs[0].dims[2];
+    uint32_t rd = (uint32_t)op->raw.attr.rope.rotary_dim;
+    uint32_t hsx = (uint32_t)op->inputs[0].strides[1];
+    uint32_t hsy = (uint32_t)op->outputs[0].strides[1];
+    uint64_t xb = 0ULL, cb = 0ULL, sb = 0ULL, yb = 0ULL;
+    if (!item_in_bda(it, 0U, &xb) || !item_in_bda(it, 1U, &cb) || !item_in_bda(it, 2U, &sb) ||
+        !item_out_bda(it, 0U, &yb)) {
+        return false;
+    }
+    if (rd != hd || hd == 0U || (hd & 1U) != 0U || hsx != hd || hsy != hd ||
+        (uint64_t)nh * (uint64_t)hd != (uint64_t)proj_m || xb != proj_y || yb != proj_y) {
+        return false;
+    }
+    *out = (rope_info){
+        .cos_tbl = cb,
+        .sin_tbl = sb,
+        .n_heads = nh,
+        .head_dim = hd,
+        .pos_offset = pos,
+        .sp_cos = input_span(it, 1U),
+        .sp_sin = input_span(it, 2U),
+    };
+    return true;
+}
+
+/* ---- Fusion Pattern Lowerers ---- */
+
+static bool try_add_rms_quant(velri_backend_device *dev, const velri_submit_item *items,
+                              vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_ADD_RMS_QUANT];
+    if (!pipe) return false;
+    axpby_info add;
+    rms_info norm;
+    quant_info q;
+    if (!parse_axpby_add_inplace(&items[0], &add) || !parse_rms_f32(&items[1], false, true, &norm) ||
+        !parse_quant_row(&items[2], &q)) {
+        return false;
+    }
+    if ((uint64_t)add.count != (uint64_t)norm.rows * (uint64_t)norm.dim || norm.x != add.y ||
+        norm.x_stride != norm.dim || (add.b & 15ULL) != 0ULL || q.rows != norm.rows ||
+        q.k != norm.dim || q.x != norm.y || q.x_stride != norm.y_stride ||
+        (q.x_i8 & 3ULL) != 0ULL || (q.xi8_stride & 3U) != 0ULL) {
+        return false;
+    }
+    const bool alias_delta = (norm.y == add.b && norm.y_stride == norm.dim);
+    const device_span reads[] = {norm.sp_w, add.sp_b};
+    const device_span writes[] = {add.sp_y, norm.sp_y, q.sp_xi8, q.sp_scale};
+    if (!independent(reads, alias_delta ? 1U : 2U, writes, 4U)) return false;
+    if (alias_delta &&
+        (overlap(add.sp_b, add.sp_y) || overlap(add.sp_b, q.sp_xi8) || overlap(add.sp_b, q.sp_scale))) {
+        return false;
+    }
+    uint32_t gx = velri_vk_clamp_gx(dev, norm.rows);
+    vk_add_rms_quant_args args = {
+        .residual = add.y,
+        .delta = add.b,
+        .weight = norm.w,
+        .normalized = norm.y,
+        .quantized = q.x_i8,
+        .scale = q.scale_out,
+        .rows = norm.rows,
+        .dim = norm.dim,
+        .y_stride = norm.y_stride,
+        .xi8_stride = q.xi8_stride,
+        .eps = norm.eps,
+        .unit_offset = norm.unit_offset ? 1U : 0U,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 3U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_add_rms_f32(velri_backend_device *dev, const velri_submit_item *items,
+                            vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_FUSED_ADD_RMSNORM_F32];
+    if (!pipe || !item_is_op(&items[1], VELRI_OP_RMSNORM)) return false;
+    axpby_info add;
+    if (!parse_axpby_add_inplace(&items[0], &add)) return false;
+    const velri_resolved_op *op = items[1].op;
+    if (op->inputs[0].dtype != VELRI_DTYPE_F32) return false;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, items[1].params, &rows) != VELRI_OK || rows == 0U) return false;
+    bool has_w = (op->num_inputs > 1U && op->input_present[1]);
+    uint64_t nx = 0ULL, nw = 0ULL, ny = 0ULL;
+    if (!item_in_bda(&items[1], 0U, &nx) || !item_out_bda(&items[1], 0U, &ny)) return false;
+    if (has_w && !item_in_bda(&items[1], 1U, &nw)) return false;
+    uint32_t dim = (uint32_t)op->inputs[0].dims[1];
+    uint32_t xs = (uint32_t)op->inputs[0].strides[0];
+    uint32_t ys = (uint32_t)op->outputs[0].strides[0];
+    if ((uint64_t)add.count != (uint64_t)rows * (uint64_t)dim || nx != add.y || xs != dim) {
+        return false;
+    }
+    const bool alias_delta = (ny == add.b && ys == dim);
+    const device_span w_span = has_w ? input_span(&items[1], 1U) : (device_span){0};
+    const device_span y_span = output_span(&items[1], 0U);
+    if (has_w && (overlap(w_span, add.sp_y) || overlap(w_span, y_span))) return false;
+    if (overlap(add.sp_y, y_span) || overlap(add.sp_y, add.sp_b)) return false;
+    if (!alias_delta && overlap(add.sp_b, y_span)) return false;
+
+    uint32_t gx = velri_vk_clamp_gx(dev, rows);
+    vk_fused_add_rms_norm_args args = {
+        .residual_inout = add.y,
+        .x = add.b,
+        .w = nw,
+        .y = ny,
+        .rows = rows,
+        .dim = dim,
+        .r_stride = dim,
+        .x_stride = dim,
+        .y_stride = ys,
+        .eps = op->raw.attr.rmsnorm.eps,
+        .has_weight = has_w ? 1U : 0U,
+        .unit_offset = op->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 2U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_gated_act_quant(velri_backend_device *dev, const velri_submit_item *items,
+                                vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_GATED_SILU_QUANT];
+    if (!pipe) return false;
+    gated_act_info ga;
+    quant_info q;
+    if (!parse_gated_act_pair(items, true, &ga) || !parse_quant_row(&items[2], &q)) {
+        return false;
+    }
+    if ((uint64_t)ga.count != (uint64_t)q.rows * (uint64_t)q.k || q.x != ga.y ||
+        q.x_stride != q.k || ((q.k | q.xi8_stride) & 3U) != 0U ||
+        ((ga.gate | ga.up | ga.y) & 15ULL) != 0ULL || (q.x_i8 & 3ULL) != 0ULL) {
+        return false;
+    }
+    const bool inplace_gate = (ga.y == ga.gate);
+    const device_span reads[] = {ga.sp_up, ga.sp_gate};
+    const device_span writes[] = {ga.sp_y, q.sp_xi8, q.sp_scale};
+    if (!independent(reads, inplace_gate ? 1U : 2U, writes, 3U)) return false;
+    if (inplace_gate && (overlap(ga.sp_gate, q.sp_xi8) || overlap(ga.sp_gate, q.sp_scale))) {
+        return false;
+    }
+    uint32_t gx = velri_vk_clamp_gx(dev, q.rows);
+    vk_gated_silu_quant_args args = {
+        .gate = ga.gate,
+        .up = ga.up,
+        .y = ga.y,
+        .x_i8 = q.x_i8,
+        .scale_out = q.scale_out,
+        .rows = q.rows,
+        .k = q.k,
+        .xi8_stride = q.xi8_stride,
+        .clamp_limit = ga.clamp_limit,
+        .act_kind = (ga.act_kind == VELRI_ACT_GELU_TANH) ? 1U : 0U,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 3U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_gated_act_f32(velri_backend_device *dev, const velri_submit_item *items,
+                              vk_encoded_dispatch *out) {
+    gated_act_info ga;
+    if (!parse_gated_act_pair(items, true, &ga)) return false;
+    int pid = (ga.act_kind == VELRI_ACT_GELU_TANH) ? PIPE_GATED_GELU_F32 : PIPE_GATED_SILU_F32;
+    VkPipeline pipe = dev->pipes[pid];
+    if (!pipe) return false;
+    const bool inplace_gate = (ga.y == ga.gate);
+    const device_span reads[] = {ga.sp_up, ga.sp_gate};
+    if (!independent(reads, inplace_gate ? 1U : 2U, &ga.sp_y, 1U)) return false;
+
+    uint32_t gx = clamp_vec4_gx(dev, ga.count);
+    vk_gated_mlp_args args = {
+        .gate = ga.gate,
+        .up = ga.up,
+        .y = ga.y,
+        .count = ga.count,
+        .clamp_limit = ga.clamp_limit,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 2U;
+    out->fused = true;
+    return true;
+}
+
+static bool residual_independent(const velri_submit_item *items, uint32_t n, device_span res) {
+    for (uint32_t op = 0U; op < n; ++op) {
+        const velri_submit_item *it = &items[op];
+        for (uint32_t i = 0U; i < it->num_inputs; ++i) {
+            if (velri_submit_item_input_present(it, i) && overlap(res, input_span(it, i))) {
+                return false;
+            }
+        }
+        for (uint32_t o = 0U; o < it->num_outputs; ++o) {
+            if (overlap(res, output_span(it, o))) return false;
+        }
+    }
+    return true;
+}
+
+/* Quantize + W8A8 GEMV [+ Residual], arbitrary K (chunked 8 KiB SMEM), optional bias. */
+static bool try_quant_gemv_w8a8(velri_backend_device *dev, const velri_submit_item *items,
+                                uint32_t count, vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_QUANT_GEMV_W8A8];
+    if (!pipe) return false;
+    quant_info q;
+    w8_lin_info lin;
+    if (!parse_quant_row(&items[0], &q) || !parse_w8_decode_linear(&items[1], true, false, &lin)) {
+        return false;
+    }
+    if (q.rows != 1U || q.k != lin.k || (q.x & 15ULL) != 0ULL || (q.x_i8 & 3ULL) != 0ULL ||
+        q.x_i8 != lin.x || q.scale_out != lin.x_scale) {
+        return false;
+    }
+    device_span reads[4] = {q.sp_x, lin.sp_w, lin.sp_ws, lin.sp_bias};
+    size_t nr = lin.has_bias ? 4U : 3U;
+    device_span writes[3] = {q.sp_xi8, q.sp_scale, lin.sp_y};
+    if (!independent(reads, nr, writes, 3U)) return false;
+
+    uint64_t residual_bda = 0ULL;
+    uint32_t consumed = 2U;
+    if (count >= 3U) {
+        axpby_info add;
+        if (parse_axpby_add_inplace(&items[2], &add) && add.b == lin.y && add.count == lin.m &&
+            residual_independent(items, 2U, add.sp_y)) {
+            residual_bda = add.y;
+            consumed = 3U;
+        }
+    }
+
+    uint32_t warps_per_wg = VK_ROW_WG_SIZE / dev->subgroup_size;
+    uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(lin.m, 2U * warps_per_wg));
+    vk_quant_gemv_args args = {
+        .x = q.x,
+        .x_i8 = q.x_i8,
+        .scale_out = q.scale_out,
+        .weights = lin.w,
+        .weight_scale = lin.w_scale,
+        .bias = lin.has_bias ? lin.bias : 0ULL,
+        .y = lin.y,
+        .residual = residual_bda,
+        .channels = lin.m,
+        .k4 = q.k / 4U,
+        .stride16 = lin.w_stride / 16U,
+        .grid_x = gx,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = consumed;
+    out->fused = true;
+    return true;
+}
+
+static bool try_w8_gemv_residual(velri_backend_device *dev, const velri_submit_item *items,
+                                 vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_GEMV_W8A8];
+    if (!pipe) return false;
+    w8_lin_info lin;
+    axpby_info add;
+    if (!parse_w8_decode_linear(&items[0], false, false, &lin) ||
+        !parse_axpby_add_inplace(&items[1], &add) || add.b != lin.y || add.count != lin.m ||
+        !residual_independent(items, 1U, add.sp_y)) {
+        return false;
+    }
+    uint32_t warps_per_wg = VK_GEMV_WG_SIZE / dev->subgroup_size;
+    uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(lin.m, 2U * warps_per_wg));
+    vk_linear_args args = {
+        .x = lin.x,
+        .w = lin.w,
+        .bias = lin.has_bias ? lin.bias : 0ULL,
+        .x_scale = lin.x_scale,
+        .w_scale = lin.w_scale,
+        .y = lin.y,
+        .rows = 1U,
+        .m = lin.m,
+        .k = lin.k,
+        .x_stride = lin.x_stride,
+        .w_stride = lin.w_stride,
+        .y_stride = lin.y_stride,
+        .flags = lin.flags,
+        .split_k = 1U,
+        .residual = add.y,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 2U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_w8_gated(velri_backend_device *dev, const velri_submit_item *items,
+                         const rms_info *norm, vk_arg_writer *args_w, vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_GATED_W8A8 : PIPE_GATED_W8A8];
+    if (!pipe || !args_w) return false;
+    quant_info qrow = {0};
+    const uint32_t p = norm ? 2U : 0U;
+    if (norm) {
+        if (!parse_quant_row(&items[1], &qrow) || norm->rows != 1U || (norm->dim & 15U) != 0U ||
+            qrow.rows != 1U || qrow.k != norm->dim || qrow.x != norm->y ||
+            qrow.x_stride != norm->y_stride || (qrow.x_i8 & 3ULL) != 0ULL) {
+            return false;
+        }
+    }
+    w8_lin_info gate, up;
+    gated_act_info act;
+    if (!items[p + 1U].no_barrier_before ||
+        !parse_w8_decode_linear(&items[p], true, true, &gate) ||
+        !parse_w8_decode_linear(&items[p + 1U], true, true, &up) ||
+        !parse_gated_act_pair(&items[p + 2U], true, &act)) {
+        return false;
+    }
+    if (gate.x != up.x || gate.x_scale != up.x_scale || gate.k != up.k || gate.m != up.m ||
+        act.count != gate.m || act.gate != gate.y || act.up != up.y || act.y != gate.y) {
+        return false;
+    }
+    if (norm && (gate.x != qrow.x_i8 || gate.x_scale != qrow.scale_out || gate.k != qrow.k)) {
+        return false;
+    }
+
+    device_span reads[8];
+    size_t nr = 0U;
+    reads[nr++] = norm ? norm->sp_x : gate.sp_x;
+    if (norm) {
+        if (norm->has_weight) reads[nr++] = norm->sp_w;
+    } else {
+        reads[nr++] = gate.sp_xs;
+    }
+    reads[nr++] = gate.sp_w;
+    reads[nr++] = gate.sp_ws;
+    reads[nr++] = up.sp_w;
+    reads[nr++] = up.sp_ws;
+    if (gate.has_bias) reads[nr++] = gate.sp_bias;
+    if (up.has_bias) reads[nr++] = up.sp_bias;
+
+    device_span writes[5];
+    size_t nw = 0U;
+    writes[nw++] = gate.sp_y;
+    writes[nw++] = up.sp_y;
+    if (norm) {
+        writes[nw++] = norm->sp_y;
+        writes[nw++] = qrow.sp_xi8;
+        writes[nw++] = qrow.sp_scale;
+    }
+    if (!independent(reads, nr, writes, nw)) return false;
+
     const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
-    const uint32_t gx = velri_div_ceil_u32((uint32_t)pairs, threads / dev->subgroup_size);
-    if (gx > dev->max_wg_count[0])
+    const uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(gate.m, threads / dev->subgroup_size));
+    uint32_t flags = (act.act_kind == VELRI_ACT_GELU_TANH) ? 2U : 0U;
+    uint64_t slab_bda = 0ULL;
+    if (norm) {
+        if (norm->unit_offset) flags |= 1U;
+        if (norm->has_weight) flags |= 4U;
+        vk_rms_gated_w8_slab_args *sa = (vk_rms_gated_w8_slab_args *)velri_vk_arg_writer_alloc(
+            args_w, sizeof(*sa), &slab_bda);
+        if (!sa) return false;
+        *sa = (vk_rms_gated_w8_slab_args){
+            .x = norm->x,
+            .norm_w = norm->w,
+            .norm_y = norm->y,
+            .x_i8 = qrow.x_i8,
+            .x_scale = qrow.scale_out,
+            .gate_w = gate.w,
+            .up_w = up.w,
+            .gate_scale = gate.w_scale,
+            .up_scale = up.w_scale,
+            .gate_bias = gate.has_bias ? gate.bias : 0ULL,
+            .up_bias = up.has_bias ? up.bias : 0ULL,
+            .up = up.y,
+            .y = gate.y,
+            .m = gate.m,
+            .k16 = qrow.k / 16U,
+            .eps = norm->eps,
+            .clamp_limit = act.clamp_limit,
+            .flags = flags,
+            .pad = 0U,
+        };
+    } else {
+        vk_gated_w8_slab_args *sa =
+            (vk_gated_w8_slab_args *)velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+        if (!sa) return false;
+        *sa = (vk_gated_w8_slab_args){
+            .x = gate.x,
+            .gate_w = gate.w,
+            .up_w = up.w,
+            .x_scale = gate.x_scale,
+            .gate_scale = gate.w_scale,
+            .up_scale = up.w_scale,
+            .gate_bias = gate.has_bias ? gate.bias : 0ULL,
+            .up_bias = up.has_bias ? up.bias : 0ULL,
+            .up = up.y,
+            .y = gate.y,
+            .m = gate.m,
+            .k16 = gate.k / 16U,
+            .clamp_limit = act.clamp_limit,
+            .flags = flags,
+        };
+    }
+
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = norm ? 6U : 4U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_w8_qkv(velri_backend_device *dev, const velri_submit_item *items,
+                       const rms_info *norm, uint64_t step_params_bda, vk_arg_writer *args_w,
+                       vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_QKV_W8A8 : PIPE_QKV_ROPE_W8A8];
+    if (!pipe || !args_w) return false;
+    quant_info qrow = {0};
+    const uint32_t p = norm ? 2U : 0U;
+    if (norm) {
+        if (!parse_quant_row(&items[1], &qrow) || norm->rows != 1U || (norm->dim & 15U) != 0U ||
+            qrow.rows != 1U || qrow.k != norm->dim || qrow.x != norm->y ||
+            qrow.x_stride != norm->y_stride || (qrow.x_i8 & 3ULL) != 0ULL) {
+            return false;
+        }
+    }
+    w8_lin_info q, k, v;
+    if (!items[p + 1U].no_barrier_before || !items[p + 2U].no_barrier_before ||
+        !parse_w8_decode_linear(&items[p], true, true, &q) ||
+        !parse_w8_decode_linear(&items[p + 1U], true, true, &k) ||
+        !parse_w8_decode_linear(&items[p + 2U], true, true, &v)) {
         return false;
-    if (norm && (!kv.step_params || qr.head_dim > UINT16_MAX || qr.n_heads > UINT16_MAX ||
-                 kr.n_heads > UINT16_MAX))
+    }
+    if (q.x != k.x || q.x != v.x || q.x_scale != k.x_scale || q.x_scale != v.x_scale ||
+        q.k != k.k || q.k != v.k || k.m != v.m) {
         return false;
+    }
+    if (norm && (q.x != qrow.x_i8 || q.x_scale != qrow.scale_out || q.k != qrow.k)) {
+        return false;
+    }
+    rope_info qr, kr;
+    if (!parse_half_rope_f32(&items[p + 3U], q.m, q.y, &qr) ||
+        !parse_half_rope_f32(&items[p + 4U], k.m, k.y, &kr) || qr.head_dim != kr.head_dim ||
+        qr.cos_tbl != kr.cos_tbl || qr.sin_tbl != kr.sin_tbl || qr.pos_offset != kr.pos_offset) {
+        return false;
+    }
+
+    device_span reads[13];
+    size_t nr = 0U;
+    reads[nr++] = norm ? norm->sp_x : q.sp_x;
+    if (norm) {
+        if (norm->has_weight) reads[nr++] = norm->sp_w;
+    } else {
+        reads[nr++] = q.sp_xs;
+    }
+    reads[nr++] = q.sp_w;
+    reads[nr++] = q.sp_ws;
+    reads[nr++] = k.sp_w;
+    reads[nr++] = k.sp_ws;
+    reads[nr++] = v.sp_w;
+    reads[nr++] = v.sp_ws;
+    reads[nr++] = qr.sp_cos;
+    reads[nr++] = qr.sp_sin;
+    if (q.has_bias) reads[nr++] = q.sp_bias;
+    if (k.has_bias) reads[nr++] = k.sp_bias;
+    if (v.has_bias) reads[nr++] = v.sp_bias;
+
+    device_span writes[6];
+    size_t nw = 0U;
+    writes[nw++] = q.sp_y;
+    writes[nw++] = k.sp_y;
+    writes[nw++] = v.sp_y;
+    if (norm) {
+        writes[nw++] = norm->sp_y;
+        writes[nw++] = qrow.sp_xi8;
+        writes[nw++] = qrow.sp_scale;
+    }
+    if (!independent(reads, nr, writes, nw)) return false;
+
+    const uint64_t total_pairs = ((uint64_t)q.m + (uint64_t)k.m + (uint64_t)v.m) / 2ULL;
+    if (total_pairs == 0ULL || total_pairs > (uint64_t)UINT32_MAX) return false;
+    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
+    const uint32_t gx =
+        velri_vk_clamp_gx(dev, velri_div_ceil_u32((uint32_t)total_pairs, threads / dev->subgroup_size));
+
+    uint64_t slab_bda = 0ULL;
+    if (norm) {
+        uint32_t flags = (norm->unit_offset ? 1U : 0U) | (norm->has_weight ? 4U : 0U);
+        vk_rms_qkv_w8_slab_args *sa = (vk_rms_qkv_w8_slab_args *)velri_vk_arg_writer_alloc(
+            args_w, sizeof(*sa), &slab_bda);
+        if (!sa) return false;
+        *sa = (vk_rms_qkv_w8_slab_args){
+            .x = norm->x,
+            .norm_w = norm->w,
+            .norm_y = norm->y,
+            .x_i8 = qrow.x_i8,
+            .x_scale = qrow.scale_out,
+            .qw = q.w,
+            .kw = k.w,
+            .vw = v.w,
+            .q_scale = q.w_scale,
+            .k_scale = k.w_scale,
+            .v_scale = v.w_scale,
+            .q_bias = q.has_bias ? q.bias : 0ULL,
+            .k_bias = k.has_bias ? k.bias : 0ULL,
+            .v_bias = v.has_bias ? v.bias : 0ULL,
+            .q = q.y,
+            .k = k.y,
+            .v = v.y,
+            .cos_tbl = qr.cos_tbl,
+            .sin_tbl = qr.sin_tbl,
+            .step = step_params_bda,
+            .q_pairs = q.m / 2U,
+            .kv_pairs = k.m / 2U,
+            .k16 = qrow.k / 16U,
+            .half_dim = qr.head_dim / 2U,
+            .pos = qr.pos_offset,
+            .flags = flags,
+            .eps = norm->eps,
+            .pad = 0U,
+        };
+    } else {
+        vk_qkv_rope_w8_slab_args *sa = (vk_qkv_rope_w8_slab_args *)velri_vk_arg_writer_alloc(
+            args_w, sizeof(*sa), &slab_bda);
+        if (!sa) return false;
+        *sa = (vk_qkv_rope_w8_slab_args){
+            .x = q.x,
+            .qw = q.w,
+            .kw = k.w,
+            .vw = v.w,
+            .x_scale = q.x_scale,
+            .q_scale = q.w_scale,
+            .k_scale = k.w_scale,
+            .v_scale = v.w_scale,
+            .q_bias = q.has_bias ? q.bias : 0ULL,
+            .k_bias = k.has_bias ? k.bias : 0ULL,
+            .v_bias = v.has_bias ? v.bias : 0ULL,
+            .q = q.y,
+            .k = k.y,
+            .v = v.y,
+            .cos_tbl = qr.cos_tbl,
+            .sin_tbl = qr.sin_tbl,
+            .step = step_params_bda,
+            .q_rows = q.m,
+            .kv_rows = k.m,
+            .k16 = q.k / 16U,
+            .half_dim = qr.head_dim / 2U,
+            .pos = qr.pos_offset,
+            .pad = 0U,
+        };
+    }
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = norm ? 7U : 5U;
+    out->fused = true;
+    return true;
+}
+
+static bool try_rms_quant(velri_backend_device *dev, const velri_submit_item *quant_it,
+                          const rms_info *norm, vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[PIPE_RMS_QUANT];
+    if (!pipe || !norm->has_weight) return false;
+    quant_info q;
+    if (!parse_quant_row(quant_it, &q) || q.rows != norm->rows || q.k != norm->dim ||
+        q.x != norm->y || q.x_stride != norm->y_stride || (q.x_i8 & 3ULL) != 0ULL ||
+        (q.xi8_stride & 3U) != 0ULL) {
+        return false;
+    }
+    const bool inplace = (norm->x == norm->y && (norm->rows == 1U || norm->x_stride == norm->y_stride));
+    if (norm->x == norm->y && !inplace) return false;
+    const device_span reads[] = {norm->sp_w, norm->sp_x};
+    const device_span writes[] = {norm->sp_y, q.sp_xi8, q.sp_scale};
+    if (!independent(reads, inplace ? 1U : 2U, writes, 3U)) return false;
+    if (inplace && (overlap(norm->sp_x, q.sp_xi8) || overlap(norm->sp_x, q.sp_scale))) {
+        return false;
+    }
+    uint32_t gx = velri_vk_clamp_gx(dev, norm->rows);
+    vk_rms_quant_args args = {
+        .x = norm->x,
+        .weight = norm->w,
+        .normalized = norm->y,
+        .quantized = q.x_i8,
+        .scale = q.scale_out,
+        .rows = norm->rows,
+        .dim = norm->dim,
+        .x_stride = norm->x_stride,
+        .y_stride = norm->y_stride,
+        .xi8_stride = q.xi8_stride,
+        .eps = norm->eps,
+        .unit_offset = norm->unit_offset ? 1U : 0U,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 2U;
+    out->fused = true;
+    return true;
+}
+
+/* [RMS] + Q + K + V + RoPE(Q) + RoPE(K) + KV_APPEND (does NOT consume SDPA item; sets
+ * out->fused_sdpa_append = true so the following SDPA skips its stage-0 kv_append). */
+static bool try_dense_qkv_rope_cache(velri_backend_device *dev, const velri_submit_item *items,
+                                     const dense_lin_info *q, const rms_info *norm,
+                                     uint64_t step_params_bda, vk_arg_writer *args_w,
+                                     vk_encoded_dispatch *out) {
+    if (!args_w || q->w_stride != q->k) return false;
+    dense_lin_info k, v;
+    rope_info qr, kr;
+    if (!items[1].no_barrier_before || !items[2].no_barrier_before ||
+        !parse_dense_decode_linear(&items[1], &k) || !parse_dense_decode_linear(&items[2], &v) ||
+        !parse_half_rope_f32(&items[3], q->m, q->y, &qr) ||
+        !parse_half_rope_f32(&items[4], k.m, k.y, &kr)) {
+        return false;
+    }
+    if (q->x != k.x || q->x != v.x || q->k != k.k || q->k != v.k || k.m != v.m ||
+        q->w_fmt != k.w_fmt || q->w_fmt != v.w_fmt || k.w_stride != k.k || v.w_stride != v.k ||
+        qr.head_dim != kr.head_dim || qr.cos_tbl != kr.cos_tbl || qr.sin_tbl != kr.sin_tbl ||
+        qr.pos_offset != kr.pos_offset) {
+        return false;
+    }
+    /* Inspect the immediately following SDPA region to fold its KV cache append. */
+    const velri_submit_item *sdpa_it = &items[5];
+    if (!sdpa_it->region || sdpa_it->region->kind != VELRI_REGION_SDPA) return false;
+    const velri_resolved_region *reg = sdpa_it->region;
+    velri_sdpa_step_args aa;
+    if (velri_region_resolve_sdpa_step(reg, sdpa_it->params, &aa) != VELRI_OK || aa.active_t != 1U) {
+        return false;
+    }
+    uint64_t k_in_bda = 0ULL, v_in_bda = 0ULL, kc_bda = 0ULL, vc_bda = 0ULL;
+    if (!item_in_bda(sdpa_it, 1U, &k_in_bda) || !item_in_bda(sdpa_it, 2U, &v_in_bda) ||
+        !item_out_bda(sdpa_it, 1U, &kc_bda) || !item_out_bda(sdpa_it, 2U, &vc_bda)) {
+        return false;
+    }
+    if (k_in_bda != k.y || v_in_bda != v.y || kc_bda == vc_bda ||
+        reg->raw.attr.sdpa.n_kv_heads != kr.n_heads || aa.d_k != kr.head_dim ||
+        aa.d_v != kr.head_dim || reg->outputs[1].strides[1] != kr.head_dim ||
+        reg->outputs[2].strides[1] != kr.head_dim ||
+        reg->outputs[1].strides[0] != (size_t)kr.n_heads * (size_t)kr.head_dim ||
+        reg->outputs[2].strides[0] != (size_t)kr.n_heads * (size_t)kr.head_dim) {
+        return false;
+    }
+
+    const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
     const int pipe_id = norm ? (f16 ? PIPE_RMS_QKV_F16KV : PIPE_RMS_QKV_F32)
                              : (f16 ? PIPE_QKV_ROPE_CACHE_F16KV : PIPE_QKV_ROPE_CACHE_F32);
     VkPipeline pipe = dev->pipes[pipe_id];
-    if (!pipe)
-        return false;
-    *out = e[5];
+    if (!pipe) return false;
+
+    device_span reads[10];
+    size_t nr = 0U;
+    reads[nr++] = norm ? norm->sp_x : q->sp_x;
+    reads[nr++] = q->sp_w;
+    reads[nr++] = k.sp_w;
+    reads[nr++] = v.sp_w;
+    reads[nr++] = qr.sp_cos;
+    reads[nr++] = qr.sp_sin;
+    if (norm && norm->has_weight) reads[nr++] = norm->sp_w;
+    if (q->has_bias) reads[nr++] = q->sp_bias;
+    if (k.has_bias) reads[nr++] = k.sp_bias;
+    if (v.has_bias) reads[nr++] = v.sp_bias;
+
+    device_span writes[6];
+    size_t nw = 0U;
+    writes[nw++] = q->sp_y;
+    writes[nw++] = k.sp_y;
+    writes[nw++] = v.sp_y;
+    writes[nw++] = output_span(sdpa_it, 1U);
+    writes[nw++] = output_span(sdpa_it, 2U);
+    if (norm) writes[nw++] = norm->sp_y;
+    if (!independent(reads, nr, writes, nw)) return false;
+
+    const uint64_t pairs = ((uint64_t)q->m + (uint64_t)k.m + (uint64_t)v.m) / 2ULL;
+    if (pairs == 0ULL || pairs > (uint64_t)UINT32_MAX) return false;
+    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
+    const uint32_t gx =
+        velri_vk_clamp_gx(dev, velri_div_ceil_u32((uint32_t)pairs, threads / dev->subgroup_size));
+
+    uint64_t slab_bda = 0ULL;
+    vk_qkv_slab_args *sa =
+        (vk_qkv_slab_args *)velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+    if (!sa) return false;
+
+    uint32_t flags = (reg->raw.attr.sdpa.ring_kv ? 2U : 0U);
     if (norm) {
-        const vk_rms_qkv_args normalized = {
-            .x = norm->args.x,
-            .qw = q->w,
-            .kw = k.w,
-            .vw = v.w,
-            .q = q->y,
-            .k = k.y,
-            .v = v.y,
-            .c = qr.cos_tbl,
-            .s = qr.sin_tbl,
-            .k_cache = kv.k_cache,
-            .v_cache = kv.v_cache,
-            .step = kv.step_params,
-            .norm_weight = norm->args.w,
-            .norm_y = norm->args.y,
-            .dims = (qr.head_dim << 16U) | (q->k / 4U),
-            .heads = (kr.n_heads << 16U) | qr.n_heads,
-            .max_ctx = kv.max_ctx,
-            .eps = norm->args.eps,
-        };
-        set_dispatch_stage(&out->stages[0], pipe, &normalized, sizeof(normalized), gx, 1U, 1U);
-        return true;
+        if (norm->unit_offset) flags |= 1U;
+        if (norm->has_weight) flags |= 4U;
     }
-    const vk_qkv_rope_cache_args a = {
-        .x = q->x,
+    *sa = (vk_qkv_slab_args){
+        .x = norm ? norm->x : q->x,
         .qw = q->w,
         .kw = k.w,
         .vw = v.w,
+        .q_bias = q->has_bias ? q->bias : 0ULL,
+        .k_bias = k.has_bias ? k.bias : 0ULL,
+        .v_bias = v.has_bias ? v.bias : 0ULL,
         .q = q->y,
         .k = k.y,
         .v = v.y,
         .c = qr.cos_tbl,
         .s = qr.sin_tbl,
-        .k_cache = kv.k_cache,
-        .v_cache = kv.v_cache,
-        .step = kv.step_params,
+        .k_cache = kc_bda,
+        .v_cache = vc_bda,
+        .step = step_params_bda,
+        .norm_weight = norm ? norm->w : 0ULL,
+        .norm_y = norm ? norm->y : 0ULL,
         .k4 = q->k / 4U,
         .q_heads = qr.n_heads,
         .kv_heads = kr.n_heads,
         .head_dim = kr.head_dim,
-        .max_ctx = kv.max_ctx,
+        .max_ctx = aa.max_ctx,
         .pos = qr.pos_offset,
-        .kv_pos = kv.kv_pos,
+        .kv_pos = aa.kv_pos,
+        .w_fmt = q->w_fmt,
+        .flags = flags,
+        .eps = norm ? norm->eps : 0.0f,
+        .pad = 0U,
     };
-    /* Replace only KV append. Keep decode or Split-KV and its private scratch dependencies. */
-    set_dispatch_stage(&out->stages[0], pipe, &a, sizeof(a), gx, 1U, 1U);
+
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = norm ? 6U : 5U; /* Leaves SDPA as the next item with skip_kv_append=true! */
+    out->fused = true;
+    out->fused_sdpa_append = true;
     return true;
 }
 
-static bool match_gated_act_pair(const velri_backend_device *dev, const vk_encoded_dispatch *e,
-                                 int act_pipe, vk_gated_mlp_args *out_act,
-                                 uint32_t *out_up_idx) {
-    if (!single_stage(dev, e, act_pipe) || !single_stage(dev, e + 1, PIPE_VEC_MUL_F32))
-        return false;
-    vk_activation_args act;
-    vk_vec_mul_args mul;
-    memcpy(&act, e[0].stages[0].pc, sizeof(act));
-    memcpy(&mul, e[1].stages[0].pc, sizeof(mul));
-    if (act.clamp_limit != 0.0f || mul.count != act.count || mul.y != act.y)
-        return false;
-    uint64_t up_ptr = 0ULL;
-    uint32_t up_idx = 0U;
-    if (mul.a == act.y) {
-        up_ptr = mul.b;
-        up_idx = 1U;
-    } else if (mul.b == act.y) {
-        up_ptr = mul.a;
-        up_idx = 0U;
-    } else {
+static bool try_dense_gated_gemv(velri_backend_device *dev, const velri_submit_item *items,
+                                 const dense_lin_info *gate, const rms_info *norm,
+                                 vk_arg_writer *args_w, vk_encoded_dispatch *out) {
+    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_GATED_GEMV_F32 : PIPE_GATED_GEMV_F32];
+    if (!pipe || !args_w) return false;
+    dense_lin_info up;
+    gated_act_info act;
+    if (!items[1].no_barrier_before || !parse_dense_decode_linear(&items[1], &up) ||
+        !parse_gated_act_pair(&items[2], true, &act)) {
         return false;
     }
-    *out_act = (vk_gated_mlp_args){
-        .gate = act.x,
-        .up = up_ptr,
-        .y = mul.y,
-        .count = act.count,
-        .clamp_limit = 0.0f,
-    };
-    if (out_up_idx) *out_up_idx = up_idx;
-    return true;
-}
+    if (gate->x != up.x || gate->m != up.m || gate->k != up.k || gate->w_fmt != up.w_fmt ||
+        gate->w_stride_bytes != up.w_stride_bytes || act.count != gate->m ||
+        act.gate != gate->y || act.up != up.y || act.y != gate->y) {
+        return false;
+    }
 
-static bool gated_act_f32(const velri_backend_device *dev, const velri_submit_item *items,
-                          const vk_encoded_dispatch *e, int act_pipe, int gated_pipe,
-                          vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[gated_pipe];
-    vk_gated_mlp_args act;
-    uint32_t up_idx = 0U;
-    if (!pipe || !match_gated_act_pair(dev, e, act_pipe, &act, &up_idx))
-        return false;
-    const device_span gate_span = input_span(items, 0);
-    const device_span up_span = input_span(items + 1, up_idx);
-    const device_span y_span = output_span(items + 1, 0);
-    const bool inplace_gate = (act.y == act.gate);
-    const device_span reads[] = {up_span, gate_span};
-    if (!independent(reads, inplace_gate ? 1U : 2U, &y_span, 1U))
-        return false;
-    *out = e[1];
-    set_dispatch_stage(&out->stages[0], pipe, &act, sizeof(act), e[0].stages[0].gx, 1U, 1U);
-    return true;
-}
+    device_span reads[6];
+    size_t nr = 0U;
+    reads[nr++] = norm ? norm->sp_x : gate->sp_x;
+    reads[nr++] = gate->sp_w;
+    reads[nr++] = up.sp_w;
+    if (norm && norm->has_weight) reads[nr++] = norm->sp_w;
+    if (gate->has_bias) reads[nr++] = gate->sp_bias;
+    if (up.has_bias) reads[nr++] = up.sp_bias;
 
-static bool add_rms_f32(const velri_backend_device *dev, const velri_submit_item *items,
-                        const vk_encoded_dispatch *e, vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_FUSED_ADD_RMSNORM_F32];
-    if (!pipe || !single_stage(dev, e + 1, PIPE_RMSNORM_F32))
-        return false;
-    vk_vec_axpby_args add;
-    vk_rms_norm_args n;
-    memcpy(&add, e[0].stages[0].pc, sizeof(add));
-    memcpy(&n, e[1].stages[0].pc, sizeof(n));
-    if (!add.has_b || add.a != add.y || add.alpha != 1.0f || add.beta != 1.0f ||
-        n.rows == 0U || n.rows > dev->max_wg_count[0] ||
-        (uint64_t)add.count != (uint64_t)n.rows * (uint64_t)n.dim ||
-        n.x != add.y || n.x_stride != n.dim)
-        return false;
-    const bool alias_delta = (n.y == add.b && n.y_stride == n.dim);
-    const device_span delta_span = input_span(items, 1);
-    const device_span res_span = output_span(items, 0);
-    const device_span y_span = output_span(items + 1, 0);
-    const device_span w_span = n.has_weight ? input_span(items + 1, 1) : (device_span){0};
-    if (n.has_weight && (overlap(w_span, res_span) || overlap(w_span, y_span)))
-        return false;
-    if (overlap(res_span, y_span) || overlap(res_span, delta_span))
-        return false;
-    if (!alias_delta && overlap(delta_span, y_span))
-        return false;
-    const vk_fused_add_rms_norm_args args = {
-        .residual_inout = add.y,
-        .x = add.b,
-        .w = n.w,
-        .y = n.y,
-        .rows = n.rows,
-        .dim = n.dim,
-        .r_stride = n.dim,
-        .x_stride = n.dim,
-        .y_stride = n.y_stride,
-        .eps = n.eps,
-        .has_weight = n.has_weight,
-        .unit_offset = n.unit_offset,
-    };
-    *out = e[1];
-    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), n.rows, 1U, 1U);
-    return true;
-}
+    device_span writes[3];
+    size_t nw = 0U;
+    writes[nw++] = gate->sp_y;
+    writes[nw++] = up.sp_y;
+    if (norm) writes[nw++] = norm->sp_y;
+    if (!independent(reads, nr, writes, nw)) return false;
 
-static bool gated_gemv(velri_backend_device *dev, const velri_submit_item *items,
-                       const vk_encoded_dispatch *e, const vk_linear_args *gate,
-                       const decode_norm *norm, vk_encoded_dispatch *out) {
-    vk_linear_args up;
-    vk_gated_mlp_args act;
-    if (!items[1].no_barrier_before || !dense_gemv(dev, e + 1, &up) ||
-        !match_gated_act_pair(dev, e + 2, PIPE_ACT_SILU_F32, &act, nullptr))
-        return false;
-    if (gate->x != up.x || gate->m != up.m || gate->k != up.k || act.count != gate->m ||
-        gate->y != act.gate || up.y != act.up || act.y != gate->y)
-        return false;
-    const device_span reads[] = {norm ? norm->input : input_span(items, 0), input_span(items, 1),
-                                 input_span(items + 1, 1), norm ? norm->weight : (device_span){0}};
-    const device_span writes[] = {output_span(items, 0), output_span(items + 1, 0),
-                                  norm ? norm->output : (device_span){0}};
-    if (!independent(reads, norm ? 4U : 3U, writes, norm ? 3U : 2U))
-        return false;
-    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_GATED_GEMV_F32 : PIPE_GATED_GEMV_F32];
-    if (!pipe)
-        return false;
-    const vk_gated_gemv_args a = {
-        .x = norm ? norm->args.x : gate->x,
+    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
+    const uint32_t gx =
+        velri_vk_clamp_gx(dev, velri_div_ceil_u32(gate->m, threads / dev->subgroup_size));
+    uint64_t slab_bda = 0ULL;
+    vk_gated_gemv_slab_args *sa =
+        (vk_gated_gemv_slab_args *)velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+    if (!sa) return false;
+
+    uint32_t flags = (act.act_kind == VELRI_ACT_GELU_TANH) ? 2U : 0U;
+    if (norm) {
+        if (norm->unit_offset) flags |= 1U;
+        if (norm->has_weight) flags |= 4U;
+    }
+    *sa = (vk_gated_gemv_slab_args){
+        .x = norm ? norm->x : gate->x,
         .gate_w = gate->w,
         .up_w = up.w,
+        .gate_bias = gate->has_bias ? gate->bias : 0ULL,
+        .up_bias = up.has_bias ? up.bias : 0ULL,
         .up = up.y,
         .y = gate->y,
+        .norm_weight = norm ? norm->w : 0ULL,
+        .norm_y = norm ? norm->y : 0ULL,
         .m = gate->m,
         .k4 = gate->k / 4U,
-        .w_stride4 = gate->w_stride / 4U,
+        .w_stride_bytes = gate->w_stride_bytes,
+        .w_fmt = gate->w_fmt,
+        .flags = flags,
         .clamp_limit = act.clamp_limit,
-        .norm_weight = norm ? norm->args.w : 0U,
-        .norm_y = norm ? norm->args.y : 0U,
-        .eps = norm ? norm->args.eps : 0.0F,
+        .eps = norm ? norm->eps : 0.0f,
+        .pad = 0U,
     };
-    *out = e[0];
-    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
-    const uint32_t gx = velri_div_ceil_u32(gate->m, threads / dev->subgroup_size);
-    set_dispatch_stage(&out->stages[0], pipe, &a, sizeof(a), gx, 1U, 1U);
+
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    memset(out, 0, sizeof(*out));
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = norm ? 5U : 4U;
+    out->fused = true;
     return true;
 }
 
-static bool gemv_residual(velri_backend_device *dev, const velri_submit_item *items,
-                          const vk_encoded_dispatch *e, const vk_linear_args *linear,
-                          vk_encoded_dispatch *out) {
-    if (!single_stage(dev, e + 1, PIPE_VEC_AXPBY_F32))
-        return false;
-    vk_vec_axpby_args add;
-    memcpy(&add, e[1].stages[0].pc, sizeof(add));
-    if (add.a != add.y || add.b != linear->y || add.alpha != 1.0F || add.beta != 1.0F ||
-        add.count != linear->m)
-        return false;
-    const device_span reads[] = {input_span(items, 0), input_span(items, 1)};
-    const device_span writes[] = {output_span(items, 0), output_span(items + 1, 0)};
-    if (!independent(reads, 2, writes, 2))
-        return false;
+static bool try_dense_gemv_residual(velri_backend_device *dev, const velri_submit_item *items,
+                                    const dense_lin_info *lin, vk_encoded_dispatch *out) {
     VkPipeline pipe = dev->pipes[PIPE_GEMV_RESIDUAL_F32];
-    if (!pipe)
+    if (!pipe) return false;
+    axpby_info add;
+    if (!parse_axpby_add_inplace(&items[1], &add) || add.b != lin->y || add.count != lin->m) {
         return false;
-    const vk_gemv_residual_args a = {
-        .x = linear->x,
-        .w = linear->w,
-        .y = linear->y,
-        .residual = add.a,
-        .k4 = linear->k / 4U,
-        .m = linear->m,
-    };
-    *out = e[0];
-    set_dispatch_stage(&out->stages[0], pipe, &a, sizeof(a), e->stages[0].gx, 1U, 1U);
-    return true;
-}
+    }
+    device_span reads[3] = {lin->sp_x, lin->sp_w, lin->sp_bias};
+    size_t nr = lin->has_bias ? 3U : 2U;
+    device_span writes[2] = {lin->sp_y, add.sp_y};
+    if (!independent(reads, nr, writes, 2U)) return false;
 
-/* Quantize once per workgroup. Group zero also publishes both original outputs
- * for any later consumer of the quantized row or its scale. */
-static bool quantized_gemv(const velri_backend_device *dev, const velri_submit_item *items,
-                           const vk_encoded_dispatch *e, vk_encoded_dispatch *out) {
-    if (!single_stage(dev, e + 1, PIPE_GEMV_W8A8))
-        return false;
-    vk_quantize_row_args q;
-    vk_linear_args linear;
-    memcpy(&q, e[0].stages[0].pc, sizeof(q));
-    memcpy(&linear, e[1].stages[0].pc, sizeof(linear));
-    if (q.rows != 1U || linear.rows != 1U || q.k != linear.k || q.k > 8192U ||
-        ((q.k | linear.w_stride) & 15U) || ((q.x | linear.w) & 15U) || (q.x_i8 & 3U) ||
-        q.x_i8 != linear.x || q.scale_out != linear.x_scale || !linear.w_scale || linear.bias)
-        return false;
-    VkPipeline pipe = dev->pipes[q.k <= 2048U ? PIPE_QUANT_GEMV_W8A8 : PIPE_QUANT_GEMV_W8A8_8K];
-    if (!pipe)
-        return false;
-
-    const device_span reads[] = {input_span(items, 0), input_span(items + 1, 1),
-                                 input_span(items + 1, 4)};
-    const device_span writes[] = {output_span(items, 0), output_span(items, 1),
-                                  output_span(items + 1, 0)};
-    if (!independent(reads, 3U, writes, 3U))
-        return false;
-    uint32_t gx = velri_div_ceil_u32(linear.m, 2U * (VK_ROW_WG_SIZE / dev->subgroup_size));
-    if (gx > dev->max_wg_count[0]) return false;
-    const vk_quant_gemv_args args = {
-        .x = q.x, .x_i8 = q.x_i8, .scale_out = q.scale_out,
-        .weights = linear.w, .weight_scale = linear.w_scale, .y = linear.y,
-        .channels = linear.m, .k4 = q.k / 4U, .stride16 = linear.w_stride / 16U,
+    uint32_t warps_per_wg = VK_GEMV_WG_SIZE / dev->subgroup_size;
+    uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(lin->m, warps_per_wg));
+    vk_gemv_residual_args args = {
+        .x = lin->x,
+        .w = lin->w,
+        .bias = lin->has_bias ? lin->bias : 0ULL,
+        .y = lin->y,
+        .residual = add.y,
+        .k4 = lin->k / 4U,
+        .m = lin->m,
+        .w_stride_bytes = lin->w_stride_bytes,
+        .w_fmt = lin->w_fmt,
+        .grid_x = gx,
+        .pad = 0U,
     };
-    *out = e[1];
+    memset(out, 0, sizeof(*out));
     set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    out->consumed = 2U;
+    out->fused = true;
     return true;
 }
 
-static bool match_quant_after_norm(const velri_backend_device *dev,
-                                   const vk_encoded_dispatch *e_quant, const decode_norm *norm,
-                                   bool single_row_only, vk_quantize_row_args *q) {
-    if (!single_stage(dev, e_quant, PIPE_QUANTIZE_ROW_F32_I8))
-        return false;
-    memcpy(q, e_quant->stages[0].pc, sizeof(*q));
-    const vk_rms_norm_args *n = &norm->args;
-    if ((single_row_only && (n->rows != 1U || (n->dim & 15U) != 0U)) ||
-        q->rows != n->rows || q->k != n->dim || q->x != n->y || q->x_stride != n->y_stride ||
-        (q->x_i8 & 3U) != 0U)
-        return false;
-    return single_row_only || (q->xi8_stride & 3U) == 0U;
-}
-
-static bool rms_quantize(const velri_backend_device *dev, const velri_submit_item *quant,
-                         const vk_encoded_dispatch *encoded, const decode_norm *norm,
-                         vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_RMS_QUANT];
-    vk_quantize_row_args q;
-    if (!pipe || !match_quant_after_norm(dev, encoded, norm, false, &q))
-        return false;
-    const vk_rms_norm_args *n = &norm->args;
-    /* Every lane reads its own input before writing the same elements for in-place RMS. */
-    const bool inplace = (n->x == n->y && (n->rows == 1U || n->x_stride == n->y_stride));
-    if (n->x == n->y && !inplace)
-        return false;
-    const device_span qi_span = output_span(quant, 0);
-    const device_span qs_span = output_span(quant, 1);
-    const device_span reads[] = {norm->weight, norm->input};
-    const device_span writes[] = {norm->output, qi_span, qs_span};
-    if (!independent(reads, inplace ? 1U : 2U, writes, 3U))
-        return false;
-    if (inplace && (overlap(norm->input, qi_span) || overlap(norm->input, qs_span)))
-        return false;
-    const vk_rms_quant_args args = {
-        .x = n->x, .weight = n->w, .normalized = n->y, .quantized = q.x_i8, .scale = q.scale_out,
-        .rows = n->rows, .dim = n->dim, .x_stride = n->x_stride, .y_stride = n->y_stride,
-        .xi8_stride = q.xi8_stride, .eps = n->eps,
-    };
-    *out = *encoded;
-    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), n->rows, 1U, 1U);
-    return true;
-}
-
-static bool add_rms_quantize(const velri_backend_device *dev, const velri_submit_item *items,
-                             const vk_encoded_dispatch *e, vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_ADD_RMS_QUANT];
-    decode_norm norm;
-    vk_quantize_row_args q;
-    if (!pipe || !read_norm(dev, items + 1, e + 1, true, &norm) ||
-        !match_quant_after_norm(dev, e + 2, &norm, false, &q))
-        return false;
-    vk_vec_axpby_args add;
-    memcpy(&add, e[0].stages[0].pc, sizeof(add));
-    const vk_rms_norm_args *n = &norm.args;
-    if (!add.has_b || add.a != add.y || add.alpha != 1.0F || add.beta != 1.0F ||
-        (uint64_t)add.count != (uint64_t)n->rows * (uint64_t)n->dim ||
-        n->x != add.y || n->x_stride != n->dim || (add.b & 15U))
-        return false;
-    const bool alias_delta = (n->y == add.b && n->y_stride == n->dim);
-    const device_span delta_span = input_span(items, 1);
-    const device_span res_span = output_span(items, 0);
-    const device_span qi_span = output_span(items + 2, 0);
-    const device_span qs_span = output_span(items + 2, 1);
-    const device_span reads[] = {norm.weight, delta_span};
-    const device_span writes[] = {res_span, norm.output, qi_span, qs_span};
-    if (!independent(reads, alias_delta ? 1U : 2U, writes, 4U))
-        return false;
-    if (alias_delta && (overlap(delta_span, res_span) || overlap(delta_span, qi_span) ||
-                        overlap(delta_span, qs_span)))
-        return false;
-    const vk_add_rms_quant_args args = {
-        .residual = add.y, .delta = add.b, .weight = n->w, .normalized = n->y,
-        .quantized = q.x_i8, .scale = q.scale_out, .rows = n->rows, .dim = n->dim,
-        .y_stride = n->y_stride, .xi8_stride = q.xi8_stride, .eps = n->eps,
-    };
-    *out = e[2];
-    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), n->rows, 1U, 1U);
-    return true;
-}
-
-static bool gated_silu_quantize(const velri_backend_device *dev, const velri_submit_item *items,
-                                const vk_encoded_dispatch *e, vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_GATED_SILU_QUANT];
-    vk_gated_mlp_args act;
-    uint32_t up_idx = 0U;
-    if (!pipe || !match_gated_act_pair(dev, e, PIPE_ACT_SILU_F32, &act, &up_idx) ||
-        !single_stage(dev, e + 2, PIPE_QUANTIZE_ROW_F32_I8))
-        return false;
-    vk_quantize_row_args q;
-    memcpy(&q, e[2].stages[0].pc, sizeof(q));
-    if (q.rows == 0U || q.rows > dev->max_wg_count[0] ||
-        (uint64_t)act.count != (uint64_t)q.rows * (uint64_t)q.k ||
-        q.x != act.y || q.x_stride != q.k ||
-        ((q.k | q.xi8_stride) & 3U) || ((act.gate | act.up | act.y) & 15U) || (q.x_i8 & 3U))
-        return false;
-    const device_span gate_span = input_span(items, 0);
-    const device_span up_span = input_span(items + 1, up_idx);
-    const device_span y_span = output_span(items + 1, 0);
-    const device_span qi_span = output_span(items + 2, 0);
-    const device_span qs_span = output_span(items + 2, 1);
-    const bool inplace_gate = (act.y == act.gate);
-    const device_span reads[] = {up_span, gate_span};
-    const device_span writes[] = {y_span, qi_span, qs_span};
-    if (!independent(reads, inplace_gate ? 1U : 2U, writes, 3U))
-        return false;
-    if (inplace_gate && (overlap(gate_span, qi_span) || overlap(gate_span, qs_span)))
-        return false;
-    const vk_gated_silu_quant_args args = {
-        .gate = act.gate, .up = act.up, .y = act.y, .x_i8 = q.x_i8, .scale_out = q.scale_out,
-        .rows = q.rows, .k = q.k, .xi8_stride = q.xi8_stride, .clamp_limit = act.clamp_limit,
-    };
-    *out = e[2];
-    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), q.rows, 1U, 1U);
-    return true;
-}
-
-static bool quantized_projection(const velri_backend_device *dev, const vk_encoded_dispatch *e,
-                                 vk_linear_args *linear) {
-    if (!single_stage(dev, e, PIPE_GEMV_W8A8)) return false;
-    memcpy(linear, e->stages[0].pc, sizeof(*linear));
-    return linear->rows == 1U && linear->k == linear->w_stride && !(linear->k & 15U) &&
-           !((linear->x | linear->w) & 15U) &&
-           linear->flags == (VELRI_EP_FLAG_X_SCALE | VELRI_EP_FLAG_W_SCALE);
-}
-
-static bool rel_f32_i32(uint64_t ptr, uint64_t base, int32_t *out) {
-    uint64_t d = (ptr >= base) ? (ptr - base) : (base - ptr);
-    if ((d & 3ULL) != 0ULL || (d >> 2) > (uint64_t)INT32_MAX) return false;
-    *out = (ptr >= base) ? (int32_t)(d >> 2) : -(int32_t)(d >> 2);
-    return true;
-}
-
-static bool pack_out_offsets(const uint64_t *ptrs, size_t n, uint64_t *out_min, uint32_t *offs) {
-    uint64_t lo = ptrs[0], hi = ptrs[0];
-    for (size_t i = 1U; i < n; ++i) {
-        if (ptrs[i] < lo) lo = ptrs[i];
-        if (ptrs[i] > hi) hi = ptrs[i];
+uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
+                                 uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
+                                 vk_encoded_dispatch *out) {
+    if (!dev || !items || count < 2U || !out || items[0].region || !items[0].op) {
+        return 0U;
     }
-    if (hi - lo > UINT32_MAX) return false;
-    *out_min = lo;
-    for (size_t i = 0U; i < n; ++i) offs[i] = (uint32_t)(ptrs[i] - lo);
-    return true;
-}
+    const velri_op_kind k0 = items[0].op->kind;
 
-/* Match [Gate, Up, ACT_SILU, VEC_MUL] or [RMS, Quant, Gate, Up, ACT_SILU, VEC_MUL] on W8A8 decode. */
-static bool fuse_w8_gated(const velri_backend_device *dev, const velri_submit_item *items,
-                          const vk_encoded_dispatch *e, const decode_norm *norm,
-                          vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_GATED_W8A8 : PIPE_GATED_W8A8];
-    if (!pipe) return false;
-
-    vk_quantize_row_args qrow = {0};
-    const uint32_t p = norm ? 2U : 0U;
-    if (norm && !match_quant_after_norm(dev, e + 1, norm, true, &qrow))
-        return false;
-
-    vk_linear_args gate, up;
-    vk_gated_mlp_args act;
-    if (!items[p + 1U].no_barrier_before ||
-        !quantized_projection(dev, e + p, &gate) || !quantized_projection(dev, e + p + 1U, &up) ||
-        !match_gated_act_pair(dev, e + p + 2U, PIPE_ACT_SILU_F32, &act, nullptr))
-        return false;
-    if (gate.x != up.x || gate.x_scale != up.x_scale || gate.k != up.k || gate.m != up.m ||
-        act.count != gate.m || act.gate != gate.y || act.up != up.y || act.y != gate.y)
-        return false;
-    if (norm && (gate.x != qrow.x_i8 || gate.x_scale != qrow.scale_out || gate.k != qrow.k))
-        return false;
-
-    const device_span reads[] = {norm ? norm->input : input_span(items + p, 0),
-                                 norm ? norm->weight : input_span(items + p, 3),
-                                 input_span(items + p, 1),
-                                 input_span(items + p, 4),
-                                 input_span(items + p + 1U, 1),
-                                 input_span(items + p + 1U, 4)};
-    const device_span writes[] = {output_span(items + p, 0),
-                                  output_span(items + p + 1U, 0),
-                                  norm ? norm->output : (device_span){0},
-                                  norm ? output_span(items + 1, 0) : (device_span){0},
-                                  norm ? output_span(items + 1, 1) : (device_span){0}};
-    if (!independent(reads, 6U, writes, norm ? 5U : 2U))
-        return false;
-
-    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
-    const uint32_t gx = velri_div_ceil_u32(gate.m, threads / dev->subgroup_size);
-    if (gx > dev->max_wg_count[0]) return false;
-
-    *out = e[0];
-    if (norm) {
-        const vk_rms_gated_w8_args args = {
-            .x = norm->args.x, .norm_w = norm->args.w, .norm_y = norm->args.y,
-            .x_i8 = qrow.x_i8, .x_scale = qrow.scale_out,
-            .gate_w = gate.w, .up_w = up.w, .gate_scale = gate.w_scale, .up_scale = up.w_scale,
-            .up = up.y, .y = gate.y, .m = gate.m, .k16 = qrow.k / 16U,
-            .eps = norm->args.eps, .clamp_limit = act.clamp_limit,
-        };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
-    } else {
-        const vk_gated_w8_args args = {
-            .x = gate.x, .gate_w = gate.w, .up_w = up.w, .x_scale = gate.x_scale,
-            .gate_scale = gate.w_scale, .up_scale = up.w_scale, .up = up.y, .y = gate.y,
-            .m = gate.m, .k16 = gate.k / 16U, .clamp_limit = act.clamp_limit,
-        };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
-    }
-    return true;
-}
-
-/* Match [Q, K, V, RoPE(Q), RoPE(K)] or [RMS, Quant, Q, K, V, RoPE(Q), RoPE(K)] on W8A8 decode. */
-static bool fuse_w8_qkv(const velri_backend_device *dev, const velri_submit_item *items,
-                        const vk_encoded_dispatch *e, const decode_norm *norm,
-                        vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[norm ? PIPE_RMS_QKV_W8A8 : PIPE_QKV_ROPE_W8A8];
-    if (!pipe) return false;
-
-    vk_quantize_row_args qrow = {0};
-    const uint32_t p = norm ? 2U : 0U;
-    if (norm && !match_quant_after_norm(dev, e + 1, norm, true, &qrow))
-        return false;
-
-    vk_linear_args q, k, v;
-    if (!items[p + 1U].no_barrier_before || !items[p + 2U].no_barrier_before ||
-        !quantized_projection(dev, e + p, &q) || !quantized_projection(dev, e + p + 1U, &k) ||
-        !quantized_projection(dev, e + p + 2U, &v))
-        return false;
-    if (q.x != k.x || q.x != v.x || q.x_scale != k.x_scale || q.x_scale != v.x_scale ||
-        q.k != k.k || q.k != v.k || k.m != v.m || q.k / 16U > UINT16_MAX)
-        return false;
-    if (norm && (q.x != qrow.x_i8 || q.x_scale != qrow.scale_out || q.k != qrow.k))
-        return false;
-
-    vk_rope_args qr, kr;
-    if (!half_rope(dev, e + p + 3U, &q, &qr) || !half_rope(dev, e + p + 4U, &k, &kr) ||
-        qr.head_dim != kr.head_dim || qr.head_dim / 2U > UINT16_MAX ||
-        qr.cos_tbl != kr.cos_tbl || qr.sin_tbl != kr.sin_tbl ||
-        qr.pos_offset != kr.pos_offset || qr.step_params != kr.step_params)
-        return false;
-
-    const device_span reads[] = {norm ? norm->input : input_span(items + p, 0),
-                                 norm ? norm->weight : input_span(items + p, 3),
-                                 input_span(items + p, 1),
-                                 input_span(items + p, 4),
-                                 input_span(items + p + 1U, 1),
-                                 input_span(items + p + 1U, 4),
-                                 input_span(items + p + 2U, 1),
-                                 input_span(items + p + 2U, 4),
-                                 input_span(items + p + 3U, 1),
-                                 input_span(items + p + 3U, 2)};
-    const device_span writes[] = {output_span(items + p, 0),
-                                  output_span(items + p + 1U, 0),
-                                  output_span(items + p + 2U, 0),
-                                  norm ? norm->output : (device_span){0},
-                                  norm ? output_span(items + 1, 0) : (device_span){0},
-                                  norm ? output_span(items + 1, 1) : (device_span){0}};
-    if (!independent(reads, 10U, writes, norm ? 6U : 3U))
-        return false;
-
-    const uint64_t total_pairs = ((uint64_t)q.m + k.m + v.m) / 2U;
-    if (total_pairs > UINT32_MAX) return false;
-    const uint32_t threads = norm ? VK_ROW_WG_SIZE : VK_GEMV_WG_SIZE;
-    const uint32_t gx = velri_div_ceil_u32((uint32_t)total_pairs, threads / dev->subgroup_size);
-    if (gx > dev->max_wg_count[0]) return false;
-
-    *out = e[0];
-    if (norm) {
-        uint32_t q_pairs = q.m / 2U, kv_pairs = k.m / 2U;
-        int32_t sin_off = 0, k_sc_off = 0, v_sc_off = 0;
-        const uint64_t out_ptrs[6] = {norm->args.y, qrow.x_i8, qrow.scale_out, q.y, k.y, v.y};
-        uint64_t out_min = 0ULL;
-        uint32_t offs[6];
-        if (q_pairs > UINT16_MAX || kv_pairs > UINT16_MAX ||
-            !rel_f32_i32(qr.sin_tbl, qr.cos_tbl, &sin_off) ||
-            !rel_f32_i32(k.w_scale, q.w_scale, &k_sc_off) ||
-            !rel_f32_i32(v.w_scale, q.w_scale, &v_sc_off) ||
-            !pack_out_offsets(out_ptrs, 6U, &out_min, offs))
-            return false;
-        const vk_rms_qkv_w8_args args = {
-            .x = norm->args.x, .norm_w = norm->args.w, .qw = q.w, .kw = k.w, .vw = v.w,
-            .q_scale = q.w_scale, .out_base = out_min, .cos_tbl = qr.cos_tbl, .step = qr.step_params,
-            .sin_off = (uint32_t)sin_off, .k_scale_off = (uint32_t)k_sc_off,
-            .v_scale_off = (uint32_t)v_sc_off, .norm_y_off = offs[0], .xi8_off = offs[1],
-            .xscale_off = offs[2], .q_off = offs[3], .k_off = offs[4], .v_off = offs[5],
-            .q_kv_pairs = q_pairs | (kv_pairs << 16U),
-            .dims = (qrow.k / 16U) | ((qr.head_dim / 2U) << 16U),
-            .pos = qr.pos_offset, .eps = norm->args.eps,
-        };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
-    } else {
-        const vk_qkv_rope_w8_args args = {
-            .x = q.x, .qw = q.w, .kw = k.w, .vw = v.w, .x_scale = q.x_scale,
-            .q_scale = q.w_scale, .k_scale = k.w_scale, .v_scale = v.w_scale,
-            .q = q.y, .k = k.y, .v = v.y, .q_rows = q.m, .kv_rows = k.m,
-            .cos_tbl = qr.cos_tbl, .sin_tbl = qr.sin_tbl, .step = qr.step_params,
-            .dims = ((qr.head_dim / 2U) << 16U) | (q.k / 16U), .pos = qr.pos_offset,
-        };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
-    }
-    return true;
-}
-
-/* Merge a projection followed by an in-place residual addition. All original
- * outputs, including a fused quantizer's row and scale, remain observable. */
-static bool add_projection_residual(const velri_backend_device *dev, const velri_submit_item *items,
-                                    const vk_encoded_dispatch *e, uint32_t n, vk_encoded_dispatch *out) {
-    if (!single_stage(dev, e + n, PIPE_VEC_AXPBY_F32))
-        return false;
-    vk_vec_axpby_args add;
-    memcpy(&add, e[n].stages[0].pc, sizeof(add));
-    vk_linear_args linear;
-    memcpy(&linear, e[n - 1U].stages[0].pc, sizeof(linear));
-    if (linear.rows != 1U || linear.bias || add.a != add.y || add.b != linear.y || !add.has_b ||
-        add.count != linear.m || add.alpha != 1.0f || add.beta != 1.0f)
-        return false;
-    device_span residual = output_span(items + n, 0);
-    for (uint32_t op = 0; op < n; ++op) {
-        const velri_submit_item *item = items + op;
-        for (uint32_t i = 0; i < item->num_inputs; ++i) {
-            if (velri_submit_item_input_present(item, i) && overlap(residual, input_span(item, i)))
-                return false;
+    if (k0 == VELRI_OP_VEC_AXPBY) {
+        if (dev->subgroup_size == 32U && count >= 3U && try_add_rms_quant(dev, items, out)) {
+            return out->consumed;
         }
-        for (uint32_t i = 0; i < item->num_outputs; ++i) {
-            if (overlap(residual, output_span(item, i)))
-                return false;
+        return try_add_rms_f32(dev, items, out) ? out->consumed : 0U;
+    }
+    if (k0 == VELRI_OP_ACTIVATION) {
+        if (dev->subgroup_size == 32U && count >= 3U && try_gated_act_quant(dev, items, out)) {
+            return out->consumed;
         }
+        return try_gated_act_f32(dev, items, out) ? out->consumed : 0U;
     }
-    if (n == 2U) {
-        vk_quant_gemv_args args;
-        memcpy(&args, out->stages[0].pc, sizeof(args));
-        args.residual = add.y;
-        memcpy(out->stages[0].pc, &args, sizeof(args));
-    } else {
-        linear.residual = add.y;
-        *out = *e;
-        memcpy(out->stages[0].pc, &linear, sizeof(linear));
-    }
-    return true;
-}
-
-uint32_t velri_vk_fuse_decode(velri_backend_device *dev, const velri_submit_item *items,
-                              const vk_encoded_dispatch *e, uint32_t count,
-                              vk_encoded_dispatch *out) {
-    if (count < 2U)
-        return 0U;
-    if (single_stage(dev, e, PIPE_VEC_AXPBY_F32)) {
-        if (dev->subgroup_size == 32U && count >= 3U && add_rms_quantize(dev, items, e, out))
-            return 3U;
-        return add_rms_f32(dev, items, e, out) ? 2U : 0U;
-    }
-    if (single_stage(dev, e, PIPE_ACT_SILU_F32)) {
-        if (dev->subgroup_size == 32U && count >= 3U && gated_silu_quantize(dev, items, e, out))
-            return 3U;
-        return gated_act_f32(dev, items, e, PIPE_ACT_SILU_F32, PIPE_GATED_SILU_F32, out) ? 2U : 0U;
-    }
-    if (single_stage(dev, e, PIPE_ACT_GELU_F32)) {
-        return gated_act_f32(dev, items, e, PIPE_ACT_GELU_F32, PIPE_GATED_GELU_F32, out) ? 2U : 0U;
-    }
-    if (dev->subgroup_size != 32U)
-        return 0U;
-    if (single_stage(dev, e, PIPE_QUANTIZE_ROW_F32_I8)) {
-        if (!quantized_gemv(dev, items, e, out)) return 0U;
-        return count >= 3U && add_projection_residual(dev, items, e, 2U, out) ? 3U : 2U;
-    }
-    if (single_stage(dev, e, PIPE_GEMV_W8A8)) {
-        if (add_projection_residual(dev, items, e, 1U, out)) return 2U;
-        if (count >= 4U && fuse_w8_gated(dev, items, e, nullptr, out)) return 4U;
-        if (count >= 5U && fuse_w8_qkv(dev, items, e, nullptr, out)) return 5U;
+    if (dev->subgroup_size != 32U) {
         return 0U;
     }
-    decode_norm previous;
-    const decode_norm *norm = nullptr;
-    if (read_norm(dev, items, e, true, &previous)) {
-        if (count >= 7U && fuse_w8_qkv(dev, items, e, &previous, out))
-            return 7U;
-        if (count >= 6U && fuse_w8_gated(dev, items, e, &previous, out))
-            return 6U;
-        if (rms_quantize(dev, items + 1, e + 1, &previous, out))
-            return 2U;
-        if (previous.args.rows != 1U || count < 5U)
+    if (k0 == VELRI_OP_QUANTIZE_ROW) {
+        return try_quant_gemv_w8a8(dev, items, count, out) ? out->consumed : 0U;
+    }
+    if (k0 == VELRI_OP_LINEAR) {
+        if (items[0].op->inputs[1].dtype == VELRI_DTYPE_I8) {
+            if (try_w8_gemv_residual(dev, items, out)) return out->consumed;
+            if (count >= 4U && try_w8_gated(dev, items, nullptr, args_w, out)) return out->consumed;
+            if (count >= 5U && try_w8_qkv(dev, items, nullptr, step_params_bda, args_w, out)) {
+                return out->consumed;
+            }
             return 0U;
-        norm = &previous;
-        ++items;
-        ++e;
-        --count;
+        }
+        dense_lin_info first;
+        if (!parse_dense_decode_linear(&items[0], &first)) return 0U;
+        if (count >= 6U &&
+            try_dense_qkv_rope_cache(dev, items, &first, nullptr, step_params_bda, args_w, out)) {
+            return out->consumed;
+        }
+        if (count >= 4U && try_dense_gated_gemv(dev, items, &first, nullptr, args_w, out)) {
+            return out->consumed;
+        }
+        return try_dense_gemv_residual(dev, items, &first, out) ? out->consumed : 0U;
     }
-    vk_linear_args first;
-    if (!dense_gemv(dev, e, &first) ||
-        (norm && (norm->args.y != first.x || norm->args.dim != first.k)))
-        return 0U;
-    if (count >= 6U && qkv_rope_cache(dev, items, e, &first, norm, out))
-        return norm ? 7U : 6U;
-    if (count >= 4U && gated_gemv(dev, items, e, &first, norm, out))
-        return norm ? 5U : 4U;
-    return !norm && gemv_residual(dev, items, e, &first, out) ? 2U : 0U;
+    if (k0 == VELRI_OP_RMSNORM) {
+        rms_info norm;
+        if (!parse_rms_f32(&items[0], false, false, &norm)) return 0U;
+        if (norm.rows == 1U) {
+            if (count >= 7U && try_w8_qkv(dev, items, &norm, step_params_bda, args_w, out)) {
+                return out->consumed;
+            }
+            if (count >= 6U && try_w8_gated(dev, items, &norm, args_w, out)) {
+                return out->consumed;
+            }
+        }
+        if (try_rms_quant(dev, &items[1], &norm, out)) {
+            return out->consumed;
+        }
+        if (norm.rows != 1U || count < 5U) {
+            return 0U;
+        }
+        dense_lin_info first;
+        if (!parse_dense_decode_linear(&items[1], &first) || norm.y != first.x ||
+            norm.dim != first.k) {
+            return 0U;
+        }
+        if (count >= 7U && try_dense_qkv_rope_cache(dev, items + 1, &first, &norm, step_params_bda,
+                                                    args_w, out)) {
+            return out->consumed;
+        }
+        if (count >= 5U && try_dense_gated_gemv(dev, items + 1, &first, &norm, args_w, out)) {
+            return out->consumed;
+        }
+    }
+    return 0U;
+}
+
+/* ---- Planner Scratch Lifetime Extension Hook ---- */
+
+static inline void vk_touch_lifetime(uint32_t sid, uint32_t step, uint32_t *first_use,
+                                     uint32_t *last_use) {
+    if (step < first_use[sid]) first_use[sid] = step;
+    if (step > last_use[sid]) last_use[sid] = step;
+}
+
+static bool vk_match_op_kinds(const velri_lifetime_step *steps, uint32_t num_steps, uint32_t start,
+                              const velri_op_kind *kinds, uint32_t count) {
+    if (start + count > num_steps) {
+        return false;
+    }
+    for (uint32_t k = 0U; k < count; ++k) {
+        if (steps[start + k].is_region || steps[start + k].op->kind != kinds[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_dense_decode_weight(velri_dtype dt) {
+    return dt == VELRI_DTYPE_F32 || dt == VELRI_DTYPE_F16 || dt == VELRI_DTYPE_BF16;
+}
+
+void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
+                                    const velri_lifetime_step *steps, uint32_t num_steps,
+                                    uint32_t step_base, uint32_t *first_use, uint32_t *last_use) {
+    (void)dev;
+    if (!steps || num_steps < 2U || !first_use || !last_use) {
+        return;
+    }
+    static const velri_op_kind k_act_mul_q[3] = {
+        VELRI_OP_ACTIVATION, VELRI_OP_VEC_MUL, VELRI_OP_QUANTIZE_ROW,
+    };
+    static const velri_op_kind k_rms_gated_w8[6] = {
+        VELRI_OP_RMSNORM, VELRI_OP_QUANTIZE_ROW, VELRI_OP_LINEAR,
+        VELRI_OP_LINEAR,  VELRI_OP_ACTIVATION,   VELRI_OP_VEC_MUL,
+    };
+    static const velri_op_kind k_rms_qkv_w8[7] = {
+        VELRI_OP_RMSNORM, VELRI_OP_QUANTIZE_ROW, VELRI_OP_LINEAR, VELRI_OP_LINEAR,
+        VELRI_OP_LINEAR,  VELRI_OP_ROPE,         VELRI_OP_ROPE,
+    };
+    static const velri_op_kind k_rms_gated_dense[5] = {
+        VELRI_OP_RMSNORM, VELRI_OP_LINEAR, VELRI_OP_LINEAR, VELRI_OP_ACTIVATION, VELRI_OP_VEC_MUL,
+    };
+    static const velri_op_kind k_rms_qkv_dense[6] = {
+        VELRI_OP_RMSNORM, VELRI_OP_LINEAR, VELRI_OP_LINEAR,
+        VELRI_OP_LINEAR,  VELRI_OP_ROPE,   VELRI_OP_ROPE,
+    };
+
+    for (uint32_t i = 0U; i + 1U < num_steps; ++i) {
+        const velri_lifetime_step *a = &steps[i];
+        const velri_lifetime_step *b = &steps[i + 1U];
+        if (a->is_region || b->is_region) {
+            continue;
+        }
+        if (vk_match_op_kinds(steps, num_steps, i, k_act_mul_q, 3U)) {
+            const velri_lifetime_step *q = &steps[i + 2U];
+            if (a->out_storage_idx[0] == b->in_storage_idx[0] &&
+                b->out_storage_idx[0] == q->in_storage_idx[0] && b->op->input_present[1]) {
+                vk_touch_lifetime(b->in_storage_idx[1], step_base + i + 2U, first_use, last_use);
+            }
+        }
+        if (a->op->kind == VELRI_OP_QUANTIZE_ROW && b->op->kind == VELRI_OP_LINEAR &&
+            b->op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            a->out_storage_idx[0] == b->in_storage_idx[0]) {
+            vk_touch_lifetime(a->in_storage_idx[0], step_base + i + 1U, first_use, last_use);
+        }
+        if (vk_match_op_kinds(steps, num_steps, i, k_rms_gated_w8, 6U) &&
+            a->out_storage_idx[0] == b->in_storage_idx[0] &&
+            steps[i + 2U].op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            steps[i + 3U].op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            steps[i + 2U].in_storage_idx[0] == b->out_storage_idx[0] &&
+            steps[i + 3U].in_storage_idx[0] == b->out_storage_idx[0]) {
+            vk_touch_lifetime(a->in_storage_idx[0], step_base + i + 5U, first_use, last_use);
+            vk_touch_lifetime(a->out_storage_idx[0], step_base + i + 5U, first_use, last_use);
+        }
+        if (vk_match_op_kinds(steps, num_steps, i, k_rms_qkv_w8, 7U) &&
+            a->out_storage_idx[0] == b->in_storage_idx[0] &&
+            steps[i + 2U].op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            steps[i + 3U].op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            steps[i + 4U].op->inputs[1].dtype == VELRI_DTYPE_I8 &&
+            steps[i + 2U].in_storage_idx[0] == b->out_storage_idx[0] &&
+            steps[i + 3U].in_storage_idx[0] == b->out_storage_idx[0] &&
+            steps[i + 4U].in_storage_idx[0] == b->out_storage_idx[0]) {
+            vk_touch_lifetime(a->in_storage_idx[0], step_base + i + 6U, first_use, last_use);
+            vk_touch_lifetime(a->out_storage_idx[0], step_base + i + 6U, first_use, last_use);
+        }
+        if (vk_match_op_kinds(steps, num_steps, i, k_rms_gated_dense, 5U) &&
+            is_dense_decode_weight(steps[i + 1U].op->inputs[1].dtype) &&
+            is_dense_decode_weight(steps[i + 2U].op->inputs[1].dtype) &&
+            steps[i + 1U].in_storage_idx[0] == a->out_storage_idx[0] &&
+            steps[i + 2U].in_storage_idx[0] == a->out_storage_idx[0]) {
+            vk_touch_lifetime(a->in_storage_idx[0], step_base + i + 4U, first_use, last_use);
+            vk_touch_lifetime(a->out_storage_idx[0], step_base + i + 4U, first_use, last_use);
+        }
+        if (vk_match_op_kinds(steps, num_steps, i, k_rms_qkv_dense, 6U) &&
+            is_dense_decode_weight(steps[i + 1U].op->inputs[1].dtype) &&
+            is_dense_decode_weight(steps[i + 2U].op->inputs[1].dtype) &&
+            is_dense_decode_weight(steps[i + 3U].op->inputs[1].dtype) &&
+            steps[i + 1U].in_storage_idx[0] == a->out_storage_idx[0] &&
+            steps[i + 2U].in_storage_idx[0] == a->out_storage_idx[0] &&
+            steps[i + 3U].in_storage_idx[0] == a->out_storage_idx[0]) {
+            vk_touch_lifetime(a->in_storage_idx[0], step_base + i + 5U, first_use, last_use);
+            vk_touch_lifetime(a->out_storage_idx[0], step_base + i + 5U, first_use, last_use);
+        }
+    }
 }

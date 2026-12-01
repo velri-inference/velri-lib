@@ -134,23 +134,17 @@ static void dct_ii_apply_rows(float *yr, uint32_t p2, uint32_t q, bool inverse,
     }
 }
 
-static void apply_inner_dct_rows(float *yr, uint32_t p2, uint32_t q, bool inverse) {
-    float dct_tbl_buf[CPU_DCT_TABLE_MAX_Q * CPU_DCT_TABLE_MAX_Q];
-    const float *dct_tbl = nullptr;
-    if (q <= CPU_DCT_TABLE_MAX_Q) {
-        const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
-        const double c0 = sqrt(1.0 / (double)q);
-        const double c1 = sqrt(2.0 / (double)q);
-        for (uint32_t m = 0U; m < q; ++m) {
-            double sc = (m == 0U) ? c0 : c1;
-            for (uint32_t n = 0U; n < q; ++n) {
-                dct_tbl_buf[(size_t)m * q + n] =
-                    (float)(sc * cos(pi_over_2q * (double)m * (double)(2U * n + 1U)));
-            }
+static void build_dct_table(uint32_t q, float *dct_tbl_buf) {
+    const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
+    const double c0 = sqrt(1.0 / (double)q);
+    const double c1 = sqrt(2.0 / (double)q);
+    for (uint32_t m = 0U; m < q; ++m) {
+        double sc = (m == 0U) ? c0 : c1;
+        for (uint32_t n = 0U; n < q; ++n) {
+            dct_tbl_buf[(size_t)m * q + n] =
+                (float)(sc * cos(pi_over_2q * (double)m * (double)(2U * n + 1U)));
         }
-        dct_tbl = dct_tbl_buf;
     }
-    dct_ii_apply_rows(yr, p2, q, inverse, dct_tbl);
 }
 
 void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
@@ -169,6 +163,14 @@ void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols
     }
     const uint32_t copy_cols = (x_cols < y_cols) ? x_cols : y_cols;
 
+    /* Hoist O(q^2) cos() table precomputation ONCE outside the r0..r1 row loop. */
+    float dct_tbl_buf[CPU_DCT_TABLE_MAX_Q * CPU_DCT_TABLE_MAX_Q];
+    const float *dct_tbl = nullptr;
+    if (block_size == 0U && q > 1U && q <= CPU_DCT_TABLE_MAX_Q) {
+        build_dct_table(q, dct_tbl_buf);
+        dct_tbl = dct_tbl_buf;
+    }
+
     for (uint32_t r = r0; r < r1; ++r) {
         const float *xr = x + (size_t)r * x_stride;
         float *yr = y + (size_t)r * y_stride;
@@ -186,7 +188,7 @@ void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols
 
         if (block_size == 0U) {
             if (q > 1U) {
-                apply_inner_dct_rows(yr, p2, q, inverse);
+                dct_ii_apply_rows(yr, p2, q, inverse, dct_tbl);
             }
             fwht_strided_inplace(yr, p2, q);
         } else if (block_size > 1U) {

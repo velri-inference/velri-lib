@@ -663,20 +663,20 @@ void blis_f32_large<let MR : int, let NR : int,
     Ptr<TW.Storage, Access.Read> w, uint w_stride,
     Ptr<TY.Storage> y, uint y_stride,
     uint r0, uint r1, uint c0, uint c1, uint k,
-    EpilogueParams ep, bool aligned_w)
+    EpilogueParams ep, bool aligned_w, Ptr<uint8_t> scratch)
 {
     static const int kNcTiles = TX.kIsNativeF32 ? 1 : 2;
     static const uint kNC = uint(kNcTiles * NR);
     static const uint kMcBlis = 192u;
     static const uint kMbBlis = 1024u;
     static const bool kPackA = !TX.kIsNativeF32;
-    float4 bp_all[kNcTiles * VELRI_KC * (NR / 4)];
-    float ap_all[(kPackA ? (192 + 3) : 4) * (VELRI_KC + VELRI_AP_PAD_F32)];
+    static const uint kBpBytes = uint(kNcTiles) * kKC * uint(NR) * 4u;
+    Ptr<float4> bp_all = Ptr<float4>(scratch);
+    Ptr<float> bp_base = Ptr<float>(scratch);
+    Ptr<float> ap_wr = Ptr<float>(scratch + kBpBytes);
+    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(scratch + kBpBytes);
     float c_tail[MR * NR];
-    bp_all[0] = float4(0.0f); ap_all[0] = 0.0f; c_tail[0] = 0.0f;
-    Ptr<float> bp_base = Ptr<float>(&bp_all[0]);
-    Ptr<float> ap_wr = &ap_all[0];
-    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(&ap_all[0]);
+    c_tail[0] = 0.0f;
     Ptr<float> ct_ptr = &c_tail[0];
 
     for (uint jc = c0; jc < c1;) {
@@ -692,7 +692,7 @@ void blis_f32_large<let MR : int, let NR : int,
                     uint cb = jc + t * uint(NR);
                     uint nr = min(uint(NR), c1 - cb);
                     pack_b_f32<TW, NR>(w, w_stride, cb, nr, k0, kc,
-                                       &bp_all[t * kKC * (uint(NR) >> 2u)], aligned_w);
+                                       bp_all + t * kKC * (uint(NR) >> 2u), aligned_w);
                 }
                 for (uint ic = 0u; ic < mb;) {
                     uint mc = min(kMcBlis, mb - ic);
@@ -735,7 +735,8 @@ public void linear_slice_cpu<let MR : int, let NR : int,
     Ptr<TW.Storage, Access.Read> w, uint w_stride,
     Ptr<TY.Storage> y, uint y_stride,
     uint r0, uint r1, uint c0, uint c1, uint k,
-    EpilogueParams ep, bool stream_weights = false, bool aligned_w = false)
+    EpilogueParams ep, Ptr<uint8_t> scratch,
+    bool stream_weights = false, bool aligned_w = false)
 {
     static_assert(NR > 0 && (NR % 4) == 0, "NR must be a positive multiple of 4");
     static_assert(VELRI_MC % MR == 0, "VELRI_MC must be divisible by MR");
@@ -764,18 +765,17 @@ public void linear_slice_cpu<let MR : int, let NR : int,
     }
     if (MR == 6 && TY.kIsNativeF32 && nrows > kMC) {
         blis_f32_large<MR, NR, TX, TW, TY, Ep>(
-            x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k, ep, aligned_w);
+            x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k, ep, aligned_w, scratch);
         return;
     }
 
-    float4 bp4[VELRI_KC * (NR / 4)];
-    float ap[MR * (VELRI_KC + VELRI_AP_PAD_F32)];
-    float c_buf[VELRI_MC_BUF_ROWS * NR];
-    bp4[0] = float4(0.0f); ap[0] = 0.0f; c_buf[0] = 0.0f;
-    Ptr<float> bp = Ptr<float>(&bp4[0]);
-    Ptr<float> ap_wr = &ap[0];
-    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(&ap[0]);
-    Ptr<float> cb_ptr = &c_buf[0];
+    static const uint kBpBytes = kKC * uint(NR) * 4u;
+    static const uint kApBytes = ((uint(MR) * kApStrideF32 * 4u) + 63u) & ~63u;
+    Ptr<float4> bp4 = Ptr<float4>(scratch);
+    Ptr<float> bp = Ptr<float>(scratch);
+    Ptr<float> ap_wr = Ptr<float>(scratch + kBpBytes);
+    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(scratch + kBpBytes);
+    Ptr<float> cb_ptr = Ptr<float>(scratch + kBpBytes + kApBytes);
 
     for (uint cb = c0; cb < c1;) {
         uint nr = min(uint(NR), c1 - cb);
@@ -783,7 +783,7 @@ public void linear_slice_cpu<let MR : int, let NR : int,
             uint mc = min(kMC, r1 - rb);
             for (uint k0 = 0u; k0 < k;) {
                 uint kc = min(kKC, k - k0);
-                pack_b_f32<TW, NR>(w, w_stride, cb, nr, k0, kc, &bp4[0], aligned_w);
+                pack_b_f32<TW, NR>(w, w_stride, cb, nr, k0, kc, bp4, aligned_w);
                 bool last = (k0 + kc == k);
                 if (k0 == 0u) {
                     linear_mc_panel_f32<MR, NR, TX, TY, Ep, true>(
@@ -801,190 +801,7 @@ public void linear_slice_cpu<let MR : int, let NR : int,
 }
 
 // ============================================================================
-// 5. Exact INT8 * INT8 -> INT32 (modulo 2^32) & W8A8 -> F32
-// ============================================================================
-// Packed weights store signed bytes in [channel panel][depth][channel] order.
-// Each panel is 32 columns wide, including the zero-padded last panel.
-#include "w8a8_layout.h"
-static const uint kW8A8PanelWidth = VELRI_W8A8_SIGNED_PANEL_WIDTH;
-
-public void pack_w8a8_cpu(Ptr<int8_t, Access.Read> w, uint stride,
-                          uint channels, uint depth, Ptr<int8_t> packed)
-{
-    for (uint64_t col = 0; col < channels; col += kW8A8PanelWidth) {
-        uint width = min(kW8A8PanelWidth, channels - uint(col));
-        Ptr<int8_t> panel = packed + col * depth;
-        for (uint k = 0; k < depth; ++k) {
-            Ptr<int8_t> dst = panel + uint64_t(k) * kW8A8PanelWidth;
-            for (uint j = 0; j < width; ++j) dst[j] = w[(col + j) * stride + k];
-            for (uint j = width; j < kW8A8PanelWidth; ++j) dst[j] = int8_t(0);
-        }
-    }
-}
-
-void w8a8_gemv_columns<let COLS : int>(
-    Ptr<int8_t, Access.Read> x, Ptr<int8_t, Access.Read> w, uint stride,
-    Ptr<float> y, uint row, uint col, uint k, EpilogueParams ep)
-{
-    Ptr<int8_t, Access.Read> columns[COLS];
-    uint sums[COLS];
-    [ForceUnroll] for (uint j = 0; j < uint(COLS); ++j) {
-        columns[j] = w + uint64_t(col + j) * stride;
-        sums[j] = 0;
-    }
-    for (uint i = 0; i < k; ++i) {
-        int a = int(x[i]);
-        [ForceUnroll] for (uint j = 0; j < uint(COLS); ++j)
-            sums[j] += uint(a * int(columns[j][i]));
-    }
-    [ForceUnroll] for (uint j = 0; j < uint(COLS); ++j)
-        y[col + j] = EpQuantScale::apply(float(int32_t(sums[j])), row, col + j, ep);
-}
-
-// Signed W32 panels store the weights of 32 adjacent channels at each K.
-// Worker boundaries may cut either end of a panel. Only owned channels are stored.
-void packed_w8a8_gemv(
-    Ptr<int8_t, Access.Read> x, uint xs, Ptr<int8_t, Access.Read> w,
-    Ptr<float> y, uint ys, uint r0, uint r1, uint c0, uint c1, uint k, EpilogueParams ep)
-{
-    float neutral[kW8A8PanelWidth] = {};
-    for (uint r = r0; r < r1; ++r) {
-        Ptr<int8_t, Access.Read> xr = x + uint64_t(r) * xs;
-        Ptr<float> yr = y + uint64_t(r) * ys;
-        for (uint64_t start = uint64_t(c0 / kW8A8PanelWidth) * kW8A8PanelWidth; start < c1; start += kW8A8PanelWidth) {
-            Ptr<int8_t, Access.Read> wp = w + start * k;
-            uint sums[kW8A8PanelWidth];
-            for (uint c = 0; c < kW8A8PanelWidth; ++c) sums[c] = 0;
-            for (uint p = 0; p < k; ++p) {
-                int a = int(xr[p]);
-                for (uint c = 0; c < kW8A8PanelWidth; ++c)
-                    sums[c] += uint(a * int(wp[c]));
-                wp = wp + kW8A8PanelWidth;
-            }
-            uint lo = max(c0, uint(start)) - uint(start);
-            uint hi = min(kW8A8PanelWidth, c1 - uint(start));
-            EpilogueParams local = ep;
-            local.bias = ep.bias != nullptr ? ep.bias + start : Ptr<float, Access.Read>(&neutral[0]);
-            local.w_scale = ep.w_scale != nullptr ? ep.w_scale + start : Ptr<float, Access.Read>(&neutral[0]);
-            for (uint c = lo; c < hi; ++c) {
-                uint col = uint(start) + c;
-                yr[col] = EpQuantScale::apply(float(int32_t(sums[c])), r, c, local);
-            }
-        }
-    }
-}
-
-// Gather adjacent 32-channel storage panels into one NR-column compute tile.
-void unpack_w8a8_panel<let NR : int>(
-    Ptr<int8_t, Access.Read> weights, uint stride, uint col, uint width,
-    uint k0, uint depth, Ptr<float> dst)
-{
-    for (uint j = 0; j < width;) {
-        uint c = col + j;
-        uint span = min(width - j, kW8A8PanelWidth - c % kW8A8PanelWidth);
-        uint lane = c % kW8A8PanelWidth;
-        Ptr<int8_t, Access.Read> src = weights + uint64_t(c - lane) * stride + lane
-                                       + uint64_t(k0) * kW8A8PanelWidth;
-        Ptr<float> outp = dst + j;
-        for (uint p = 0; p < depth; ++p) {
-            uint i = 0;
-            for (; i + 4 <= span; i += 4) {
-                float4 v = ElemI8::load4F32(src + i);
-                [ForceUnroll] for (uint lane = 0; lane < 4; ++lane) outp[i + lane] = v[lane];
-            }
-            for (; i < span; ++i) outp[i] = ElemI8::toF32(src[i]);
-            src = src + kW8A8PanelWidth;
-            outp = outp + NR;
-        }
-        j += span;
-    }
-    if (width < uint(NR)) {
-        for (uint p = 0; p < depth; ++p)
-            for (uint j = width; j < uint(NR); ++j) dst[p * uint(NR) + j] = 0.0f;
-    }
-}
-
-public void linear_w8a8_f32_slice_cpu<let MR : int, let NR : int, let PACKED : bool>(
-    Ptr<int8_t, Access.Read> x, uint x_stride,
-    Ptr<int8_t, Access.Read> w, uint w_stride,
-    Ptr<float> y, uint y_stride,
-    uint r0, uint r1, uint c0, uint c1, uint k,
-    EpilogueParams ep, bool direct_order = false)
-{
-    static_assert(kKC > 0 && kKC <= 1024, "Each INT8 K block must sum exactly in F32");
-    static_assert(NR > 0 && (NR % 4) == 0, "NR must be a positive multiple of 4");
-    if (r0 >= r1 || c0 >= c1) return;
-    if (direct_order || r1 - r0 < kGemvRowThreshold) {
-        if (PACKED) {
-            packed_w8a8_gemv(x, x_stride, w, y, y_stride, r0, r1, c0, c1, k, ep);
-            return;
-        }
-        bool stream_rows = w8a8_should_stream_rows(direct_order, c1 - c0, k);
-        for (uint r = r0; r < r1; ++r) {
-            Ptr<int8_t, Access.Read> xr = x + uint64_t(r) * x_stride;
-            Ptr<float> yr = y + uint64_t(r) * y_stride;
-            uint c = c0;
-            if (!stream_rows) {
-                for (; c1 - c >= 4u; c += 4u)
-                    w8a8_gemv_columns<4>(xr, w, w_stride, yr, r, c, k, ep);
-            }
-            for (; c < c1; ++c)
-                w8a8_gemv_columns<1>(xr, w, w_stride, yr, r, c, k, ep);
-        }
-        return;
-    }
-
-    float4 bp4[VELRI_KC * (NR / 4)];
-    float ap[MR * (VELRI_KC + VELRI_AP_PAD_F32)];
-    float c_tmp[MR * NR];
-    uint32_t c_i32[VELRI_MC * NR];
-    bp4[0] = float4(0.0f); ap[0] = 0.0f; c_tmp[0] = 0.0f; c_i32[0] = 0u;
-    Ptr<float> bp = Ptr<float>(&bp4[0]);
-
-    for (uint cb = c0; cb < c1;) {
-        uint nr = min(uint(NR), c1 - cb);
-        for (uint rb = r0; rb < r1;) {
-            uint mc = min(kMC, r1 - rb);
-            for (uint k0 = 0; k0 < k;) {
-                uint kc = min(kKC, k - k0);
-                if (PACKED) {
-                    unpack_w8a8_panel<NR>(w, w_stride, cb, nr, k0, kc, bp);
-                } else {
-                    pack_b_f32<ElemI8, NR, false>(w, w_stride, cb, nr, k0, kc, &bp4[0]);
-                }
-                for (uint rm = 0u; rm < mc; rm += uint(MR)) {
-                    uint mr = min(uint(MR), mc - rm);
-                    pack_a_f32<ElemI8, MR>(x, x_stride, rb + rm, mr, k0, kc, &ap[0]);
-                    gemm_mk_f32<MR, NR, true>(Ptr<float, Access.Read>(&ap[0]), kApStrideF32,
-                                              Ptr<float, Access.Read>(bp),
-                                              Ptr<float, Access.Read>(&c_tmp[0]), uint(NR),
-                                              &c_tmp[0], uint(NR), kc);
-                    for (uint r = 0; r < mr; ++r) {
-                        for (uint j = 0; j < nr; ++j) {
-                            uint dst = (rm + r) * uint(NR) + j;
-                            uint partial = uint(int32_t(c_tmp[r * uint(NR) + j]));
-                            c_i32[dst] = k0 == 0 ? partial : c_i32[dst] + partial;
-                        }
-                    }
-                }
-                k0 += kc;
-            }
-            for (uint rm = 0u; rm < mc; ++rm) {
-                uint rr = rb + rm;
-                Ptr<float> yr = y + uint64_t(rr) * uint64_t(y_stride) + uint64_t(cb);
-                for (uint j = 0u; j < nr; ++j) {
-                    uint sum = k == 0 ? 0u : c_i32[rm * uint(NR) + j];
-                    yr[j] = EpQuantScale::apply(float(int32_t(sum)), rr, cb + j, ep);
-                }
-            }
-            rb += mc;
-        }
-        cb += nr;
-    }
-}
-
-// ============================================================================
-// 6. Native FP64 Linear (Streaming GEMV + Scatter-Free L1-Packed BLIS GEMM)
+// 5. Native FP64 Linear (Streaming GEMV + Scatter-Free L1-Packed BLIS GEMM)
 // ============================================================================
 [ForceInline] void blis_step_f64<let TILE_MR : int, let NR : int>(
     Ptr<double, Access.Read> x, uint x_stride,
@@ -1030,19 +847,19 @@ void blis_f64_large<let MR : int, let NR : int>(
     Ptr<double, Access.Read> w, uint w_stride,
     Ptr<double, Access.Read> bias, uint has_bias,
     Ptr<double> y, uint y_stride,
-    uint r0, uint r1, uint c0, uint c1, uint k, bool aligned_w)
+    uint r0, uint r1, uint c0, uint c1, uint k, bool aligned_w, Ptr<uint8_t> scratch)
 {
     static const int kNcTiles = 2;
     static const uint kNC = uint(kNcTiles * NR);
     static const uint kMcBlis = 192u;
     static const uint kMbBlis = 1024u;
-    double4 bp_all[kNcTiles * VELRI_KC * (NR / 4)];
-    double ap_tail[4 * (VELRI_KC + VELRI_AP_PAD_F64)];
+    static const uint kBpBytes = uint(kNcTiles) * kKC * uint(NR) * 8u;
+    Ptr<double4> bp_all = Ptr<double4>(scratch);
+    Ptr<double> bp_base = Ptr<double>(scratch);
+    Ptr<double> ap_wr = Ptr<double>(scratch + kBpBytes);
+    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(scratch + kBpBytes);
     double c_tail[MR * NR];
-    bp_all[0] = double4(0.0); ap_tail[0] = 0.0; c_tail[0] = 0.0;
-    Ptr<double> bp_base = Ptr<double>(&bp_all[0]);
-    Ptr<double> ap_wr = &ap_tail[0];
-    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(&ap_tail[0]);
+    c_tail[0] = 0.0;
     Ptr<double> ct_ptr = &c_tail[0];
 
     for (uint jc = c0; jc < c1;) {
@@ -1058,7 +875,7 @@ void blis_f64_large<let MR : int, let NR : int>(
                     uint cb = jc + t * uint(NR);
                     uint nr = min(uint(NR), c1 - cb);
                     pack_b_f64<NR>(w, w_stride, cb, nr, k0, kc,
-                                   &bp_all[t * kKC * (uint(NR) >> 2u)], aligned_w);
+                                   bp_all + t * kKC * (uint(NR) >> 2u), aligned_w);
                 }
                 for (uint ic = 0u; ic < mb;) {
                     uint mc = min(kMcBlis, mb - ic);
@@ -1099,7 +916,7 @@ public void linear_f64_slice_cpu<let MR : int, let NR : int>(
     Ptr<double, Access.Read> w, uint w_stride,
     Ptr<double, Access.Read> bias, uint flags,
     Ptr<double> y, uint y_stride,
-    uint r0, uint r1, uint c0, uint c1, uint k,
+    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch,
     bool stream_weights = false, bool aligned_w = false)
 {
     static_assert(NR > 0 && (NR % 4) == 0, "NR must be a positive multiple of 4");
@@ -1148,18 +965,18 @@ public void linear_f64_slice_cpu<let MR : int, let NR : int>(
     }
     if (MR == 6 && nrows > kMC) {
         blis_f64_large<MR, NR>(
-            x, x_stride, w, w_stride, bias, has_bias, y, y_stride, r0, r1, c0, c1, k, aligned_w);
+            x, x_stride, w, w_stride, bias, has_bias, y, y_stride, r0, r1, c0, c1, k, aligned_w,
+            scratch);
         return;
     }
 
-    double4 bp4[VELRI_KC * (NR / 4)];
-    double ap[MR * (VELRI_KC + VELRI_AP_PAD_F64)];
-    double c_buf[VELRI_MC_BUF_ROWS * NR];
-    bp4[0] = double4(0.0); ap[0] = 0.0; c_buf[0] = 0.0;
-    Ptr<double> bp = Ptr<double>(&bp4[0]);
-    Ptr<double> ap_wr = &ap[0];
-    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(&ap[0]);
-    Ptr<double> cb_ptr = &c_buf[0];
+    static const uint kBpBytes = kKC * uint(NR) * 8u;
+    static const uint kApBytes = ((uint(MR) * kApStrideF64 * 8u) + 63u) & ~63u;
+    Ptr<double4> bp4 = Ptr<double4>(scratch);
+    Ptr<double> bp = Ptr<double>(scratch);
+    Ptr<double> ap_wr = Ptr<double>(scratch + kBpBytes);
+    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(scratch + kBpBytes);
+    Ptr<double> cb_ptr = Ptr<double>(scratch + kBpBytes + kApBytes);
 
     for (uint cb = c0; cb < c1;) {
         uint nr = min(uint(NR), c1 - cb);
@@ -1167,7 +984,7 @@ public void linear_f64_slice_cpu<let MR : int, let NR : int>(
             uint mc = min(kMC, r1 - rb);
             for (uint k0 = 0u; k0 < k;) {
                 uint kc = min(kKC, k - k0);
-                pack_b_f64<NR>(w, w_stride, cb, nr, k0, kc, &bp4[0], aligned_w);
+                pack_b_f64<NR>(w, w_stride, cb, nr, k0, kc, bp4, aligned_w);
                 bool last = (k0 + kc == k);
                 if (k0 == 0u) {
                     linear_mc_panel_f64<MR, NR, true>(

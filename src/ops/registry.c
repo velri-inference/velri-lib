@@ -68,6 +68,10 @@ velri_linear_mode velri_linear_classify(const velri_linear_desc *d) {
         d->y_dtype == VELRI_DTYPE_F32) {
         return VELRI_LIN_BF16_F32;
     }
+    if (d->x_dtype == VELRI_DTYPE_F32 && d->w_dtype == VELRI_DTYPE_F16 &&
+        d->y_dtype == VELRI_DTYPE_F32) {
+        return VELRI_LIN_F32X_F16W;
+    }
     if (d->x_dtype == VELRI_DTYPE_F32 && d->w_dtype == VELRI_DTYPE_BF16 &&
         d->y_dtype == VELRI_DTYPE_F32) {
         return VELRI_LIN_F32X_BF16W;
@@ -310,14 +314,14 @@ static velri_status validate_bmm_seq(const velri_resolved_op *op, bool is_nt) {
         return VELRI_ERR_OVERFLOW;
     }
     bool dims_ok = is_nt
-                       ? (a->dims[1] == packed && b->dims[0] == ng && b->dims[1] == out_d &&
+                       ? (a->dims[1] == packed && b->dims[0] == out_d && b->dims[1] == ng &&
                           b->dims[2] == in_d && y->dims[0] == a->dims[0] && y->dims[1] == nh &&
                           y->dims[2] == out_d)
-                       : (a->dims[1] == nh && a->dims[2] == in_d && b->dims[0] == ng &&
-                          b->dims[1] == in_d && b->dims[2] == out_d && y->dims[0] == a->dims[0] &&
+                       : (a->dims[1] == nh && a->dims[2] == in_d && b->dims[0] == in_d &&
+                          b->dims[1] == ng && b->dims[2] == out_d && y->dims[0] == a->dims[0] &&
                           y->dims[1] == packed);
     if (!dims_ok ||
-        (op->raw.attr.batched_matmul.dynamic_kv && b->dims[1] < a->dims[0]) ||
+        (op->raw.attr.batched_matmul.dynamic_kv && b->dims[0] < a->dims[0]) ||
         velri_tensor_view_overlaps(y, a) || velri_tensor_view_overlaps(y, b)) {
         return VELRI_ERR_INVALID;
     }
@@ -460,7 +464,9 @@ static velri_status validate_gather(const velri_resolved_op *op) {
     const velri_tensor_view *table = &op->inputs[0];
     const velri_tensor_view *out = &op->outputs[0];
     if (!is_unit_inner_2d(table) || !is_unit_inner_2d(out) ||
-        table->dtype != VELRI_DTYPE_F32 || out->dtype != VELRI_DTYPE_F32 ||
+        (table->dtype != VELRI_DTYPE_F32 && table->dtype != VELRI_DTYPE_F16 &&
+         table->dtype != VELRI_DTYPE_BF16) ||
+        out->dtype != VELRI_DTYPE_F32 ||
         table->dims[1] != out->dims[1] || velri_tensor_view_overlaps(table, out)) {
         return VELRI_ERR_INVALID;
     }
@@ -486,10 +492,10 @@ static velri_status validate_slice_write(const velri_resolved_op *op) {
         return VELRI_ERR_UNSUPPORTED;
     }
     size_t gd = 0U;
-    if (velri_mul_overflow_size(dst->dims[0], dst->dims[2], &gd) || !fits_u32(gd)) {
+    if (velri_mul_overflow_size(dst->dims[1], dst->dims[2], &gd) || !fits_u32(gd)) {
         return VELRI_ERR_OVERFLOW;
     }
-    if (src->dims[1] != gd || dst->dims[1] < src->dims[0] ||
+    if (src->dims[1] != gd || dst->dims[0] < src->dims[0] ||
         velri_tensor_view_overlaps(src, dst)) {
         return VELRI_ERR_INVALID;
     }
@@ -639,6 +645,14 @@ velri_status velri_op_validate_step_params(const velri_resolved_op *op,
         if (velri_op_gather_has_indices(op)) {
             return VELRI_OK;
         }
+        if (velri_step_is_paged_batch(params)) {
+            size_t max_end = 0U;
+            st = velri_step_paged_max_pos_end(params, &max_end);
+            if (st != VELRI_OK) {
+                return st;
+            }
+            return (max_end <= op->inputs[0].dims[0]) ? VELRI_OK : VELRI_ERR_INVALID;
+        }
         uint32_t pos = 0U;
         st = velri_op_resolve_pos_offset(op->raw.attr.gather.pos_offset, params, &pos);
         if (st != VELRI_OK) {
@@ -652,25 +666,25 @@ velri_status velri_op_validate_step_params(const velri_resolved_op *op,
                                                                           : VELRI_ERR_INVALID;
 
     case VELRI_OP_SLICE_WRITE:
-        return velri_op_resolve_kv_window(op, params, op->outputs[0].dims[1], nullptr, nullptr,
-                                          nullptr);
+        return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
+                                          nullptr, nullptr);
 
     case VELRI_OP_MASK:
-        return velri_op_resolve_kv_window(op, params, op->inputs[0].dims[2], nullptr, nullptr,
-                                          nullptr);
+        return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
+                                          nullptr, nullptr);
 
     case VELRI_OP_SOFTMAX:
         if (op->inputs[0].rank == 3U && op->raw.attr.softmax.dynamic_kv) {
-            return velri_op_resolve_kv_window(op, params, op->inputs[0].dims[2], nullptr, nullptr,
-                                              nullptr);
+            return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
+                                              nullptr, nullptr);
         }
         return VELRI_OK;
 
     case VELRI_OP_BATCHED_MATMUL:
         if (op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
             op->raw.attr.batched_matmul.dynamic_kv) {
-            return velri_op_resolve_kv_window(op, params, op->inputs[1].dims[1], nullptr, nullptr,
-                                              nullptr);
+            return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
+                                              nullptr, nullptr);
         }
         return VELRI_OK;
 
@@ -739,11 +753,20 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         v_cache->dtype != k_cache->dtype) {
         return VELRI_ERR_INVALID;
     }
-    size_t max_ctx = k_cache->dims[1];
-    if (k_cache->dims[0] != nkvh || v_cache->dims[0] != nkvh ||
+    size_t max_ctx = k_cache->dims[0];
+    if (k_cache->dims[1] != nkvh || v_cache->dims[1] != nkvh ||
         k_cache->dims[2] != dk || v_cache->dims[2] != dv ||
-        v_cache->dims[1] != max_ctx || max_ctx < max_t) {
+        v_cache->dims[0] != max_ctx || max_ctx < max_t) {
         return VELRI_ERR_INVALID;
+    }
+    if (reg->raw.attr.sdpa.ring_kv) {
+        uint32_t sw = reg->raw.attr.sdpa.sliding_window;
+        if (sw == 0U || (size_t)sw + max_t - 1U > max_ctx) {
+            return VELRI_ERR_INVALID;
+        }
+        if (reg->raw.attr.sdpa.max_ctx > 0U && (size_t)reg->raw.attr.sdpa.max_ctx < max_ctx) {
+            return VELRI_ERR_INVALID;
+        }
     }
     if ((velri_tensor_view_overlaps(out, q) &&
          !(dk == dv && velri_tensor_view_identical_layout(q, out))) ||

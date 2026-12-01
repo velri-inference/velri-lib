@@ -71,11 +71,15 @@ velri_status velri_plan_prepare_host_weights(velri_plan *plan) {
             }
             ps->packing = *owner;
         } else if (ps->packing.bytes) {
-            size_t align = velri_plan_effective_align(plan->ctx, ps->device_id, ps->align);
-            st = velri_device_alloc_tracked(plan->ctx, ps->device_id, ps->packing.bytes,
-                                            align, VELRI_ARENA_WEIGHT,
-                                            &plan->weight_bindings[i].packed_mem);
-            if (st == VELRI_OK) plan->has_packed_weights = true;
+            if (plan->dry_run) {
+                plan->has_packed_weights = true;
+            } else {
+                size_t align = velri_plan_effective_align(plan->ctx, ps->device_id, ps->align);
+                st = velri_device_alloc_tracked(plan->ctx, ps->device_id, ps->packing.bytes,
+                                                align, VELRI_ARENA_WEIGHT,
+                                                &plan->weight_bindings[i].packed_mem);
+                if (st == VELRI_OK) plan->has_packed_weights = true;
+            }
         }
     }
     if (st == VELRI_OK) {

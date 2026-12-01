@@ -5,56 +5,185 @@
 #include <string.h>
 
 /*
- * Persistent low-latency worker pool (100% OS-agnostic C23; all OS primitives
- * live in `os.h`).
+ * Persistent multi-tenant low-latency worker pool (100% OS-agnostic C23; all OS
+ * primitives live in `os.h`).
+ *
+ * Concurrency & Memory Model:
+ *   - Up to `VELRI_POOL_MAX_JOBS` callers submit concurrently into independent job slots.
+ *   - Workers and callers claim tasks dynamically via `job->next_task`, eliminating both
+ *     multi-slot single-thread collapse and hybrid P+E core stragglers.
+ *   - `job->readers` refcounts workers inspecting a slot; callers drain `readers == 0`
+ *     after clearing `job->active` before releasing the slot (zero ABA / reuse races).
+ *   - `pool->runnable_mask` + `pool->parked_count` uphold Dekker's invariant with a single
+ *     shared `wake_mtx`/`wake_cv` and a 200 us spin window (zero lost wakeups).
  */
 
-enum {
-    VELRI_POOL_MASK_WORDS = VELRI_POOL_MAX_WORKERS / 64
-};
+static_assert(VELRI_POOL_MAX_WORKERS > 0 && VELRI_POOL_MAX_WORKERS <= 65535,
+              "VELRI_POOL_MAX_WORKERS must fit in 16 bits");
+static_assert(VELRI_POOL_MAX_JOBS > 0 && VELRI_POOL_MAX_JOBS <= 64 &&
+                  (VELRI_POOL_MAX_JOBS & (VELRI_POOL_MAX_JOBS - 1)) == 0,
+              "VELRI_POOL_MAX_JOBS must be a power of two <= 64");
 
-static_assert(VELRI_POOL_MAX_WORKERS > 0 && (VELRI_POOL_MAX_WORKERS % 64) == 0 &&
-                  VELRI_POOL_MAX_WORKERS <= 65535,
-              "VELRI_POOL_MAX_WORKERS must be a positive multiple of 64 fitting in 16 bits");
+static const uint64_t kPoolSpinNs = UINT64_C(200000); /* 200 us fast back-to-back spin */
+
+static thread_local void *g_tls_worker_scratch = nullptr;
+static thread_local uint32_t g_tls_batch_guard_depth = 0U;
 
 typedef struct {
-    alignas(64) _Atomic uint64_t done_gen;
+    alignas(64) atomic_flag slot_taken;
+    atomic_bool active;
+    _Atomic int readers;
+    _Atomic size_t next_task;
+    _Atomic size_t done_tasks;
+    size_t num_tasks;
+    velri_parallel_fn fn;
+    void *ctx;
+    void *caller_scratch;
+} velri_pool_job;
+
+typedef struct {
+    alignas(64) atomic_bool started;
+    atomic_bool pin_ok;
     size_t worker_id;
     velri_pool *pool;
     velri_os_thread *thread;
-    velri_os_mutex *mtx;
-    velri_os_cond *cv;
+    void *scratch;
 } velri_worker_slot;
 
 struct velri_pool {
     size_t num_workers;
     velri_os_pin_plan *pin_plan;
-    atomic_bool stopping;
-    size_t last_nw;
-    uint64_t host_gen;
+    velri_os_mutex *wake_mtx;
+    velri_os_cond *wake_cv;
     velri_worker_slot *slots;
-    /* Co-locate dispatch_word + fn + fn_ctx on one 64B cache line so waking workers
-     * fetch all three in a single cross-CCD cache transfer instead of two. */
-    alignas(64) _Atomic uint64_t dispatch_word; /* (gen << 16) | (nw & 0xFFFFU) */
-    velri_parallel_fn fn;
-    void *fn_ctx;
-    alignas(64) _Atomic uint64_t parked_mask[VELRI_POOL_MASK_WORDS];
+
+    alignas(64) atomic_bool stopping;
+    alignas(64) _Atomic uint64_t runnable_mask;
+    alignas(64) _Atomic uint32_t parked_count;
+    alignas(64) velri_pool_job jobs[VELRI_POOL_MAX_JOBS];
 };
 
-static inline uint64_t pack_dispatch_word(uint64_t gen, size_t nw) {
-    return (gen << 16) | ((uint64_t)nw & UINT64_C(0xFFFF));
+static bool run_job_tasks(velri_pool *pool, uint32_t job_idx) {
+    velri_pool_job *job = &pool->jobs[job_idx];
+    atomic_fetch_add_explicit(&job->readers, 1, memory_order_seq_cst);
+    bool ran_any = false;
+    if (atomic_load_explicit(&job->active, memory_order_seq_cst)) {
+        const size_t nt = job->num_tasks;
+        velri_parallel_fn fn = job->fn;
+        void *ctx = job->ctx;
+        for (;;) {
+            size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
+            if (t >= nt) {
+                atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
+                                          memory_order_release);
+                break;
+            }
+            if (t + 1U >= nt) {
+                atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
+                                          memory_order_release);
+            }
+            fn(ctx, t, nt);
+            atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+            ran_any = true;
+        }
+    }
+    atomic_fetch_sub_explicit(&job->readers, 1, memory_order_seq_cst);
+    return ran_any;
 }
 
-static inline void unpack_dispatch_word(uint64_t word, uint64_t *out_gen, size_t *out_nw) {
-    *out_gen = word >> 16;
-    *out_nw = (size_t)(word & UINT64_C(0xFFFF));
+static bool worker_try_steal(velri_pool *pool, size_t wid, uint32_t *rot) {
+    uint64_t mask = atomic_load_explicit(&pool->runnable_mask, memory_order_acquire);
+    if (mask == 0U) {
+        return false;
+    }
+    const uint32_t start = (uint32_t)((wid + (size_t)(*rot)) & (VELRI_POOL_MAX_JOBS - 1U));
+    *rot = (*rot + 1U) & (VELRI_POOL_MAX_JOBS - 1U);
+    for (uint32_t k = 0U; k < VELRI_POOL_MAX_JOBS; ++k) {
+        uint32_t j = (start + k) & (VELRI_POOL_MAX_JOBS - 1U);
+        if ((mask & (UINT64_C(1) << j)) != 0U) {
+            if (run_job_tasks(pool, j)) {
+                return true;
+            }
+            mask = atomic_load_explicit(&pool->runnable_mask, memory_order_acquire);
+            if (mask == 0U) {
+                break;
+            }
+        }
+    }
+    return false;
 }
 
-static void signal_worker_slot(velri_worker_slot *slot) {
-    if (slot->mtx && slot->cv) {
-        velri_os_mutex_lock(slot->mtx);
-        velri_os_cond_signal(slot->cv);
-        velri_os_mutex_unlock(slot->mtx);
+static void worker_loop(void *arg) {
+    velri_worker_slot *slot = (velri_worker_slot *)arg;
+    velri_pool *pool = slot->pool;
+    const size_t wid = slot->worker_id;
+
+    bool pinned = pool->pin_plan ? velri_os_pin_worker(pool->pin_plan, wid) : false;
+    /* NUMA first-touch after pinning so worker scratch pages fault on this core's local node. */
+    if (slot->scratch) {
+        memset(slot->scratch, 0, VELRI_POOL_SCRATCH_BYTES);
+    }
+    g_tls_worker_scratch = slot->scratch;
+    atomic_store_explicit(&slot->pin_ok, pinned, memory_order_relaxed);
+    atomic_store_explicit(&slot->started, true, memory_order_release);
+
+    uint32_t rot = 0U;
+    for (;;) {
+        if (worker_try_steal(pool, wid, &rot)) {
+            continue;
+        }
+        if (atomic_load_explicit(&pool->stopping, memory_order_acquire)) {
+            g_tls_worker_scratch = nullptr;
+            return;
+        }
+
+        /* Fast pause spin before reading monotonic clock (avoids vDSO on back-to-back ops). */
+        bool woke = false;
+        for (int spin = 0; spin < 512; ++spin) {
+            velri_os_cpu_relax();
+            if (atomic_load_explicit(&pool->runnable_mask, memory_order_acquire) != 0U ||
+                atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
+                woke = true;
+                break;
+            }
+        }
+        if (woke) {
+            continue;
+        }
+
+        /* Short bounded spin (~200 us) before parking to avoid 100%-CPU idle burn. */
+        const uint64_t deadline = velri_os_monotonic_ns() + kPoolSpinNs;
+        do {
+            for (int spin = 0; spin < 256; ++spin) {
+                velri_os_cpu_relax();
+                if (atomic_load_explicit(&pool->runnable_mask, memory_order_acquire) != 0U ||
+                    atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
+                    woke = true;
+                    break;
+                }
+            }
+            if (woke) {
+                break;
+            }
+        } while (velri_os_monotonic_ns() < deadline);
+        if (woke) {
+            continue;
+        }
+
+        /* Park on shared condition variable using Dekker check against runnable_mask/stopping. */
+        velri_os_mutex_lock(pool->wake_mtx);
+        atomic_fetch_add_explicit(&pool->parked_count, 1U, memory_order_seq_cst);
+        while (!atomic_load_explicit(&pool->stopping, memory_order_seq_cst) &&
+               atomic_load_explicit(&pool->runnable_mask, memory_order_seq_cst) == 0U) {
+            velri_os_cond_wait(pool->wake_cv, pool->wake_mtx);
+        }
+        atomic_fetch_sub_explicit(&pool->parked_count, 1U, memory_order_relaxed);
+        velri_os_mutex_unlock(pool->wake_mtx);
+
+        if (atomic_load_explicit(&pool->stopping, memory_order_acquire)) {
+            g_tls_worker_scratch = nullptr;
+            return;
+        }
     }
 }
 
@@ -63,104 +192,35 @@ static void stop_and_join_workers(velri_pool *pool, size_t spawned_count) {
         return;
     }
     atomic_store_explicit(&pool->stopping, true, memory_order_seq_cst);
-    uint64_t next_gen = ++pool->host_gen;
-    atomic_store_explicit(&pool->dispatch_word, pack_dispatch_word(next_gen, pool->num_workers),
-                          memory_order_seq_cst);
-    for (size_t j = 1U; j < spawned_count; ++j) {
-        signal_worker_slot(&pool->slots[j]);
-    }
+    velri_os_mutex_lock(pool->wake_mtx);
+    velri_os_cond_broadcast(pool->wake_cv);
+    velri_os_mutex_unlock(pool->wake_mtx);
     for (size_t j = 1U; j < spawned_count; ++j) {
         velri_os_thread_join(pool->slots[j].thread);
     }
 }
 
-static void worker_loop(void *arg) {
-    velri_worker_slot *slot = (velri_worker_slot *)arg;
-    velri_pool *pool = slot->pool;
-    const size_t wid = slot->worker_id;
-    const size_t mask_idx = wid >> 6;
-    const uint64_t mask_bit = UINT64_C(1) << (wid & 63U);
-
-    velri_os_pin_worker(pool->pin_plan, wid);
-    atomic_store_explicit(&slot->done_gen, UINT64_C(1), memory_order_release);
-
-    uint64_t g = UINT64_C(1);
-    for (;;) {
-        uint64_t word = atomic_load_explicit(&pool->dispatch_word, memory_order_acquire);
-        uint64_t cg = 0U;
-        size_t cnw = 0U;
-        unpack_dispatch_word(word, &cg, &cnw);
-
-        if (cg == g && wid < cnw) {
-            /* Fast spin before calling monotonic_ns() to avoid vDSO overhead on back-to-back ops. */
-            for (int spin = 0; spin < 1024; ++spin) {
-                velri_os_cpu_relax();
-                word = atomic_load_explicit(&pool->dispatch_word, memory_order_acquire);
-                unpack_dispatch_word(word, &cg, &cnw);
-                if (cg != g) {
-                    break;
-                }
-            }
-            if (cg == g && wid < cnw &&
-                !atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
-                const uint64_t deadline = velri_os_monotonic_ns() + UINT64_C(250000000);
-                do {
-                    for (int spin = 0; spin < 2048; ++spin) {
-                        velri_os_cpu_relax();
-                        word = atomic_load_explicit(&pool->dispatch_word, memory_order_acquire);
-                        unpack_dispatch_word(word, &cg, &cnw);
-                        if (cg != g) {
-                            break;
-                        }
-                    }
-                    if (cg != g || wid >= cnw ||
-                        atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
-                        break;
-                    }
-                } while (velri_os_monotonic_ns() < deadline);
-            }
-        }
-
-        if (cg == g || wid >= cnw) {
-            g = cg;
-            velri_os_mutex_lock(slot->mtx);
-            atomic_fetch_or_explicit(&pool->parked_mask[mask_idx], mask_bit, memory_order_seq_cst);
-            while (!atomic_load_explicit(&pool->stopping, memory_order_acquire)) {
-                word = atomic_load_explicit(&pool->dispatch_word, memory_order_seq_cst);
-                unpack_dispatch_word(word, &cg, &cnw);
-                if (cg != g && wid < cnw) {
-                    break;
-                }
-                g = cg;
-                velri_os_cond_wait(slot->cv, slot->mtx);
-            }
-            atomic_fetch_and_explicit(&pool->parked_mask[mask_idx], ~mask_bit,
-                                      memory_order_relaxed);
-            velri_os_mutex_unlock(slot->mtx);
-        }
-
-        if (atomic_load_explicit(&pool->stopping, memory_order_acquire)) {
-            return;
-        }
-
-        pool->fn(pool->fn_ctx, wid, cnw);
-
-        atomic_store_explicit(&slot->done_gen, cg, memory_order_release);
-        g = cg;
+static void free_pool_resources(velri_pool *pool) {
+    if (!pool) {
+        return;
     }
-}
-
-static void free_pool_slots(velri_pool *pool, size_t count) {
-    for (size_t j = 0U; j < count; ++j) {
-        velri_os_cond_destroy(pool->slots[j].cv);
-        velri_os_mutex_destroy(pool->slots[j].mtx);
+    if (pool->slots) {
+        for (size_t j = 0U; j < pool->num_workers; ++j) {
+            velri_os_aligned_free(pool->slots[j].scratch);
+        }
+        velri_os_aligned_free(pool->slots);
     }
+    for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
+        velri_os_aligned_free(pool->jobs[j].caller_scratch);
+    }
+    velri_os_cond_destroy(pool->wake_cv);
+    velri_os_mutex_destroy(pool->wake_mtx);
     velri_os_pin_release(pool->pin_plan);
-    velri_os_aligned_free(pool->slots);
     velri_os_aligned_free(pool);
 }
 
-velri_status velri_pool_create(size_t num_workers, velri_pool **out_pool) {
+velri_status velri_pool_create_ex(size_t num_workers, velri_pool_affinity affinity,
+                                  velri_pool **out_pool) {
     if (!out_pool || num_workers == 0U || num_workers > VELRI_POOL_MAX_WORKERS) {
         return VELRI_ERR_INVALID;
     }
@@ -172,55 +232,88 @@ velri_status velri_pool_create(size_t num_workers, velri_pool **out_pool) {
     }
     memset(pool, 0, sizeof(*pool));
     pool->num_workers = num_workers;
-    pool->last_nw = 1U;
-    pool->host_gen = UINT64_C(1);
     atomic_init(&pool->stopping, false);
-    atomic_init(&pool->dispatch_word, pack_dispatch_word(UINT64_C(1), 1U));
-    for (size_t m = 0U; m < VELRI_POOL_MASK_WORDS; ++m) {
-        atomic_init(&pool->parked_mask[m], UINT64_C(0));
+    atomic_init(&pool->runnable_mask, UINT64_C(0));
+    atomic_init(&pool->parked_count, 0U);
+
+    for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
+        atomic_flag_clear(&pool->jobs[j].slot_taken);
+        atomic_init(&pool->jobs[j].active, false);
+        atomic_init(&pool->jobs[j].readers, 0);
+        atomic_init(&pool->jobs[j].next_task, 0U);
+        atomic_init(&pool->jobs[j].done_tasks, 0U);
+        pool->jobs[j].caller_scratch = velri_os_aligned_alloc(64U, VELRI_POOL_SCRATCH_BYTES);
+        if (!pool->jobs[j].caller_scratch) {
+            free_pool_resources(pool);
+            return VELRI_ERR_NOMEM;
+        }
+    }
+
+    if (!velri_os_mutex_create(&pool->wake_mtx) || !velri_os_cond_create(&pool->wake_cv)) {
+        free_pool_resources(pool);
+        return VELRI_ERR_NOMEM;
     }
 
     pool->slots = (velri_worker_slot *)velri_os_aligned_alloc(
         64U, num_workers * sizeof(velri_worker_slot));
     if (!pool->slots) {
-        velri_os_aligned_free(pool);
+        free_pool_resources(pool);
         return VELRI_ERR_NOMEM;
     }
     memset(pool->slots, 0, num_workers * sizeof(velri_worker_slot));
 
-    pool->pin_plan = (num_workers > 1U) ? velri_os_pin_acquire(num_workers) : nullptr;
+    if (num_workers > 1U && affinity != VELRI_POOL_AFFINITY_NONE) {
+        pool->pin_plan = velri_os_pin_acquire(num_workers);
+        if (affinity == VELRI_POOL_AFFINITY_REQUIRED && !pool->pin_plan) {
+            free_pool_resources(pool);
+            return VELRI_ERR_UNSUPPORTED;
+        }
+    }
+
     for (size_t i = 0U; i < num_workers; ++i) {
         pool->slots[i].worker_id = i;
         pool->slots[i].pool = pool;
-        atomic_init(&pool->slots[i].done_gen, UINT64_C(0));
+        atomic_init(&pool->slots[i].started, false);
+        atomic_init(&pool->slots[i].pin_ok, false);
         if (i > 0U) {
-            if (!velri_os_mutex_create(&pool->slots[i].mtx) ||
-                !velri_os_cond_create(&pool->slots[i].cv)) {
-                free_pool_slots(pool, i + 1U);
+            /* Do not memset here: worker thread first-touches its own scratch after pinning. */
+            pool->slots[i].scratch = velri_os_aligned_alloc(64U, VELRI_POOL_SCRATCH_BYTES);
+            if (!pool->slots[i].scratch) {
+                free_pool_resources(pool);
                 return VELRI_ERR_NOMEM;
             }
         }
     }
 
-    atomic_store_explicit(&pool->slots[0].done_gen, UINT64_C(1), memory_order_release);
-
     for (size_t i = 1U; i < num_workers; ++i) {
         if (!velri_os_thread_spawn(&pool->slots[i].thread, worker_loop, &pool->slots[i])) {
             stop_and_join_workers(pool, i);
-            free_pool_slots(pool, num_workers);
+            free_pool_resources(pool);
             return VELRI_ERR_NOMEM;
         }
     }
 
+    bool all_pinned = true;
     for (size_t i = 1U; i < num_workers; ++i) {
-        while (atomic_load_explicit(&pool->slots[i].done_gen, memory_order_acquire) !=
-               UINT64_C(1)) {
+        while (!atomic_load_explicit(&pool->slots[i].started, memory_order_acquire)) {
             velri_os_cpu_relax();
         }
+        if (!atomic_load_explicit(&pool->slots[i].pin_ok, memory_order_relaxed)) {
+            all_pinned = false;
+        }
+    }
+    if (affinity == VELRI_POOL_AFFINITY_REQUIRED && num_workers > 1U && !all_pinned) {
+        stop_and_join_workers(pool, num_workers);
+        free_pool_resources(pool);
+        return VELRI_ERR_UNSUPPORTED;
     }
 
     *out_pool = pool;
     return VELRI_OK;
+}
+
+velri_status velri_pool_create(size_t num_workers, velri_pool **out_pool) {
+    return velri_pool_create_ex(num_workers, VELRI_POOL_AFFINITY_AUTO, out_pool);
 }
 
 void velri_pool_destroy(velri_pool *pool) {
@@ -228,63 +321,155 @@ void velri_pool_destroy(velri_pool *pool) {
         return;
     }
     stop_and_join_workers(pool, pool->num_workers);
-    free_pool_slots(pool, pool->num_workers);
+    free_pool_resources(pool);
+}
+
+bool velri_pool_is_pinned(const velri_pool *pool) {
+    return pool != nullptr && pool->pin_plan != nullptr;
+}
+
+void velri_pool_batch_begin(velri_pool *pool, velri_os_affinity_guard *guard) {
+    guard->plan = nullptr;
+    guard->mask_bytes = 0U;
+    guard->active = false;
+    if (pool && pool->pin_plan && g_tls_batch_guard_depth == 0U) {
+        velri_os_caller_guard_enter(pool->pin_plan, guard);
+    }
+    g_tls_batch_guard_depth++;
+}
+
+void velri_pool_batch_end(const velri_os_affinity_guard *guard) {
+    if (g_tls_batch_guard_depth > 0U) {
+        g_tls_batch_guard_depth--;
+    }
+    if (guard && guard->active) {
+        velri_os_caller_guard_leave(guard);
+    }
+}
+
+void *velri_pool_tls_scratch(void) { return g_tls_worker_scratch; }
+
+static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parallel_fn fn,
+                                void *ctx) {
+    if (!fn) {
+        return;
+    }
+    if (!pool || num_tasks <= 1U || pool->num_workers <= 1U) {
+        void *prev_scratch = g_tls_worker_scratch;
+        uint32_t borrowed = UINT32_MAX;
+        if (pool && !prev_scratch) {
+            for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
+                if (!atomic_flag_test_and_set_explicit(&pool->jobs[j].slot_taken,
+                                                       memory_order_acquire)) {
+                    borrowed = j;
+                    g_tls_worker_scratch = pool->jobs[j].caller_scratch;
+                    break;
+                }
+            }
+        }
+        fn(ctx, 0U, 1U);
+        g_tls_worker_scratch = prev_scratch;
+        if (borrowed != UINT32_MAX) {
+            atomic_flag_clear_explicit(&pool->jobs[borrowed].slot_taken, memory_order_release);
+        }
+        return;
+    }
+
+    /* Acquire a free concurrent job slot; if >VELRI_POOL_MAX_JOBS callers contend simultaneously,
+     * execute inline without blocking or collapsing earlier tenants. */
+    uint32_t job_idx = UINT32_MAX;
+    for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
+        if (!atomic_flag_test_and_set_explicit(&pool->jobs[j].slot_taken, memory_order_acquire)) {
+            job_idx = j;
+            break;
+        }
+    }
+    if (job_idx == UINT32_MAX) {
+        for (size_t t = 0U; t < num_tasks; ++t) {
+            fn(ctx, t, num_tasks);
+        }
+        return;
+    }
+
+    velri_os_affinity_guard local_guard = {0};
+    bool entered_guard = false;
+    if (pool->pin_plan && g_tls_batch_guard_depth == 0U) {
+        velri_os_caller_guard_enter(pool->pin_plan, &local_guard);
+        entered_guard = local_guard.active;
+    }
+
+    velri_pool_job *job = &pool->jobs[job_idx];
+    job->fn = fn;
+    job->ctx = ctx;
+    job->num_tasks = num_tasks;
+    atomic_store_explicit(&job->next_task, 0U, memory_order_relaxed);
+    atomic_store_explicit(&job->done_tasks, 0U, memory_order_relaxed);
+    atomic_store_explicit(&job->active, true, memory_order_release);
+    atomic_fetch_or_explicit(&pool->runnable_mask, UINT64_C(1) << job_idx, memory_order_seq_cst);
+
+    uint32_t parked = atomic_load_explicit(&pool->parked_count, memory_order_seq_cst);
+    if (parked > 0U) {
+        velri_os_mutex_lock(pool->wake_mtx);
+        size_t want_wake = num_tasks - 1U;
+        if (want_wake >= pool->num_workers / 2U || want_wake >= (size_t)parked) {
+            velri_os_cond_broadcast(pool->wake_cv);
+        } else {
+            for (size_t w = 0U; w < want_wake; ++w) {
+                velri_os_cond_signal(pool->wake_cv);
+            }
+        }
+        velri_os_mutex_unlock(pool->wake_mtx);
+    }
+
+    void *prev_scratch = g_tls_worker_scratch;
+    g_tls_worker_scratch = job->caller_scratch;
+
+    for (;;) {
+        size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
+        if (t >= num_tasks) {
+            atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
+                                      memory_order_release);
+            break;
+        }
+        if (t + 1U >= num_tasks) {
+            atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
+                                      memory_order_release);
+        }
+        fn(ctx, t, num_tasks);
+        atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+    }
+
+    while (atomic_load_explicit(&job->done_tasks, memory_order_acquire) < num_tasks) {
+        velri_os_cpu_relax();
+    }
+
+    g_tls_worker_scratch = prev_scratch;
+
+    /* Clear active before waiting for readers == 0 so slot reuse is strictly ABA-free. */
+    atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
+                              memory_order_relaxed);
+    atomic_store_explicit(&job->active, false, memory_order_seq_cst);
+    while (atomic_load_explicit(&job->readers, memory_order_seq_cst) != 0) {
+        velri_os_cpu_relax();
+    }
+    atomic_flag_clear_explicit(&job->slot_taken, memory_order_release);
+
+    if (entered_guard) {
+        velri_os_caller_guard_leave(&local_guard);
+    }
 }
 
 void velri_pool_parallel(velri_pool *pool, size_t active_workers, velri_parallel_fn fn, void *ctx) {
     if (!fn) {
         return;
     }
-    if (!pool || active_workers <= 1U || pool->num_workers == 1U) {
-        if (pool && pool->last_nw > 1U) {
-            pool->last_nw = 1U;
-            uint64_t next_gen = ++pool->host_gen;
-            atomic_store_explicit(&pool->dispatch_word, pack_dispatch_word(next_gen, 1U),
-                                  memory_order_release);
-        }
-        fn(ctx, 0U, 1U);
-        return;
+    size_t nt = active_workers;
+    if (pool && nt > pool->num_workers) {
+        nt = pool->num_workers;
     }
+    pool_dispatch_tasks(pool, nt, fn, ctx);
+}
 
-    velri_os_affinity_guard pin_guard;
-    velri_os_caller_guard_enter(pool->pin_plan, &pin_guard);
-
-    size_t nw = active_workers < pool->num_workers ? active_workers : pool->num_workers;
-    pool->last_nw = nw;
-    pool->fn = fn;
-    pool->fn_ctx = ctx;
-
-    uint64_t next_gen = ++pool->host_gen;
-    atomic_store_explicit(&pool->dispatch_word, pack_dispatch_word(next_gen, nw),
-                          memory_order_release);
-    atomic_thread_fence(memory_order_seq_cst);
-
-    size_t n_words = (nw + 63U) >> 6;
-    for (size_t m = 0U; m < n_words; ++m) {
-        uint64_t valid = ~UINT64_C(0);
-        if (m == 0U) {
-            valid &= ~UINT64_C(1); /* slot 0 is caller */
-        }
-        size_t base = m * 64U;
-        if (nw > base && nw - base < 64U) {
-            size_t rem = nw - base;
-            valid &= (UINT64_C(1) << rem) - UINT64_C(1);
-        }
-        uint64_t pm = atomic_load_explicit(&pool->parked_mask[m], memory_order_relaxed) & valid;
-        while (pm != 0U) {
-            size_t bit = velri_os_ctz64(pm);
-            pm &= pm - UINT64_C(1);
-            signal_worker_slot(&pool->slots[m * 64U + bit]);
-        }
-    }
-
-    fn(ctx, 0U, nw);
-
-    for (size_t i = 1U; i < nw; ++i) {
-        while (atomic_load_explicit(&pool->slots[i].done_gen, memory_order_acquire) != next_gen) {
-            velri_os_cpu_relax();
-        }
-    }
-
-    velri_os_caller_guard_leave(&pin_guard);
+void velri_pool_parallel_for(velri_pool *pool, size_t num_tasks, velri_parallel_fn fn, void *ctx) {
+    pool_dispatch_tasks(pool, num_tasks, fn, ctx);
 }

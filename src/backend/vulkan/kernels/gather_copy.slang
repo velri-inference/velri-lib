@@ -1,11 +1,12 @@
 // Pure MatOp Vulkan kernels for Gather (Embedding), SliceRead (CopyLastRow), and SliceWrite (KV Append).
+import numeric;
 import vk_common;
 
 // ============================================================================
 // 1. Embedding Lookup (Token ID table lookup or positional offset lookup)
 // ============================================================================
-struct EmbeddingArgs {
-    Ptr<float, Access.Read> table;
+struct EmbeddingArgs<TStorage> {
+    Ptr<TStorage, Access.Read> table;
     Ptr<int32_t, Access.Read> ids;
     Ptr<float> y;
     Ptr<uint, Access.Read> step_params; // optional [seq_len, pos_offset, kv_pos] for captured graphs
@@ -16,36 +17,75 @@ struct EmbeddingArgs {
     uint out_stride;
     uint pos_offset;
     uint has_ids;
-    uint pad;
+    uint grid_x;
 };
 
-[shader("compute")] [numthreads(256, 1, 1)]
-void vk_embedding_f32(uniform EmbeddingArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    uint t = gid.x * kRowWgSize + gtid.x;
+void embedding_gpu_impl<T : IElement>(uniform EmbeddingArgs<T.Storage> a, uint3 gtid, uint3 gid) {
     uint row = gid.y;
-    if (row >= a.rows || (t << 2u) >= a.dim) return;
+    if (row >= a.rows) return;
 
     bool valid = false;
     uint idx = 0u;
-    if (a.has_ids != 0u) {
+    if (a.has_ids == 1u) {
         int32_t raw_id = a.ids[row];
         valid = (raw_id >= 0) && (uint(raw_id) < a.vocab);
         idx = uint(raw_id);
+    } else if (a.has_ids == 2u) {
+        uint p_id = a.step_params[row];
+        valid = p_id < a.vocab;
+        idx = p_id;
     } else {
-        uint eff_pos = step_word_or(a.step_params, 1u, a.pos_offset, a.table);
+        uint eff_pos = T.kIsNativeF32
+            ? step_word_or(a.step_params, 1u, a.pos_offset, Ptr<float, Access.Read>(a.table))
+            : step_word_or_u16(a.step_params, 1u, a.pos_offset, Ptr<uint16_t, Access.Read>(a.table));
         uint64_t pos64 = uint64_t(eff_pos) + uint64_t(row);
         valid = pos64 < uint64_t(a.vocab);
         idx = uint(pos64);
     }
 
     Ptr<float> dst = a.y + uint64_t(row) * uint64_t(a.out_stride);
+    uint n4 = (a.dim + 3u) >> 2u;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
     if (!valid) {
-        zero_f32_chunk4(dst, t, a.dim);
+        for (uint t = gid.x * kRowWgSize + gtid.x; t < n4; t += stride) {
+            zero_f32_chunk4(dst, t, a.dim);
+        }
         return;
     }
 
-    Ptr<float, Access.Read> src = a.table + uint64_t(idx) * uint64_t(a.table_stride);
-    copy_f32_chunk4(src, dst, t, a.dim);
+    Ptr<T.Storage, Access.Read> src = a.table + uint64_t(idx) * uint64_t(a.table_stride);
+    for (uint t = gid.x * kRowWgSize + gtid.x; t < n4; t += stride) {
+        if (T.kIsNativeF32) {
+            copy_f32_chunk4(Ptr<float, Access.Read>(src), dst, t, a.dim);
+        } else {
+            uint base = t << 2u;
+            if (base + 4u <= a.dim) {
+                Ptr<T.Storage, Access.Read> s4 = src + uint64_t(base);
+                float4 v = is_ptr_aligned8(s4) ? T::load4F32Aligned(s4) : T::load4F32(s4);
+                store_f32x4_maybe_a16(dst + uint64_t(base), v);
+            } else {
+                uint end = min(base + 4u, a.dim);
+                for (uint c = base; c < end; ++c) {
+                    dst[c] = T::toF32(src[c]);
+                }
+            }
+        }
+    }
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_embedding_f32(uniform EmbeddingArgs<float> a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    embedding_gpu_impl<ElemF32>(a, gtid, gid);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_embedding_f16_f32(uniform EmbeddingArgs<ElemF16.Storage> a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    embedding_gpu_impl<ElemF16>(a, gtid, gid);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_embedding_bf16_f32(uniform EmbeddingArgs<ElemBF16.Storage> a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    embedding_gpu_impl<ElemBF16>(a, gtid, gid);
 }
 
 // ============================================================================
@@ -57,16 +97,17 @@ struct CopyLastRowArgs {
     uint src_row;
     uint dim;
     uint x_stride;
-    uint pad;
+    uint grid_x;
 };
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_copy_last_row_f32(uniform CopyLastRowArgs a, uint3 tid : SV_DispatchThreadID) {
-    uint t = tid.x;
-    if ((t << 2u) >= a.dim) return;
-
+    uint n4 = (a.dim + 3u) >> 2u;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
     Ptr<float, Access.Read> src = a.x + uint64_t(a.src_row) * uint64_t(a.x_stride);
-    copy_f32_chunk4(src, a.y, t, a.dim);
+    for (uint t = tid.x; t < n4; t += stride) {
+        copy_f32_chunk4(src, a.y, t, a.dim);
+    }
 }
 
 // ============================================================================
@@ -91,7 +132,7 @@ struct KvAppendArgs {
     uint v_head_stride;
     uint v_row_stride;
     uint same_kv_cache;
-    uint pad;
+    uint grid_x;
 };
 
 void kv_append_plane(Ptr<float, Access.Read> src, Ptr<CacheScalar> dst,
@@ -134,18 +175,34 @@ void kv_append_plane(Ptr<float, Access.Read> src, Ptr<CacheScalar> dst,
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_kv_append_f32(uniform KvAppendArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    uint idx = gid.x * kRowWgSize + gtid.x;
     uint t = gid.y;
     if (t >= a.rows) return;
 
-    uint eff_kv_pos = step_word_or(a.step_params, 2u, a.kv_pos, a.k_in);
-    uint64_t pos64 = uint64_t(eff_kv_pos) + uint64_t(t);
-    if (pos64 >= uint64_t(a.max_ctx)) return;
+    uint64_t pos64 = 0ull;
+    if ((a.same_kv_cache & 4u) != 0u) {
+        pos64 = uint64_t(a.step_params[t]);
+        if (pos64 >= uint64_t(a.max_ctx)) {
+            return;
+        }
+    } else {
+        uint eff_kv_pos = step_word_or(a.step_params, 2u, a.kv_pos, a.k_in);
+        pos64 = uint64_t(eff_kv_pos) + uint64_t(t);
+        if ((a.same_kv_cache & 2u) != 0u) {
+            if (a.max_ctx == 0u) return;
+            pos64 = pos64 % uint64_t(a.max_ctx);
+        } else if (pos64 >= uint64_t(a.max_ctx)) {
+            return;
+        }
+    }
 
-    kv_append_plane(a.k_in, a.k_cache, a.n_kv_heads, a.d_k, a.k_stride,
-                    a.k_head_stride, a.k_row_stride, t, pos64, idx);
-    if (a.same_kv_cache == 0u) {
-        kv_append_plane(a.v_in, a.v_cache, a.n_kv_heads, a.d_v, a.v_stride,
-                        a.v_head_stride, a.v_row_stride, t, pos64, idx);
+    uint max_cols = max(a.n_kv_heads * a.d_k, ((a.same_kv_cache & 1u) == 0u) ? (a.n_kv_heads * a.d_v) : 0u);
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    for (uint idx = gid.x * kRowWgSize + gtid.x; idx < max_cols; idx += stride) {
+        kv_append_plane(a.k_in, a.k_cache, a.n_kv_heads, a.d_k, a.k_stride,
+                        a.k_head_stride, a.k_row_stride, t, pos64, idx);
+        if ((a.same_kv_cache & 1u) == 0u) {
+            kv_append_plane(a.v_in, a.v_cache, a.n_kv_heads, a.d_v, a.v_stride,
+                            a.v_head_stride, a.v_row_stride, t, pos64, idx);
+        }
     }
 }

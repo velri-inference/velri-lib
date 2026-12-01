@@ -22,6 +22,7 @@ struct RmsNormArgs<TIO : IElement, TW : IElement> {
     float eps;
     uint has_weight;
     uint unit_offset;
+    uint grid_x;
 };
 
 public void rmsnorm_gpu_impl<TIO : IElement, TW : IElement,
@@ -40,8 +41,7 @@ public void rmsnorm_gpu_impl<TIO : IElement, TW : IElement,
                        ((has_weight == 0u) || is_ptr_aligned16(w)) &&
                        (!FUSED_ADD || is_ptr_aligned16(rr));
 
-    if (aligned_vec && dim <= kRowRegCacheMaxDim) {
-        static const uint kSteps = 16u / VIO.kElems;       // 4 for F32, 2 for F16/BF16
+    if (aligned_vec) {
         static const uint kWide = VIO.kElems == 8u ? 1u : 0u;
         uint n_vec = dim / vec_elems;
         Ptr<uint4, Access.Read> xr4 = Ptr<uint4, Access.Read>(xr);
@@ -50,49 +50,87 @@ public void rmsnorm_gpu_impl<TIO : IElement, TW : IElement,
         Ptr<uint4, Access.Read> w4 = Ptr<uint4, Access.Read>(w);
         Ptr<uint4> yr4 = Ptr<uint4>(yr);
 
-        float4 reg[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-        float partial = 0.0f;
-        [ForceUnroll] for (uint s = 0u; s < kSteps; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n_vec) {
-                float4 lo, hi;
-                VIO::unpack(load_a16(xr4 + idx), lo, hi);
-                if (FUSED_ADD) {
-                    float4 rlo, rhi;
-                    VIO::unpack(load_a16(rr4_r + idx), rlo, rhi);
-                    lo += rlo;
-                    if (kWide != 0u) hi += rhi;
-                    store_a16(rr4 + idx, VIO::pack(lo, hi));
-                }
-                if (kWide != 0u) {
-                    reg[s * 2u + 0u] = lo;
-                    reg[s * 2u + 1u] = hi;
-                    partial += dot(lo, lo) + dot(hi, hi);
-                } else {
-                    reg[s] = lo;
-                    partial += dot(lo, lo);
+        if (dim <= kRowRegCacheMaxDim) {
+            static const uint kSteps = 16u / VIO.kElems;       // 4 for F32, 2 for F16/BF16
+            float4 reg[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+            float partial = 0.0f;
+            [ForceUnroll] for (uint s = 0u; s < kSteps; ++s) {
+                uint idx = s * kRowWgSize + tid;
+                if (idx < n_vec) {
+                    float4 lo, hi;
+                    VIO::unpack(load_a16(xr4 + idx), lo, hi);
+                    if (FUSED_ADD) {
+                        float4 rlo, rhi;
+                        VIO::unpack(load_a16(rr4_r + idx), rlo, rhi);
+                        lo += rlo;
+                        if (kWide != 0u) hi += rhi;
+                        store_a16(rr4 + idx, VIO::pack(lo, hi));
+                    }
+                    if (kWide != 0u) {
+                        reg[s * 2u + 0u] = lo;
+                        reg[s * 2u + 1u] = hi;
+                        partial += dot(lo, lo) + dot(hi, hi);
+                    } else {
+                        reg[s] = lo;
+                        partial += dot(lo, lo);
+                    }
                 }
             }
+            float inv_rms = rsqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(dim) + eps);
+            float uoff = (unit_offset != 0u) ? 1.0f : 0.0f;
+
+            [ForceUnroll] for (uint s = 0u; s < kSteps; ++s) {
+                uint idx = s * kRowWgSize + tid;
+                if (idx < n_vec) {
+                    float4 wlo = float4(1.0f), whi = float4(1.0f);
+                    if (has_weight != 0u) {
+                        VW::unpack(load_a16(w4 + idx), wlo, whi);
+                        wlo += float4(uoff);
+                        if (kWide != 0u) whi += float4(uoff);
+                    }
+                    if (kWide != 0u) {
+                        store_a16(yr4 + idx, VIO::pack(
+                            reg[s * 2u + 0u] * (inv_rms * wlo),
+                            reg[s * 2u + 1u] * (inv_rms * whi)));
+                    } else {
+                        store_a16(yr4 + idx, VIO::pack(reg[s] * (inv_rms * wlo), float4(0.0f)));
+                    }
+                }
+            }
+            return;
+        }
+
+        // Vectorized 2-pass 128-bit path for arbitrary dim > 4096 (e.g. 32B dim=5120, 70B dim=8192).
+        float partial = 0.0f;
+        for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
+            float4 lo, hi;
+            VIO::unpack(load_a16(xr4 + idx), lo, hi);
+            if (FUSED_ADD) {
+                float4 rlo, rhi;
+                VIO::unpack(load_a16(rr4_r + idx), rlo, rhi);
+                lo += rlo;
+                if (kWide != 0u) hi += rhi;
+                store_a16(rr4 + idx, VIO::pack(lo, hi));
+            }
+            partial += dot(lo, lo);
+            if (kWide != 0u) partial += dot(hi, hi);
         }
         float inv_rms = rsqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(dim) + eps);
         float uoff = (unit_offset != 0u) ? 1.0f : 0.0f;
-
-        [ForceUnroll] for (uint s = 0u; s < kSteps; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n_vec) {
-                float4 wlo = float4(1.0f), whi = float4(1.0f);
-                if (has_weight != 0u) {
-                    VW::unpack(load_a16(w4 + idx), wlo, whi);
-                    wlo += float4(uoff);
-                    if (kWide != 0u) whi += float4(uoff);
-                }
-                if (kWide != 0u) {
-                    store_a16(yr4 + idx, VIO::pack(
-                        reg[s * 2u + 0u] * (inv_rms * wlo),
-                        reg[s * 2u + 1u] * (inv_rms * whi)));
-                } else {
-                    store_a16(yr4 + idx, VIO::pack(reg[s] * (inv_rms * wlo), float4(0.0f)));
-                }
+        Ptr<uint4, Access.Read> src4 = FUSED_ADD ? rr4_r : xr4;
+        for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
+            float4 lo, hi;
+            VIO::unpack(load_a16(src4 + idx), lo, hi);
+            float4 wlo = float4(1.0f), whi = float4(1.0f);
+            if (has_weight != 0u) {
+                VW::unpack(load_a16(w4 + idx), wlo, whi);
+                wlo += float4(uoff);
+                if (kWide != 0u) whi += float4(uoff);
+            }
+            if (kWide != 0u) {
+                store_a16(yr4 + idx, VIO::pack(lo * (inv_rms * wlo), hi * (inv_rms * whi)));
+            } else {
+                store_a16(yr4 + idx, VIO::pack(lo * (inv_rms * wlo), float4(0.0f)));
             }
         }
         return;
@@ -116,13 +154,15 @@ public void rmsnorm_gpu_impl<TIO : IElement, TW : IElement,
 }
 
 void rmsnorm_dispatch<TIO : IElement, TW : IElement, VIO : IVecIO128<TIO>, VW : IVecIO128<TW>>(
-    RmsNormArgs<TIO, TW> a, uint row, uint tid)
+    RmsNormArgs<TIO, TW> a, uint gid_x, uint tid)
 {
-    if (row >= a.rows) return;
-    Ptr<TIO.Storage, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
-    Ptr<TIO.Storage> yr = a.y + uint64_t(row) * uint64_t(a.y_stride);
-    rmsnorm_gpu_impl<TIO, TW, VIO, VW, false>(
-        yr, xr, a.w, yr, a.dim, a.eps, a.has_weight, a.unit_offset, tid);
+    uint step = a.grid_x > 0u ? a.grid_x : a.rows;
+    for (uint row = gid_x; row < a.rows; row += step) {
+        Ptr<TIO.Storage, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
+        Ptr<TIO.Storage> yr = a.y + uint64_t(row) * uint64_t(a.y_stride);
+        rmsnorm_gpu_impl<TIO, TW, VIO, VW, false>(
+            yr, xr, a.w, yr, a.dim, a.eps, a.has_weight, a.unit_offset, tid);
+    }
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
@@ -152,76 +192,100 @@ struct LayerNormArgs {
     float eps;
     uint has_weight;
     uint has_bias;
-    uint pad;
+    uint grid_x;
 };
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_layernorm_f32(uniform LayerNormArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    uint row = gid.x;
     uint tid = gtid.x;
-    if (row >= a.rows) return;
-    Ptr<float, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
-    Ptr<float> yr = a.y + uint64_t(row) * uint64_t(a.y_stride);
     float inv_n = 1.0f / float(a.dim);
+    uint step = a.grid_x > 0u ? a.grid_x : a.rows;
+    for (uint row = gid.x; row < a.rows; row += step) {
+        Ptr<float, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
+        Ptr<float> yr = a.y + uint64_t(row) * uint64_t(a.y_stride);
 
-    bool aligned = ((a.dim & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
-                   ((a.has_weight == 0u) || is_ptr_aligned16(a.w)) &&
-                   ((a.has_bias == 0u) || is_ptr_aligned16(a.b));
-    if (aligned && a.dim <= kRowRegCacheMaxDim) {
-        uint n4 = a.dim >> 2u;
-        Ptr<float4, Access.Read> xr4 = Ptr<float4, Access.Read>(xr);
-        Ptr<float4, Access.Read> w4 = Ptr<float4, Access.Read>(a.w);
-        Ptr<float4, Access.Read> b4 = Ptr<float4, Access.Read>(a.b);
-        Ptr<float4> yr4 = Ptr<float4>(yr);
+        bool aligned = ((a.dim & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
+                       ((a.has_weight == 0u) || is_ptr_aligned16(a.w)) &&
+                       ((a.has_bias == 0u) || is_ptr_aligned16(a.b));
+        if (aligned) {
+            uint n4 = a.dim >> 2u;
+            Ptr<float4, Access.Read> xr4 = Ptr<float4, Access.Read>(xr);
+            Ptr<float4, Access.Read> w4 = Ptr<float4, Access.Read>(a.w);
+            Ptr<float4, Access.Read> b4 = Ptr<float4, Access.Read>(a.b);
+            Ptr<float4> yr4 = Ptr<float4>(yr);
 
-        float4 reg[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-        float psum = 0.0f;
-        [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n4) {
+            if (a.dim <= kRowRegCacheMaxDim) {
+                float4 reg[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+                float psum = 0.0f;
+                [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        float4 v = load_a16(xr4 + idx);
+                        reg[s] = v;
+                        psum += v.x + v.y + v.z + v.w;
+                    }
+                }
+                float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+
+                float pvar = 0.0f;
+                [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        float4 d = reg[s] - float4(mean);
+                        reg[s] = d;
+                        pvar += dot(d, d);
+                    }
+                }
+                float inv_std = rsqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+
+                [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        float4 outv = reg[s] * inv_std;
+                        if (a.has_weight != 0u) outv *= load_a16(w4 + idx);
+                        if (a.has_bias != 0u) outv += load_a16(b4 + idx);
+                        store_a16(yr4 + idx, outv);
+                    }
+                }
+                continue;
+            }
+
+            // Vectorized 128-bit path for arbitrary dim > 4096.
+            float psum = 0.0f;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
                 float4 v = load_a16(xr4 + idx);
-                reg[s] = v;
                 psum += v.x + v.y + v.z + v.w;
             }
-        }
-        float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
-
-        float pvar = 0.0f;
-        [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n4) {
-                float4 d = reg[s] - float4(mean);
-                reg[s] = d;
+            float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+            float pvar = 0.0f;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                float4 d = load_a16(xr4 + idx) - float4(mean);
                 pvar += dot(d, d);
             }
-        }
-        float inv_std = rsqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
-
-        [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
-            uint idx = s * kRowWgSize + tid;
-            if (idx < n4) {
-                float4 outv = reg[s] * inv_std;
+            float inv_std = rsqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                float4 outv = (load_a16(xr4 + idx) - float4(mean)) * inv_std;
                 if (a.has_weight != 0u) outv *= load_a16(w4 + idx);
                 if (a.has_bias != 0u) outv += load_a16(b4 + idx);
                 store_a16(yr4 + idx, outv);
             }
+            continue;
         }
-        return;
-    }
 
-    float psum = 0.0f;
-    for (uint d = tid; d < a.dim; d += kRowWgSize) psum += xr[d];
-    float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
-    float pvar = 0.0f;
-    for (uint d = tid; d < a.dim; d += kRowWgSize) {
-        float diff = xr[d] - mean;
-        pvar += diff * diff;
-    }
-    float inv_std = rsqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
-    for (uint d = tid; d < a.dim; d += kRowWgSize) {
-        float v = (xr[d] - mean) * inv_std;
-        if (a.has_weight != 0u) v *= a.w[d];
-        if (a.has_bias != 0u) v += a.b[d];
-        yr[d] = v;
+        float psum = 0.0f;
+        for (uint d = tid; d < a.dim; d += kRowWgSize) psum += xr[d];
+        float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+        float pvar = 0.0f;
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float diff = xr[d] - mean;
+            pvar += diff * diff;
+        }
+        float inv_std = rsqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float v = (xr[d] - mean) * inv_std;
+            if (a.has_weight != 0u) v *= a.w[d];
+            if (a.has_bias != 0u) v += a.b[d];
+            yr[d] = v;
+        }
     }
 }

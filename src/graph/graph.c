@@ -42,6 +42,9 @@ velri_status velri_graph_add_storage(velri_graph *graph, const velri_storage_des
     if (desc->align != 0U && !velri_is_pow2(desc->align)) {
         return VELRI_ERR_INVALID;
     }
+    if ((desc->flags & ~(uint32_t)VELRI_STORAGE_FLAG_NO_ZERO_INIT) != 0U) {
+        return VELRI_ERR_INVALID;
+    }
 
     void *buf = nullptr;
     if (!velri_vec_ensure(graph->storages, &buf, &graph->cap_storages, graph->num_storages, 1U,
@@ -222,6 +225,45 @@ velri_status velri_graph_add_region(velri_graph *graph, const velri_graph_region
     st = velri_region_validate(&resolved);
     if (st != VELRI_OK) {
         return st;
+    }
+
+    /* Validate region encapsulation: every output written by internal nodes that is NOT a
+     * region-private scratch buffer must be declared in `region->outputs[]`, and every
+     * declared region output must be produced by at least one node in `[first..last]`. */
+    for (uint32_t o = 0U; o < resolved.num_outputs; ++o) {
+        velri_storage_id out_sid = resolved.outputs[o].storage_id;
+        bool produced = false;
+        for (uint32_t n = region->first_node; n <= region->last_node && !produced; ++n) {
+            const velri_op_desc *nd = &graph->nodes[n].desc;
+            for (uint32_t no = 0U; no < nd->num_outputs; ++no) {
+                if (graph->views[nd->outputs[no]].storage_id == out_sid) {
+                    produced = true;
+                    break;
+                }
+            }
+        }
+        if (!produced) {
+            return VELRI_ERR_INVALID;
+        }
+    }
+    for (uint32_t n = region->first_node; n <= region->last_node; ++n) {
+        const velri_op_desc *nd = &graph->nodes[n].desc;
+        for (uint32_t no = 0U; no < nd->num_outputs; ++no) {
+            velri_storage_id sid = graph->views[nd->outputs[no]].storage_id;
+            if (graph->storages[sid].kind == VELRI_STORAGE_SCRATCH) {
+                continue;
+            }
+            bool declared = false;
+            for (uint32_t o = 0U; o < resolved.num_outputs; ++o) {
+                if (resolved.outputs[o].storage_id == sid) {
+                    declared = true;
+                    break;
+                }
+            }
+            if (!declared) {
+                return VELRI_ERR_INVALID;
+            }
+        }
     }
 
     void *buf = nullptr;

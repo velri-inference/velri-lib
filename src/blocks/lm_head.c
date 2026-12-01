@@ -146,6 +146,9 @@ velri_tensor velri_block_lm_head(velri_builder *b, velri_tensor x, const velri_l
     }
 
     velri_projection_input input = velri_blocks_projection_input(b, h, spec->dtype);
+    if (!velri_blocks_materialize_projection_input(b, &input)) {
+        goto cleanup;
+    }
     const char *scale_base = spec->weight_name ? spec->weight_name : spec->tie_to;
     velri_tensor scale = velri_blocks_weight_scale(b, nullptr, scale_base, "_scale", lm_head_w);
     out = velri_blocks_linear_into(b, input, lm_head_w, lm_head_b, scale, logits);

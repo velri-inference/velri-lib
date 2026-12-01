@@ -69,21 +69,25 @@ int velri_os_hardware_threads(void);
 uint32_t velri_os_available_physical_cores(void);
 
 /* Process-coordinated 1-to-1 physical-core pinning plan for a worker pool.
- * Returns nullptr when pinning is unsupported, topology is heterogeneous/untrusted,
+ * Returns nullptr when pinning is unsupported, topology is untrusted,
  * or concurrent pools oversubscribe available physical cores. */
 typedef struct velri_os_pin_plan velri_os_pin_plan;
+bool velri_os_pin_supported(void);
 velri_os_pin_plan *velri_os_pin_acquire(size_t num_workers);
 void velri_os_pin_release(velri_os_pin_plan *plan);
-/* Pin worker thread `worker_id` (1..num_workers-1) to its reserved physical core. */
-void velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id);
+/* Pin worker thread `worker_id` (1..num_workers-1) to its reserved physical core.
+ * Returns true if the OS applied the requested affinity mask. */
+bool velri_os_pin_worker(const velri_os_pin_plan *plan, size_t worker_id);
 /* Temporarily exclude all pinned worker cores (and their SMT siblings) from the
  * caller thread's affinity mask during a parallel section, restoring the caller's
  * exact prior mask on leave (zero heap allocations on the hot path). */
 typedef struct {
-    velri_os_pin_plan *plan;
+    const velri_os_pin_plan *plan;
+    size_t mask_bytes;
+    uint64_t saved_words[16]; /* Inline thread-private cpu_set storage (up to 1024 CPUs, 0 alloc). */
     bool active;
 } velri_os_affinity_guard;
-void velri_os_caller_guard_enter(velri_os_pin_plan *plan, velri_os_affinity_guard *guard);
+void velri_os_caller_guard_enter(const velri_os_pin_plan *plan, velri_os_affinity_guard *guard);
 void velri_os_caller_guard_leave(const velri_os_affinity_guard *guard);
 void velri_os_cpu_relax(void);
 size_t velri_os_ctz64(uint64_t x);
