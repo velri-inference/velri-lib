@@ -6,7 +6,7 @@ authors:
   - alias: "Vemloir"
 version: "0.7.0"
 date-released: "2026-11-26"
-license: GPL-3.0
+license: MIT
 repository-code: "https://github.com/velri-inference/velri-lib"
 url: "https://velri-inference.github.io"
 abstract: >-

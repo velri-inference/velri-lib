@@ -8,7 +8,7 @@
 - **CPU backend:** 23 Slang AOT MatOps kernels compiled from one shared source (`src/kernels/slang/`) via target-neutral LLVM IR + Clang (or host-object fallback for GCC) across x86-64 (`base`, `avx2`, `avx512` with VNNI), ARM64 (`aarch64`), and RISC-V 64 (`rv64gc` / `rv64gcv` RVV 1.0), dispatched over a persistent 1-to-1 core-pinned worker pool (`velri_pool`) with `0 B` hot-path heap allocations.
 - **Vulkan backend (`-DVELRI_ENABLE_VULKAN=ON`):** 29 modular `spirv-val`-verified SPIR-V 1.6 compute shaders (`src/kernels/slang/vk/`) supporting `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2`, tiled FlashAttention, Split-KV decode, fused QKV+RoPE and gate/up+SiLU, DAG barrier elision, and async 8-slot fence rings.
 - **Cross-compilation targets:** Linux (x86-64, AArch64, RISC-V 64), Windows (x86-64, ARM64), Android (`arm64-v8a`, `x86_64`), and macOS.
-- **License:** GNU General Public License v3.0 (`GPL-3.0`).
+- **License:** MIT License (`MIT`).
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
 
 ## Measured Throughput (Verified)

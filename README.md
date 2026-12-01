@@ -1,6 +1,6 @@
 # Velri-lib — C23 Tensor, Graph & Khronos Slang AOT Compute Library
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[Slang AOT Kernels](docs/EN/kernels.md)** · **[Velri Engine](https://github.com/velri-inference/velri)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [GPL-3.0](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[Slang AOT Kernels](docs/EN/kernels.md)** · **[Velri Engine](https://github.com/velri-inference/velri)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
 
 **Velri-lib** (`VelriLib::velri`, v0.7.0) is the standalone C23 neural-network computation library powering the [Velri](https://github.com/velri-inference/velri) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, reusable transformer blocks, and modular **Khronos Slang (`slangc` AOT)** compute kernels for **CPU** (x86-64 AVX2 / AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or Slang runtime dependencies**.
 
@@ -133,4 +133,4 @@ Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri` (alias `V
 
 ## License & Citation
 
-Licensed under the **[GNU General Public License v3.0](LICENSE)**. Citation metadata is provided in [`CITATION.cff`](CITATION.cff).
+Licensed under the **[MIT License](LICENSE)**. Citation metadata is provided in [`CITATION.cff`](CITATION.cff).
