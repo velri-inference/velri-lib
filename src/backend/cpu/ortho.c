@@ -13,8 +13,7 @@
  */
 
 enum {
-    CPU_ORTHO_F16_EXP_BIAS = 15U,
-    CPU_DCT_TABLE_MAX_Q = 64U
+    CPU_ORTHO_F16_EXP_BIAS = 15U
 };
 
 static inline float cpu_f16_bits_to_f32(uint16_t h) {
@@ -82,9 +81,6 @@ static void fwht_strided_inplace(float *buf, uint32_t n_pow2, uint32_t stride) {
 
 static void dct_ii_apply_rows(float *yr, uint32_t p2, uint32_t q, bool inverse,
                               const float *dct_tbl) {
-    const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
-    const float c0 = (float)sqrt(1.0 / (double)q);
-    const float c1 = (float)sqrt(2.0 / (double)q);
     const size_t row_step = inverse ? 1U : (size_t)q;
     const size_t col_step = inverse ? (size_t)q : 1U;
     float tmp[VELRI_FWHT_MAX_ODD_Q];
@@ -93,18 +89,8 @@ static void dct_ii_apply_rows(float *yr, uint32_t p2, uint32_t q, bool inverse,
         float *seg = yr + (size_t)p * q;
         for (uint32_t i = 0U; i < q; ++i) {
             float acc = 0.0f;
-            if (dct_tbl) {
-                for (uint32_t j = 0U; j < q; ++j) {
-                    acc += dct_tbl[(size_t)i * row_step + (size_t)j * col_step] * seg[j];
-                }
-            } else {
-                for (uint32_t j = 0U; j < q; ++j) {
-                    uint32_t m = inverse ? j : i;
-                    uint32_t n = inverse ? i : j;
-                    float w = ((m == 0U) ? c0 : c1) *
-                              (float)cos(pi_over_2q * (double)m * (double)(2U * n + 1U));
-                    acc += w * seg[j];
-                }
+            for (uint32_t j = 0U; j < q; ++j) {
+                acc += dct_tbl[(size_t)i * row_step + (size_t)j * col_step] * seg[j];
             }
             tmp[i] = acc;
         }
@@ -112,7 +98,7 @@ static void dct_ii_apply_rows(float *yr, uint32_t p2, uint32_t q, bool inverse,
     }
 }
 
-static void build_dct_table(uint32_t q, float *dct_tbl_buf) {
+void velri_cpu_build_dct_table(uint32_t q, float *dct_tbl_buf) {
     const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
     const double c0 = sqrt(1.0 / (double)q);
     const double c1 = sqrt(2.0 / (double)q);
@@ -128,7 +114,7 @@ static void build_dct_table(uint32_t q, float *dct_tbl_buf) {
 void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
                               const uint8_t *suh, uint32_t suh_mode, float *y, uint32_t y_stride,
                               uint32_t y_cols, uint32_t r0, uint32_t r1, uint32_t block_size,
-                              bool inverse) {
+                              bool inverse, const float *dct_tbl) {
     if (r0 >= r1 || y_cols == 0U || (block_size != 1U && x_cols > y_cols)) {
         return;
     }
@@ -138,16 +124,11 @@ void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols
     if (block_size == 0U) {
         p2 = y_cols & (~y_cols + 1U);
         q = y_cols / p2;
+        if (q > 1U && !dct_tbl) {
+            return;
+        }
     }
     const uint32_t copy_cols = (x_cols < y_cols) ? x_cols : y_cols;
-
-    /* Hoist O(q^2) cos() table precomputation ONCE outside the r0..r1 row loop. */
-    float dct_tbl_buf[CPU_DCT_TABLE_MAX_Q * CPU_DCT_TABLE_MAX_Q];
-    const float *dct_tbl = nullptr;
-    if (block_size == 0U && q > 1U && q <= CPU_DCT_TABLE_MAX_Q) {
-        build_dct_table(q, dct_tbl_buf);
-        dct_tbl = dct_tbl_buf;
-    }
 
     for (uint32_t r = r0; r < r1; ++r) {
         const float *xr = x + (size_t)r * x_stride;

@@ -55,6 +55,8 @@ struct velri_pool {
     velri_os_pin_plan *pin_plan;
     velri_os_mutex *wake_mtx;
     velri_os_cond *wake_cv;
+    velri_os_mutex *overflow_mtx;
+    void *overflow_scratch;
     velri_worker_slot *slots;
 
     alignas(64) atomic_bool stopping;
@@ -207,6 +209,8 @@ static void free_pool_resources(velri_pool *pool) {
     for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
         velri_os_aligned_free(pool->jobs[j].caller_scratch);
     }
+    velri_os_aligned_free(pool->overflow_scratch);
+    velri_os_mutex_destroy(pool->overflow_mtx);
     velri_os_cond_destroy(pool->wake_cv);
     velri_os_mutex_destroy(pool->wake_mtx);
     velri_os_pin_release(pool->pin_plan);
@@ -243,7 +247,13 @@ velri_status velri_pool_create_ex(size_t num_workers, velri_pool_affinity affini
         }
     }
 
-    if (!velri_os_mutex_create(&pool->wake_mtx) || !velri_os_cond_create(&pool->wake_cv)) {
+    if (!velri_os_mutex_create(&pool->wake_mtx) || !velri_os_cond_create(&pool->wake_cv) ||
+        !velri_os_mutex_create(&pool->overflow_mtx)) {
+        free_pool_resources(pool);
+        return VELRI_ERR_NOMEM;
+    }
+    pool->overflow_scratch = velri_os_aligned_alloc(64U, VELRI_POOL_SCRATCH_BYTES);
+    if (!pool->overflow_scratch) {
         free_pool_resources(pool);
         return VELRI_ERR_NOMEM;
     }
@@ -351,6 +361,7 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     if (!pool || num_tasks <= 1U || pool->num_workers <= 1U) {
         void *prev_scratch = g_tls_worker_scratch;
         uint32_t borrowed = UINT32_MAX;
+        bool locked_overflow = false;
         if (pool && !prev_scratch) {
             for (uint32_t j = 0U; j < VELRI_POOL_MAX_JOBS; ++j) {
                 if (!atomic_flag_test_and_set_explicit(&pool->jobs[j].slot_taken,
@@ -360,10 +371,17 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
                     break;
                 }
             }
+            if (borrowed == UINT32_MAX) {
+                velri_os_mutex_lock(pool->overflow_mtx);
+                locked_overflow = true;
+                g_tls_worker_scratch = pool->overflow_scratch;
+            }
         }
         fn(ctx, 0U, 1U);
         g_tls_worker_scratch = prev_scratch;
-        if (borrowed != UINT32_MAX) {
+        if (locked_overflow) {
+            velri_os_mutex_unlock(pool->overflow_mtx);
+        } else if (borrowed != UINT32_MAX) {
             atomic_flag_clear_explicit(&pool->jobs[borrowed].slot_taken, memory_order_release);
         }
         return;
@@ -379,8 +397,19 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
         }
     }
     if (job_idx == UINT32_MAX) {
+        void *prev_scratch = g_tls_worker_scratch;
+        bool locked_overflow = false;
+        if (!prev_scratch) {
+            velri_os_mutex_lock(pool->overflow_mtx);
+            locked_overflow = true;
+            g_tls_worker_scratch = pool->overflow_scratch;
+        }
         for (size_t t = 0U; t < num_tasks; ++t) {
             fn(ctx, t, num_tasks);
+        }
+        g_tls_worker_scratch = prev_scratch;
+        if (locked_overflow) {
+            velri_os_mutex_unlock(pool->overflow_mtx);
         }
         return;
     }

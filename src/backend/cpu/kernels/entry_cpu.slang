@@ -33,6 +33,14 @@ import flash_sdpa;
 
 static const uint kAttnBKSmall = (VELRI_NR_F32 >= 64) ? 64u : ((VELRI_NR_F32 >= 32) ? 32u : 16u);
 
+// Export compiled BLIS tile geometry so the C work partitioner derives alignment from this object.
+VELRI_EXPORT(tile_geometry)(Ptr<uint> out_mr, Ptr<uint> out_nr_f32, Ptr<uint> out_nr_f64)
+{
+    out_mr[0] = VELRI_MR;
+    out_nr_f32[0] = VELRI_NR_F32;
+    out_nr_f64[0] = VELRI_NR_F64;
+}
+
 // ---- Linear (GEMV + L1-Packed BLIS Outer-Product GEMM) ----
 
 #define EXPORT_LINEAR(NAME, TX, TW, EX, EW)                                                        \

@@ -357,9 +357,116 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     printf("  [PASS] vulkan_splitkv: bit-exact captured vs uncaptured grouped F16KV decode parity (kv=512,1024,2048)\n");
 }
 
+typedef struct {
+    velri_slot *slot;
+    int32_t best;
+    uint64_t allocs;
+    velri_status st;
+} vk_zero_alloc_worker_arg;
+
+static void vk_zero_alloc_worker(void *raw) {
+    vk_zero_alloc_worker_arg *a = (vk_zero_alloc_worker_arg *)raw;
+    a->best = -1;
+    velri_step_params sp = {.output_argmax_out = &a->best};
+    a->st = velri_slot_run(a->slot, &sp, nullptr);
+    a->allocs = velri_slot_last_run_allocs(a->slot);
+}
+
+static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
+    const char *vk_only[1] = {"vulkan"};
+    velri_context_config cfg = {.enabled_backends = vk_only, .num_enabled_backends = 1U};
+    velri_context *ctx = nullptr;
+    CHECK_OK(velri_context_create(&cfg, &ctx), "vk ctx fresh");
+    velri_device_id vk_dev = 0U;
+    if (velri_context_find_device(ctx, "vulkan", 0U, &vk_dev) != VELRI_OK) {
+        velri_context_destroy(ctx);
+        return;
+    }
+
+    enum { N_OPS = 300, LEN = 256, N_SLOTS = 8 };
+    velri_graph *g = nullptr;
+    CHECK_OK(velri_graph_create(&g), "300-op graph");
+    velri_manifest man;
+    velri_manifest_init(&man);
+    velri_builder b;
+    velri_b_init(&b, g, &man, vk_dev, vk_dev, nullptr, nullptr);
+
+    const size_t dims[2] = {1U, LEN};
+    velri_tensor inp = velri_b_input(&b, VELRI_DTYPE_F32, 2U, dims);
+    velri_tensor cur = inp;
+    for (uint32_t i = 0U; i < N_OPS - 1U; ++i) {
+        velri_tensor nxt = velri_b_scratch(&b, VELRI_DTYPE_F32, 2U, dims);
+        velri_op_desc op = {
+            .kind = VELRI_OP_VEC_AXPBY,
+            .inputs = {cur.view_id, cur.view_id},
+            .num_inputs = 2U,
+            .outputs = {nxt.view_id},
+            .num_outputs = 1U,
+            .attr.axpby = {.alpha = 1.0f, .beta = 0.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g, &op, vk_dev, nullptr), "add chain op");
+        cur = nxt;
+    }
+    velri_tensor out = velri_b_output(&b, VELRI_DTYPE_F32, 2U, dims);
+    velri_op_desc last = {
+        .kind = VELRI_OP_VEC_AXPBY,
+        .inputs = {cur.view_id, cur.view_id},
+        .num_inputs = 2U,
+        .outputs = {out.view_id},
+        .num_outputs = 1U,
+        .attr.axpby = {.alpha = 1.0f, .beta = 0.0f},
+    };
+    CHECK_OK(velri_graph_add_op(g, &last, vk_dev, nullptr), "add last op");
+    CHECK_OK(velri_b_status(&b), "300-op build status");
+
+    velri_plan *plan = nullptr;
+    CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare 300-op plan");
+
+    float in_buf[N_SLOTS][LEN];
+    float out_buf[N_SLOTS][LEN];
+    velri_slot *slots[N_SLOTS] = {nullptr};
+    vk_zero_alloc_worker_arg args[N_SLOTS];
+    velri_os_thread *threads[N_SLOTS] = {nullptr};
+
+    for (uint32_t s = 0U; s < N_SLOTS; ++s) {
+        for (uint32_t j = 0U; j < LEN; ++j) {
+            in_buf[s][j] = (float)j * 0.01f;
+            out_buf[s][j] = 0.0f;
+        }
+        in_buf[s][73U + s] = 100.0f;
+        CHECK_OK(velri_slot_create_ex(plan, nullptr, VELRI_SLOT_NO_CAPTURE, &slots[s]),
+                 "create uncaptured slot");
+        CHECK_OK(velri_slot_bind_host(slots[s], inp.storage_id, in_buf[s],
+                                      sizeof(in_buf[s])),
+                 "bind in");
+        CHECK_OK(velri_slot_bind_host(slots[s], out.storage_id, out_buf[s], sizeof(out_buf[s])),
+                 "bind out");
+        args[s] = (vk_zero_alloc_worker_arg){.slot = slots[s], .best = -1, .allocs = 999U};
+    }
+
+    /* Fire all 8 slots concurrently on their VERY FIRST run to exercise ring[0..7] + argmax. */
+    for (uint32_t s = 0U; s < N_SLOTS; ++s) {
+        CHECK(velri_os_thread_spawn(&threads[s], vk_zero_alloc_worker, &args[s]), "spawn thread");
+    }
+    for (uint32_t s = 0U; s < N_SLOTS; ++s) {
+        velri_os_thread_join(threads[s]);
+        CHECK_OK(args[s].st, "first-run uncaptured 300-op + argmax");
+        CHECK(args[s].best == (int32_t)(73U + s), "uncaptured argmax exact index");
+        CHECK(args[s].allocs == 0U, "first-run 0 hot-path allocs across all 8 ring slots + argmax");
+        velri_slot_destroy(slots[s]);
+    }
+
+    velri_plan_destroy(plan);
+    velri_manifest_destroy(&man);
+    velri_graph_destroy(g);
+    velri_context_destroy(ctx);
+    printf("  [PASS] vulkan_splitkv: first-run 0 hot-path allocs across 8 concurrent uncaptured 300-op + argmax slots\n");
+}
+
 int main(void) {
     printf("=== Vulkan Split-KV Capture vs Uncaptured Parity Suite ===\n");
     test_gpu_indirect_setup_matches_cpu_policy();
     test_captured_vs_uncaptured_grouped_f16_decode();
+    test_first_run_zero_allocs_uncaptured_argmax_and_large_batch();
     return 0;
 }

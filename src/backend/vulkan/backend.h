@@ -327,6 +327,7 @@ typedef struct {
     vk_mem_block *sub_block;
     size_t sub_offset;
     size_t sub_size;
+    uint64_t last_upload_timeline; /* Target xfer_timeline of last async upload referencing this buffer (0 = none). */
     bool is_shared_host;   /* True => HOST_VISIBLE | HOST_COHERENT (+ CACHED) BDA shared with CPU. */
     bool is_imported_host; /* True => imported via VK_EXT_external_memory_host (skip vkUnmapMemory). */
 } vk_buf;
@@ -452,6 +453,7 @@ struct velri_prepared_op {
     int alt_pipe_id;                   /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
     int reduce_pipe_id;                /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
     int stage2_decode_pipe_id;         /* SDPA: stage 2 decode/wide pipeline */
+    velri_linear_mode linear_mode;     /* LINEAR: classified mode for unified CoopMat tile selection */
     bool short_w8a8;
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
@@ -461,6 +463,8 @@ struct velri_prepared_op {
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;
     size_t splitk_bytes;
+    size_t arg_slab_bytes;             /* Worst-case per-op contribution to batch arg slab. */
+    size_t paged_arg_bytes;            /* Worst-case single-batch paged metadata bytes (SDPA). */
 };
 
 typedef struct {
@@ -585,6 +589,8 @@ struct velri_backend_device {
     /* Shared host-BDA slab pool for captured-graph `vk_gpu_step_params`. */
     vk_step_slab *step_slabs;
     uint32_t live_prepared_ops;
+    size_t prepared_arg_slab_bytes;
+    size_t prepared_paged_arg_bytes;
 
     /* Backend-private options parsed from `backends.vulkan.*`. */
     bool allow_f16_matmul;
@@ -811,6 +817,7 @@ velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *hos
                                       size_t *out_base_offset);
 velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
 uint64_t velri_vk_query_alloc_count(const velri_backend_device *dev);
+void velri_vk_note_host_alloc(void);
 
 /* lowering.c */
 typedef struct {
@@ -930,6 +937,9 @@ uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t
                                  uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
 bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
                                uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
+int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_mode mode,
+                                 uint32_t rows, uint32_t m, uint32_t k, int *out_gemv_id,
+                                 int *out_cm64_id, int *out_cm_main_id, int *out_cm_128x64_id);
 bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
                              uint32_t *out_part_stride, size_t *out_bytes);
 uint32_t velri_vk_splitkv_min_len(const velri_backend_device *dev, const velri_resolved_region *reg);

@@ -49,6 +49,7 @@ velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *ca
     if (!nb) {
         return VELRI_ERR_NOMEM;
     }
+    velri_vk_note_host_alloc();
     *buf = nb;
     *cap = new_cap;
     return VELRI_OK;
@@ -560,10 +561,13 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         velri_vk_load_pipe(dev, PIPE_GEMM_SHORT_W8A8) != VK_NULL_HANDLE &&
         (rows == 64U || (uint64_t)(m / 64U) * (rows / 64U) < 70ULL)) {
         active_pipe_id = PIPE_GEMM_SHORT_W8A8;
-    }
-    if (!w8a8_k128_selected && active_pipe_id == PIPE_GEMM_COOPMAT_W8A8 && rows < 128U &&
-        velri_vk_load_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_64) != VK_NULL_HANDLE) {
-        active_pipe_id = PIPE_GEMM_COOPMAT_W8A8_64;
+    } else if (!w8a8_k128_selected && rows > 2U && plan->linear_mode != VELRI_LIN_F32 &&
+               plan->linear_mode != VELRI_LIN_UNSUPPORTED) {
+        int cm_pipe = velri_vk_select_coopmat_pipe(dev, plan->linear_mode, rows, m, k, nullptr,
+                                                   nullptr, nullptr, nullptr);
+        if (cm_pipe >= 0) {
+            active_pipe_id = cm_pipe;
+        }
     }
     if (active_pipe_id == PIPE_GEMM_F32 && dev->allow_f16_matmul &&
         velri_vk_load_pipe(dev, PIPE_GEMM_F32_AS_F16) != VK_NULL_HANDLE &&
@@ -592,6 +596,7 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
             if (pipe0) active_pipe_id = prompt_pipe;
         }
     }
+    if (!pipe0) pipe0 = velri_vk_load_pipe(dev, active_pipe_id);
     if (!pipe0) pipe0 = velri_vk_get_pipe(dev, active_pipe_id);
     if (!pipe0) return VELRI_ERR_UNSUPPORTED;
 
@@ -1644,18 +1649,22 @@ velri_status velri_vk_argmax_f32(velri_backend_device *dev, const velri_buffer_b
     velri_status st = velri_vk_activate_locked(dev);
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) return st;
-    if (!velri_vk_get_pipe(dev, PIPE_ARGMAX_F32)) return VELRI_ERR_UNSUPPORTED;
+    if (!velri_vk_load_pipe(dev, PIPE_ARGMAX_F32) && !velri_vk_get_pipe(dev, PIPE_ARGMAX_F32)) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
 
-    velri_os_mutex_lock(dev->mtx);
-    if (!dev->argmax_part_buf) {
-        st = velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
-                                       &dev->argmax_part_buf);
+    if (!dev->argmax_part_buf || !dev->argmax_out_buf) {
+        velri_os_mutex_lock(dev->mtx);
+        if (!dev->argmax_part_buf) {
+            st = velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
+                                           &dev->argmax_part_buf);
+        }
+        if (st == VELRI_OK && !dev->argmax_out_buf) {
+            st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
+        }
+        velri_os_mutex_unlock(dev->mtx);
+        if (st != VELRI_OK) return st;
     }
-    if (st == VELRI_OK && !dev->argmax_out_buf) {
-        st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
-    }
-    velri_os_mutex_unlock(dev->mtx);
-    if (st != VELRI_OK) return st;
 
     velri_os_mutex_lock(dev->readback_mtx);
     velri_os_mutex_lock(dev->mtx);
@@ -1726,6 +1735,59 @@ static size_t estimate_batch_splitk_bytes(const velri_backend_device *dev,
     return max_bytes;
 }
 
+static inline size_t align16_size(size_t n) { return (n + 15U) & ~(size_t)15U; }
+
+static size_t estimate_batch_arg_bytes(const velri_submit_item *items, uint32_t count) {
+    const size_t dense_slab = align16_size(sizeof(vk_qkv_slab_args) > sizeof(vk_gated_gemv_slab_args)
+                                               ? sizeof(vk_qkv_slab_args)
+                                               : sizeof(vk_gated_gemv_slab_args));
+    const size_t multi_slab = align16_size(sizeof(vk_w8_prefill_multi_slab));
+    size_t need = 0U;
+    uint32_t i = 0U;
+    while (i < count) {
+        const velri_resolved_op *op = items[i].op;
+        if (!op || op->kind != VELRI_OP_LINEAR) {
+            ++i;
+            continue;
+        }
+        const velri_linear_mode mode = items[i].prepared
+                                           ? items[i].prepared->linear_mode
+                                           : velri_linear_classify(&op->raw.attr.linear.desc);
+        if (mode == VELRI_LIN_W8A8_F32) {
+            uint32_t run = 1U;
+            while (i + run < count && items[i + run].op &&
+                   items[i + run].op->kind == VELRI_OP_LINEAR) {
+                const velri_linear_mode nm =
+                    items[i + run].prepared
+                        ? items[i + run].prepared->linear_mode
+                        : velri_linear_classify(&items[i + run].op->raw.attr.linear.desc);
+                if (nm != VELRI_LIN_W8A8_F32) break;
+                run++;
+            }
+            need += (size_t)(run / 2U) * multi_slab;
+            i += run;
+        } else {
+            uint32_t run = 1U;
+            while (i + run < count && items[i + run].op &&
+                   items[i + run].op->kind == VELRI_OP_LINEAR) {
+                run++;
+            }
+            if (run >= 2U) {
+                need += (size_t)(run / 2U) * dense_slab;
+            }
+            i += run;
+        }
+    }
+    if (count > 0U && items[0].params && velri_step_is_paged_batch(items[0].params)) {
+        size_t pt = items[0].params->seq_len_override;
+        size_t bt = (size_t)items[0].params->block_table_len;
+        need += align16_size(pt * sizeof(uint32_t)) * 2U +
+                align16_size(pt * sizeof(vk_paged_tok_desc)) +
+                align16_size(bt * sizeof(uint32_t));
+    }
+    return need;
+}
+
 velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit_item *items,
                                    uint32_t count, velri_completion **out_completion) {
     if (!out_completion) return VELRI_ERR_INVALID;
@@ -1733,14 +1795,7 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
     if (!dev || !items || count == 0U) return VELRI_ERR_INVALID;
 
     const size_t need_sk_bytes = estimate_batch_splitk_bytes(dev, items, count);
-    size_t need_arg_bytes = (size_t)count * 256U;
-    if (items[0].params && velri_step_is_paged_batch(items[0].params)) {
-        size_t pt = items[0].params->seq_len_override;
-        size_t bt = (size_t)items[0].params->block_table_len;
-        need_arg_bytes += pt * (sizeof(uint32_t) * 2U + sizeof(vk_paged_tok_desc)) +
-                          bt * sizeof(uint32_t) + 256U;
-        if (need_arg_bytes < VK_ARG_BUF_INIT_BYTES) need_arg_bytes = VK_ARG_BUF_INIT_BYTES;
-    }
+    const size_t need_arg_bytes = estimate_batch_arg_bytes(items, count);
 
     velri_os_mutex_lock(dev->mtx);
     velri_status st = velri_vk_activate_locked(dev);

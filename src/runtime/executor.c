@@ -894,7 +894,6 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
     const velri_plan *plan = slot->plan;
-    uint64_t tls_allocs_before = velri_thread_device_allocs();
     uint64_t dev_allocs_before = velri_context_sum_backend_allocs(plan->ctx);
     slot->last_run_allocs = 0U;
     slot->last_run_graph_replays = 0U;
@@ -1102,8 +1101,6 @@ finish:
             slot->state_group->state_clean = false;
         }
     }
-    uint64_t tls_delta = velri_thread_device_allocs() - tls_allocs_before;
-    uint64_t dev_delta = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
-    slot->last_run_allocs = (dev_delta > tls_delta) ? dev_delta : tls_delta;
+    slot->last_run_allocs = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
     return st;
 }

@@ -1,5 +1,7 @@
 #include "backend.h"
 
+#include <stdlib.h>
+
 /*
  * CPU Backend Region Lowering and Batch Operator Fusion:
  *   - Semantic Region: VELRI_REGION_SDPA (F32 & F16 KV) -> tiled Flash SDPA & FlashDecoding Split-KV
@@ -29,6 +31,59 @@ velri_status velri_cpu_query_region(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+velri_status velri_cpu_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
+                                  velri_prepared_op **out_prepared) {
+    if (!dev || !op || !out_prepared) {
+        return VELRI_ERR_INVALID;
+    }
+    *out_prepared = nullptr;
+    velri_status st = velri_cpu_query_operation(dev, op);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (op->kind == VELRI_OP_FWHT && op->raw.attr.fwht.block_size == 0U) {
+        const uint32_t y_cols = (uint32_t)op->outputs[0].dims[1];
+        const uint32_t p2 = y_cols & (~y_cols + 1U);
+        const uint32_t q = (p2 > 0U) ? (y_cols / p2) : 0U;
+        if (q > 1U) {
+            struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+            if (!p) {
+                return VELRI_ERR_NOMEM;
+            }
+            float *tbl = (float *)velri_os_aligned_alloc(
+                CPU_MIN_ALIGN_BYTES, (size_t)q * (size_t)q * sizeof(float));
+            if (!tbl) {
+                free(p);
+                return VELRI_ERR_NOMEM;
+            }
+            velri_cpu_build_dct_table(q, tbl);
+            p->kind = CPU_PREP_FWHT_DCT;
+            p->u.fwht_dct.p2 = p2;
+            p->u.fwht_dct.q = q;
+            p->u.fwht_dct.dct_table = tbl;
+            *out_prepared = p;
+        }
+        return VELRI_OK;
+    }
+    if (op->kind == VELRI_OP_CUSTOM) {
+        size_t psize = 0U;
+        const velri_ext_host_provider_v1 *prov = (const velri_ext_host_provider_v1 *)
+            velri_ext_op_find_provider(op->ext_op, VELRI_EXT_ABI_HOST_V1, &psize);
+        if (!prov || psize != sizeof(*prov) || !prov->exec) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+        if (!p) {
+            return VELRI_ERR_NOMEM;
+        }
+        p->kind = CPU_PREP_CUSTOM;
+        p->u.custom.prov = prov;
+        *out_prepared = p;
+        return VELRI_OK;
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared) {
@@ -36,12 +91,38 @@ velri_status velri_cpu_prepare_region(velri_backend_device *dev,
         return VELRI_ERR_INVALID;
     }
     *out_prepared = nullptr;
-    return velri_cpu_query_region(dev, region);
+    velri_status st = velri_cpu_query_region(dev, region);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+    if (!p) {
+        return VELRI_ERR_NOMEM;
+    }
+    const uint32_t dk = region->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(region);
+    p->kind = CPU_PREP_SDPA;
+    p->u.sdpa.dk = dk;
+    p->u.sdpa.dv = dv;
+    p->u.sdpa.causal_flags = (region->raw.attr.sdpa.causal ? 1U : 0U) |
+                             (region->raw.attr.sdpa.ring_kv ? 2U : 0U);
+    p->u.sdpa.cache_cap = (uint32_t)region->outputs[1].dims[0];
+    p->u.sdpa.partial_stride = (dv + 2U + 15U) & ~15U;
+    p->u.sdpa.wide = cpu_attn_is_wide(dk, dv);
+    p->u.sdpa.f16_kv = (region->outputs[1].dtype == VELRI_DTYPE_F16);
+    *out_prepared = p;
+    return VELRI_OK;
 }
 
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {
     (void)dev;
-    (void)prepared;
+    if (!prepared) {
+        return;
+    }
+    if (prepared->kind == CPU_PREP_FWHT_DCT) {
+        velri_os_aligned_free(prepared->u.fwht_dct.dct_table);
+    }
+    free(prepared);
 }
 
 static inline void cpu_touch_lifetime(uint32_t sid, uint32_t step, uint32_t *first_use,

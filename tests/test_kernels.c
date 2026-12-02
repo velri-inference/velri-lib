@@ -4025,12 +4025,12 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
                           64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6015ULL, VELRI_DTYPE_F16, true);
 
-    /* W6.4: ortho.slang groupshared DCT table round-trip at q=27 (cols=864=27*32 & 1728=27*64) */
+    /* W6.4: ortho DCT table round-trip at q=27 (864, 1728) & q=97 (3104 > 64) with 0 hot allocs */
     {
-        const size_t q27_cols[2] = {864U, 1728U};
+        const size_t ortho_cols[3] = {864U, 1728U, 3104U};
         uint64_t rng = 0x57617639ULL;
-        for (size_t bi = 0U; bi < 2U; ++bi) {
-            const size_t rows = 3U, cols = q27_cols[bi];
+        for (size_t bi = 0U; bi < 3U; ++bi) {
+            const size_t rows = 3U, cols = ortho_cols[bi];
             velri_graph *g = nullptr;
             CHECK_OK(velri_graph_create(&g), "w6 ortho g");
             velri_storage_id sx = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * cols, dev);
@@ -4061,8 +4061,9 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
             CHECK_OK(velri_slot_bind_host(slot, sx, hx, rows * cols * sizeof(float)), "w6 ortho bx");
             CHECK_OK(velri_slot_bind_host(slot, sy, hy, rows * cols * sizeof(float)), "w6 ortho by");
             CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "w6 ortho run");
+            CHECK(velri_slot_last_run_allocs(slot) == 0U, "w6 ortho 0 hot allocs");
             CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hx, hy, rows, cols, cols) <= 2e-4,
-                  "w6 ortho q=27 DCT round-trip");
+                  "w6 ortho DCT round-trip");
             free(hx); free(hy);
             velri_slot_destroy(slot); velri_plan_destroy(plan); velri_graph_destroy(g);
         }

@@ -11,17 +11,15 @@
  * Capability Probing (including subgroupSizeControl & vendor CU count), and Lifecycle Management.
  */
 
-static atomic_flag g_vk_inst_lock = ATOMIC_FLAG_INIT;
 static vk_inst_loader g_vk_shared_inst;
 static uint32_t g_vk_shared_inst_refs = 0U;
 
 static void vk_inst_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&g_vk_inst_lock, memory_order_acquire)) {
-    }
+    velri_os_static_lock_acquire(VELRI_OS_STATIC_LOCK_LOADER);
 }
 
 static void vk_inst_unlock(void) {
-    atomic_flag_clear_explicit(&g_vk_inst_lock, memory_order_release);
+    velri_os_static_lock_release(VELRI_OS_STATIC_LOCK_LOADER);
 }
 
 static velri_os_lib *velri_vk_dlopen(void) {
@@ -1082,6 +1080,15 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
         if (st != VELRI_OK) {
             return st;
         }
+    }
+    st = velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
+                                   &dev->argmax_part_buf);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
+    if (st != VELRI_OK) {
+        return st;
     }
 
     VkPushConstantRange pcr = {

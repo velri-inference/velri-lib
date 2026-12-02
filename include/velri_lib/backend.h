@@ -422,6 +422,7 @@ typedef struct velri_backend_vtable {
     velri_status (*copy_from_ram)(velri_backend_device *dev, const velri_buffer_binding *dst,
                                   const void *src_ram, size_t bytes);
     velri_status (*zero_mem)(velri_backend_device *dev, void *mem_handle, size_t bytes); /* opt */
+    /* Optional per-backend thread-local allocation counter (queried once per backend, not per device). */
     uint64_t (*query_alloc_count)(const velri_backend_device *dev);                      /* opt */
     bool (*describe_weight_pack)(const velri_backend_device *dev, const velri_resolved_op *op,
                                  uint32_t input_idx, velri_weight_packing *out); /* opt pair */

@@ -89,7 +89,6 @@ void velri_context_retain(velri_context *ctx);
 void velri_context_release(velri_context *ctx);
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle);
-uint64_t velri_thread_device_allocs(void);
 uint64_t velri_context_sum_backend_allocs(const velri_context *ctx);
 
 /* ---- Operation Graph ---- */

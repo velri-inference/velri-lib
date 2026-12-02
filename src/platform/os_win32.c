@@ -158,6 +158,22 @@ void velri_os_mutex_lock(velri_os_mutex *mtx) { EnterCriticalSection(&mtx->handl
 
 void velri_os_mutex_unlock(velri_os_mutex *mtx) { LeaveCriticalSection(&mtx->handle); }
 
+static SRWLOCK g_static_locks[VELRI_OS_STATIC_LOCK_COUNT] = {
+    [VELRI_OS_STATIC_LOCK_LOADER] = SRWLOCK_INIT,
+};
+
+void velri_os_static_lock_acquire(velri_os_static_lock_id id) {
+    if (id < VELRI_OS_STATIC_LOCK_COUNT) {
+        AcquireSRWLockExclusive(&g_static_locks[id]);
+    }
+}
+
+void velri_os_static_lock_release(velri_os_static_lock_id id) {
+    if (id < VELRI_OS_STATIC_LOCK_COUNT) {
+        ReleaseSRWLockExclusive(&g_static_locks[id]);
+    }
+}
+
 bool velri_os_cond_create(velri_os_cond **out_cv) {
     if (!out_cv) {
         return false;

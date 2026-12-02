@@ -185,6 +185,22 @@ void velri_os_mutex_lock(velri_os_mutex *mtx) { pthread_mutex_lock(&mtx->handle)
 
 void velri_os_mutex_unlock(velri_os_mutex *mtx) { pthread_mutex_unlock(&mtx->handle); }
 
+static pthread_mutex_t g_static_locks[VELRI_OS_STATIC_LOCK_COUNT] = {
+    [VELRI_OS_STATIC_LOCK_LOADER] = PTHREAD_MUTEX_INITIALIZER,
+};
+
+void velri_os_static_lock_acquire(velri_os_static_lock_id id) {
+    if (id < VELRI_OS_STATIC_LOCK_COUNT) {
+        pthread_mutex_lock(&g_static_locks[id]);
+    }
+}
+
+void velri_os_static_lock_release(velri_os_static_lock_id id) {
+    if (id < VELRI_OS_STATIC_LOCK_COUNT) {
+        pthread_mutex_unlock(&g_static_locks[id]);
+    }
+}
+
 bool velri_os_cond_create(velri_os_cond **out_cv) {
     if (!out_cv) {
         return false;
