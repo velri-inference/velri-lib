@@ -23,8 +23,8 @@ enum {
     VK_MAPPED_IO_MAX_BYTES        = 256U * 1024U,       /* Keep BAR allocation small for inputs. */
     VK_READBACK_MAX_BYTES         = 4U * 1024U * 1024U, /* Covers 262k-vocab F32 logits (~1 MiB). */
     VK_STAGE_MAX_BYTES            = 4U * 1024U * 1024U,
-    VK_UPLOAD_RING_SLOTS          = 4U,
-    VK_UPLOAD_SLOT_MAX_BYTES      = 16U * 1024U * 1024U,
+    VK_UPLOAD_RING_SLOTS          = 8U,
+    VK_UPLOAD_SLOT_MAX_BYTES      = 8U * 1024U * 1024U,
     VK_UPLOAD_UMA_SLOT_BYTES      = 4U * 1024U * 1024U,
     VK_UPLOAD_PREWARM_MIN_BYTES   = 4U * 1024U * 1024U,
     VK_UPLOAD_PACK_ALIGN          = 64U,
@@ -257,6 +257,51 @@ typedef struct {
 } vk_sdpa_layer_desc;
 static_assert(sizeof(vk_sdpa_layer_desc) == 64);
 
+typedef struct {
+    alignas(8) uint64_t q_scale;
+    alignas(8) uint64_t k_scale;
+    alignas(8) uint64_t v_scale;
+    alignas(8) uint64_t q_bias;
+    alignas(8) uint64_t k_bias;
+    alignas(8) uint64_t v_bias;
+    alignas(8) uint64_t q_out;
+    alignas(8) uint64_t k_cache;
+    alignas(8) uint64_t v_cache;
+    alignas(8) uint64_t cos_tbl;
+    alignas(8) uint64_t sin_tbl;
+    alignas(8) uint64_t step;
+    alignas(4) uint32_t k_head_stride;
+    alignas(4) uint32_t k_row_stride;
+    alignas(4) uint32_t v_head_stride;
+    alignas(4) uint32_t v_row_stride;
+    alignas(4) uint32_t max_ctx;
+    alignas(4) uint32_t pad;
+} vk_w8_fast_qkv_ep_slab;
+static_assert(sizeof(vk_w8_fast_qkv_ep_slab) == 120);
+
+typedef struct {
+    alignas(8) uint64_t x;
+    alignas(8) uint64_t x_scale;
+    alignas(8) uint64_t w[3];
+    alignas(8) uint64_t ws[3];
+    alignas(8) uint64_t b[3];
+    alignas(8) uint64_t y[3];
+    alignas(4) uint32_t m[3];
+    alignas(4) uint32_t ys[3];
+    alignas(4) uint32_t fl[3];
+    alignas(4) uint32_t rows;
+    alignas(4) uint32_t k;
+    alignas(4) uint32_t x_stride;
+    alignas(4) uint32_t w_stride;
+    alignas(4) uint32_t n_proj;
+    alignas(4) uint32_t tile_off1;
+    alignas(4) uint32_t tile_off2;
+    alignas(4) uint32_t total_grid_x;
+    alignas(4) uint32_t pad;
+} vk_w8_prefill_multi_slab;
+static_assert(sizeof(vk_w8_prefill_multi_slab) == 184);
+static_assert(offsetof(vk_w8_prefill_multi_slab, m) == 112);
+
 /* ---- Capability Bitmask & Pipeline IDs ---- */
 
 enum {
@@ -273,7 +318,8 @@ enum {
     VK_CAP_SHARED_32K    = 1U << 9,
     VK_CAP_NV_ATTENTION  = 1U << 10,
     VK_CAP_SHARED_48K    = 1U << 11,
-    VK_CAP_SUBGROUP_VOTE = 1U << 12
+    VK_CAP_SUBGROUP_VOTE = 1U << 12,
+    VK_CAP_NV_SM_BUILTINS = 1U << 13
 };
 
 enum {
@@ -302,6 +348,8 @@ enum {
     PIPE_RMS_QUANT,
     PIPE_ADD_RMS_QUANT,
     PIPE_GATED_SILU_QUANT,
+    PIPE_PREFILL_ROPE_KV_F32,
+    PIPE_PREFILL_ROPE_KV_F16KV,
     PIPE_GEMV_F32,
     PIPE_QKV_ROPE_CACHE_F32,
     PIPE_QKV_ROPE_CACHE_F16KV,
@@ -336,6 +384,9 @@ enum {
     PIPE_GEMM_COOPMAT_W8A8_64,
     PIPE_GEMM_COOPMAT_W8A8_64_K128,
     PIPE_GEMM_COOPMAT_W8A8_128x64,
+    PIPE_GEMM_COOPMAT_W8A8_MULTI,
+    PIPE_GEMM_COOPMAT_W8A8_MULTI_K128,
+    PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128,
     PIPE_GEMM_SHORT_W8A8,
     PIPE_EMBEDDING_F32,
     PIPE_EMBEDDING_F16_F32,
@@ -349,10 +400,19 @@ enum {
     PIPE_ATTENTION_PREFILL_F16KV,
     PIPE_FLASH_ATTENTION_F32,
     PIPE_FLASH_ATTENTION_F16KV,
-    PIPE_PREFILL_FA2_F32,
-    PIPE_PREFILL_FA2_F16KV,
-    PIPE_PREFILL_FA2_COMP_F16KV,
-    PIPE_PREFILL_COOP_NV_F16KV,
+    PIPE_PREFILL_FA2_D64_F32,
+    PIPE_PREFILL_FA2_D64_F16KV,
+    PIPE_PREFILL_FA2_D64_COMP_F16KV,
+    PIPE_PREFILL_FA2_D128_F32,
+    PIPE_PREFILL_FA2_D128_F16KV,
+    PIPE_PREFILL_FA2_D128_COMP_F16KV,
+    PIPE_PREFILL_FA2_D256_F32,
+    PIPE_PREFILL_FA2_D256_F16KV,
+    PIPE_PREFILL_FA2_D256_COMP_F16KV,
+    PIPE_PREFILL_NV_D64_F32_COMP,
+    PIPE_PREFILL_NV_D64_F32_FAST,
+    PIPE_PREFILL_NV_D64_F16KV_COMP,
+    PIPE_PREFILL_NV_D64_F16KV_FAST,
     PIPE_ATTENTION_WIDE_F32,
     PIPE_ATTENTION_WIDE_F16KV,
     PIPE_ATTENTION_SPLITKV_F32,
@@ -372,6 +432,20 @@ enum {
     PIPE_RMS_GATED_W8A8,
     PIPE_QKV_ROPE_W8A8,
     PIPE_RMS_QKV_W8A8,
+    PIPE_W8_FAST_EMBED,
+    PIPE_W8_FAST_PREMETA_RMS_QUANT,
+    PIPE_W8_FAST_QKV_F32,
+    PIPE_W8_FAST_QKV_F16KV,
+    PIPE_W8_FAST_SDPA_GQA2_F32,
+    PIPE_W8_FAST_SDPA_GQA2_F16KV,
+    PIPE_W8_FAST_SDPA_SHORT_F32,
+    PIPE_W8_FAST_SDPA_SHORT_F16KV,
+    PIPE_W8_FAST_SDPA_F32,
+    PIPE_W8_FAST_SDPA_F16KV,
+    PIPE_W8_FAST_SDPA_REDUCE_F32,
+    PIPE_W8_FAST_GEMV_RES_S,
+    PIPE_W8_FAST_GEMV_RES,
+    PIPE_W8_FAST_GATED,
     PIPE_COUNT
 };
 
@@ -564,6 +638,7 @@ struct velri_completion {
 struct velri_captured_graph {
     VkCommandPool pool;
     VkCommandBuffer cmd;
+    VkCommandBuffer cmd_long; /* Optional Split-KV fast W8A8 decode cmd for kv_pos+1 >= long_kv_min. */
     VkCommandBuffer tail_readback_cmd;
     VkCommandBuffer tail_argmax_cmd;
     VkFence fence;
@@ -579,7 +654,9 @@ struct velri_captured_graph {
     vk_buf *splitkv_buf;    /* Private Split-KV partials buffer (zero cross-slot contention). */
     vk_buf *layer_desc_buf; /* Private host-BDA array of vk_sdpa_layer_desc. */
     vk_buf *indirect_buf;   /* Private device STORAGE|INDIRECT|BDA buffer (48 B per SDPA layer). */
+    vk_buf *fast_meta_buf;  /* Private device ping-pong pre-meta buffer for fast W8A8 decode. */
     uint32_t num_sdpa_layers;
+    uint32_t long_kv_min;
     bool require_explicit_pos_offset;
     uint32_t default_pos_offset;
     bool has_pos_bound;
@@ -629,6 +706,7 @@ typedef struct {
     VkBuffer last_dst_buf;
     size_t dst_min_start;
     size_t dst_max_end;
+    uint64_t wait_compute_val; /* Optional compute_timeline value to wait on before DMA starts. */
     bool recording; /* `cmd` is open and holds >= 1 batched `vkCmdCopyBuffer` */
     bool pending;   /* submitted to `dev->xfer_queue`; wait `fence` before reusing slot */
 } vk_upload_slot;
@@ -654,7 +732,11 @@ struct velri_backend_device {
     bool force_subgroup_32;
     bool compute_full_subgroups;
     uint32_t target_wgs;
+    uint32_t sm_count;
+    uint32_t warps_per_sm;
     uint32_t max_wg_count[3];
+    uint32_t max_wg_size_x;
+    uint32_t max_wg_invocations;
     uint32_t max_memory_alloc_count;
     uint32_t live_vk_allocs;
     bool ext_memory_budget;
@@ -672,6 +754,7 @@ struct velri_backend_device {
     uint64_t compute_waited_xfer_val;
     VkSemaphore compute_timeline;
     uint64_t compute_timeline_val;
+    uint64_t prev_compute_timeline_val;
     VkPipelineLayout pipe_layout;
     VkPipelineCache pipe_cache;
     char pipe_cache_file[128];
@@ -748,7 +831,7 @@ static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uin
            velri_div_ceil_u32(rows, 64U) <= dev->max_wg_count[1];
 }
 
-/* Q-tiled FlashAttention-2 (64 queries/WG, D in {64, 128, 256}) on KHR CoopMat. */
+/* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */
 static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
                                      const velri_resolved_region *reg, uint32_t rows) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
@@ -761,22 +844,57 @@ static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
 }
 
-/* The NV matrix loads consume complete 32-row KV and query tiles (head_dim == 64). */
-static inline bool velri_vk_nv_prefill_shape(const velri_resolved_region *reg) {
+/* GQA-adaptive NV CoopMat2 FlashAttention-2 (D=64, 8 warps/WG, 2 WGs/SM, F32KV & F16KV).
+ * Returns qh_per_wg in {8, 4, 2, 1} dividing gqa with (16 * (8/qh_per_wg)) dividing rows, else 0. */
+static inline uint32_t velri_vk_nv_fa2_qh_per_wg(const velri_backend_device *dev,
+                                                 const velri_resolved_region *reg, uint32_t rows) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
-    size_t capacity = k->dims[0];
-    return capacity >= 1536U && (capacity & 31U) == 0U && reg->raw.attr.sdpa.causal &&
-           !reg->raw.attr.sdpa.sliding_window && k->dtype == VELRI_DTYPE_F16 &&
-           reg->raw.attr.sdpa.head_dim_k == 64U && velri_region_sdpa_dv(reg) == 64U &&
-           (q->strides[0] & 3U) == 0U &&
-           ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & 7U) == 0U;
+    if (rows < 16U || (rows & 15U) != 0U || reg->raw.attr.sdpa.ring_kv ||
+        dev->subgroup_size != 32U || (dev->caps_mask & VK_CAP_NV_ATTENTION) == 0U ||
+        (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) == 0U ||
+        reg->raw.attr.sdpa.head_dim_k != 64U || velri_region_sdpa_dv(reg) != 64U ||
+        (q->strides[0] & 3U) != 0U) {
+        return 0U;
+    }
+    size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
+    if (((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) != 0U) {
+        return 0U;
+    }
+    uint32_t gqa = reg->raw.attr.sdpa.n_heads / reg->raw.attr.sdpa.n_kv_heads;
+    const uint32_t cands[4] = {8U, 4U, 2U, 1U};
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint32_t qh = cands[i];
+        uint32_t wg_q_rows = (8U / qh) * 16U;
+        if (gqa % qh == 0U && rows % wg_q_rows == 0U) {
+            return qh;
+        }
+    }
+    return 0U;
 }
 
-static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, bool f16) {
-    if (!f16) {
-        return PIPE_PREFILL_FA2_F32;
+static inline int velri_vk_nv_fa2_pipe_id(const velri_backend_device *dev, bool f16) {
+    if (f16) {
+        return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D64_F16KV_FAST
+                                               : PIPE_PREFILL_NV_D64_F16KV_COMP;
     }
-    return dev->allow_f16_attention_matmul ? PIPE_PREFILL_FA2_F16KV : PIPE_PREFILL_FA2_COMP_F16KV;
+    return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D64_F32_FAST
+                                           : PIPE_PREFILL_NV_D64_F32_COMP;
+}
+
+static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {
+    if (dk == 64U) {
+        if (!f16) return PIPE_PREFILL_FA2_D64_F32;
+        return dev->allow_f16_attention_matmul ? PIPE_PREFILL_FA2_D64_F16KV
+                                               : PIPE_PREFILL_FA2_D64_COMP_F16KV;
+    }
+    if (dk == 128U) {
+        if (!f16) return PIPE_PREFILL_FA2_D128_F32;
+        return dev->allow_f16_attention_matmul ? PIPE_PREFILL_FA2_D128_F16KV
+                                               : PIPE_PREFILL_FA2_D128_COMP_F16KV;
+    }
+    if (!f16) return PIPE_PREFILL_FA2_D256_F32;
+    return dev->allow_f16_attention_matmul ? PIPE_PREFILL_FA2_D256_F16KV
+                                           : PIPE_PREFILL_FA2_D256_COMP_F16KV;
 }
 
 static inline void velri_vk_factor_large_p2(uint32_t p2, uint32_t *out_b1, uint32_t *out_b2) {
@@ -898,6 +1016,9 @@ velri_status velri_vk_copy_from_ram(velri_backend_device *dev, const velri_buffe
 velri_status velri_vk_copy_from_ram_async(velri_backend_device *dev,
                                           const velri_buffer_binding *dst, const void *src_ram,
                                           size_t bytes);
+velri_status velri_vk_copy_uva_to_device_async(velri_backend_device *dev,
+                                               const velri_buffer_binding *dst,
+                                               const velri_buffer_binding *src_uva, size_t bytes);
 velri_status velri_vk_alloc_shared_host(velri_backend_device *dev, size_t bytes, size_t align,
                                         void **out_mem_handle, void **out_host_ptr);
 velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *host_ptr,

@@ -71,7 +71,7 @@ if(VELRI_SLANG_CPU_MODE STREQUAL "LLVM_IR" OR
         "[DllExport] export __extern_cpp float velri_probe(float a, float b) { return a * b + 1.0f; }\n")
     execute_process(
         COMMAND "${VELRI_SLANGC}" "${_probe_dir}/probe.slang"
-            -target llvm-ir -O0 -fp-mode precise -o "${_probe_dir}/probe.ll"
+            -target llvm-ir -O0 -fp-mode fast -o "${_probe_dir}/probe.ll"
         RESULT_VARIABLE _probe_slang_rc
         OUTPUT_QUIET ERROR_QUIET
     )
@@ -87,11 +87,11 @@ if(VELRI_SLANG_CPU_MODE STREQUAL "LLVM_IR" OR
         if(_probe_strip_rc EQUAL 0)
             if(VELRI_MSVC_FRONTEND)
                 set(_probe_cmd "${CMAKE_C_COMPILER}" ${_velri_clang_target_flags}
-                    /O2 /fp:precise -Wno-override-module -Qunused-arguments
+                    /O2 /fp:fast -Wno-override-module -Qunused-arguments
                     /c "${_probe_dir}/probe_clean.ll" "/Fo${_probe_dir}/probe${_velri_obj_ext}")
             else()
                 set(_probe_cmd "${CMAKE_C_COMPILER}" ${_velri_clang_target_flags}
-                    -O3 -fno-fast-math -fno-math-errno -ffp-contract=fast -Wno-override-module -Qunused-arguments
+                    -O3 -ffast-math -fno-finite-math-only -fno-math-errno -Wno-override-module -Qunused-arguments
                     -c "${_probe_dir}/probe_clean.ll" -o "${_probe_dir}/probe${_velri_obj_ext}")
             endif()
             execute_process(
@@ -159,7 +159,7 @@ function(velri_add_slang_cpu_variant isa mr nr_f32 nr_f64 llvm_features clang_is
     set(_obj "${_cpu_gen}/slang_cpu_${isa}${_velri_obj_ext}")
     set(_slang_cmd "${VELRI_SLANGC}" "${VELRI_SLANG_CPU_ENTRY}"
         -I "${VELRI_SLANG_MATH_DIR}" -I "${_cpu_kernels}" -I "${_cpu_kernels}/fused" -I "${_cpu_dir}"
-        -fp-mode precise -DVELRI_ISA=${isa} -DVELRI_MR=${mr}
+        -fp-mode fast -DVELRI_ISA=${isa} -DVELRI_MR=${mr}
         -DVELRI_NR_F32=${nr_f32} -DVELRI_NR_F64=${nr_f64} ${ARGN})
 
     if(_velri_use_llvm_ir)
@@ -168,11 +168,11 @@ function(velri_add_slang_cpu_variant isa mr nr_f32 nr_f64 llvm_features clang_is
         list(APPEND _slang_cmd -target llvm-ir -O0 -o "${_raw_ll}")
         if(VELRI_MSVC_FRONTEND)
             set(_cc_cmd "${CMAKE_C_COMPILER}" ${_velri_clang_target_flags} ${clang_isa_flags}
-                /O2 /fp:precise -Wno-override-module -Qunused-arguments
+                /O2 /fp:fast -Wno-override-module -Qunused-arguments
                 /c "${_clean_ll}" "/Fo${_obj}")
         else()
             set(_cc_cmd "${CMAKE_C_COMPILER}" ${_velri_clang_target_flags} ${clang_isa_flags}
-                -O3 -fno-fast-math -fno-math-errno -ffp-contract=fast -Wno-override-module -Qunused-arguments
+                -O3 -ffast-math -fno-finite-math-only -fno-math-errno -Wno-override-module -Qunused-arguments
                 -c "${_clean_ll}" -o "${_obj}")
         endif()
         add_custom_command(

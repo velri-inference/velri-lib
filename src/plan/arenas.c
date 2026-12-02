@@ -518,19 +518,26 @@ velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner)
             psl->handles[s] = osl->handles[s];
         }
     }
-    /* Propagate peer host-weight UVA requirements onto owner and materialize if already bound. */
+    /* Propagate peer host-weight UVA & zero-copy DMA import requirements onto owner. */
     if (!plan->dry_run && plan->weight_peer_sid) {
         for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
             const velri_plan_storage *ps = &plan->storages[i];
-            if (ps->kind != VELRI_STORAGE_WEIGHT || ps->uva_peer_mask == 0U) {
+            if (ps->kind != VELRI_STORAGE_WEIGHT ||
+                (ps->uva_peer_mask == 0U && ps->dma_uva_peer_mask == 0U)) {
                 continue;
             }
             uint32_t widx = plan->weight_peer_sid[i];
             if (widx < owner->num_user_storages) {
-                owner->storages[widx].uva_peer_mask |= ps->uva_peer_mask;
-                st = velri_plan_ensure_weight_uva(owner, widx, ps->uva_peer_mask);
-                if (st != VELRI_OK) {
-                    return st;
+                if (ps->uva_peer_mask != 0U) {
+                    owner->storages[widx].uva_peer_mask |= ps->uva_peer_mask;
+                    st = velri_plan_ensure_weight_uva(owner, widx, ps->uva_peer_mask);
+                    if (st != VELRI_OK) {
+                        return st;
+                    }
+                }
+                if (ps->dma_uva_peer_mask != 0U) {
+                    owner->storages[widx].dma_uva_peer_mask |= ps->dma_uva_peer_mask;
+                    velri_plan_try_import_weight_dma_uva(owner, widx, ps->dma_uva_peer_mask);
                 }
             }
         }

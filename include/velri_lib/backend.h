@@ -469,6 +469,10 @@ typedef struct velri_backend_vtable {
                                     size_t *out_base_offset); /* opt */
     velri_status (*copy_from_ram_async)(velri_backend_device *dev, const velri_buffer_binding *dst,
                                         const void *src_ram, size_t bytes); /* opt */
+    velri_status (*copy_uva_to_device_async)(velri_backend_device *dev,
+                                             const velri_buffer_binding *dst,
+                                             const velri_buffer_binding *src_uva,
+                                             size_t bytes); /* opt */
     velri_status (*argmax_f32)(velri_backend_device *dev, const velri_buffer_binding *src,
                                uint32_t count, int32_t *out_index); /* opt */
 } velri_backend_vtable;

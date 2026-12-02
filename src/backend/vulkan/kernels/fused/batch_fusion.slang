@@ -287,3 +287,116 @@ void vk_gated_silu_quant(uniform GatedSiluQuantArgs a, uint3 gtid : SV_GroupThre
         }
     }
 }
+
+// ============================================================================
+// Prefill Fused RoPE(Q) + RoPE(K) + KV_APPEND(K, V -> k_cache, v_cache)
+// Eliminates 2 dispatches, 2 full compute barriers, and 1 redundant K global pass/layer.
+// ============================================================================
+struct PrefillRopeKvArgs {
+    Ptr<float> q;
+    Ptr<float> k;
+    Ptr<float, Access.Read> v;
+    Ptr<float, Access.Read> cos_tbl;
+    Ptr<float, Access.Read> sin_tbl;
+    Ptr<CacheScalar> k_cache;
+    Ptr<CacheScalar> v_cache;
+    uint rows;
+    uint n_q_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos_offset;
+    uint kv_pos;
+    uint max_ctx;
+    uint q_stride;
+    uint k_stride;
+    uint v_stride;
+    uint k_head_stride;
+    uint k_row_stride;
+    uint v_head_stride;
+    uint v_row_stride;
+    uint flags; // bit 0: ring_kv
+    uint grid_x;
+};
+
+void store_cache4(Ptr<CacheScalar> dst, float4 val) {
+#ifdef VELRI_F16_KV
+    uint lo = f32tof16(val.x) | (f32tof16(val.y) << 16u);
+    uint hi = f32tof16(val.z) | (f32tof16(val.w) << 16u);
+    Ptr<uint2>(dst)[0] = uint2(lo, hi);
+#else
+    store_f32x4_maybe_a16(dst, val);
+#endif
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_prefill_rope_kv_f32(uniform PrefillRopeKvArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    uint half_dim = a.head_dim >> 1u;
+    uint n_vec = half_dim >> 2u; // number of float4 pairs per head (8 for D=64, 16 for D=128)
+    uint q_units = a.n_q_heads * n_vec;
+    uint kv_units = a.n_kv_heads * n_vec;
+    uint tok_units = q_units + 2u * kv_units;
+    uint total_units = a.rows * tok_units;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+
+    for (uint idx = gid.x * kRowWgSize + gtid.x; idx < total_units; idx += stride) {
+        uint t = idx / tok_units;
+        uint u = idx - t * tok_units;
+        uint64_t tok_pos = uint64_t(a.pos_offset) + uint64_t(t);
+        uint64_t cs_off = tok_pos * uint64_t(half_dim);
+
+        if (u < q_units) {
+            uint h = u / n_vec;
+            uint i = u - h * n_vec;
+            Ptr<float> qh = a.q + uint64_t(t) * uint64_t(a.q_stride) + uint64_t(h) * uint64_t(a.head_dim);
+            Ptr<float4, Access.Read> c4 = Ptr<float4, Access.Read>(a.cos_tbl + cs_off);
+            Ptr<float4, Access.Read> s4 = Ptr<float4, Access.Read>(a.sin_tbl + cs_off);
+            float4 x0 = load_a16(Ptr<float4, Access.Read>(qh) + i);
+            float4 x1 = load_a16(Ptr<float4, Access.Read>(qh + half_dim) + i);
+            float4 y0, y1;
+            rope_rotate_pair(x0, x1, load_a16(c4 + i), load_a16(s4 + i), y0, y1);
+            store_a16(Ptr<float4>(qh) + i, y0);
+            store_a16(Ptr<float4>(qh + half_dim) + i, y1);
+        } else {
+            uint64_t cache_row = uint64_t(a.kv_pos) + uint64_t(t);
+            bool cache_valid = true;
+            if ((a.flags & 1u) != 0u) {
+                if (a.max_ctx == 0u) cache_valid = false;
+                else cache_row = cache_row % uint64_t(a.max_ctx);
+            } else if (cache_row >= uint64_t(a.max_ctx)) {
+                cache_valid = false;
+            }
+
+            if (u < q_units + kv_units) {
+                uint ku = u - q_units;
+                uint h = ku / n_vec;
+                uint i = ku - h * n_vec;
+                Ptr<float> kh = a.k + uint64_t(t) * uint64_t(a.k_stride) + uint64_t(h) * uint64_t(a.head_dim);
+                Ptr<float4, Access.Read> c4 = Ptr<float4, Access.Read>(a.cos_tbl + cs_off);
+                Ptr<float4, Access.Read> s4 = Ptr<float4, Access.Read>(a.sin_tbl + cs_off);
+                float4 x0 = load_a16(Ptr<float4, Access.Read>(kh) + i);
+                float4 x1 = load_a16(Ptr<float4, Access.Read>(kh + half_dim) + i);
+                float4 y0, y1;
+                rope_rotate_pair(x0, x1, load_a16(c4 + i), load_a16(s4 + i), y0, y1);
+                store_a16(Ptr<float4>(kh) + i, y0);
+                store_a16(Ptr<float4>(kh + half_dim) + i, y1);
+                if (cache_valid) {
+                    uint64_t dst_base = uint64_t(h) * uint64_t(a.k_head_stride) +
+                                        cache_row * uint64_t(a.k_row_stride);
+                    store_cache4(a.k_cache + dst_base + uint64_t(i << 2u), y0);
+                    store_cache4(a.k_cache + dst_base + uint64_t(half_dim + (i << 2u)), y1);
+                }
+            } else if (cache_valid) {
+                uint vu = u - q_units - kv_units;
+                uint h = vu / n_vec;
+                uint i = vu - h * n_vec;
+                Ptr<float, Access.Read> vh = a.v + uint64_t(t) * uint64_t(a.v_stride) + uint64_t(h) * uint64_t(a.head_dim);
+                float4 v0 = load_a16(Ptr<float4, Access.Read>(vh) + i);
+                float4 v1 = load_a16(Ptr<float4, Access.Read>(vh + half_dim) + i);
+                uint64_t dst_base = uint64_t(h) * uint64_t(a.v_head_stride) +
+                                    cache_row * uint64_t(a.v_row_stride);
+                store_cache4(a.v_cache + dst_base + uint64_t(i << 2u), v0);
+                store_cache4(a.v_cache + dst_base + uint64_t(half_dim + (i << 2u)), v1);
+            }
+        }
+    }
+}

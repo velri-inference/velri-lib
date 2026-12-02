@@ -49,11 +49,13 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
         endif()
         set(_slang_entry "${_entry}")
         set(_extra_caps)
-        if(_entry STREQUAL "vk_prefill_fa2_comp_f16kv")
-            set(_slang_entry "vk_prefill_fa2_f32")
+        if(_entry MATCHES "^vk_prefill_fa2_(d64|d128|d256)_comp_f16kv$")
+            string(REGEX REPLACE "_comp_f16kv$" "_f32" _slang_entry "${_entry}")
             list(APPEND _extra_caps -DVELRI_F16_KV=1 -DVELRI_F16_KV_COMP=1)
         elseif(_entry MATCHES "_f16kv$")
             string(REGEX REPLACE "_f16kv$" "_f32" _slang_entry "${_entry}")
+            list(APPEND _extra_caps -DVELRI_F16_KV=1)
+        elseif(_entry MATCHES "_f16kv_")
             list(APPEND _extra_caps -DVELRI_F16_KV=1)
         endif()
         if(_entry STREQUAL "vk_gemm_coopmat_bf16" OR _entry STREQUAL "vk_gemm_coopmat_bf16_64" OR
@@ -135,6 +137,8 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/fused/batch_fusion.slang|vk_rms_quant"
     "${_vk_kernels}/fused/batch_fusion.slang|vk_add_rms_quant"
     "${_vk_kernels}/fused/batch_fusion.slang|vk_gated_silu_quant"
+    "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f32"
+    "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f16kv"
     "${_vk_kernels}/gemv.slang|vk_gemv_f32"
     "${_vk_kernels}/fused/decode_fusion.slang|vk_qkv_rope_cache_f32"
     "${_vk_kernels}/fused/decode_fusion.slang|vk_qkv_rope_cache_f16kv"
@@ -153,6 +157,20 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/fused/w8_projections.slang|vk_rms_gated_w8a8"
     "${_vk_kernels}/fused/w8_projections.slang|vk_qkv_rope_w8a8"
     "${_vk_kernels}/fused/w8_projections.slang|vk_rms_qkv_w8a8"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_embed"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_premeta_rms_quant"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_qkv_f32"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_qkv_f16kv"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_gqa2_f32"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_gqa2_f16kv"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_short_f32"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_short_f16kv"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_f32"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_f16kv"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_reduce_f32"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gemv_res_s"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gemv_res"
+    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gated"
     "${_vk_kernels}/gemm_f32.slang|vk_gemm_f32"
     "${_vk_kernels}/gemm_f32.slang|vk_gemm_f32_128x256"
     "${_vk_kernels}/gemm_short.slang|vk_gemm_short_f32"
@@ -173,6 +191,9 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_128x64"
     "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64"
     "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64_k128"
+    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi"
+    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi_k128"
+    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi_64_k128"
     "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_short_w8a8"
     "${_vk_kernels}/gather_copy.slang|vk_embedding_f32"
     "${_vk_kernels}/gather_copy.slang|vk_embedding_f16_f32"
@@ -186,10 +207,19 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_prefill_f16kv"
     "${_vk_kernels}/fused/sdpa_prefill.slang|vk_flash_attention_f32"
     "${_vk_kernels}/fused/sdpa_prefill.slang|vk_flash_attention_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_f32"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_comp_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_coop_nv_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_f32"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_comp_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_f32"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_comp_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_f32"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_comp_f16kv"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f32_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f32_fast"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_fast"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f32"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f16kv"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_splitkv_f32"

@@ -35,6 +35,7 @@ typedef struct {
     /* Cross-device non-host accelerator consumers for zero-copy UVA selection. */
     uint32_t acc_mask;
     uint32_t high_reuse_acc_mask;
+    uint32_t dense_scan_acc_mask;
 } storage_access_meta;
 
 /* Short-horizon offloaded WEIGHT shadow cache: deduplicates intra-op subviews and consecutive
@@ -180,7 +181,7 @@ static void record_kv_state_view(const velri_plan *plan, storage_access_meta *me
 }
 
 static void record_acc_use(const velri_plan *plan, storage_access_meta *meta, velri_storage_id sid,
-                           velri_device_id exec_dev, bool high_reuse) {
+                           velri_device_id exec_dev, bool high_reuse, bool dense_scan) {
     if (sid >= plan->num_user_storages || exec_dev >= plan->ctx->num_devices) {
         return;
     }
@@ -196,6 +197,9 @@ static void record_acc_use(const velri_plan *plan, storage_access_meta *meta, ve
         meta[sid].acc_mask |= (1U << exec_dev);
         if (high_reuse) {
             meta[sid].high_reuse_acc_mask |= (1U << exec_dev);
+        }
+        if (dense_scan) {
+            meta[sid].dense_scan_acc_mask |= (1U << exec_dev);
         }
     }
 }
@@ -249,15 +253,15 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                     for (uint32_t i = 0U; i < rr.num_inputs; ++i) {
                         if (rr.input_present[i]) {
                             record_dyn_row_view(plan, meta, &rr.inputs[i], true, static_rows);
-                            record_acc_use(plan, meta, rr.inputs[i].storage_id, rdev, false);
+                            record_acc_use(plan, meta, rr.inputs[i].storage_id, rdev, false, false);
                         }
                     }
                     record_dyn_row_view(plan, meta, &rr.outputs[0], true, static_rows);
-                    record_acc_use(plan, meta, rr.outputs[0].storage_id, rdev, false);
+                    record_acc_use(plan, meta, rr.outputs[0].storage_id, rdev, false, false);
                     for (uint32_t o = 1U; o < rr.num_outputs; ++o) {
                         record_kv_state_view(plan, meta, &rr.outputs[o], true, true, lmax, ring,
                                              (uint32_t)static_rows, true);
-                        record_acc_use(plan, meta, rr.outputs[o].storage_id, rdev, false);
+                        record_acc_use(plan, meta, rr.outputs[o].storage_id, rdev, false, false);
                     }
                     n = reg->last_node;
                     reg_idx++;
@@ -281,9 +285,9 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
         }
         bool is_dyn = velri_op_is_dynamic_seq(&op);
         size_t srows = velri_op_static_rows(&op);
-        bool high_reuse_w = (srows > 1U) &&
-                            (op.kind == VELRI_OP_LINEAR || op.kind == VELRI_OP_BATCHED_MATMUL ||
-                             op.kind == VELRI_OP_CUSTOM);
+        bool dense_w_op = (op.kind == VELRI_OP_LINEAR || op.kind == VELRI_OP_BATCHED_MATMUL ||
+                           op.kind == VELRI_OP_CUSTOM);
+        bool high_reuse_w = (srows > 1U) && dense_w_op;
 
         for (uint32_t i = 0U; i < op.num_inputs; ++i) {
             if (!op.input_present[i]) {
@@ -298,7 +302,11 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                                  is_kv_read ? (uint32_t)velri_op_kv_logical_max_ctx(&op) : 0U,
                                  is_kv_read ? op.raw.attr.batched_matmul.ring_kv : false,
                                  (uint32_t)srows, is_dyn);
-            record_acc_use(plan, meta, iv->storage_id, exec_dev, high_reuse_w);
+            bool is_weight_mat = (op.kind == VELRI_OP_LINEAR && i == 1U) ||
+                                 (op.kind == VELRI_OP_BATCHED_MATMUL && i == 1U) ||
+                                 (op.kind == VELRI_OP_CUSTOM);
+            record_acc_use(plan, meta, iv->storage_id, exec_dev, high_reuse_w && is_weight_mat,
+                           dense_w_op && is_weight_mat);
         }
         for (uint32_t o = 0U; o < op.num_outputs; ++o) {
             const velri_tensor_view *ov = &op.outputs[o];
@@ -308,7 +316,7 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                                  is_kv_wr ? (uint32_t)velri_op_kv_logical_max_ctx(&op) : 0U,
                                  is_kv_wr ? op.raw.attr.slice_write.ring_wrap : false,
                                  (uint32_t)srows, is_dyn);
-            record_acc_use(plan, meta, ov->storage_id, exec_dev, false);
+            record_acc_use(plan, meta, ov->storage_id, exec_dev, false, false);
         }
     }
 
@@ -352,7 +360,11 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
         }
     }
 
-    /* Pass 2: Host WEIGHT storages accessed via low-reuse / sparse ops (GATHER, T=1 decode). */
+    /* Pass 2a: Direct-shader UVA for UMA, sparse (GATHER/ROPE/NORM), or small (<= 256 KiB)
+     * low-reuse host WEIGHTs. Large dense weights (> 256 KiB) on discrete async-DMA devices
+     * stream via hardware copy-engine DMA into VRAM scratch (Pass 2b) to achieve full PCIe
+     * bandwidth instead of SM PCIe read-tag saturation. */
+    const size_t k_discrete_dma_min_bytes = 256U * 1024U;
     for (uint32_t sid = 0U; sid < graph->num_storages; ++sid) {
         velri_plan_storage *ps = &plan->storages[sid];
         const storage_access_meta *m = &meta[sid];
@@ -366,6 +378,11 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 continue;
             }
             const velri_device_entry *ade = &ctx->devices[acc];
+            bool is_dense_scan = ((m->dense_scan_acc_mask >> acc) & 1U) != 0U;
+            if (!ade->caps.is_uma && ade->caps.supports_async_transfer && is_dense_scan &&
+                ps->byte_size > k_discrete_dma_min_bytes) {
+                continue;
+            }
             if (!ade->caps.supports_direct_host_access ||
                 (!ade->vt->import_host_ptr && !ade->vt->alloc_shared_host)) {
                 continue;
@@ -381,6 +398,41 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 !velri_add_overflow_size(uva_used[acc], need_sz, &next_used) &&
                 (budget == 0U || next_used <= budget)) {
                 ps->uva_peer_mask |= (1U << acc);
+                uva_used[acc] = next_used;
+            }
+        }
+    }
+
+    /* Pass 2b: Opportunistic zero-copy UVA host-pointer import for streamed dense WEIGHTs on
+     * discrete async-DMA accelerators (avoids CPU staging memcpy without duplicating RAM). */
+    for (uint32_t sid = 0U; sid < graph->num_storages; ++sid) {
+        velri_plan_storage *ps = &plan->storages[sid];
+        const storage_access_meta *m = &meta[sid];
+        if (ps->kind != VELRI_STORAGE_WEIGHT || ps->byte_size == 0U ||
+            !ctx->devices[ps->device_id].caps.is_host_memory || m->acc_mask == 0U) {
+            continue;
+        }
+        for (uint32_t acc = 0U; acc < ctx->num_devices && acc < 32U; ++acc) {
+            if (((m->acc_mask >> acc) & 1U) == 0U || ((ps->uva_peer_mask >> acc) & 1U) != 0U) {
+                continue;
+            }
+            const velri_device_entry *ade = &ctx->devices[acc];
+            if (ade->caps.is_uma || !ade->caps.supports_async_transfer ||
+                !ade->caps.supports_host_ptr_import || !ade->vt->import_host_ptr ||
+                !ade->vt->copy_uva_to_device_async) {
+                continue;
+            }
+            size_t page_a = ade->caps.host_ptr_import_align
+                                ? ade->caps.host_ptr_import_align
+                                : velri_plan_effective_align(ctx, acc, ps->align);
+            size_t padded = 0U, need_sz = 0U, next_used = 0U;
+            size_t hlim = device_hard_limit(&ade->caps);
+            size_t budget = ade->caps.direct_host_budget_bytes;
+            if (!velri_add_overflow_size(ps->byte_size, page_a, &padded) &&
+                !velri_align_up_overflow(padded, page_a, &need_sz) && need_sz <= hlim &&
+                !velri_add_overflow_size(uva_used[acc], need_sz, &next_used) &&
+                (budget == 0U || next_used <= budget)) {
+                ps->dma_uva_peer_mask |= (1U << acc);
                 uva_used[acc] = next_used;
             }
         }
@@ -543,7 +595,8 @@ static transfer_slice_spec make_default_slice_spec(const velri_plan *plan, velri
     } else if (ps->kind == VELRI_STORAGE_WEIGHT &&
                plan->ctx->devices[src_dev].caps.is_host_memory &&
                plan->ctx->devices[dst_dev].caps.supports_async_transfer &&
-               plan->ctx->devices[dst_dev].vt->copy_from_ram_async != nullptr) {
+               (plan->ctx->devices[dst_dev].vt->copy_from_ram_async != nullptr ||
+                plan->ctx->devices[dst_dev].vt->copy_uva_to_device_async != nullptr)) {
         sp.async_prefetch = true;
     }
     return sp;

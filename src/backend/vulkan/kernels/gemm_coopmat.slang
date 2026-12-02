@@ -213,16 +213,15 @@ void coopmat_mma_step<TMat : ICoopElement, TAcc : ICoopElement, let K_STEP : int
     coopmat_fma<TMat, TAcc, K_STEP, WARP_M, WARP_N>(acc, mA, mB);
 }
 
-void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
-                       TMat : ICoopElement, TAcc : ICoopElement, Ep : IEpilogue,
-                       let K_STEP : int, let ELEM_BYTES : int, let IS_QUANT : int,
-                       let WG_M : int, let WG_N : int, let WARP_M : int, let WARP_N : int,
-                       let NTHREADS : int,
-                       S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
-                       let SHORT_W8A8 : bool = false, let EP_BATCH : int = 1,
-                       let SWIZ_ROWS : uint = 8u, let ALLOW_SPLITK : bool = false,
-                       let PACK_BF16 : bool = false>(
-    LinearArgs<TStorageA, TStorageB, float> a, TAcc zero_acc, uint3 gtid, uint3 gid)
+void coopmat_gemm_smem_tile<TStorageA : ICoopElement, TStorageB : ICoopElement,
+                            TMat : ICoopElement, TAcc : ICoopElement, Ep : IEpilogue,
+                            let K_STEP : int, let ELEM_BYTES : int, let IS_QUANT : int,
+                            let WG_M : int, let WG_N : int, let WARP_M : int, let WARP_N : int,
+                            let NTHREADS : int,
+                            S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
+                            let SHORT_W8A8 : bool = false, let EP_BATCH : int = 1,
+                            let ALLOW_SPLITK : bool = false, let PACK_BF16 : bool = false>(
+    LinearArgs<TStorageA, TStorageB, float> a, TAcc zero_acc, uint3 gtid, uint2 tile, uint split_z)
 {
     static const bool pack_a_f32 = sizeof(TStorageA) == 4;
     static const bool pack_b_f32 = sizeof(TStorageB) == 4;
@@ -235,11 +234,9 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
 
     uint wg_m_u = uint(WG_M);
     uint wg_n_u = uint(WG_N);
-    uint grid_x = (a.m + wg_n_u - 1u) / wg_n_u;
-    uint grid_y = (a.rows + wg_m_u - 1u) / wg_m_u;
-    uint2 tile = swizzle_tile_rows(gid, grid_x, grid_y, SWIZ_ROWS);
     uint row0 = tile.y * wg_m_u;
     uint col0 = tile.x * wg_n_u;
+    if (row0 >= a.rows || col0 >= a.m) return;
 
     linalg::CoopMat<TAcc, MemoryScope.Subgroup, 16, 16, linalg::CoopMatMatrixUse.MatrixAccumulator> acc[WARP_M][WARP_N];
     [ForceUnroll] for (uint i = 0u; i < uint(WARP_M); ++i)
@@ -256,14 +253,13 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
     uint kt0 = 0u, kt1 = num_k_tiles;
     if (ALLOW_SPLITK && sk > 1u) {
         uint kt_per = (num_k_tiles + sk - 1u) / sk;
-        kt0 = gid.z * kt_per;
+        kt0 = split_z * kt_per;
         kt1 = min(num_k_tiles, kt0 + kt_per);
     }
     bool aligned16 = is_ptr_aligned16(a.x) && is_ptr_aligned16(a.w) &&
                      (((a.x_stride * uint(sizeof(TStorageA))) & 15u) == 0u) &&
                      (((a.w_stride * uint(sizeof(TStorageB))) & 15u) == 0u);
-    bool fast_interior = aligned16 && ((a.k & (bk_elems - 1u)) == 0u) &&
-                         (row0 + wg_m_u <= a.rows) && (col0 + wg_n_u <= a.m);
+    bool fast_aligned = aligned16 && ((a.k & (bk_elems - 1u)) == 0u);
 
     static const uint kVecA = uint((WG_M * kDepthU4) / NTHREADS);
     static const uint kVecB = uint((WG_N * kDepthU4) / NTHREADS);
@@ -271,26 +267,34 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
     uint lr0 = tid / kDepthU4;
     uint lu0 = tid % kDepthU4;
 
-    // The short W8A8 dispatcher requires full, aligned tiles in all three dimensions.
+    // Precomputing clamped row/col pointers xp[v]/wp[v] keeps BOTH interior tiles AND
+    // border tiles (e.g. rows=448) on the register-prefetched Tensor Core path while
+    // eliminating per-iteration v*step multiplies inside the K-loop.
     if (kt0 < kt1) {
-        if (SHORT_W8A8 || fast_interior) {
-            uint64_t x_off0 = (uint64_t(row0 + lr0) * uint64_t(a.x_stride) + uint64_t(lu0 * elems_per_u4)) * uint64_t(sizeof(TStorageA));
-            uint64_t w_off0 = (uint64_t(col0 + lr0) * uint64_t(a.w_stride) + uint64_t(lu0 * elems_per_u4)) * uint64_t(sizeof(TStorageB));
-            Ptr<uint4, Access.Read> xp0 = Ptr<uint4, Access.Read>(xb + x_off0);
-            Ptr<uint4, Access.Read> wp0 = Ptr<uint4, Access.Read>(wb + w_off0);
-            uint64_t x_step_u4 = (uint64_t(kRowStep) * uint64_t(a.x_stride)) / uint64_t(elems_per_u4);
-            uint64_t w_step_u4 = (uint64_t(kRowStep) * uint64_t(a.w_stride)) / uint64_t(elems_per_u4);
+        if (SHORT_W8A8 || fast_aligned) {
+            Ptr<uint4, Access.Read> xp[kVecA];
+            Ptr<uint4, Access.Read> wp[kVecB];
+            [ForceUnroll] for (uint v = 0u; v < kVecA; ++v) {
+                uint ra = min(row0 + lr0 + v * kRowStep, a.rows - 1u);
+                uint64_t x_off = (uint64_t(ra) * uint64_t(a.x_stride) + uint64_t(lu0 * elems_per_u4)) * uint64_t(sizeof(TStorageA));
+                xp[v] = Ptr<uint4, Access.Read>(xb + x_off);
+            }
+            [ForceUnroll] for (uint v = 0u; v < kVecB; ++v) {
+                uint cb = min(col0 + lr0 + v * kRowStep, a.m - 1u);
+                uint64_t w_off = (uint64_t(cb) * uint64_t(a.w_stride) + uint64_t(lu0 * elems_per_u4)) * uint64_t(sizeof(TStorageB));
+                wp[v] = Ptr<uint4, Access.Read>(wb + w_off);
+            }
             bool split_slice = ALLOW_SPLITK && (sk > 1u);
             // Spread simultaneous reads across K panels for integer projections (exact int32 sum).
-            uint first_tile = split_slice ? kt0 : (SHORT_W8A8 ? ((gid.x * 5u) % num_k_tiles) : 0u);
+            uint first_tile = split_slice ? kt0 : (SHORT_W8A8 ? ((tile.x * 5u) % num_k_tiles) : 0u);
             uint n_iters = kt1 - kt0;
             uint64_t first_u4 = uint64_t(first_tile) * kDepthU4;
             uint s0 = lr0 * S::kStrideU4 + lu0;
 
             [ForceUnroll] for (uint v = 0u; v < kVecA; ++v)
-                S::storeA(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_a_f32, PACK_BF16>(xp0, uint64_t(v) * x_step_u4 + first_u4));
+                S::storeA(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_a_f32, PACK_BF16>(xp[v], first_u4));
             [ForceUnroll] for (uint v = 0u; v < kVecB; ++v)
-                S::storeB(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_b_f32, PACK_BF16>(wp0, uint64_t(v) * w_step_u4 + first_u4));
+                S::storeB(s0 + v * (kRowStep * S::kStrideU4), load_coop_tile<pack_b_f32, PACK_BF16>(wp[v], first_u4));
             GroupMemoryBarrierWithGroupSync();
 
             for (uint kt = 0u; kt < n_iters; ++kt) {
@@ -304,9 +308,9 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
                     if (!split_slice && SHORT_W8A8 && next_tile >= num_k_tiles) next_tile -= num_k_tiles;
                     uint64_t k_u4 = uint64_t(next_tile) * kDepthU4;
                     [ForceUnroll] for (uint v = 0u; v < kVecA; ++v)
-                        pA[v] = load_coop_tile<pack_a_f32, PACK_BF16>(xp0, uint64_t(v) * x_step_u4 + k_u4);
+                        pA[v] = load_coop_tile<pack_a_f32, PACK_BF16>(xp[v], k_u4);
                     [ForceUnroll] for (uint v = 0u; v < kVecB; ++v)
-                        pB[v] = load_coop_tile<pack_b_f32, PACK_BF16>(wp0, uint64_t(v) * w_step_u4 + k_u4);
+                        pB[v] = load_coop_tile<pack_b_f32, PACK_BF16>(wp[v], k_u4);
                 }
                 [ForceUnroll] for (uint offset = 0u; offset < kDepthU4 - 2u; offset += 2u) {
                     coopmat_mma_step<TMat, TAcc, K_STEP, WG_M, WG_N, WARP_M, WARP_N, S>(
@@ -350,7 +354,7 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
     }
 
     bool raw_splitk = ALLOW_SPLITK && (IS_QUANT != 0) && (sk > 1u);
-    Ptr<float> y_out = raw_splitk ? (a.y + uint64_t(gid.z) * uint64_t(a.rows) * uint64_t(a.y_stride)) : a.y;
+    Ptr<float> y_out = raw_splitk ? (a.y + uint64_t(split_z) * uint64_t(a.rows) * uint64_t(a.y_stride)) : a.y;
     EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
     bool y_aligned4 = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
     if ((IS_QUANT == 0) && (a.flags == 0u) && y_aligned4 && (row0 + wg_m_u <= a.rows) && (col0 + wg_n_u <= a.m)) {
@@ -400,6 +404,25 @@ void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
             }
         }
     }
+}
+
+void coopmat_gemm_smem<TStorageA : ICoopElement, TStorageB : ICoopElement,
+                       TMat : ICoopElement, TAcc : ICoopElement, Ep : IEpilogue,
+                       let K_STEP : int, let ELEM_BYTES : int, let IS_QUANT : int,
+                       let WG_M : int, let WG_N : int, let WARP_M : int, let WARP_N : int,
+                       let NTHREADS : int,
+                       S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
+                       let SHORT_W8A8 : bool = false, let EP_BATCH : int = 1,
+                       let SWIZ_ROWS : uint = 8u, let ALLOW_SPLITK : bool = false,
+                       let PACK_BF16 : bool = false>(
+    LinearArgs<TStorageA, TStorageB, float> a, TAcc zero_acc, uint3 gtid, uint3 gid)
+{
+    uint grid_x = (a.m + uint(WG_N) - 1u) / uint(WG_N);
+    uint grid_y = (a.rows + uint(WG_M) - 1u) / uint(WG_M);
+    uint2 tile = swizzle_tile_rows(gid, grid_x, grid_y, SWIZ_ROWS);
+    coopmat_gemm_smem_tile<TStorageA, TStorageB, TMat, TAcc, Ep, K_STEP, ELEM_BYTES, IS_QUANT,
+                           WG_M, WG_N, WARP_M, WARP_N, NTHREADS, S, SHORT_W8A8, EP_BATCH,
+                           ALLOW_SPLITK, PACK_BF16>(a, zero_acc, gtid, tile, gid.z);
 }
 
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -475,4 +498,95 @@ void vk_gemm_f32x_bf16w_128(uniform LinearArgs<float, BFloat16, float> a, uint3 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_gemm_short_w8a8(uniform LinearArgs<int8_t, int8_t, float> a, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     coopmat_gemm_smem<int8_t, int8_t, int8_t, int32_t, EpQuantScale, 32, 1, 1, 64, 32, 1, 1, 256, CoopSmemShort, true, 1>(a, 0, tid, gid);
+}
+
+// Multi-output W8A8 Prefill GEMM (fuses Q+K+V or Gate+Up sharing x/x_scale into 1 dispatch).
+// Eliminates K/V Split-K+reduce dispatches and Gate/Up wave-tail quantization while keeping
+// the shared quantized activation tensor hot in L2 cache.
+struct W8PrefillMultiSlab {
+    Ptr<int8_t, Access.Read> x;
+    Ptr<float, Access.Read> x_scale;
+    Ptr<int8_t, Access.Read> w0;
+    Ptr<int8_t, Access.Read> w1;
+    Ptr<int8_t, Access.Read> w2;
+    Ptr<float, Access.Read> ws0;
+    Ptr<float, Access.Read> ws1;
+    Ptr<float, Access.Read> ws2;
+    Ptr<float, Access.Read> b0;
+    Ptr<float, Access.Read> b1;
+    Ptr<float, Access.Read> b2;
+    Ptr<float> y0;
+    Ptr<float> y1;
+    Ptr<float> y2;
+    uint m0;
+    uint m1;
+    uint m2;
+    uint ys0;
+    uint ys1;
+    uint ys2;
+    uint fl0;
+    uint fl1;
+    uint fl2;
+    uint rows;
+    uint k;
+    uint x_stride;
+    uint w_stride;
+    uint n_proj;
+    uint tile_off1;
+    uint tile_off2;
+    uint total_grid_x;
+    uint pad;
+};
+
+void coopmat_w8a8_multi_dispatch<let WG_M : int, let WG_N : int, let WARP_M : int, let WARP_N : int,
+                                 let NTHREADS : int, S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
+                                 let EP_BATCH : int>(
+    SlabDispatchArgs push, uint3 gtid, uint3 gid)
+{
+    Ptr<W8PrefillMultiSlab, Access.Read> sp = Ptr<W8PrefillMultiSlab, Access.Read>(push.slab);
+    W8PrefillMultiSlab s = sp[0];
+    uint grid_y = (s.rows + uint(WG_M) - 1u) / uint(WG_M);
+    uint2 tile = swizzle_tile_rows(gid, s.total_grid_x, grid_y, 4u);
+    uint local_tx = tile.x;
+    LinearArgs<int8_t, int8_t, float> la;
+    la.x = s.x;
+    la.x_scale = s.x_scale;
+    la.rows = s.rows;
+    la.k = s.k;
+    la.x_stride = s.x_stride;
+    la.w_stride = s.w_stride;
+    la.split_k = 1u;
+    la.residual = nullptr;
+    la.grid_x = 0u;
+    la.pad = 0u;
+    if (s.n_proj > 2u && tile.x >= s.tile_off2) {
+        local_tx = tile.x - s.tile_off2;
+        la.w = s.w2; la.w_scale = s.ws2; la.bias = s.b2; la.y = s.y2;
+        la.m = s.m2; la.y_stride = s.ys2; la.flags = s.fl2;
+    } else if (tile.x >= s.tile_off1) {
+        local_tx = tile.x - s.tile_off1;
+        la.w = s.w1; la.w_scale = s.ws1; la.bias = s.b1; la.y = s.y1;
+        la.m = s.m1; la.y_stride = s.ys1; la.flags = s.fl1;
+    } else {
+        la.w = s.w0; la.w_scale = s.ws0; la.bias = s.b0; la.y = s.y0;
+        la.m = s.m0; la.y_stride = s.ys0; la.flags = s.fl0;
+    }
+    coopmat_gemm_smem_tile<int8_t, int8_t, int8_t, int32_t, EpQuantScale, 32, 1, 1,
+                           WG_M, WG_N, WARP_M, WARP_N, NTHREADS, S, false, EP_BATCH, false, false>(
+        la, 0, gtid, uint2(local_tx, tile.y), 0u);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_gemm_coopmat_w8a8_multi(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_w8a8_multi_dispatch<128, 128, 4, 2, 256, CoopSmem128, 2>(push, gtid, gid);
+}
+
+[shader("compute")] [numthreads(512, 1, 1)]
+void vk_gemm_coopmat_w8a8_multi_k128(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_w8a8_multi_dispatch<128, 128, 2, 2, 512, CoopSmem128_K128, 1>(push, gtid, gid);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_gemm_coopmat_w8a8_multi_64_k128(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    coopmat_w8a8_multi_dispatch<64, 64, 2, 1, 256, CoopSmem64_K128, 1>(push, gtid, gid);
 }

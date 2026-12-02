@@ -354,20 +354,22 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
         }
     }
 
-    const bool fa2_ok = !decode && velri_vk_fa2_fits(dev, reg, aa.active_t) && ib[0] != ob[0] &&
-                        ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL;
-    VkPipeline fa2_pipe = fa2_ok ? velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, f16))
+    const uint32_t nv_qh =
+        (!decode && !step_params_bda && ib[0] != ob[0] && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL)
+            ? velri_vk_nv_fa2_qh_per_wg(dev, reg, aa.active_t)
+            : 0U;
+    VkPipeline nv_fa2_pipe =
+        (nv_qh > 0U) ? velri_vk_get_pipe(dev, velri_vk_nv_fa2_pipe_id(dev, f16)) : VK_NULL_HANDLE;
+    const bool fa2_ok = !decode && !nv_fa2_pipe && velri_vk_fa2_fits(dev, reg, aa.active_t) &&
+                        ib[0] != ob[0] && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL;
+    VkPipeline fa2_pipe = fa2_ok ? velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, aa.d_k, f16))
                                  : VK_NULL_HANDLE;
-    const bool nv_prefill_ok =
-        !decode && dev->allow_f16_attention_matmul && f16 && !step_params_bda &&
-        aa.kv_pos >= 1024U && aa.active_t >= 512U && (aa.active_t & 31U) == 0U &&
-        (aa.kv_pos & 31U) == 0U && (uint64_t)aa.kv_pos + aa.active_t <= aa.max_ctx &&
-        ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL && velri_vk_nv_prefill_shape(reg) &&
-        velri_vk_get_pipe(dev, PIPE_PREFILL_COOP_NV_F16KV) != VK_NULL_HANDLE;
 
-    if (nv_prefill_ok) {
-        pipe2 = velri_vk_get_pipe(dev, PIPE_PREFILL_COOP_NV_F16KV);
-        gx2 = aa.active_t / 32U;
+    if (nv_fa2_pipe) {
+        pipe2 = nv_fa2_pipe;
+        s2.value_slices = nv_qh;
+        gx2 = aa.active_t / ((8U / nv_qh) * 16U);
+        gy2 = nh / nv_qh;
     } else if (fa2_pipe) {
         pipe2 = fa2_pipe;
         gx2 = velri_div_ceil_u32(aa.active_t, 64U);
@@ -541,6 +543,10 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         ((ib[0] | ib[1]) & 15ULL) == 0ULL && dev->pipes[PIPE_GEMM_SHORT_W8A8] &&
         (rows == 64U || (uint64_t)(m / 64U) * (rows / 64U) < 70ULL)) {
         active_pipe_id = PIPE_GEMM_SHORT_W8A8;
+    }
+    if (!w8a8_k128_selected && active_pipe_id == PIPE_GEMM_COOPMAT_W8A8 && rows < 128U &&
+        dev->pipes[PIPE_GEMM_COOPMAT_W8A8_64]) {
+        active_pipe_id = PIPE_GEMM_COOPMAT_W8A8_64;
     }
     if (active_pipe_id == PIPE_GEMM_F32 && dev->allow_f16_matmul &&
         dev->pipes[PIPE_GEMM_F32_AS_F16] && velri_vk_mixed_gemm_fits(dev, rows, m)) {
@@ -1499,6 +1505,11 @@ void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuff
     bool any_dispatched = false;
     bool splitk_dirty = false;
     uint32_t item_idx = 0U;
+
+    /* Ensure visibility and FIFO ordering against any back-to-back queued compute batch. */
+    if (num_enc > 0U) {
+        velri_vk_record_compute_barrier(dev, cmd);
+    }
 
     for (uint32_t e = 0U; e < num_enc; ++e) {
         const vk_encoded_dispatch *active = &enc[e];

@@ -225,6 +225,37 @@ velri_status velri_plan_ensure_weight_uva(velri_plan *owner, uint32_t storage_id
     return VELRI_OK;
 }
 
+void velri_plan_try_import_weight_dma_uva(velri_plan *owner, uint32_t storage_id,
+                                          uint32_t dev_mask) {
+    if (!owner || !owner->ctx || owner->dry_run || storage_id >= owner->num_user_storages ||
+        dev_mask == 0U) {
+        return;
+    }
+    const velri_plan_storage *ps = &owner->storages[storage_id];
+    velri_plan_weight_binding *wb = &owner->weight_bindings[storage_id];
+    if (!wb->is_bound || !wb->host_ptr || ps->byte_size == 0U) {
+        return;
+    }
+    for (uint32_t d = 0U; d < owner->ctx->num_devices && d < 32U; ++d) {
+        if (((dev_mask >> d) & 1U) == 0U || wb->uva_handles[d] != nullptr) {
+            continue;
+        }
+        velri_device_entry *de = &owner->ctx->devices[d];
+        if (!de->caps.supports_host_ptr_import || !de->vt->import_host_ptr) {
+            continue;
+        }
+        void *handle = nullptr;
+        size_t base_off = 0U;
+        velri_status ist = de->vt->import_host_ptr(de->dev, wb->host_ptr, ps->byte_size, true,
+                                                   &handle, &base_off);
+        if (ist == VELRI_OK && handle) {
+            wb->uva_handles[d] = handle;
+            wb->uva_offsets[d] = base_off;
+            wb->uva_imported[d] = true;
+        }
+    }
+}
+
 bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id storage_id) {
     if (!plan || storage_id >= plan->num_user_storages) {
         return false;
@@ -276,7 +307,7 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
     if (wb->packed_mem) {
         release_weight_uva_handles(plan, wb);
         de->vt->pack_weight(de->dev, &ps->packing, host_ptr, wb->packed_mem);
-        wb->host_ptr = ps->uva_peer_mask ? host_ptr : nullptr;
+        wb->host_ptr = (ps->uva_peer_mask || ps->dma_uva_peer_mask) ? host_ptr : nullptr;
         wb->bound_bytes = ps->packing.bytes;
         mark_weight_bound(plan, wb, true);
         if (ps->uva_peer_mask) {
@@ -286,6 +317,9 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
                 mark_weight_bound(plan, wb, false);
                 return st;
             }
+        }
+        if (ps->dma_uva_peer_mask) {
+            velri_plan_try_import_weight_dma_uva(plan, storage_id, ps->dma_uva_peer_mask);
         }
         return VELRI_OK;
     }
@@ -334,6 +368,9 @@ velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id stor
                 mark_weight_bound(plan, wb, false);
                 return st;
             }
+        }
+        if (ps->dma_uva_peer_mask) {
+            velri_plan_try_import_weight_dma_uva(plan, storage_id, ps->dma_uva_peer_mask);
         }
         return VELRI_OK;
     }

@@ -113,24 +113,33 @@ static velri_status compute_storage_lifetimes(const velri_plan *plan, uint32_t *
             touch_lifetime(step->u.transfer.src_plan_storage_idx, s, first_use, last_use);
             touch_lifetime(step->u.transfer.dst_plan_storage_idx, s, first_use, last_use);
             /* Double-buffered async weight prefetch: extend next weight shadow lifetime back
-             * over the preceding compute batch on `dst_device_id` so scratch packing assigns
-             * a disjoint ping-pong offset and DMA can overlap compute safely. */
+             * over the preceding compute batch on `dst_device_id` (walking across consecutive
+             * async_prefetch transfers for the same batch) so scratch packing assigns disjoint
+             * ping-pong offsets and DMA can overlap compute safely. */
             if (step->u.transfer.async_prefetch && s > 0U) {
                 velri_device_id dst_dev = step->u.transfer.dst_device_id;
                 const velri_device_entry *dde = &plan->ctx->devices[dst_dev];
-                if ((dde->vt->wait != nullptr) && plan->steps[s - 1U].kind == VELRI_STEP_OP &&
-                    plan->steps[s - 1U].u.op.device_id == dst_dev) {
-                    uint32_t bstart = s - 1U;
-                    if (dde->vt->submit_batch != nullptr) {
-                        while (bstart > 0U && plan->steps[bstart - 1U].kind == VELRI_STEP_OP &&
-                               plan->steps[bstart - 1U].u.op.device_id == dst_dev) {
-                            bstart--;
-                        }
+                if (dde->vt->wait != nullptr) {
+                    uint32_t prev = s;
+                    while (prev > 0U && plan->steps[prev - 1U].kind == VELRI_STEP_RAM_TRANSFER &&
+                           plan->steps[prev - 1U].u.transfer.async_prefetch &&
+                           plan->steps[prev - 1U].u.transfer.dst_device_id == dst_dev) {
+                        prev--;
                     }
-                    uint32_t dst_idx = step->u.transfer.dst_plan_storage_idx;
-                    if (plan->storages[dst_idx].kind == VELRI_STORAGE_SCRATCH) {
-                        touch_lifetime(dst_idx, bstart, first_use, last_use);
-                        ((velri_launch_step *)step)->u.transfer.overlap_prev_batch = true;
+                    if (prev > 0U && plan->steps[prev - 1U].kind == VELRI_STEP_OP &&
+                        plan->steps[prev - 1U].u.op.device_id == dst_dev) {
+                        uint32_t bstart = prev - 1U;
+                        if (dde->vt->submit_batch != nullptr) {
+                            while (bstart > 0U && plan->steps[bstart - 1U].kind == VELRI_STEP_OP &&
+                                   plan->steps[bstart - 1U].u.op.device_id == dst_dev) {
+                                bstart--;
+                            }
+                        }
+                        uint32_t dst_idx = step->u.transfer.dst_plan_storage_idx;
+                        if (plan->storages[dst_idx].kind == VELRI_STORAGE_SCRATCH) {
+                            touch_lifetime(dst_idx, bstart, first_use, last_use);
+                            ((velri_launch_step *)step)->u.transfer.overlap_prev_batch = true;
+                        }
                     }
                 }
             }

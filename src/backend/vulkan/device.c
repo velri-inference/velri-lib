@@ -329,6 +329,8 @@ static void populate_device_caps(velri_backend_device *dev,
     dev->max_wg_count[0] = props2->properties.limits.maxComputeWorkGroupCount[0];
     dev->max_wg_count[1] = props2->properties.limits.maxComputeWorkGroupCount[1];
     dev->max_wg_count[2] = props2->properties.limits.maxComputeWorkGroupCount[2];
+    dev->max_wg_size_x = props2->properties.limits.maxComputeWorkGroupSize[0];
+    dev->max_wg_invocations = props2->properties.limits.maxComputeWorkGroupInvocations;
     dev->max_memory_alloc_count = props2->properties.limits.maxMemoryAllocationCount;
 
     memset(&dev->caps, 0, sizeof(dev->caps));
@@ -455,10 +457,39 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 #else
     bool ext_amd_cores = false;
 #endif
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+    bool ext_nv_sm = has_ext(exts, nexts, VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME);
+#else
+    bool ext_nv_sm = false;
+#endif
 #ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
     dev->ext_memory_budget = has_ext(exts, nexts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 #endif
     free(exts);
+
+#ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
+    if (ext_nv_sm) {
+        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV smp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV,
+        };
+        VkPhysicalDeviceProperties2 p2_sm = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &smp,
+        };
+        dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_sm);
+        if (smp.shaderSMCount > 0U && smp.shaderWarpsPerSM >= 16U) {
+            dev->sm_count = smp.shaderSMCount;
+            dev->warps_per_sm = smp.shaderWarpsPerSM;
+            dev->caps_mask |= VK_CAP_NV_SM_BUILTINS;
+            uint64_t wgs = (uint64_t)smp.shaderSMCount * 4ULL;
+            if (wgs < 64ULL) wgs = 64ULL;
+            if (wgs > 512ULL) wgs = 512ULL;
+            dev->target_wgs = (uint32_t)wgs;
+        }
+    }
+#else
+    (void)ext_nv_sm;
+#endif
 
 #ifdef VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME
     if (ext_amd_cores) {
@@ -1075,6 +1106,7 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
     dev->xfer_timeline_val = 0ULL;
     dev->compute_waited_xfer_val = 0ULL;
     dev->compute_timeline_val = 0ULL;
+    dev->prev_compute_timeline_val = 0ULL;
 
     st = velri_vk_init_cmd_slot_on(dev, dev->xfer_queue_family, &dev->xfer_pool, &dev->xfer_cmd,
                                    &dev->xfer_fence);
@@ -1085,6 +1117,10 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
         dev->ring[i].splitk_pool_idx = -1;
         st = velri_vk_init_cmd_slot(dev, &dev->ring[i].pool, &dev->ring[i].cmd,
                                     &dev->ring[i].fence);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        st = velri_vk_ensure_arg_buf_locked(dev, &dev->ring[i].arg_buf, VK_ARG_BUF_INIT_BYTES);
         if (st != VELRI_OK) {
             return st;
         }
@@ -1378,6 +1414,7 @@ static const velri_backend_vtable g_vk_vtable = {
     .alloc_shared_host = velri_vk_alloc_shared_host,
     .import_host_ptr = velri_vk_import_host_ptr,
     .copy_from_ram_async = velri_vk_copy_from_ram_async,
+    .copy_uva_to_device_async = velri_vk_copy_uva_to_device_async,
     .argmax_f32 = velri_vk_argmax_f32,
 };
 

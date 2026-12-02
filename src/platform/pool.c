@@ -32,13 +32,13 @@ static thread_local uint32_t g_tls_batch_guard_depth = 0U;
 typedef struct {
     alignas(64) atomic_flag slot_taken;
     atomic_bool active;
-    _Atomic int readers;
-    _Atomic size_t next_task;
-    _Atomic size_t done_tasks;
     size_t num_tasks;
     velri_parallel_fn fn;
     void *ctx;
     void *caller_scratch;
+    alignas(64) _Atomic int readers;
+    alignas(64) _Atomic size_t next_task;
+    alignas(64) _Atomic size_t done_tasks;
 } velri_pool_job;
 
 typedef struct {
@@ -72,22 +72,26 @@ static bool run_job_tasks(velri_pool *pool, uint32_t job_idx) {
         velri_parallel_fn fn = job->fn;
         void *ctx = job->ctx;
         for (;;) {
-            size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
-            if (t >= nt) {
-                atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
-                                          memory_order_release);
+            if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= nt) {
                 break;
             }
-            if (t + 1U >= nt) {
+            size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
+            if (t >= nt) {
+                break;
+            }
+            if (t + 1U == nt) {
                 atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
                                           memory_order_release);
             }
             fn(ctx, t, nt);
             atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
             ran_any = true;
+            if (t + 1U == nt) {
+                break;
+            }
         }
     }
-    atomic_fetch_sub_explicit(&job->readers, 1, memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&job->readers, 1, memory_order_release);
     return ran_any;
 }
 
@@ -424,19 +428,23 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     void *prev_scratch = g_tls_worker_scratch;
     g_tls_worker_scratch = job->caller_scratch;
 
+    const uint64_t job_bit = UINT64_C(1) << job_idx;
     for (;;) {
-        size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
-        if (t >= num_tasks) {
-            atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
-                                      memory_order_release);
+        if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= num_tasks) {
             break;
         }
-        if (t + 1U >= num_tasks) {
-            atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
-                                      memory_order_release);
+        size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
+        if (t >= num_tasks) {
+            break;
+        }
+        if (t + 1U == num_tasks) {
+            atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit, memory_order_release);
         }
         fn(ctx, t, num_tasks);
         atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+        if (t + 1U == num_tasks) {
+            break;
+        }
     }
 
     while (atomic_load_explicit(&job->done_tasks, memory_order_acquire) < num_tasks) {
@@ -446,8 +454,9 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     g_tls_worker_scratch = prev_scratch;
 
     /* Clear active before waiting for readers == 0 so slot reuse is strictly ABA-free. */
-    atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
-                              memory_order_relaxed);
+    if ((atomic_load_explicit(&pool->runnable_mask, memory_order_relaxed) & job_bit) != 0U) {
+        atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit, memory_order_relaxed);
+    }
     atomic_store_explicit(&job->active, false, memory_order_seq_cst);
     while (atomic_load_explicit(&job->readers, memory_order_seq_cst) != 0) {
         velri_os_cpu_relax();

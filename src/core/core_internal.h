@@ -158,7 +158,8 @@ typedef struct {
     size_t arena_offset;
     velri_weight_packing packing;
     velri_device_id uva_peer_dev; /* Host STATE UVA accelerator owner (VELRI_INVALID_ID => none) */
-    uint32_t uva_peer_mask;       /* Host WEIGHT bitmask of UVA accelerator consumers */
+    uint32_t uva_peer_mask;       /* Host WEIGHT bitmask of direct-shader UVA consumers */
+    uint32_t dma_uva_peer_mask;   /* Host WEIGHT bitmask of zero-copy UVA async-DMA consumers */
     size_t dyn_row_bytes;         /* >0 => axis-0 row byte stride for dynamic IO/transfer slicing */
     size_t dyn_max_rows;          /* Static max axis-0 rows for `dyn_row_bytes` */
 } velri_plan_storage;
@@ -313,6 +314,8 @@ void velri_slab_list_free_meta(velri_slab_list *sl);
 
 velri_status velri_plan_prepare_host_weights(velri_plan *plan);
 velri_status velri_plan_ensure_weight_uva(velri_plan *owner, uint32_t storage_id,
+                                          uint32_t dev_mask);
+void velri_plan_try_import_weight_dma_uva(velri_plan *owner, uint32_t storage_id,
                                           uint32_t dev_mask);
 velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *owner,
                                      velri_storage_kind kind, uint32_t *out_peer_sid);

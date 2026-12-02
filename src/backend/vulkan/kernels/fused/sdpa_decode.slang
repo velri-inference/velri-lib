@@ -1092,7 +1092,9 @@ void vk_sdpa_indirect_setup(uniform SdpaIndirectSetupArgs a, uint3 tid : SV_Disp
             if (eff_kv >= 4096u) target_wgs *= 2u;
             else lim = 32u;
         }
-        uint cand = (target_wgs + d.n_heads - 1u) / d.n_heads;
+        uint g_est = max(d.group_heads, 1u);
+        uint n_groups = max(d.n_heads / g_est, 1u);
+        uint cand = (target_wgs + n_groups - 1u) / n_groups;
         uint by_len = eff_kv / max(d.keys_per_split, 1u);
         if (cand > by_len) cand = by_len;
         if (cand > lim) cand = lim;
@@ -1135,10 +1137,16 @@ void vk_sdpa_indirect_setup(uniform SdpaIndirectSetupArgs a, uint3 tid : SV_Disp
         a.entries[base + 3u] = 0u;
         a.entries[base + 4u] = 0u;
         a.entries[base + 5u] = 0u;
-        // single_cmd (offset 24)
-        a.entries[base + 6u] = d.n_heads;
-        a.entries[base + 7u] = (d.can_slice_decode != 0u) ? 2u : 1u;
-        a.entries[base + 8u] = 1u;
+        // single_cmd (offset 24): can_slice_decode == 2 => GQA-2 4-slice
+        if (d.can_slice_decode == 2u) {
+            a.entries[base + 6u] = d.n_heads / 2u;
+            a.entries[base + 7u] = 4u;
+            a.entries[base + 8u] = 1u;
+        } else {
+            a.entries[base + 6u] = d.n_heads;
+            a.entries[base + 7u] = (d.can_slice_decode != 0u) ? 2u : 1u;
+            a.entries[base + 8u] = 1u;
+        }
         // runtime words
         a.entries[base + 9u] = 1u;
         a.entries[base + 10u] = 0u;

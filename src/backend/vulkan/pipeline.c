@@ -43,6 +43,8 @@ static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
     [PIPE_RMS_QUANT]                    = {spv_vk_rms_quant, spv_vk_rms_quant_bytes, VK_CAP_F16_I8},
     [PIPE_ADD_RMS_QUANT]                = {spv_vk_add_rms_quant, spv_vk_add_rms_quant_bytes, VK_CAP_F16_I8},
     [PIPE_GATED_SILU_QUANT]             = {spv_vk_gated_silu_quant, spv_vk_gated_silu_quant_bytes, VK_CAP_F16_I8},
+    [PIPE_PREFILL_ROPE_KV_F32]          = {spv_vk_prefill_rope_kv_f32, spv_vk_prefill_rope_kv_f32_bytes, VK_CAP_NONE},
+    [PIPE_PREFILL_ROPE_KV_F16KV]        = {spv_vk_prefill_rope_kv_f16kv, spv_vk_prefill_rope_kv_f16kv_bytes, VK_CAP_F16_KV},
     [PIPE_QKV_ROPE_CACHE_F32]           = {spv_vk_qkv_rope_cache_f32, spv_vk_qkv_rope_cache_f32_bytes, VK_CAP_NONE},
     [PIPE_QKV_ROPE_CACHE_F16KV]         = {spv_vk_qkv_rope_cache_f16kv, spv_vk_qkv_rope_cache_f16kv_bytes, VK_CAP_F16_KV},
     [PIPE_RMS_QKV_F32]                  = {spv_vk_rms_qkv_f32, spv_vk_rms_qkv_f32_bytes, VK_CAP_NONE},
@@ -82,6 +84,9 @@ static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
     [PIPE_GEMM_COOPMAT_W8A8_64]         = {spv_vk_gemm_coopmat_w8a8_64, spv_vk_gemm_coopmat_w8a8_64_bytes, VK_CAP_CM_I8},
     [PIPE_GEMM_COOPMAT_W8A8_64_K128]    = {spv_vk_gemm_coopmat_w8a8_64_k128, spv_vk_gemm_coopmat_w8a8_64_k128_bytes, VK_CAP_CM_I8},
     [PIPE_GEMM_COOPMAT_W8A8_128x64]     = {spv_vk_gemm_coopmat_w8a8_128x64, spv_vk_gemm_coopmat_w8a8_128x64_bytes, VK_CAP_CM_I8 | VK_CAP_SHARED_32K},
+    [PIPE_GEMM_COOPMAT_W8A8_MULTI]      = {spv_vk_gemm_coopmat_w8a8_multi, spv_vk_gemm_coopmat_w8a8_multi_bytes, VK_CAP_CM_I8},
+    [PIPE_GEMM_COOPMAT_W8A8_MULTI_K128] = {spv_vk_gemm_coopmat_w8a8_multi_k128, spv_vk_gemm_coopmat_w8a8_multi_k128_bytes, VK_CAP_CM_I8 | VK_CAP_SHARED_48K},
+    [PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128] = {spv_vk_gemm_coopmat_w8a8_multi_64_k128, spv_vk_gemm_coopmat_w8a8_multi_64_k128_bytes, VK_CAP_CM_I8},
     [PIPE_EMBEDDING_F32]                = {spv_vk_embedding_f32, spv_vk_embedding_f32_bytes, VK_CAP_NONE},
     [PIPE_EMBEDDING_F16_F32]            = {spv_vk_embedding_f16_f32, spv_vk_embedding_f16_f32_bytes, VK_CAP_F16_KV},
     [PIPE_EMBEDDING_BF16_F32]           = {spv_vk_embedding_bf16_f32, spv_vk_embedding_bf16_f32_bytes, VK_CAP_INT16},
@@ -94,10 +99,19 @@ static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
     [PIPE_ATTENTION_PREFILL_F16KV]      = {spv_vk_attention_prefill_f16kv, spv_vk_attention_prefill_f16kv_bytes, VK_CAP_F16_KV},
     [PIPE_FLASH_ATTENTION_F32]          = {spv_vk_flash_attention_f32, spv_vk_flash_attention_f32_bytes, VK_CAP_NONE},
     [PIPE_FLASH_ATTENTION_F16KV]        = {spv_vk_flash_attention_f16kv, spv_vk_flash_attention_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_PREFILL_FA2_F32]              = {spv_vk_prefill_fa2_f32, spv_vk_prefill_fa2_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_F16KV]            = {spv_vk_prefill_fa2_f16kv, spv_vk_prefill_fa2_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_COMP_F16KV]       = {spv_vk_prefill_fa2_comp_f16kv, spv_vk_prefill_fa2_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_COOP_NV_F16KV]        = {spv_vk_prefill_coop_nv_f16kv, spv_vk_prefill_coop_nv_f16kv_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV},
+    [PIPE_PREFILL_FA2_D64_F32]          = {spv_vk_prefill_fa2_d64_f32, spv_vk_prefill_fa2_d64_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D64_F16KV]        = {spv_vk_prefill_fa2_d64_f16kv, spv_vk_prefill_fa2_d64_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D64_COMP_F16KV]   = {spv_vk_prefill_fa2_d64_comp_f16kv, spv_vk_prefill_fa2_d64_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D128_F32]         = {spv_vk_prefill_fa2_d128_f32, spv_vk_prefill_fa2_d128_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D128_F16KV]       = {spv_vk_prefill_fa2_d128_f16kv, spv_vk_prefill_fa2_d128_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D128_COMP_F16KV]  = {spv_vk_prefill_fa2_d128_comp_f16kv, spv_vk_prefill_fa2_d128_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D256_F32]         = {spv_vk_prefill_fa2_d256_f32, spv_vk_prefill_fa2_d256_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D256_F16KV]       = {spv_vk_prefill_fa2_d256_f16kv, spv_vk_prefill_fa2_d256_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_FA2_D256_COMP_F16KV]  = {spv_vk_prefill_fa2_d256_comp_f16kv, spv_vk_prefill_fa2_d256_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_NV_D64_F32_COMP]      = {spv_vk_prefill_nv_d64_f32_comp, spv_vk_prefill_nv_d64_f32_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_NV_D64_F32_FAST]      = {spv_vk_prefill_nv_d64_f32_fast, spv_vk_prefill_nv_d64_f32_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_NV_D64_F16KV_COMP]    = {spv_vk_prefill_nv_d64_f16kv_comp, spv_vk_prefill_nv_d64_f16kv_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
+    [PIPE_PREFILL_NV_D64_F16KV_FAST]    = {spv_vk_prefill_nv_d64_f16kv_fast, spv_vk_prefill_nv_d64_f16kv_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
     [PIPE_ATTENTION_WIDE_F32]           = {spv_vk_attention_wide_f32, spv_vk_attention_wide_f32_bytes, VK_CAP_NONE},
     [PIPE_ATTENTION_WIDE_F16KV]         = {spv_vk_attention_wide_f16kv, spv_vk_attention_wide_f16kv_bytes, VK_CAP_F16_KV},
     [PIPE_ATTENTION_SPLITKV_F32]        = {spv_vk_attention_splitkv_f32, spv_vk_attention_splitkv_f32_bytes, VK_CAP_NONE},
@@ -113,6 +127,20 @@ static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
     [PIPE_BMM_SEQ_NT_F16KV]             = {spv_vk_bmm_seq_nt_f16kv, spv_vk_bmm_seq_nt_f16kv_bytes, VK_CAP_F16_KV},
     [PIPE_BMM_SEQ_NN_F32]               = {spv_vk_bmm_seq_nn_f32, spv_vk_bmm_seq_nn_f32_bytes, VK_CAP_NONE},
     [PIPE_BMM_SEQ_NN_F16KV]             = {spv_vk_bmm_seq_nn_f16kv, spv_vk_bmm_seq_nn_f16kv_bytes, VK_CAP_F16_KV},
+    [PIPE_W8_FAST_EMBED]                = {spv_vk_w8_fast_embed, spv_vk_w8_fast_embed_bytes, VK_CAP_NONE},
+    [PIPE_W8_FAST_PREMETA_RMS_QUANT]    = {spv_vk_w8_fast_premeta_rms_quant, spv_vk_w8_fast_premeta_rms_quant_bytes, VK_CAP_F16_I8},
+    [PIPE_W8_FAST_QKV_F32]              = {spv_vk_w8_fast_qkv_f32, spv_vk_w8_fast_qkv_f32_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
+    [PIPE_W8_FAST_QKV_F16KV]            = {spv_vk_w8_fast_qkv_f16kv, spv_vk_w8_fast_qkv_f16kv_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT | VK_CAP_F16_KV},
+    [PIPE_W8_FAST_SDPA_GQA2_F32]        = {spv_vk_w8_fast_sdpa_gqa2_f32, spv_vk_w8_fast_sdpa_gqa2_f32_bytes, VK_CAP_NONE},
+    [PIPE_W8_FAST_SDPA_GQA2_F16KV]      = {spv_vk_w8_fast_sdpa_gqa2_f16kv, spv_vk_w8_fast_sdpa_gqa2_f16kv_bytes, VK_CAP_F16_KV},
+    [PIPE_W8_FAST_SDPA_SHORT_F32]       = {spv_vk_w8_fast_sdpa_short_f32, spv_vk_w8_fast_sdpa_short_f32_bytes, VK_CAP_NONE},
+    [PIPE_W8_FAST_SDPA_SHORT_F16KV]     = {spv_vk_w8_fast_sdpa_short_f16kv, spv_vk_w8_fast_sdpa_short_f16kv_bytes, VK_CAP_F16_KV},
+    [PIPE_W8_FAST_SDPA_F32]             = {spv_vk_w8_fast_sdpa_f32, spv_vk_w8_fast_sdpa_f32_bytes, VK_CAP_NONE},
+    [PIPE_W8_FAST_SDPA_F16KV]           = {spv_vk_w8_fast_sdpa_f16kv, spv_vk_w8_fast_sdpa_f16kv_bytes, VK_CAP_F16_KV},
+    [PIPE_W8_FAST_SDPA_REDUCE_F32]      = {spv_vk_w8_fast_sdpa_reduce_f32, spv_vk_w8_fast_sdpa_reduce_f32_bytes, VK_CAP_NONE},
+    [PIPE_W8_FAST_GEMV_RES_S]           = {spv_vk_w8_fast_gemv_res_s, spv_vk_w8_fast_gemv_res_s_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
+    [PIPE_W8_FAST_GEMV_RES]             = {spv_vk_w8_fast_gemv_res, spv_vk_w8_fast_gemv_res_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
+    [PIPE_W8_FAST_GATED]                = {spv_vk_w8_fast_gated, spv_vk_w8_fast_gated_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
 };
 
 static bool has_pipe_caps(const velri_backend_device *dev, int id) {
@@ -368,18 +396,21 @@ uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t
 
 bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
                                uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk) {
-    if (rows < 64U || (rows & 63U) != 0U || m < 64U || (m & 63U) != 0U ||
+    if (rows < 64U || (rows < 128U && (rows & 63U) != 0U) || m < 64U || (m & 63U) != 0U ||
         k < 128U || (k & 127U) != 0U) {
         return false;
     }
     const bool has_128 = has_pipe_caps(dev, PIPE_GEMM_COOPMAT_W8A8_128_K128);
     const bool has_64 = has_pipe_caps(dev, PIPE_GEMM_COOPMAT_W8A8_64_K128);
     const uint64_t target = (uint64_t)dev->target_wgs;
+    /* PIPE_GEMM_COOPMAT_W8A8 (128x128x64, 256t, 20 KiB SMEM) runs 2 WGs/SM (~target/2 WGs/wave)
+     * and beats 512t 128_K128 once a single wave is well-populated (>= 40% of target_wgs). */
+    const uint64_t k128_ceil = (target * 2ULL) / 5ULL;
     const uint64_t tiles128 =
-        (rows >= 128U && (rows & 127U) == 0U && m >= 128U && (m & 127U) == 0U)
-            ? ((uint64_t)(m >> 7U) * (uint64_t)(rows >> 7U))
+        (rows >= 128U && m >= 128U)
+            ? ((uint64_t)velri_div_ceil_u32(m, 128U) * (uint64_t)velri_div_ceil_u32(rows, 128U))
             : 0ULL;
-    if (tiles128 >= target) {
+    if (tiles128 >= (k128_ceil > 64ULL ? k128_ceil : 64ULL)) {
         return false;
     }
     if (has_128 && tiles128 >= 32ULL) {
@@ -397,7 +428,8 @@ bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, u
         pipe = PIPE_GEMM_COOPMAT_W8A8_128_K128;
         sk = 4U;
     } else if (has_64) {
-        const uint64_t tiles64 = (uint64_t)(m >> 6U) * (uint64_t)(rows >> 6U);
+        const uint64_t tiles64 =
+            (uint64_t)velri_div_ceil_u32(m, 64U) * (uint64_t)velri_div_ceil_u32(rows, 64U);
         if (tiles64 < target && k_tiles >= 8U) {
             pipe = PIPE_GEMM_COOPMAT_W8A8_64_K128;
             sk = (uint32_t)(target / tiles64);
@@ -522,8 +554,11 @@ static void select_coopmat_plan(const velri_backend_device *dev, uint32_t rows, 
     }
     uint64_t tiles =
         (uint64_t)velri_div_ceil_u32(m, tile_n) * (uint64_t)velri_div_ceil_u32(rows, tile_m);
-    out_plan->pipe_id =
-        (rows < tile_m || tiles < (uint64_t)dev->target_wgs) ? cm64_id : cm_main_id;
+    uint64_t min_tiles = (tile_m == 128U && tile_n == 128U)
+                             ? (((uint64_t)dev->target_wgs * 2ULL) / 5ULL)
+                             : (uint64_t)dev->target_wgs;
+    if (min_tiles < 64ULL) min_tiles = 64ULL;
+    out_plan->pipe_id = (rows < tile_m || tiles < min_tiles) ? cm64_id : cm_main_id;
     if (has_pipe_caps(dev, gemv_id)) {
         out_plan->alt_pipe_id = gemv_id;
     }
@@ -880,10 +915,16 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
     if (plan->short_w8a8) {
         out_ids[n++] = PIPE_GEMM_SHORT_W8A8;
     }
-    if (plan->alt_pipe_id == PIPE_GEMV_W8A8 && rows >= 64U &&
-        (op->inputs[1].dims[0] & 63U) == 0U && (op->inputs[0].dims[1] & 127U) == 0U) {
-        out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_128_K128;
-        out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_64_K128;
+    if (plan->alt_pipe_id == PIPE_GEMV_W8A8 && rows >= 64U) {
+        out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8;
+        out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_64;
+        if ((op->inputs[1].dims[0] & 63U) == 0U && (op->inputs[0].dims[1] & 127U) == 0U) {
+            out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_128_K128;
+            out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_64_K128;
+            out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_MULTI;
+            out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_MULTI_K128;
+            out_ids[n++] = PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128;
+        }
     }
     if (plan->pipe_id == PIPE_GEMM_F32) {
         const velri_tensor_view *x = &op->inputs[0], *w = &op->inputs[1];
@@ -989,11 +1030,16 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
     if (plan->flash_prefill) {
         out_ids[n++] = f16 ? PIPE_FLASH_ATTENTION_F16KV : PIPE_FLASH_ATTENTION_F32;
     }
-    if (velri_vk_fa2_fits(dev, reg, rows)) {
-        out_ids[n++] = velri_vk_fa2_pipe_id(dev, f16);
+    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    if (rows >= 2U) {
+        out_ids[n++] = f16 ? PIPE_PREFILL_ROPE_KV_F16KV : PIPE_PREFILL_ROPE_KV_F32;
     }
-    if (dev->allow_f16_attention_matmul && f16 && rows >= 512U && velri_vk_nv_prefill_shape(reg)) {
-        out_ids[n++] = PIPE_PREFILL_COOP_NV_F16KV;
+    if (velri_vk_fa2_fits(dev, reg, rows)) {
+        out_ids[n++] = velri_vk_fa2_pipe_id(dev, dk, f16);
+    }
+    if (dk == 64U && velri_region_sdpa_dv(reg) == 64U && rows >= 16U &&
+        (dev->caps_mask & VK_CAP_NV_ATTENTION) != 0U) {
+        out_ids[n++] = velri_vk_nv_fa2_pipe_id(dev, f16);
     }
     *out_n = n;
 }
@@ -1072,7 +1118,7 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
             st = VELRI_ERR_UNSUPPORTED;
         }
     } else {
-        int batch_ids[24];
+        int batch_ids[32];
         size_t n_batch = 0U;
         const int req_pipes[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
         for (size_t i = 0U; i < 3U; ++i) {

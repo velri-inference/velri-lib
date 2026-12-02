@@ -688,6 +688,16 @@ static velri_status run_ram_transfer(velri_slot *slot, const velri_launch_step *
 
     case VELRI_XFER_FULL:
     default:
+        if (step->u.transfer.async_prefetch && full_bytes > 0U && src_de->caps.is_host_memory &&
+            !dst_de->caps.is_host_memory && dst_de->vt->copy_uva_to_device_async != nullptr) {
+            velri_buffer_binding src_uva = velri_slot_resolve_storage_binding_for_dev(
+                slot, step->u.transfer.src_plan_storage_idx, 0U, step->u.transfer.dst_device_id);
+            if (!src_uva.is_host_ptr && src_uva.mem_handle != nullptr) {
+                slot->last_run_transfer_bytes += (uint64_t)full_bytes;
+                return dst_de->vt->copy_uva_to_device_async(dst_de->dev, &dst_b, &src_uva,
+                                                            full_bytes);
+            }
+        }
         return copy_binding_range(slot, src_de, &src_b, dst_de, &dst_b, 0U, full_bytes,
                                   step->u.transfer.async_prefetch);
     }
@@ -859,6 +869,49 @@ static velri_status slot_download_outputs(const velri_slot *slot,
     return VELRI_OK;
 }
 
+enum { VELRI_MAX_INFLIGHT_BATCHES = 4U };
+
+static velri_status drain_inflight_one(velri_slot *slot, pending_batch_submit *ring,
+                                       uint32_t *head, uint32_t *count,
+                                       const velri_step_params *eff_params,
+                                       bool *any_work_accepted, bool *mark_needs_reset,
+                                       const velri_slot_captured_batch **outputs) {
+    pending_batch_submit p = ring[*head];
+    *head = (*head + 1U) % VELRI_MAX_INFLIGHT_BATCHES;
+    (*count)--;
+    bool accepted = false;
+    velri_status st = finish_device_submission(p.de, p.submit_st, p.comp, &accepted);
+    if (accepted) {
+        *any_work_accepted = true;
+        *mark_needs_reset = true;
+    }
+    if (st == VELRI_OK) {
+        if (p.used_replay) {
+            slot->last_run_graph_replays++;
+            *outputs = (eff_params->output_argmax_out != nullptr) ? nullptr : p.replayed_cb;
+        } else {
+            *outputs = nullptr;
+        }
+    }
+    return st;
+}
+
+static velri_status drain_inflight_all(velri_slot *slot, pending_batch_submit *ring,
+                                       uint32_t *head, uint32_t *count,
+                                       const velri_step_params *eff_params,
+                                       bool *any_work_accepted, bool *mark_needs_reset,
+                                       const velri_slot_captured_batch **outputs) {
+    velri_status first_err = VELRI_OK;
+    while (*count > 0U) {
+        velri_status dst = drain_inflight_one(slot, ring, head, count, eff_params,
+                                              any_work_accepted, mark_needs_reset, outputs);
+        if (first_err == VELRI_OK && dst != VELRI_OK) {
+            first_err = dst;
+        }
+    }
+    return first_err;
+}
+
 velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
                             velri_cancel_token *cancel) {
     if (!slot) {
@@ -878,13 +931,18 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     bool any_work_accepted = false;
     bool state_mutated = false;
     bool mark_needs_reset = false;
+    pending_batch_submit inflight[VELRI_MAX_INFLIGHT_BATCHES];
+    uint32_t inflight_head = 0U;
+    uint32_t inflight_count = 0U;
+    const velri_slot_captured_batch *outputs = nullptr;
+    velri_step_params default_params = {0};
+    const velri_step_params *eff_params = params ? params : &default_params;
+
     velri_status st = slot_check_bindings(slot);
     if (st != VELRI_OK) {
         goto finish;
     }
 
-    velri_step_params default_params = {0};
-    const velri_step_params *eff_params = params ? params : &default_params;
     if (eff_params->output_argmax_out) {
         *eff_params->output_argmax_out = -1;
     }
@@ -906,7 +964,6 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     const uint32_t step_limit =
         (eff_params->skip_outputs && plan->state_end_step < plan->num_steps) ? plan->state_end_step
                                                                              : plan->num_steps;
-    const velri_slot_captured_batch *outputs = nullptr;
     uint32_t s = 0U;
     while (s < step_limit) {
         if (velri_cancel_is_requested(cancel)) {
@@ -916,6 +973,13 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
 
         const velri_launch_step *step = &plan->steps[s];
         if (step->kind == VELRI_STEP_RAM_TRANSFER) {
+            if (!step->u.transfer.overlap_prev_batch && inflight_count > 0U) {
+                st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count, eff_params,
+                                        &any_work_accepted, &mark_needs_reset, &outputs);
+                if (st != VELRI_OK) {
+                    goto finish;
+                }
+            }
             st = run_ram_transfer(slot, step, eff_params);
             if (st != VELRI_OK) {
                 goto finish;
@@ -929,6 +993,20 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
             batch_count = step_limit - s;
         }
 
+        velri_device_entry *cur_de = &plan->ctx->devices[step->u.op.device_id];
+        if (inflight_count > 0U) {
+            if (inflight[inflight_head].de != cur_de) {
+                st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count, eff_params,
+                                        &any_work_accepted, &mark_needs_reset, &outputs);
+            } else if (inflight_count >= VELRI_MAX_INFLIGHT_BATCHES) {
+                st = drain_inflight_one(slot, inflight, &inflight_head, &inflight_count, eff_params,
+                                        &any_work_accepted, &mark_needs_reset, &outputs);
+            }
+            if (st != VELRI_OK) {
+                goto finish;
+            }
+        }
+
         pending_batch_submit psub;
         st = submit_compute_batch(slot, s, batch_count, eff_params, &psub);
         if (st != VELRI_OK) {
@@ -936,35 +1014,65 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
         }
         uint32_t next_s = s + batch_count;
 
-        /* Overlap the next disjoint offloaded-weight DMA upload while this compute batch runs. */
-        velri_status prefetch_st = VELRI_OK;
-        if (psub.comp != nullptr && next_s < step_limit &&
-            plan->steps[next_s].kind == VELRI_STEP_RAM_TRANSFER &&
-            plan->steps[next_s].u.transfer.overlap_prev_batch &&
-            !velri_cancel_is_requested(cancel)) {
-            prefetch_st = run_ram_transfer(slot, &plan->steps[next_s], eff_params);
-            next_s++;
+        if (psub.comp == nullptr) {
+            bool accepted = false;
+            st = finish_device_submission(psub.de, psub.submit_st, psub.comp, &accepted);
+            if (accepted) {
+                any_work_accepted = true;
+                mark_needs_reset = true;
+            }
+            if (st == VELRI_OK) {
+                if (psub.used_replay) {
+                    slot->last_run_graph_replays++;
+                    outputs =
+                        (eff_params->output_argmax_out != nullptr) ? nullptr : psub.replayed_cb;
+                } else {
+                    outputs = nullptr;
+                }
+            } else {
+                goto finish;
+            }
+            s = next_s;
+            continue;
         }
 
-        bool accepted = false;
-        st = finish_device_submission(psub.de, psub.submit_st, psub.comp, &accepted);
-        if (accepted) {
-            any_work_accepted = true;
-            mark_needs_reset = true;
-        }
-        if (st == VELRI_OK) {
-            if (psub.used_replay) {
-                slot->last_run_graph_replays++;
-                outputs = (eff_params->output_argmax_out != nullptr) ? nullptr : psub.replayed_cb;
-            } else {
-                outputs = nullptr;
+        uint32_t tail = (inflight_head + inflight_count) % VELRI_MAX_INFLIGHT_BATCHES;
+        inflight[tail] = psub;
+        inflight_count++;
+
+        /* Keep batch pipelined ONLY when an overlapped async DMA transfer follows on a
+         * device supporting async transfer; otherwise drain immediately to preserve strict
+         * per-op error/cancellation boundaries on non-pipelined async backends. */
+        const bool has_overlap_xfer =
+            (psub.submit_st == VELRI_OK && cur_de->caps.supports_async_transfer &&
+             next_s < step_limit && plan->steps[next_s].kind == VELRI_STEP_RAM_TRANSFER &&
+             plan->steps[next_s].u.transfer.overlap_prev_batch);
+        if (has_overlap_xfer) {
+            while (next_s < step_limit && plan->steps[next_s].kind == VELRI_STEP_RAM_TRANSFER &&
+                   plan->steps[next_s].u.transfer.overlap_prev_batch &&
+                   !velri_cancel_is_requested(cancel)) {
+                st = run_ram_transfer(slot, &plan->steps[next_s], eff_params);
+                if (st != VELRI_OK) {
+                    goto finish;
+                }
+                next_s++;
             }
-            st = prefetch_st;
+        } else {
+            st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count, eff_params,
+                                    &any_work_accepted, &mark_needs_reset, &outputs);
+            if (st != VELRI_OK) {
+                goto finish;
+            }
         }
+        s = next_s;
+    }
+
+    if (inflight_count > 0U) {
+        st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count, eff_params,
+                                &any_work_accepted, &mark_needs_reset, &outputs);
         if (st != VELRI_OK) {
             goto finish;
         }
-        s = next_s;
     }
 
     if (!eff_params->skip_outputs) {
@@ -1001,6 +1109,14 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
 finish:
+    if (inflight_count > 0U) {
+        velri_status drain_st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count,
+                                                   eff_params, &any_work_accepted,
+                                                   &mark_needs_reset, &outputs);
+        if (st == VELRI_OK && drain_st != VELRI_OK) {
+            st = drain_st;
+        }
+    }
     if (any_work_accepted && slot->state_group) {
         slot->state_group->state_clean = false;
         for (uint32_t i = 0U; i < slot->state_group->num_state_storages; ++i) {

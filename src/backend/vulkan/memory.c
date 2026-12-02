@@ -637,28 +637,38 @@ velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t ta
     if (target_bytes > dev->splitk_high_water) {
         dev->splitk_high_water = target_bytes;
     }
-    /* Pre-warm slot 0 during prepare so hot-path execution never allocates on first use. */
-    vk_splitk_pool_entry *e0 = &dev->splitk_pool[0];
-    if (e0->buf && e0->buf->size >= target_bytes) {
-        return VELRI_OK;
+    /* Pre-warm pooled Split-K slots during prepare so pipelined hot-path runs do 0 allocs. */
+    uint32_t n_warm = (target_bytes <= 8U * 1024U * 1024U) ? VK_SPLITK_POOL_SIZE : 2U;
+    for (uint32_t i = 0U; i < n_warm; ++i) {
+        vk_splitk_pool_entry *ei = &dev->splitk_pool[i];
+        if (ei->buf && ei->buf->size >= target_bytes) {
+            continue;
+        }
+        if (i == 0U) {
+            while (ei->in_use) {
+                velri_os_cond_wait(dev->slot_cv, dev->mtx);
+            }
+            if (ei->buf && ei->buf->size >= target_bytes) {
+                continue;
+            }
+        } else if (ei->in_use) {
+            continue;
+        }
+        vk_buf *nb = nullptr;
+        velri_status st = velri_vk_alloc_buf_locked(dev, target_bytes, 256U, &nb);
+        if (st != VELRI_OK && fallback_bytes > 0U && target_bytes > fallback_bytes &&
+            (!ei->buf || ei->buf->size < fallback_bytes)) {
+            st = velri_vk_alloc_buf_locked(dev, fallback_bytes, 256U, &nb);
+        }
+        if (!nb) {
+            if (i == 0U && required) {
+                return st;
+            }
+            break;
+        }
+        velri_vk_free_buf_locked(dev, ei->buf);
+        ei->buf = nb;
     }
-    while (e0->in_use) {
-        velri_os_cond_wait(dev->slot_cv, dev->mtx);
-    }
-    if (e0->buf && e0->buf->size >= target_bytes) {
-        return VELRI_OK;
-    }
-    vk_buf *nb = nullptr;
-    velri_status st = velri_vk_alloc_buf_locked(dev, target_bytes, 256U, &nb);
-    if (st != VELRI_OK && fallback_bytes > 0U && target_bytes > fallback_bytes &&
-        (!e0->buf || e0->buf->size < fallback_bytes)) {
-        st = velri_vk_alloc_buf_locked(dev, fallback_bytes, 256U, &nb);
-    }
-    if (!nb) {
-        return required ? st : VELRI_OK;
-    }
-    velri_vk_free_buf_locked(dev, e0->buf);
-    e0->buf = nb;
     return VELRI_OK;
 }
 
@@ -891,7 +901,29 @@ static velri_status bind_upload_ring_memory_locked(velri_backend_device *dev, Vk
     return st;
 }
 
+static velri_status ensure_upload_cmds_locked(velri_backend_device *dev) {
+    if (dev->upload_ring[0].pool != VK_NULL_HANDLE) {
+        return VELRI_OK;
+    }
+    for (uint32_t i = 0U; i < VK_UPLOAD_RING_SLOTS; ++i) {
+        vk_upload_slot *s = &dev->upload_ring[i];
+        velri_status st =
+            velri_vk_init_cmd_slot_on(dev, dev->xfer_queue_family, &s->pool, &s->cmd, &s->fence);
+        if (st != VELRI_OK) {
+            for (uint32_t j = 0U; j < i; ++j) {
+                destroy_upload_slot_locked(dev, &dev->upload_ring[j]);
+            }
+            return st;
+        }
+    }
+    return VELRI_OK;
+}
+
 static velri_status ensure_upload_ring_locked(velri_backend_device *dev) {
+    velri_status st = ensure_upload_cmds_locked(dev);
+    if (st != VELRI_OK) {
+        return st;
+    }
     if (dev->upload_buf != VK_NULL_HANDLE) {
         return VELRI_OK;
     }
@@ -900,7 +932,7 @@ static velri_status ensure_upload_ring_locked(velri_backend_device *dev) {
         VK_UPLOAD_SLOT_MAX_BYTES, VK_UPLOAD_UMA_SLOT_BYTES, 1U * 1024U * 1024U, 256U * 1024U
     };
 
-    velri_status st = VELRI_ERR_NOMEM;
+    st = VELRI_ERR_NOMEM;
     for (size_t i = 0U; i < sizeof(k_slot_sizes) / sizeof(k_slot_sizes[0]); ++i) {
         size_t slot_sz = k_slot_sizes[i];
         if (slot_sz > max_slot) {
@@ -936,15 +968,6 @@ static velri_status ensure_upload_ring_locked(velri_backend_device *dev) {
         return (st == VELRI_OK) ? VELRI_ERR_NOMEM : st;
     }
 
-    for (uint32_t i = 0U; i < VK_UPLOAD_RING_SLOTS; ++i) {
-        vk_upload_slot *s = &dev->upload_ring[i];
-        st = velri_vk_init_cmd_slot_on(dev, dev->xfer_queue_family, &s->pool, &s->cmd, &s->fence);
-        if (st != VELRI_OK) {
-            velri_vk_destroy_upload_ring_locked(dev);
-            return st;
-        }
-    }
-
     size_t total_sz = dev->upload_slot_cap * (size_t)VK_UPLOAD_RING_SLOTS;
     volatile uint8_t *vp = (volatile uint8_t *)dev->upload_map;
     for (size_t off = 0U; off < total_sz; off += 4096U) {
@@ -959,13 +982,33 @@ static velri_status submit_upload_slot_locked(velri_backend_device *dev, vk_uplo
     }
     if (s->used == 0U) {
         s->recording = false;
+        s->wait_compute_val = 0ULL;
         return VELRI_OK;
     }
     if (dev->vkEndCommandBuffer(s->cmd) != VK_SUCCESS ||
         dev->vkResetFences(dev->device, 1U, &s->fence) != VK_SUCCESS) {
         s->recording = false;
         s->used = 0U;
+        s->wait_compute_val = 0ULL;
         return VELRI_ERR_EXEC;
+    }
+    VkSemaphoreSubmitInfo waits[2];
+    uint32_t n_waits = 0U;
+    if (s->wait_compute_val > 0ULL) {
+        waits[n_waits++] = (VkSemaphoreSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = dev->compute_timeline,
+            .value = s->wait_compute_val,
+            .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        };
+    }
+    if (dev->xfer_timeline_val > dev->compute_waited_xfer_val) {
+        waits[n_waits++] = (VkSemaphoreSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = dev->xfer_timeline,
+            .value = dev->xfer_timeline_val,
+            .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        };
     }
     uint64_t next_xfer_val = dev->xfer_timeline_val + 1ULL;
     VkSemaphoreSubmitInfo sig_info = {
@@ -980,6 +1023,8 @@ static velri_status submit_upload_slot_locked(velri_backend_device *dev, vk_uplo
     };
     VkSubmitInfo2 si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = n_waits,
+        .pWaitSemaphoreInfos = n_waits ? waits : nullptr,
         .commandBufferInfoCount = 1U,
         .pCommandBufferInfos = &cb_info,
         .signalSemaphoreInfoCount = 1U,
@@ -988,11 +1033,13 @@ static velri_status submit_upload_slot_locked(velri_backend_device *dev, vk_uplo
     if (dev->vkQueueSubmit2(dev->xfer_queue, 1U, &si, s->fence) != VK_SUCCESS) {
         s->recording = false;
         s->used = 0U;
+        s->wait_compute_val = 0ULL;
         return VELRI_ERR_EXEC;
     }
     dev->xfer_timeline_val = next_xfer_val;
     s->recording = false;
     s->used = 0U;
+    s->wait_compute_val = 0ULL;
     s->pending = true;
     return VELRI_OK;
 }
@@ -1026,6 +1073,7 @@ static velri_status begin_upload_slot_locked(velri_backend_device *dev, vk_uploa
         }
         s->recording = true;
         s->used = 0U;
+        s->wait_compute_val = 0ULL;
         s->last_dst_buf = VK_NULL_HANDLE;
         s->dst_min_start = SIZE_MAX;
         s->dst_max_end = 0U;
@@ -1180,6 +1228,7 @@ velri_status velri_vk_submit_compute_multi_locked(velri_backend_device *dev,
     if (need_wait) {
         dev->compute_waited_xfer_val = dev->xfer_timeline_val;
     }
+    dev->prev_compute_timeline_val = dev->compute_timeline_val;
     dev->compute_timeline_val = next_compute_val;
     return VELRI_OK;
 }
@@ -1528,7 +1577,7 @@ void velri_vk_record_readback(velri_backend_device *dev, VkCommandBuffer cmd, Vk
 
 static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const vk_buf *vb,
                                               size_t dst_offset, const void *src_ram,
-                                              size_t bytes) {
+                                              size_t bytes, uint64_t wait_compute_val) {
     velri_status st = ensure_upload_ring_locked(dev);
     if (st != VELRI_OK) {
         return st;
@@ -1556,6 +1605,9 @@ static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const v
                 return st;
             }
             slot_off = 0U;
+        }
+        if (wait_compute_val > s->wait_compute_val) {
+            s->wait_compute_val = wait_compute_val;
         }
 
         size_t avail = slot_cap - slot_off;
@@ -1628,7 +1680,7 @@ velri_status velri_vk_copy_from_ram(velri_backend_device *dev, const velri_buffe
     }
 
     velri_os_mutex_lock(dev->mtx);
-    velri_status st = vk_upload_from_ram_locked(dev, vb, dst->byte_offset, src_ram, bytes);
+    velri_status st = vk_upload_from_ram_locked(dev, vb, dst->byte_offset, src_ram, bytes, 0ULL);
     velri_os_mutex_unlock(dev->mtx);
     return st;
 }
@@ -1652,9 +1704,59 @@ velri_status velri_vk_copy_from_ram_async(velri_backend_device *dev,
     }
 
     velri_os_mutex_lock(dev->mtx);
-    velri_status st = vk_upload_from_ram_locked(dev, vb, dst->byte_offset, src_ram, bytes);
+    velri_status st = vk_upload_from_ram_locked(dev, vb, dst->byte_offset, src_ram, bytes,
+                                                dev->prev_compute_timeline_val);
     if (st == VELRI_OK) {
         st = velri_vk_flush_uploads_locked(dev, false);
+    }
+    velri_os_mutex_unlock(dev->mtx);
+    return st;
+}
+
+velri_status velri_vk_copy_uva_to_device_async(velri_backend_device *dev,
+                                               const velri_buffer_binding *dst,
+                                               const velri_buffer_binding *src_uva, size_t bytes) {
+    if (!dev || !dst || !dst->mem_handle || !src_uva || !src_uva->mem_handle || dst->is_host_ptr ||
+        src_uva->is_host_ptr) {
+        return VELRI_ERR_INVALID;
+    }
+    const vk_buf *dst_vb = (const vk_buf *)dst->mem_handle;
+    const vk_buf *src_vb = (const vk_buf *)src_uva->mem_handle;
+    if (dst->byte_offset > dst_vb->size || bytes > dst_vb->size - dst->byte_offset ||
+        src_uva->byte_offset > src_vb->size || bytes > src_vb->size - src_uva->byte_offset) {
+        return VELRI_ERR_INVALID;
+    }
+    if (bytes == 0U) {
+        return VELRI_OK;
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    velri_status st = velri_vk_activate_locked(dev);
+    if (st == VELRI_OK) {
+        st = ensure_upload_cmds_locked(dev);
+    }
+    if (st == VELRI_OK) {
+        vk_upload_slot *cur = &dev->upload_ring[dev->upload_cur];
+        if (cur->recording) {
+            st = submit_upload_slot_locked(dev, cur);
+            dev->upload_cur = (dev->upload_cur + 1U) % VK_UPLOAD_RING_SLOTS;
+        }
+    }
+    if (st == VELRI_OK) {
+        vk_upload_slot *s = &dev->upload_ring[dev->upload_cur];
+        st = begin_upload_slot_locked(dev, s);
+        if (st == VELRI_OK) {
+            VkBufferCopy region = {
+                .srcOffset = (VkDeviceSize)src_uva->byte_offset,
+                .dstOffset = (VkDeviceSize)dst->byte_offset,
+                .size = (VkDeviceSize)bytes,
+            };
+            dev->vkCmdCopyBuffer(s->cmd, src_vb->buffer, dst_vb->buffer, 1U, &region);
+            s->used = 1U;
+            s->wait_compute_val = dev->prev_compute_timeline_val;
+            st = submit_upload_slot_locked(dev, s);
+            dev->upload_cur = (dev->upload_cur + 1U) % VK_UPLOAD_RING_SLOTS;
+        }
     }
     velri_os_mutex_unlock(dev->mtx);
     return st;
@@ -1766,7 +1868,7 @@ velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size
     if (st == VELRI_OK && tail > 0U) {
         static const uint8_t k_zero_tail[4] = {0U, 0U, 0U, 0U};
         velri_os_mutex_lock(dev->mtx);
-        st = vk_upload_from_ram_locked(dev, vb, fill_sz, k_zero_tail, tail);
+        st = vk_upload_from_ram_locked(dev, vb, fill_sz, k_zero_tail, tail, 0ULL);
         if (st == VELRI_OK) {
             st = velri_vk_flush_uploads_locked(dev, false);
         }
