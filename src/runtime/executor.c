@@ -1052,7 +1052,11 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     if (!eff_params->skip_outputs) {
         bool argmax_done =
             (eff_params->output_argmax_out != nullptr && *eff_params->output_argmax_out >= 0);
-        if (!argmax_done && !velri_step_is_paged_batch(eff_params) &&
+        bool single_row_argmax_ok =
+            !velri_step_is_paged_batch(eff_params) ||
+            (eff_params->num_seqs == 1U && eff_params->has_seq_len &&
+             eff_params->seq_len_override == 1U);
+        if (!argmax_done && single_row_argmax_ok &&
             eff_params->output_argmax_out != nullptr && plan->num_output_sids == 1U) {
             uint32_t out_sid = plan->output_sids[0];
             const velri_plan_storage *ops = &plan->storages[out_sid];
