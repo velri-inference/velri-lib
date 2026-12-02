@@ -177,51 +177,48 @@ VELRI_W8A8_NOINLINE static void tile_6x64(const int8_t *x0, const int8_t *x1, co
     }
     const uint8_t *p = panel;
     size_t k = 0;
+#define VELRI_TILE6_DPBUSD_STEP()                    \
+    do {                                             \
+        __m512i w0 = _mm512_loadu_si512(p + 0);      \
+        __m512i w1 = _mm512_loadu_si512(p + 64);     \
+        a00 = _mm512_dpbusd_epi32(a00, w0, b0);      \
+        a10 = _mm512_dpbusd_epi32(a10, w0, b1);      \
+        a20 = _mm512_dpbusd_epi32(a20, w0, b2);      \
+        a30 = _mm512_dpbusd_epi32(a30, w0, b3);      \
+        a40 = _mm512_dpbusd_epi32(a40, w0, b4);      \
+        a50 = _mm512_dpbusd_epi32(a50, w0, b5);      \
+        w0 = _mm512_loadu_si512(p + 128);            \
+        a01 = _mm512_dpbusd_epi32(a01, w1, b0);      \
+        a11 = _mm512_dpbusd_epi32(a11, w1, b1);      \
+        a21 = _mm512_dpbusd_epi32(a21, w1, b2);      \
+        a31 = _mm512_dpbusd_epi32(a31, w1, b3);      \
+        a41 = _mm512_dpbusd_epi32(a41, w1, b4);      \
+        a51 = _mm512_dpbusd_epi32(a51, w1, b5);      \
+        w1 = _mm512_loadu_si512(p + 192);            \
+        a02 = _mm512_dpbusd_epi32(a02, w0, b0);      \
+        a12 = _mm512_dpbusd_epi32(a12, w0, b1);      \
+        a22 = _mm512_dpbusd_epi32(a22, w0, b2);      \
+        a32 = _mm512_dpbusd_epi32(a32, w0, b3);      \
+        a42 = _mm512_dpbusd_epi32(a42, w0, b4);      \
+        a52 = _mm512_dpbusd_epi32(a52, w0, b5);      \
+        a03 = _mm512_dpbusd_epi32(a03, w1, b0);      \
+        a13 = _mm512_dpbusd_epi32(a13, w1, b1);      \
+        a23 = _mm512_dpbusd_epi32(a23, w1, b2);      \
+        a33 = _mm512_dpbusd_epi32(a33, w1, b3);      \
+        a43 = _mm512_dpbusd_epi32(a43, w1, b4);      \
+        a53 = _mm512_dpbusd_epi32(a53, w1, b5);      \
+        p += 4 * NR;                                 \
+    } while (0)
     for (; k + 8 <= n; k += 8) {
         VELRI_VNNI_UNROLL_FULL
         for (size_t u = 0; u < 8; u += 4) {
             int32_t v0, v1, v2, v3, v4, v5;
-            memcpy(&v0, x0 + u, 4);
-            memcpy(&v1, x1 + u, 4);
-            memcpy(&v2, x2 + u, 4);
-            memcpy(&v3, x3 + u, 4);
-            memcpy(&v4, x4 + u, 4);
-            memcpy(&v5, x5 + u, 4);
-            __m512i b0 = _mm512_set1_epi32(v0);
-            __m512i b1 = _mm512_set1_epi32(v1);
-            __m512i b2 = _mm512_set1_epi32(v2);
-            __m512i b3 = _mm512_set1_epi32(v3);
-            __m512i b4 = _mm512_set1_epi32(v4);
-            __m512i b5 = _mm512_set1_epi32(v5);
-            __m512i w0 = _mm512_loadu_si512(p + 0);
-            __m512i w1 = _mm512_loadu_si512(p + 64);
-            a00 = _mm512_dpbusd_epi32(a00, w0, b0);
-            a10 = _mm512_dpbusd_epi32(a10, w0, b1);
-            a20 = _mm512_dpbusd_epi32(a20, w0, b2);
-            a30 = _mm512_dpbusd_epi32(a30, w0, b3);
-            a40 = _mm512_dpbusd_epi32(a40, w0, b4);
-            a50 = _mm512_dpbusd_epi32(a50, w0, b5);
-            w0 = _mm512_loadu_si512(p + 128);
-            a01 = _mm512_dpbusd_epi32(a01, w1, b0);
-            a11 = _mm512_dpbusd_epi32(a11, w1, b1);
-            a21 = _mm512_dpbusd_epi32(a21, w1, b2);
-            a31 = _mm512_dpbusd_epi32(a31, w1, b3);
-            a41 = _mm512_dpbusd_epi32(a41, w1, b4);
-            a51 = _mm512_dpbusd_epi32(a51, w1, b5);
-            w1 = _mm512_loadu_si512(p + 192);
-            a02 = _mm512_dpbusd_epi32(a02, w0, b0);
-            a12 = _mm512_dpbusd_epi32(a12, w0, b1);
-            a22 = _mm512_dpbusd_epi32(a22, w0, b2);
-            a32 = _mm512_dpbusd_epi32(a32, w0, b3);
-            a42 = _mm512_dpbusd_epi32(a42, w0, b4);
-            a52 = _mm512_dpbusd_epi32(a52, w0, b5);
-            a03 = _mm512_dpbusd_epi32(a03, w1, b0);
-            a13 = _mm512_dpbusd_epi32(a13, w1, b1);
-            a23 = _mm512_dpbusd_epi32(a23, w1, b2);
-            a33 = _mm512_dpbusd_epi32(a33, w1, b3);
-            a43 = _mm512_dpbusd_epi32(a43, w1, b4);
-            a53 = _mm512_dpbusd_epi32(a53, w1, b5);
-            p += 4 * NR;
+            memcpy(&v0, x0 + u, 4); memcpy(&v1, x1 + u, 4); memcpy(&v2, x2 + u, 4);
+            memcpy(&v3, x3 + u, 4); memcpy(&v4, x4 + u, 4); memcpy(&v5, x5 + u, 4);
+            __m512i b0 = _mm512_set1_epi32(v0), b1 = _mm512_set1_epi32(v1);
+            __m512i b2 = _mm512_set1_epi32(v2), b3 = _mm512_set1_epi32(v3);
+            __m512i b4 = _mm512_set1_epi32(v4), b5 = _mm512_set1_epi32(v5);
+            VELRI_TILE6_DPBUSD_STEP();
         }
         x0 += 8; x1 += 8; x2 += 8; x3 += 8; x4 += 8; x5 += 8;
     }
@@ -233,38 +230,11 @@ VELRI_W8A8_NOINLINE static void tile_6x64(const int8_t *x0, const int8_t *x1, co
         __m512i b3 = _mm512_set1_epi32(load_x_tail4(x3, rem));
         __m512i b4 = _mm512_set1_epi32(load_x_tail4(x4, rem));
         __m512i b5 = _mm512_set1_epi32(load_x_tail4(x5, rem));
-        __m512i w0 = _mm512_loadu_si512(p + 0);
-        __m512i w1 = _mm512_loadu_si512(p + 64);
-        a00 = _mm512_dpbusd_epi32(a00, w0, b0);
-        a10 = _mm512_dpbusd_epi32(a10, w0, b1);
-        a20 = _mm512_dpbusd_epi32(a20, w0, b2);
-        a30 = _mm512_dpbusd_epi32(a30, w0, b3);
-        a40 = _mm512_dpbusd_epi32(a40, w0, b4);
-        a50 = _mm512_dpbusd_epi32(a50, w0, b5);
-        w0 = _mm512_loadu_si512(p + 128);
-        a01 = _mm512_dpbusd_epi32(a01, w1, b0);
-        a11 = _mm512_dpbusd_epi32(a11, w1, b1);
-        a21 = _mm512_dpbusd_epi32(a21, w1, b2);
-        a31 = _mm512_dpbusd_epi32(a31, w1, b3);
-        a41 = _mm512_dpbusd_epi32(a41, w1, b4);
-        a51 = _mm512_dpbusd_epi32(a51, w1, b5);
-        w1 = _mm512_loadu_si512(p + 192);
-        a02 = _mm512_dpbusd_epi32(a02, w0, b0);
-        a12 = _mm512_dpbusd_epi32(a12, w0, b1);
-        a22 = _mm512_dpbusd_epi32(a22, w0, b2);
-        a32 = _mm512_dpbusd_epi32(a32, w0, b3);
-        a42 = _mm512_dpbusd_epi32(a42, w0, b4);
-        a52 = _mm512_dpbusd_epi32(a52, w0, b5);
-        a03 = _mm512_dpbusd_epi32(a03, w1, b0);
-        a13 = _mm512_dpbusd_epi32(a13, w1, b1);
-        a23 = _mm512_dpbusd_epi32(a23, w1, b2);
-        a33 = _mm512_dpbusd_epi32(a33, w1, b3);
-        a43 = _mm512_dpbusd_epi32(a43, w1, b4);
-        a53 = _mm512_dpbusd_epi32(a53, w1, b5);
-        p += 4 * NR;
+        VELRI_TILE6_DPBUSD_STEP();
         x0 += rem; x1 += rem; x2 += rem; x3 += rem; x4 += rem; x5 += rem;
         k += rem;
     }
+#undef VELRI_TILE6_DPBUSD_STEP
     if (out) {
         if (out->lanes == UINT64_MAX) {
             __m512 c0 = _mm512_loadu_ps(out->column_scale + 0);
@@ -336,21 +306,38 @@ VELRI_W8A8_NOINLINE static void tile_6x64(const int8_t *x0, const int8_t *x1, co
     }
 }
 
+#define VELRI_VNNI_STEP_W4(ROWS, LOAD_A, ADV_XP)                                                   \
+    do {                                                                                           \
+        __m512i w0 = _mm512_loadu_si512(p + 0), w1 = _mm512_loadu_si512(p + 64);                   \
+        __m512i w2 = _mm512_loadu_si512(p + 128), w3 = _mm512_loadu_si512(p + 192);                \
+        VELRI_VNNI_UNROLL_FULL                                                                     \
+        for (size_t r = 0; r < (ROWS); ++r) {                                                      \
+            __m512i a = LOAD_A;                                                                    \
+            acc[r][0] = _mm512_dpbusd_epi32(acc[r][0], w0, a);                                     \
+            acc[r][1] = _mm512_dpbusd_epi32(acc[r][1], w1, a);                                     \
+            acc[r][2] = _mm512_dpbusd_epi32(acc[r][2], w2, a);                                     \
+            acc[r][3] = _mm512_dpbusd_epi32(acc[r][3], w3, a);                                     \
+            ADV_XP;                                                                                \
+        }                                                                                          \
+        p += 4 * NR;                                                                               \
+    } while (0)
+
+static inline int32_t load_x_u32(const int8_t *xp) {
+    int32_t word = 0;
+    memcpy(&word, xp, 4);
+    return word;
+}
+
 #define DEFINE_VNNI_TILE(NAME, ROWS)                                                               \
     VELRI_W8A8_NOINLINE static void NAME(const int8_t *x, size_t xs, const uint8_t *panel, size_t n, \
                                        uint32_t *y, size_t ys, bool first,                         \
                                        const panel_output *out, size_t row) {                      \
         __m512i acc[ROWS][NR / 16];                                                                \
-        if (first) {                                                                               \
-            VELRI_VNNI_UNROLL_FULL                                                                 \
-            for (size_t r = 0; r < (ROWS); ++r)                                                    \
-                for (size_t j = 0; j < NR / 16; ++j) acc[r][j] = _mm512_setzero_si512();           \
-        } else {                                                                                   \
-            VELRI_VNNI_UNROLL_FULL                                                                 \
-            for (size_t r = 0; r < (ROWS); ++r)                                                    \
-                for (size_t j = 0; j < NR / 16; ++j)                                               \
-                    acc[r][j] = _mm512_loadu_si512(y + r * ys + j * 16);                           \
-        }                                                                                          \
+        VELRI_VNNI_UNROLL_FULL                                                                     \
+        for (size_t r = 0; r < (ROWS); ++r)                                                        \
+            for (size_t j = 0; j < NR / 16; ++j)                                                   \
+                acc[r][j] = first ? _mm512_setzero_si512()                                         \
+                                  : _mm512_loadu_si512(y + r * ys + j * 16);                       \
         const int8_t *xp[ROWS];                                                                    \
         VELRI_VNNI_UNROLL_FULL                                                                     \
         for (size_t r = 0; r < (ROWS); ++r) xp[r] = x + r * xs;                                    \
@@ -358,42 +345,14 @@ VELRI_W8A8_NOINLINE static void tile_6x64(const int8_t *x0, const int8_t *x1, co
         size_t k = 0;                                                                              \
         for (; k + 16 <= n; k += 16) {                                                             \
             VELRI_VNNI_UNROLL_FULL                                                                 \
-            for (size_t u = 0; u < 16; u += 4) {                                                   \
-                __m512i w0 = _mm512_loadu_si512(p + 0);                                            \
-                __m512i w1 = _mm512_loadu_si512(p + 64);                                           \
-                __m512i w2 = _mm512_loadu_si512(p + 128);                                          \
-                __m512i w3 = _mm512_loadu_si512(p + 192);                                          \
-                VELRI_VNNI_UNROLL_FULL                                                             \
-                for (size_t r = 0; r < (ROWS); ++r) {                                              \
-                    int32_t word;                                                                  \
-                    memcpy(&word, xp[r] + u, 4);                                                   \
-                    __m512i a = _mm512_set1_epi32(word);                                           \
-                    acc[r][0] = _mm512_dpbusd_epi32(acc[r][0], w0, a);                             \
-                    acc[r][1] = _mm512_dpbusd_epi32(acc[r][1], w1, a);                             \
-                    acc[r][2] = _mm512_dpbusd_epi32(acc[r][2], w2, a);                             \
-                    acc[r][3] = _mm512_dpbusd_epi32(acc[r][3], w3, a);                             \
-                }                                                                                  \
-                p += 4 * NR;                                                                       \
-            }                                                                                      \
+            for (size_t u = 0; u < 16; u += 4)                                                     \
+                VELRI_VNNI_STEP_W4(ROWS, _mm512_set1_epi32(load_x_u32(xp[r] + u)), (void)0);       \
             VELRI_VNNI_UNROLL_FULL                                                                 \
             for (size_t r = 0; r < (ROWS); ++r) xp[r] += 16;                                       \
         }                                                                                          \
         for (; k < n;) {                                                                           \
             size_t rem = (n - k >= 4U) ? 4U : (n - k);                                             \
-            __m512i w0 = _mm512_loadu_si512(p + 0);                                                \
-            __m512i w1 = _mm512_loadu_si512(p + 64);                                               \
-            __m512i w2 = _mm512_loadu_si512(p + 128);                                              \
-            __m512i w3 = _mm512_loadu_si512(p + 192);                                              \
-            VELRI_VNNI_UNROLL_FULL                                                                 \
-            for (size_t r = 0; r < (ROWS); ++r) {                                                  \
-                __m512i a = _mm512_set1_epi32(load_x_tail4(xp[r], rem));                           \
-                acc[r][0] = _mm512_dpbusd_epi32(acc[r][0], w0, a);                                 \
-                acc[r][1] = _mm512_dpbusd_epi32(acc[r][1], w1, a);                                 \
-                acc[r][2] = _mm512_dpbusd_epi32(acc[r][2], w2, a);                                 \
-                acc[r][3] = _mm512_dpbusd_epi32(acc[r][3], w3, a);                                 \
-                xp[r] += rem;                                                                      \
-            }                                                                                      \
-            p += 4 * NR;                                                                           \
+            VELRI_VNNI_STEP_W4(ROWS, _mm512_set1_epi32(load_x_tail4(xp[r], rem)), xp[r] += rem);   \
             k += rem;                                                                              \
         }                                                                                          \
         if (out) {                                                                                 \
@@ -413,6 +372,7 @@ DEFINE_VNNI_TILE(tile_2x64, 2)
 DEFINE_VNNI_TILE(tile_1x64, 1)
 
 #undef DEFINE_VNNI_TILE
+#undef VELRI_VNNI_STEP_W4
 #undef VELRI_VNNI_UNROLL_FULL
 
 static inline void multiply_panel(const int8_t *x, size_t xs, const uint8_t *panel, size_t depth,

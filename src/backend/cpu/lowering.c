@@ -132,6 +132,38 @@ void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw) {
     }
 }
 
+/* Validate a trailing F32->I8 QUANTIZE_ROW consuming `y` (`rows x dim`, stride `y_stride`). */
+static bool match_trailing_quant(const velri_submit_item *q_item, const void *y_ptr,
+                                 size_t y_stride, uint32_t expected_rows, uint32_t expected_dim,
+                                 cpu_span *out_qi, cpu_span *out_qs, uint32_t *out_rows,
+                                 uint32_t *out_cols) {
+    if (!q_item->op || q_item->op->kind != VELRI_OP_QUANTIZE_ROW ||
+        q_item->op->inputs[0].dtype != VELRI_DTYPE_F32 ||
+        q_item->op->outputs[0].dtype != VELRI_DTYPE_I8) {
+        return false;
+    }
+    const velri_resolved_op *oq = q_item->op;
+    uint32_t q_rows = 0U;
+    uint32_t q_cols = (uint32_t)oq->inputs[0].dims[1];
+    if (q_cols == 0U || velri_binding_cptr(&q_item->inputs[0]) != y_ptr ||
+        velri_op_active_rows(oq, q_item->params, &q_rows) != VELRI_OK || q_rows == 0U) {
+        return false;
+    }
+    if (expected_dim > 0U) {
+        if (q_rows != expected_rows || q_cols != expected_dim || oq->inputs[0].strides[0] != y_stride) {
+            return false;
+        }
+    } else if (oq->inputs[0].strides[0] != (size_t)q_cols ||
+               (uint64_t)expected_rows != (uint64_t)q_rows * (uint64_t)q_cols) {
+        return false;
+    }
+    *out_qi = cpu_output_span(q_item, 0U);
+    *out_qs = cpu_output_span(q_item, 1U);
+    if (out_rows) *out_rows = q_rows;
+    if (out_cols) *out_cols = q_cols;
+    return true;
+}
+
 static uint32_t try_fuse_add_rms_chain(const slang_cpu_vtable *vt, const velri_submit_item *items,
                                        uint32_t rem, cpu_fused_ctx *out) {
     if (!items[0].op || !items[1].op) return 0U;
@@ -173,166 +205,76 @@ static uint32_t try_fuse_add_rms_chain(const slang_cpu_vtable *vt, const velri_s
     if (nw) reads[nr++] = cpu_input_span(&items[1], 1U);
     if (!alias_delta) reads[nr++] = delta_span;
 
-    if (rem >= 3U && items[2].op && items[2].op->kind == VELRI_OP_QUANTIZE_ROW &&
-        items[2].op->inputs[0].dtype == VELRI_DTYPE_F32 &&
-        items[2].op->outputs[0].dtype == VELRI_DTYPE_I8) {
-        const velri_resolved_op *op2 = items[2].op;
-        uint32_t q_rows = 0U;
-        if (velri_op_active_rows(op2, items[2].params, &q_rows) == VELRI_OK &&
-            q_rows == rows && (uint32_t)op2->inputs[0].dims[1] == dim &&
-            velri_binding_cptr(&items[2].inputs[0]) == (const void *)ny &&
-            op2->inputs[0].strides[0] == op1->outputs[0].strides[0]) {
-            cpu_span qi_span = cpu_output_span(&items[2], 0U);
-            cpu_span qs_span = cpu_output_span(&items[2], 1U);
-            cpu_span writes[4] = {res_span, ny_span, qi_span, qs_span};
-            if (cpu_spans_independent(reads, nr, writes, 4U) &&
-                (!alias_delta || (!cpu_spans_overlap(delta_span, res_span) &&
-                                  !cpu_spans_overlap(delta_span, qi_span) &&
-                                  !cpu_spans_overlap(delta_span, qs_span)))) {
-                *out = (cpu_fused_ctx){
-                    .vt = vt,
-                    .kind = CPU_FUSED_ADD_RMS_QUANT,
-                    .rows = rows,
-                    .cols = dim,
-                    .r_stride = dim,
-                    .x_stride = dim,
-                    .y_stride = (uint32_t)op1->outputs[0].strides[0],
-                    .xi8_stride = (uint32_t)op2->outputs[0].strides[0],
-                    .has_weight = nw ? 1U : 0U,
-                    .unit_offset = op1->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
-                    .eps_or_clamp = op1->raw.attr.rmsnorm.eps,
-                    .res = res,
-                    .x = delta,
-                    .w = nw,
-                    .y = ny,
-                    .x_i8 = (int8_t *)velri_binding_ptr(&items[2].outputs[0]),
-                    .scale_out = (float *)velri_binding_ptr(&items[2].outputs[1]),
-                };
-                return 3U;
-            }
+    cpu_fused_ctx base = {
+        .vt = vt,
+        .kind = CPU_FUSED_ADD_RMS,
+        .rows = rows,
+        .cols = dim,
+        .r_stride = dim,
+        .x_stride = dim,
+        .y_stride = (uint32_t)op1->outputs[0].strides[0],
+        .has_weight = nw ? 1U : 0U,
+        .unit_offset = op1->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
+        .eps_or_clamp = op1->raw.attr.rmsnorm.eps,
+        .res = res,
+        .x = delta,
+        .w = nw,
+        .y = ny,
+    };
+
+    cpu_span qi_span = {0U, 0U}, qs_span = {0U, 0U};
+    if (rem >= 3U && match_trailing_quant(&items[2], ny, op1->outputs[0].strides[0], rows, dim,
+                                          &qi_span, &qs_span, nullptr, nullptr)) {
+        cpu_span writes[4] = {res_span, ny_span, qi_span, qs_span};
+        if (cpu_spans_independent(reads, nr, writes, 4U) &&
+            (!alias_delta || (!cpu_spans_overlap(delta_span, res_span) &&
+                              !cpu_spans_overlap(delta_span, qi_span) &&
+                              !cpu_spans_overlap(delta_span, qs_span)))) {
+            base.kind = CPU_FUSED_ADD_RMS_QUANT;
+            base.xi8_stride = (uint32_t)items[2].op->outputs[0].strides[0];
+            base.x_i8 = (int8_t *)velri_binding_ptr(&items[2].outputs[0]);
+            base.scale_out = (float *)velri_binding_ptr(&items[2].outputs[1]);
+            *out = base;
+            return 3U;
         }
     }
 
     cpu_span writes2[2] = {res_span, ny_span};
     if (cpu_spans_independent(reads, nr, writes2, 2U) &&
         (!alias_delta || !cpu_spans_overlap(delta_span, res_span))) {
-        *out = (cpu_fused_ctx){
-            .vt = vt,
-            .kind = CPU_FUSED_ADD_RMS,
-            .rows = rows,
-            .cols = dim,
-            .r_stride = dim,
-            .x_stride = dim,
-            .y_stride = (uint32_t)op1->outputs[0].strides[0],
-            .has_weight = nw ? 1U : 0U,
-            .unit_offset = op1->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
-            .eps_or_clamp = op1->raw.attr.rmsnorm.eps,
-            .res = res,
-            .x = delta,
-            .w = nw,
-            .y = ny,
-        };
+        *out = base;
         return 2U;
     }
     return 0U;
 }
 
-static uint32_t try_fuse_rms_quant(const slang_cpu_vtable *vt, const velri_submit_item *items,
-                                   cpu_fused_ctx *out) {
+static uint32_t try_fuse_norm_quant(const slang_cpu_vtable *vt, const velri_submit_item *items,
+                                    cpu_fused_ctx *out) {
     if (!items[0].op || !items[1].op) return 0U;
     const velri_resolved_op *op0 = items[0].op;
-    const velri_resolved_op *op1 = items[1].op;
-    if (op0->kind != VELRI_OP_RMSNORM || op1->kind != VELRI_OP_QUANTIZE_ROW ||
-        op0->inputs[0].rank != 2U ||
-        op0->inputs[0].dtype != VELRI_DTYPE_F32 || op0->outputs[0].dtype != VELRI_DTYPE_F32 ||
-        op1->inputs[0].dtype != VELRI_DTYPE_F32 || op1->outputs[0].dtype != VELRI_DTYPE_I8) {
+    const bool is_rms = (op0->kind == VELRI_OP_RMSNORM);
+    if ((!is_rms && op0->kind != VELRI_OP_LAYERNORM) || op0->inputs[0].rank != 2U ||
+        op0->inputs[0].dtype != VELRI_DTYPE_F32 || op0->outputs[0].dtype != VELRI_DTYPE_F32) {
         return 0U;
     }
     const float *nx = (const float *)velri_binding_cptr(&items[0].inputs[0]);
     const float *nw = (op0->num_inputs > 1U && op0->input_present[1])
                           ? (const float *)velri_binding_cptr(&items[0].inputs[1])
                           : nullptr;
-    float *ny = (float *)velri_binding_ptr(&items[0].outputs[0]);
-    uint32_t rows = 0U, q_rows = 0U;
-    uint32_t dim = (uint32_t)op0->inputs[0].dims[1];
-    if (dim == 0U || (uint32_t)op1->inputs[0].dims[1] != dim ||
-        velri_binding_cptr(&items[1].inputs[0]) != (const void *)ny ||
-        op1->inputs[0].strides[0] != op0->outputs[0].strides[0] ||
-        velri_op_active_rows(op0, items[0].params, &rows) != VELRI_OK ||
-        velri_op_active_rows(op1, items[1].params, &q_rows) != VELRI_OK ||
-        rows == 0U || q_rows != rows) {
-        return 0U;
-    }
-    cpu_span nx_span = cpu_input_span(&items[0], 0U);
-    cpu_span ny_span = cpu_output_span(&items[0], 0U);
-    cpu_span qi_span = cpu_output_span(&items[1], 0U);
-    cpu_span qs_span = cpu_output_span(&items[1], 1U);
-    bool inplace = ((const float *)ny == nx &&
-                    op0->inputs[0].strides[0] == op0->outputs[0].strides[0] &&
-                    nx_span.bytes == ny_span.bytes);
-    cpu_span reads[2];
-    size_t nr = 0U;
-    if (nw) reads[nr++] = cpu_input_span(&items[0], 1U);
-    if (!inplace) reads[nr++] = nx_span;
-    cpu_span writes[3] = {ny_span, qi_span, qs_span};
-    if (!cpu_spans_independent(reads, nr, writes, 3U) ||
-        (inplace && (cpu_spans_overlap(nx_span, qi_span) ||
-                     cpu_spans_overlap(nx_span, qs_span)))) {
-        return 0U;
-    }
-    *out = (cpu_fused_ctx){
-        .vt = vt,
-        .kind = CPU_FUSED_RMS_QUANT,
-        .rows = rows,
-        .cols = dim,
-        .x_stride = (uint32_t)op0->inputs[0].strides[0],
-        .y_stride = (uint32_t)op0->outputs[0].strides[0],
-        .xi8_stride = (uint32_t)op1->outputs[0].strides[0],
-        .has_weight = nw ? 1U : 0U,
-        .unit_offset = op0->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
-        .eps_or_clamp = op0->raw.attr.rmsnorm.eps,
-        .x = nx,
-        .w = nw,
-        .y = ny,
-        .x_i8 = (int8_t *)velri_binding_ptr(&items[1].outputs[0]),
-        .scale_out = (float *)velri_binding_ptr(&items[1].outputs[1]),
-    };
-    return 2U;
-}
-
-static uint32_t try_fuse_layernorm_quant(const slang_cpu_vtable *vt, const velri_submit_item *items,
-                                         cpu_fused_ctx *out) {
-    if (!items[0].op || !items[1].op) return 0U;
-    const velri_resolved_op *op0 = items[0].op;
-    const velri_resolved_op *op1 = items[1].op;
-    if (op0->kind != VELRI_OP_LAYERNORM || op1->kind != VELRI_OP_QUANTIZE_ROW ||
-        op0->inputs[0].rank != 2U ||
-        op0->inputs[0].dtype != VELRI_DTYPE_F32 || op0->outputs[0].dtype != VELRI_DTYPE_F32 ||
-        op1->inputs[0].dtype != VELRI_DTYPE_F32 || op1->outputs[0].dtype != VELRI_DTYPE_I8) {
-        return 0U;
-    }
-    const float *nx = (const float *)velri_binding_cptr(&items[0].inputs[0]);
-    const float *nw = (op0->num_inputs > 1U && op0->input_present[1])
-                          ? (const float *)velri_binding_cptr(&items[0].inputs[1])
-                          : nullptr;
-    const float *nb = (op0->num_inputs > 2U && op0->input_present[2])
+    const float *nb = (!is_rms && op0->num_inputs > 2U && op0->input_present[2])
                           ? (const float *)velri_binding_cptr(&items[0].inputs[2])
                           : nullptr;
     float *ny = (float *)velri_binding_ptr(&items[0].outputs[0]);
-    uint32_t rows = 0U, q_rows = 0U;
+    uint32_t rows = 0U;
     uint32_t dim = (uint32_t)op0->inputs[0].dims[1];
-    if (dim == 0U || (uint32_t)op1->inputs[0].dims[1] != dim ||
-        velri_binding_cptr(&items[1].inputs[0]) != (const void *)ny ||
-        op1->inputs[0].strides[0] != op0->outputs[0].strides[0] ||
-        velri_op_active_rows(op0, items[0].params, &rows) != VELRI_OK ||
-        velri_op_active_rows(op1, items[1].params, &q_rows) != VELRI_OK ||
-        rows == 0U || q_rows != rows) {
+    cpu_span qi_span = {0U, 0U}, qs_span = {0U, 0U};
+    if (dim == 0U || velri_op_active_rows(op0, items[0].params, &rows) != VELRI_OK || rows == 0U ||
+        !match_trailing_quant(&items[1], ny, op0->outputs[0].strides[0], rows, dim, &qi_span,
+                              &qs_span, nullptr, nullptr)) {
         return 0U;
     }
     cpu_span nx_span = cpu_input_span(&items[0], 0U);
     cpu_span ny_span = cpu_output_span(&items[0], 0U);
-    cpu_span qi_span = cpu_output_span(&items[1], 0U);
-    cpu_span qs_span = cpu_output_span(&items[1], 1U);
     bool inplace = ((const float *)ny == nx &&
                     op0->inputs[0].strides[0] == op0->outputs[0].strides[0] &&
                     nx_span.bytes == ny_span.bytes);
@@ -349,15 +291,16 @@ static uint32_t try_fuse_layernorm_quant(const slang_cpu_vtable *vt, const velri
     }
     *out = (cpu_fused_ctx){
         .vt = vt,
-        .kind = CPU_FUSED_LAYERNORM_QUANT,
+        .kind = is_rms ? CPU_FUSED_RMS_QUANT : CPU_FUSED_LAYERNORM_QUANT,
         .rows = rows,
         .cols = dim,
         .x_stride = (uint32_t)op0->inputs[0].strides[0],
         .y_stride = (uint32_t)op0->outputs[0].strides[0],
-        .xi8_stride = (uint32_t)op1->outputs[0].strides[0],
+        .xi8_stride = (uint32_t)items[1].op->outputs[0].strides[0],
         .has_weight = nw ? 1U : 0U,
         .has_bias = nb ? 1U : 0U,
-        .eps_or_clamp = op0->raw.attr.layernorm.eps,
+        .unit_offset = (is_rms && op0->raw.attr.rmsnorm.unit_offset) ? 1U : 0U,
+        .eps_or_clamp = is_rms ? op0->raw.attr.rmsnorm.eps : op0->raw.attr.layernorm.eps,
         .x = nx,
         .w = nw,
         .b = nb,
@@ -445,44 +388,34 @@ static uint32_t try_fuse_gated_act_chain(const slang_cpu_vtable *vt, const velri
     bool inplace_gate = ((const float *)y == gate && y_span.bytes == gate_span.bytes);
     uint32_t base_consumed = mul_idx + 1U;
 
-    if (rem > base_consumed && items[base_consumed].op &&
-        items[base_consumed].op->kind == VELRI_OP_QUANTIZE_ROW &&
-        items[base_consumed].op->inputs[0].dtype == VELRI_DTYPE_F32 &&
-        items[base_consumed].op->outputs[0].dtype == VELRI_DTYPE_I8) {
-        const velri_resolved_op *op_q = items[base_consumed].op;
-        uint32_t rows = 0U;
-        uint32_t cols = (uint32_t)op_q->inputs[0].dims[1];
-        if (cols > 0U && (uint32_t)op_q->inputs[0].strides[0] == cols &&
-            velri_binding_cptr(&items[base_consumed].inputs[0]) == (const void *)y &&
-            velri_op_active_rows(op_q, items[base_consumed].params, &rows) == VELRI_OK &&
-            rows > 0U && (uint64_t)n0 == (uint64_t)rows * (uint64_t)cols) {
-            cpu_span qi_span = cpu_output_span(&items[base_consumed], 0U);
-            cpu_span qs_span = cpu_output_span(&items[base_consumed], 1U);
-            cpu_span reads[2] = {up_span, gate_span};
-            size_t nr = inplace_gate ? 1U : 2U;
-            cpu_span writes[4] = {y_span, qi_span, qs_span, up_out_span};
-            size_t nw = (clamp > 0.0f) ? 4U : 3U;
-            if (cpu_spans_independent(reads, nr, writes, nw) &&
-                (!inplace_gate ||
-                 (!cpu_spans_overlap(gate_span, qi_span) &&
-                  !cpu_spans_overlap(gate_span, qs_span) &&
-                  (clamp == 0.0f || !cpu_spans_overlap(gate_span, up_out_span))))) {
-                *out = (cpu_fused_ctx){
-                    .vt = vt,
-                    .kind = is_silu ? CPU_FUSED_GATED_SILU_QUANT : CPU_FUSED_GATED_GELU_QUANT,
-                    .rows = rows,
-                    .cols = cols,
-                    .xi8_stride = (uint32_t)op_q->outputs[0].strides[0],
-                    .eps_or_clamp = clamp,
-                    .x = gate,
-                    .w = up,
-                    .y = y,
-                    .up_out = up_out,
-                    .x_i8 = (int8_t *)velri_binding_ptr(&items[base_consumed].outputs[0]),
-                    .scale_out = (float *)velri_binding_ptr(&items[base_consumed].outputs[1]),
-                };
-                return base_consumed + 1U;
-            }
+    cpu_span qi_span = {0U, 0U}, qs_span = {0U, 0U};
+    uint32_t q_rows = 0U, q_cols = 0U;
+    if (rem > base_consumed && match_trailing_quant(&items[base_consumed], y, 0U, n0, 0U, &qi_span,
+                                                    &qs_span, &q_rows, &q_cols)) {
+        cpu_span reads[2] = {up_span, gate_span};
+        size_t nr = inplace_gate ? 1U : 2U;
+        cpu_span writes[4] = {y_span, qi_span, qs_span, up_out_span};
+        size_t nw = (clamp > 0.0f) ? 4U : 3U;
+        if (cpu_spans_independent(reads, nr, writes, nw) &&
+            (!inplace_gate ||
+             (!cpu_spans_overlap(gate_span, qi_span) &&
+              !cpu_spans_overlap(gate_span, qs_span) &&
+              (clamp == 0.0f || !cpu_spans_overlap(gate_span, up_out_span))))) {
+            *out = (cpu_fused_ctx){
+                .vt = vt,
+                .kind = is_silu ? CPU_FUSED_GATED_SILU_QUANT : CPU_FUSED_GATED_GELU_QUANT,
+                .rows = q_rows,
+                .cols = q_cols,
+                .xi8_stride = (uint32_t)items[base_consumed].op->outputs[0].strides[0],
+                .eps_or_clamp = clamp,
+                .x = gate,
+                .w = up,
+                .y = y,
+                .up_out = up_out,
+                .x_i8 = (int8_t *)velri_binding_ptr(&items[base_consumed].outputs[0]),
+                .scale_out = (float *)velri_binding_ptr(&items[base_consumed].outputs[1]),
+            };
+            return base_consumed + 1U;
         }
     }
 
@@ -513,9 +446,7 @@ uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit
     if (rem < 2U) return 0U;
     uint32_t n = try_fuse_add_rms_chain(vt, items, rem, out);
     if (n > 0U) return n;
-    n = try_fuse_rms_quant(vt, items, out);
-    if (n > 0U) return n;
-    n = try_fuse_layernorm_quant(vt, items, out);
+    n = try_fuse_norm_quant(vt, items, out);
     if (n > 0U) return n;
     return try_fuse_gated_act_chain(vt, items, rem, out);
 }

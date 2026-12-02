@@ -15,6 +15,7 @@ typedef struct {
 
 /* `src/plan/arenas.c` */
 size_t velri_plan_effective_align(const velri_context *ctx, velri_device_id d, size_t req_align);
+size_t velri_plan_device_hard_limit(const velri_device_caps *caps);
 velri_status velri_plan_pack_weight_slabs(velri_plan *plan, bool allocate_slabs);
 velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner);
 velri_status velri_plan_pack_state_and_io(velri_plan *plan);

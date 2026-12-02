@@ -5,10 +5,6 @@ import sdpa_args;
 import key_iter;
 import vk_common;
 
-bool is_neg_inf(float x) {
-    return asuint(x) == 0xFF800000u;
-}
-
 // --- 1. Subgroup Flash SDPA (d_k = 32/64/128/256) ---
 // Dense Flash SDPA prefill. A workgroup computes several query rows of one head
 // while streaming the K/V cache. Score tiles, normalization and values stay on-chip.
@@ -275,16 +271,45 @@ AccTile load_broadcast_carry(uint offset) {
     };
 }
 
-uint pack_half2_hi(float x, float y) {
-    return f32tof16(x) | (f32tof16(y) << 16u);
+void stage_q_half_tile(Ptr<float4, Access.Read> q4, uint half_idx, uint side, uint row,
+                       float inv_q_scale, uint prob_hi_base, uint prob_lo_base)
+{
+    [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
+        float4 v = load_a16(q4 + half_idx * 8u + side * 4u + u) * inv_q_scale;
+        uint slot = row * kProbStrideU + side * 8u + u * 2u;
+        uint h0 = pack_half2_hi(v.x, v.y);
+        uint h1 = pack_half2_hi(v.z, v.w);
+        s_scratch[prob_hi_base + slot] = h0;
+        s_scratch[prob_hi_base + slot + 1u] = h1;
+        if (kCompensated) {
+            s_scratch[prob_lo_base + slot] = pack_half2_lo(v.x, v.y, h0);
+            s_scratch[prob_lo_base + slot + 1u] = pack_half2_lo(v.z, v.w, h1);
+        }
+    }
 }
 
-uint pack_half2_lo(float x, float y, uint hi) {
-    float hx = widen_half(hi);
-    float hy = widen_half(hi >> 16u);
-    float rx = isfinite(hx) ? (x - hx) * 2048.0f : 0.0f;
-    float ry = isfinite(hy) ? (y - hy) * 2048.0f : 0.0f;
-    return f32tof16(rx) | (f32tof16(ry) << 16u);
+void accum_qk_tile<let KTILES : uint, let STRIDE_U : uint, KS : IFa2KvSmem>(
+    uint i, LeftTile qh, LeftTile ql,
+    inout AccTile dot_hi[KTILES], inout AccTile dot_lo[KTILES])
+{
+    [ForceUnroll] for (uint t = 0u; t < KTILES; ++t) {
+        uint kv_off = (t * 16u) * STRIDE_U + i * 8u;
+        RightTile kh = KS::loadHi<1u>(kv_off, STRIDE_U);
+        dot_hi[t] = linalg::coopMatMulAdd<float, false>(qh, kh, dot_hi[t]);
+        if (kCompensated) {
+#ifndef VELRI_F16_KV
+            RightTile kl = KS::loadAux<1u>(kv_off, STRIDE_U);
+            dot_lo[t] = linalg::coopMatMulAdd<float, false>(qh, kl, dot_lo[t]);
+#endif
+            dot_lo[t] = linalg::coopMatMulAdd<float, false>(ql, kh, dot_lo[t]);
+        }
+    }
+}
+
+float4 read_scratch_f4(uint s_off, uint u) {
+    uint base = s_off + u * 4u;
+    return float4(asfloat(s_scratch[base + 0u]), asfloat(s_scratch[base + 1u]),
+                  asfloat(s_scratch[base + 2u]), asfloat(s_scratch[base + 3u]));
 }
 
 #ifdef VELRI_F16_KV
@@ -343,51 +368,6 @@ void stage_kv_tile<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS : IF
     }
 }
 #endif
-
-void repair_row_to_out<let D : uint>(
-    AttentionArgs a, Ptr<float4, Access.Read> q4, Ptr<float> y_row,
-    Ptr<CacheScalar, Access.Read> k_cache, Ptr<CacheScalar, Access.Read> v_cache,
-    DenseRangeIter range, uint side)
-{
-    static const uint kHalves = D / 32u;
-    float high = kNegInf, mass = 0.0f;
-    // Pass 1: find exact softmax (high, mass) over visible keys without mutating y_row (safe if y==q).
-    for (uint t = 0u; t < range.len; ++t) {
-        uint pos = range.start + t;
-        Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-        float d = 0.0f;
-        for (uint i = 0u; i < D / 4u; ++i) d += dot(load_a16(q4 + i), load_cache4(kr + i));
-        float s = d * (a.scale * kLog2E);
-        float nh = max(high, s);
-        bool neg_inf_max = is_neg_inf(nh);
-        float carry = (mass == 0.0f) ? 0.0f : (neg_inf_max ? 1.0f : exp2(high - nh));
-        float w = !neg_inf_max ? exp2(s - nh) : ((s != s) ? s : 0.0f);
-        mass = mass * carry + w;
-        high = nh;
-    }
-    float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);
-    // Pass 2: compute 16-channel slices and write directly to y_row (zero large register array).
-    for (uint h = 0u; h < kHalves; ++h) {
-        float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-        uint c4 = h * 8u + side * 4u;
-        for (uint t = 0u; t < range.len; ++t) {
-            uint pos = range.start + t;
-            Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-            float d = 0.0f;
-            for (uint i = 0u; i < D / 4u; ++i) d += dot(load_a16(q4 + i), load_cache4(kr + i));
-            float s = d * (a.scale * kLog2E);
-            float w = !is_neg_inf(high) ? exp2(s - high) : ((s != s) ? s : 0.0f);
-            Ptr<CacheVector, Access.Read> vr = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos) * a.v_row_stride);
-            [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-                acc[u] = fma(float4(w), load_cache4(vr + c4 + u), acc[u]);
-            }
-        }
-        uint base_col = h * 32u + side * 16u;
-        [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-            store_f32x4_maybe_a16(y_row + base_col + u * 4u, acc[u] * inv_mass);
-        }
-    }
-}
 
 void prefill_fa2_impl<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS : IFa2KvSmem>(
     AttentionArgs a, uint3 group)
@@ -451,18 +431,7 @@ void prefill_fa2_impl<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS :
     uint prob_lo_base = wave_base + kProbWaveU;
     if (kCacheQ) {
         [ForceUnroll] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
-            [ForceUnroll] for (uint i = 0u; i < 4u; ++i) {
-                float4 v = load_a16(q4 + half_idx * 8u + side * 4u + i) * inv_q_scale;
-                uint slot = row * kProbStrideU + side * 8u + i * 2u;
-                uint h0 = pack_half2_hi(v.x, v.y);
-                uint h1 = pack_half2_hi(v.z, v.w);
-                s_scratch[prob_hi_base + slot] = h0;
-                s_scratch[prob_hi_base + slot + 1u] = h1;
-                if (kCompensated) {
-                    s_scratch[prob_lo_base + slot] = pack_half2_lo(v.x, v.y, h0);
-                    s_scratch[prob_lo_base + slot + 1u] = pack_half2_lo(v.z, v.w, h1);
-                }
-            }
+            stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
             subgroup_smem_barrier();
             q_tile[half_idx * 2u + 0u] = load_prob(prob_hi_base + 0u);
             q_tile[half_idx * 2u + 1u] = load_prob(prob_hi_base + 8u);
@@ -497,51 +466,17 @@ void prefill_fa2_impl<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS :
             }
             if (kCacheQ) {
                 [ForceUnroll] for (uint i = 0u; i < kDTiles; ++i) {
-                    [ForceUnroll] for (uint t = 0u; t < kKTiles; ++t) {
-                        uint kv_off = (t * 16u) * STRIDE_U + i * 8u;
-                        RightTile kh = KS::loadHi<1u>(kv_off, STRIDE_U);
-                        dot_hi[t] = linalg::coopMatMulAdd<float, false>(q_tile[i], kh, dot_hi[t]);
-                        if (kCompensated) {
-#ifndef VELRI_F16_KV
-                            RightTile kl = KS::loadAux<1u>(kv_off, STRIDE_U);
-                            dot_lo[t] = linalg::coopMatMulAdd<float, false>(q_tile[i], kl, dot_lo[t]);
-#endif
-                            dot_lo[t] = linalg::coopMatMulAdd<float, false>(q_lo[i], kh, dot_lo[t]);
-                        }
-                    }
+                    accum_qk_tile<kKTiles, STRIDE_U, KS>(i, q_tile[i], q_lo[i], dot_hi, dot_lo);
                 }
             } else {
                 // Stream 32-column Q pairs (2 LeftTiles) through s_scratch for D=128/256 (<=152 regs).
                 for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
-                    [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-                        float4 v = load_a16(q4 + half_idx * 8u + side * 4u + u) * inv_q_scale;
-                        uint slot = row * kProbStrideU + side * 8u + u * 2u;
-                        uint h0 = pack_half2_hi(v.x, v.y);
-                        uint h1 = pack_half2_hi(v.z, v.w);
-                        s_scratch[prob_hi_base + slot] = h0;
-                        s_scratch[prob_hi_base + slot + 1u] = h1;
-                        if (kCompensated) {
-                            s_scratch[prob_lo_base + slot] = pack_half2_lo(v.x, v.y, h0);
-                            s_scratch[prob_lo_base + slot + 1u] = pack_half2_lo(v.z, v.w, h1);
-                        }
-                    }
+                    stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
                     subgroup_smem_barrier();
                     [ForceUnroll] for (uint sub = 0u; sub < 2u; ++sub) {
-                        uint i = half_idx * 2u + sub;
                         LeftTile qh = load_prob(prob_hi_base + sub * 8u);
                         LeftTile ql = kCompensated ? load_prob(prob_lo_base + sub * 8u) : qh;
-                        [ForceUnroll] for (uint t = 0u; t < kKTiles; ++t) {
-                            uint kv_off = (t * 16u) * STRIDE_U + i * 8u;
-                            RightTile kh = KS::loadHi<1u>(kv_off, STRIDE_U);
-                            dot_hi[t] = linalg::coopMatMulAdd<float, false>(qh, kh, dot_hi[t]);
-                            if (kCompensated) {
-#ifndef VELRI_F16_KV
-                                RightTile kl = KS::loadAux<1u>(kv_off, STRIDE_U);
-                                dot_lo[t] = linalg::coopMatMulAdd<float, false>(qh, kl, dot_lo[t]);
-#endif
-                                dot_lo[t] = linalg::coopMatMulAdd<float, false>(ql, kh, dot_lo[t]);
-                            }
-                        }
+                        accum_qk_tile<kKTiles, STRIDE_U, KS>(half_idx * 2u + sub, qh, ql, dot_hi, dot_lo);
                     }
                     subgroup_smem_barrier();
                 }
@@ -648,11 +583,7 @@ void prefill_fa2_impl<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS :
         subgroup_smem_barrier();
         uint s_off = wave_base + row * kScoreStride + side * 16u;
         [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-            float4 v4 = float4(asfloat(s_scratch[s_off + u * 4u + 0u]),
-                               asfloat(s_scratch[s_off + u * 4u + 1u]),
-                               asfloat(s_scratch[s_off + u * 4u + 2u]),
-                               asfloat(s_scratch[s_off + u * 4u + 3u])) * inv_mass;
-            if (!all(isfinite(v4))) need_repair = true;
+            if (!all(isfinite(read_scratch_f4(s_off, u) * inv_mass))) need_repair = true;
         }
         subgroup_smem_barrier();
     }
@@ -665,11 +596,7 @@ void prefill_fa2_impl<let D : uint, let TILE_K : uint, let STRIDE_U : uint, KS :
             uint s_off = wave_base + row * kScoreStride + side * 16u;
             uint base_col = half_idx * 32u + side * 16u;
             [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-                float4 v4 = float4(asfloat(s_scratch[s_off + u * 4u + 0u]),
-                                   asfloat(s_scratch[s_off + u * 4u + 1u]),
-                                   asfloat(s_scratch[s_off + u * 4u + 2u]),
-                                   asfloat(s_scratch[s_off + u * 4u + 3u])) * inv_mass;
-                store_f32x4_maybe_a16(y_row + base_col + u * 4u, v4);
+                store_f32x4_maybe_a16(y_row + base_col + u * 4u, read_scratch_f4(s_off, u) * inv_mass);
             }
         }
         if (half_idx + 1u < kHalves) subgroup_smem_barrier();

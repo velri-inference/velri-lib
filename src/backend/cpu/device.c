@@ -1,5 +1,6 @@
 #include "backend.h"
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,137 +17,144 @@
  *   - `prefill-chunk-size`: positive integer (optional preferred prefill chunk hint)
  */
 
+typedef struct {
+    uint32_t req_workers;
+    uint32_t reserve_cores;
+    uint32_t prefill_chunk;
+    bool use_physical_cores;
+    cpu_isa_variant req_var;
+    velri_pool_affinity affinity;
+} cpu_device_opts;
+
+typedef struct {
+    const char *name;
+    int value;
+} cpu_enum_opt;
+
+static void set_opt_err(char *err_msg, size_t err_cap, const char *fmt, ...) {
+    if (!err_msg || err_cap == 0U) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err_msg, err_cap, fmt, ap);
+    va_end(ap);
+}
+
 static bool parse_u32_opt(const char *s, uint32_t max_val, uint32_t *out) {
-    if (!s || s[0] < '0' || s[0] > '9') {
-        return false;
-    }
+    if (!s || s[0] < '0' || s[0] > '9') return false;
     errno = 0;
     char *end = nullptr;
     unsigned long v = strtoul(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || v > (unsigned long)max_val) {
-        return false;
-    }
+    if (errno != 0 || !end || *end != '\0' || v > (unsigned long)max_val) return false;
     *out = (uint32_t)v;
     return true;
 }
 
+static bool parse_enum_opt(const char *s, const cpu_enum_opt *tab, size_t count, int *out) {
+    if (!s) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (strcmp(s, tab[i].name) == 0) {
+            *out = tab[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool parse_bool_opt(const char *s, bool *out) {
-    if (!s) return false;
-    if (strcmp(s, "true") == 0 || strcmp(s, "1") == 0) {
-        *out = true;
-        return true;
-    }
-    if (strcmp(s, "false") == 0 || strcmp(s, "0") == 0) {
-        *out = false;
-        return true;
-    }
-    return false;
+    static const cpu_enum_opt k_bools[] = {{"true", 1}, {"1", 1}, {"false", 0}, {"0", 0}};
+    int v = 0;
+    if (!parse_enum_opt(s, k_bools, sizeof(k_bools) / sizeof(k_bools[0]), &v)) return false;
+    *out = (v != 0);
+    return true;
 }
 
-static bool parse_variant_opt(const char *s, cpu_isa_variant *out) {
-    if (!s) return false;
-    if (strcmp(s, "auto") == 0) { *out = CPU_ISA_AUTO; return true; }
-    if (strcmp(s, "base") == 0) { *out = CPU_ISA_BASE; return true; }
-    if (strcmp(s, "avx2") == 0) { *out = CPU_ISA_AVX2; return true; }
-    if (strcmp(s, "avx512") == 0) { *out = CPU_ISA_AVX512; return true; }
-    return false;
-}
-
-static bool parse_affinity_opt(const char *s, velri_pool_affinity *out) {
-    if (!s) return false;
-    if (strcmp(s, "auto") == 0) { *out = VELRI_POOL_AFFINITY_AUTO; return true; }
-    if (strcmp(s, "none") == 0) { *out = VELRI_POOL_AFFINITY_NONE; return true; }
-    if (strcmp(s, "required") == 0) { *out = VELRI_POOL_AFFINITY_REQUIRED; return true; }
-    return false;
-}
-
-static velri_status cpu_validate_option(const char *key, const char *value, char *err_msg,
-                                        size_t err_cap) {
-    if (!key || !value) {
-        return VELRI_ERR_INVALID;
-    }
+static velri_status cpu_parse_option(const char *key, const char *value, cpu_device_opts *cfg,
+                                     char *err_msg, size_t err_cap) {
+    if (!key || !value) return VELRI_ERR_INVALID;
     if (strcmp(key, "threads") == 0) {
         uint32_t n = 0U;
         if (!parse_u32_opt(value, VELRI_POOL_MAX_WORKERS, &n)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.cpu.threads must be 0..%u",
-                         (unsigned)VELRI_POOL_MAX_WORKERS);
-            }
+            set_opt_err(err_msg, err_cap, "backends.cpu.threads must be 0..%u",
+                        (unsigned)VELRI_POOL_MAX_WORKERS);
             return VELRI_ERR_INVALID;
         }
+        if (cfg) cfg->req_workers = n;
         return VELRI_OK;
     }
     if (strcmp(key, "reserve-cores") == 0) {
         uint32_t n = 0U;
         if (!parse_u32_opt(value, UINT32_MAX, &n)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.cpu.reserve-cores must be 0..%u",
-                         UINT32_MAX);
-            }
+            set_opt_err(err_msg, err_cap, "backends.cpu.reserve-cores must be 0..%u", UINT32_MAX);
             return VELRI_ERR_INVALID;
         }
+        if (cfg) cfg->reserve_cores = n;
         return VELRI_OK;
     }
     if (strcmp(key, "use-physical-cores") == 0) {
         bool b = false;
         if (!parse_bool_opt(value, &b)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.cpu.use-physical-cores must be true or false");
-            }
+            set_opt_err(err_msg, err_cap, "backends.cpu.use-physical-cores must be true or false");
             return VELRI_ERR_INVALID;
         }
+        if (cfg) cfg->use_physical_cores = b;
         return VELRI_OK;
     }
     if (strcmp(key, "affinity") == 0) {
-        velri_pool_affinity aff = VELRI_POOL_AFFINITY_AUTO;
-        if (!parse_affinity_opt(value, &aff)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.cpu.affinity must be 'auto', 'none', or 'required'");
-            }
+        static const cpu_enum_opt k_aff[] = {
+            {"auto", VELRI_POOL_AFFINITY_AUTO},
+            {"none", VELRI_POOL_AFFINITY_NONE},
+            {"required", VELRI_POOL_AFFINITY_REQUIRED},
+        };
+        int v = 0;
+        if (!parse_enum_opt(value, k_aff, sizeof(k_aff) / sizeof(k_aff[0]), &v)) {
+            set_opt_err(err_msg, err_cap,
+                        "backends.cpu.affinity must be 'auto', 'none', or 'required'");
             return VELRI_ERR_INVALID;
         }
-        if (aff == VELRI_POOL_AFFINITY_REQUIRED && !velri_os_pin_supported()) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap,
-                         "backends.cpu.affinity='required': worker pinning is unavailable on this OS");
-            }
+        if ((velri_pool_affinity)v == VELRI_POOL_AFFINITY_REQUIRED && !velri_os_pin_supported()) {
+            set_opt_err(err_msg, err_cap,
+                        "backends.cpu.affinity='required': worker pinning is unavailable on this OS");
             return VELRI_ERR_UNSUPPORTED;
         }
+        if (cfg) cfg->affinity = (velri_pool_affinity)v;
         return VELRI_OK;
     }
     if (strcmp(key, "variant") == 0) {
-        cpu_isa_variant v = CPU_ISA_AUTO;
-        if (!parse_variant_opt(value, &v)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap,
-                         "backends.cpu.variant must be 'auto', 'base', 'avx2', or 'avx512'");
-            }
+        static const cpu_enum_opt k_var[] = {
+            {"auto", CPU_ISA_AUTO}, {"base", CPU_ISA_BASE},
+            {"avx2", CPU_ISA_AVX2}, {"avx512", CPU_ISA_AVX512},
+        };
+        int v = 0;
+        if (!parse_enum_opt(value, k_var, sizeof(k_var) / sizeof(k_var[0]), &v)) {
+            set_opt_err(err_msg, err_cap,
+                        "backends.cpu.variant must be 'auto', 'base', 'avx2', or 'avx512'");
             return VELRI_ERR_INVALID;
         }
-        if (!velri_cpu_caps_variant_supported(v)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.cpu.variant='%s' unavailable on this host or build",
-                         value);
-            }
+        if (!velri_cpu_caps_variant_supported((cpu_isa_variant)v)) {
+            set_opt_err(err_msg, err_cap,
+                        "backends.cpu.variant='%s' unavailable on this host or build", value);
             return VELRI_ERR_UNSUPPORTED;
         }
+        if (cfg) cfg->req_var = (cpu_isa_variant)v;
         return VELRI_OK;
     }
     if (strcmp(key, "prefill-chunk-size") == 0) {
         uint32_t n = 0U;
         if (!parse_u32_opt(value, UINT32_MAX, &n) || n == 0U) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap,
-                         "backends.cpu.prefill-chunk-size must be a positive integer");
-            }
+            set_opt_err(err_msg, err_cap,
+                        "backends.cpu.prefill-chunk-size must be a positive integer");
             return VELRI_ERR_INVALID;
         }
+        if (cfg) cfg->prefill_chunk = n;
         return VELRI_OK;
     }
-    if (err_msg && err_cap) {
-        snprintf(err_msg, err_cap, "unknown backends.cpu option '%s'", key);
-    }
+    set_opt_err(err_msg, err_cap, "unknown backends.cpu option '%s'", key);
     return VELRI_ERR_INVALID;
+}
+
+static velri_status cpu_validate_option(const char *key, const char *value, char *err_msg,
+                                        size_t err_cap) {
+    return cpu_parse_option(key, value, nullptr, err_msg, err_cap);
 }
 
 static velri_status cpu_enumerate_devices(uint32_t *out_count) {
@@ -186,34 +194,20 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         return VELRI_ERR_NOT_FOUND;
     }
 
-    uint32_t req_workers = 0U;
-    uint32_t reserve_cores = 1U;
-    uint32_t prefill_chunk = 0U;
-    bool use_physical_cores = true;
-    cpu_isa_variant req_var = CPU_ISA_AUTO;
-    velri_pool_affinity affinity = VELRI_POOL_AFFINITY_AUTO;
-
+    cpu_device_opts cfg = {
+        .reserve_cores = 1U,
+        .use_physical_cores = true,
+        .req_var = CPU_ISA_AUTO,
+        .affinity = VELRI_POOL_AFFINITY_AUTO,
+    };
     for (uint32_t i = 0U; i < num_opts; ++i) {
-        velri_status vst = cpu_validate_option(opts[i].key, opts[i].value, nullptr, 0U);
+        velri_status vst = cpu_parse_option(opts[i].key, opts[i].value, &cfg, nullptr, 0U);
         if (vst != VELRI_OK) {
             return vst;
         }
-        if (strcmp(opts[i].key, "threads") == 0) {
-            (void)parse_u32_opt(opts[i].value, VELRI_POOL_MAX_WORKERS, &req_workers);
-        } else if (strcmp(opts[i].key, "reserve-cores") == 0) {
-            (void)parse_u32_opt(opts[i].value, UINT32_MAX, &reserve_cores);
-        } else if (strcmp(opts[i].key, "use-physical-cores") == 0) {
-            (void)parse_bool_opt(opts[i].value, &use_physical_cores);
-        } else if (strcmp(opts[i].key, "affinity") == 0) {
-            (void)parse_affinity_opt(opts[i].value, &affinity);
-        } else if (strcmp(opts[i].key, "variant") == 0) {
-            (void)parse_variant_opt(opts[i].value, &req_var);
-        } else if (strcmp(opts[i].key, "prefill-chunk-size") == 0) {
-            (void)parse_u32_opt(opts[i].value, UINT32_MAX, &prefill_chunk);
-        }
     }
 
-    const slang_cpu_vtable *vt = velri_cpu_resolve_slang_vt(req_var);
+    const slang_cpu_vtable *vt = velri_cpu_resolve_slang_vt(cfg.req_var);
     if (!vt) {
         return VELRI_ERR_UNSUPPORTED;
     }
@@ -227,20 +221,20 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         return VELRI_ERR_NOMEM;
     }
 
-    size_t nw = req_workers;
+    size_t nw = cfg.req_workers;
     if (nw == 0U) {
-        if (use_physical_cores) {
+        if (cfg.use_physical_cores) {
             uint32_t cores = velri_os_available_physical_cores();
             if (cores > 0U) {
-                nw = cores > reserve_cores ? cores - reserve_cores : 1U;
+                nw = cores > cfg.reserve_cores ? cores - cfg.reserve_cores : 1U;
             }
         }
         if (nw == 0U) {
             const cpu_isa_info *ci = velri_cpu_caps_info();
             int hw = ci->hardware_threads > 0 ? ci->hardware_threads : 1;
             nw = (size_t)(hw > 16 ? hw / 2 : hw);
-            if (use_physical_cores && reserve_cores > 0U) {
-                nw = nw > reserve_cores ? nw - reserve_cores : 1U;
+            if (cfg.use_physical_cores && cfg.reserve_cores > 0U) {
+                nw = nw > cfg.reserve_cores ? nw - cfg.reserve_cores : 1U;
             }
         }
         if (nw > (size_t)VELRI_POOL_MAX_WORKERS) {
@@ -248,9 +242,9 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         }
     }
     dev->workers = nw;
-    dev->preferred_prefill_chunk = prefill_chunk;
-    dev->affinity = affinity;
-    dev->resolved_variant = velri_cpu_caps_resolve_variant(req_var);
+    dev->preferred_prefill_chunk = cfg.prefill_chunk;
+    dev->affinity = cfg.affinity;
+    dev->resolved_variant = velri_cpu_caps_resolve_variant(cfg.req_var);
     dev->vt = vt;
     dev->w8a8 = &velri_w8a8_portable;
 #if VELRI_X86_VARIANTS
@@ -262,50 +256,40 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
     }
 #endif
 
+    velri_status st = VELRI_ERR_NOMEM;
     for (uint32_t i = 0U; i < CPU_FALLBACK_SLOTS; ++i) {
         atomic_flag_clear(&dev->fallback_busy[i]);
         dev->fallback_scratch[i] =
             velri_os_aligned_alloc(CPU_MIN_ALIGN_BYTES, VELRI_POOL_SCRATCH_BYTES);
-        if (!dev->fallback_scratch[i]) {
-            cpu_free_device_resources(dev);
-            return VELRI_ERR_NOMEM;
-        }
+        if (!dev->fallback_scratch[i]) goto fail;
     }
     dev->fallback_shared = velri_os_aligned_alloc(CPU_MIN_ALIGN_BYTES, VELRI_POOL_SCRATCH_BYTES);
-    if (!dev->fallback_shared) {
-        cpu_free_device_resources(dev);
-        return VELRI_ERR_NOMEM;
-    }
+    if (!dev->fallback_shared) goto fail;
     for (uint32_t i = 0U; i < CPU_CORR_SLOTS; ++i) {
         atomic_flag_clear(&dev->corr_busy[i]);
         dev->corr_slots[i] = (uint32_t *)velri_os_aligned_alloc(
             CPU_MIN_ALIGN_BYTES, (size_t)CPU_CORR_CACHE_MAX_ROWS * sizeof(uint32_t));
-        if (!dev->corr_slots[i]) {
-            cpu_free_device_resources(dev);
-            return VELRI_ERR_NOMEM;
-        }
+        if (!dev->corr_slots[i]) goto fail;
     }
     for (uint32_t i = 0U; i < CPU_SPLITKV_SLOTS; ++i) {
         atomic_flag_clear(&dev->splitkv_busy[i]);
         if (nw > 1U) {
             dev->splitkv_slots[i] = (float *)velri_os_aligned_alloc(
                 CPU_MIN_ALIGN_BYTES, (size_t)CPU_SPLITKV_SLOT_FLOATS * sizeof(float));
-            if (!dev->splitkv_slots[i]) {
-                cpu_free_device_resources(dev);
-                return VELRI_ERR_NOMEM;
-            }
+            if (!dev->splitkv_slots[i]) goto fail;
         }
     }
 
     if (nw > 1U) {
-        velri_status st = velri_pool_create_ex(nw, affinity, &dev->pool);
-        if (st != VELRI_OK) {
-            cpu_free_device_resources(dev);
-            return st;
-        }
+        st = velri_pool_create_ex(nw, cfg.affinity, &dev->pool);
+        if (st != VELRI_OK) goto fail;
     }
     *out_dev = dev;
     return VELRI_OK;
+
+fail:
+    cpu_free_device_resources(dev);
+    return st;
 }
 
 static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device_caps *out_caps) {
@@ -355,17 +339,13 @@ static bool cpu_option_compatible(const char *key, const char *active_or_null,
     if (active_or_null) {
         return strcmp(active_or_null, requested) == 0;
     }
-    if (strcmp(key, "threads") == 0) {
-        return strcmp(requested, "0") == 0;
-    }
-    if (strcmp(key, "reserve-cores") == 0) {
-        return strcmp(requested, "1") == 0;
-    }
-    if (strcmp(key, "affinity") == 0) {
-        return strcmp(requested, "auto") == 0;
-    }
-    if (strcmp(key, "variant") == 0) {
-        return strcmp(requested, "auto") == 0;
+    static const struct { const char *k; const char *def; } k_defs[] = {
+        {"threads", "0"}, {"reserve-cores", "1"}, {"affinity", "auto"}, {"variant", "auto"},
+    };
+    for (size_t i = 0U; i < sizeof(k_defs) / sizeof(k_defs[0]); ++i) {
+        if (strcmp(key, k_defs[i].k) == 0) {
+            return strcmp(requested, k_defs[i].def) == 0;
+        }
     }
     return false;
 }

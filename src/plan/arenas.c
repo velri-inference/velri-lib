@@ -24,12 +24,7 @@ void velri_slab_list_free_meta(velri_slab_list *sl) {
     if (!sl) {
         return;
     }
-    free(sl->handles);
-    free(sl->host_ptrs);
-    free(sl->owner_devs);
-    free(sl->bytes);
-    free(sl->aligns);
-    free(sl->needs_zero);
+    free(sl->entries);
     memset(sl, 0, sizeof(*sl));
 }
 
@@ -40,47 +35,34 @@ static velri_status slab_list_push(velri_slab_list *sl, velri_device_id owner_de
         if (ncap < sl->cap) {
             return VELRI_ERR_OVERFLOW;
         }
-        void **nh = (void **)realloc(sl->handles, (size_t)ncap * sizeof(*nh));
-        if (!nh) {
+        velri_slab_entry *ne = (velri_slab_entry *)realloc(sl->entries, (size_t)ncap * sizeof(*ne));
+        if (!ne) {
             return VELRI_ERR_NOMEM;
         }
-        sl->handles = nh;
-        void **nhp = (void **)realloc(sl->host_ptrs, (size_t)ncap * sizeof(*nhp));
-        if (!nhp) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->host_ptrs = nhp;
-        velri_device_id *nod =
-            (velri_device_id *)realloc(sl->owner_devs, (size_t)ncap * sizeof(*nod));
-        if (!nod) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->owner_devs = nod;
-        size_t *nb = (size_t *)realloc(sl->bytes, (size_t)ncap * sizeof(*nb));
-        if (!nb) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->bytes = nb;
-        size_t *na = (size_t *)realloc(sl->aligns, (size_t)ncap * sizeof(*na));
-        if (!na) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->aligns = na;
-        bool *nz = (bool *)realloc(sl->needs_zero, (size_t)ncap * sizeof(*nz));
-        if (!nz) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->needs_zero = nz;
+        sl->entries = ne;
         sl->cap = ncap;
     }
     uint32_t idx = sl->count++;
-    sl->handles[idx] = nullptr;
-    sl->host_ptrs[idx] = nullptr;
-    sl->owner_devs[idx] = owner_dev;
-    sl->bytes[idx] = 0U;
-    sl->aligns[idx] = 0U;
-    sl->needs_zero[idx] = need_zero_flag;
+    sl->entries[idx] = (velri_slab_entry){
+        .owner_dev = owner_dev,
+        .needs_zero = need_zero_flag,
+    };
     *out_idx = idx;
+    return VELRI_OK;
+}
+
+static velri_status append_slab_item(slab_item **arr, uint32_t *cnt, uint32_t *cap,
+                                     slab_item item) {
+    if (*cnt == *cap) {
+        uint32_t ncap = *cap ? (*cap * 2U) : 32U;
+        slab_item *na = (slab_item *)realloc(*arr, (size_t)ncap * sizeof(*na));
+        if (!na) {
+            return VELRI_ERR_NOMEM;
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[(*cnt)++] = item;
     return VELRI_OK;
 }
 
@@ -92,7 +74,7 @@ size_t velri_plan_effective_align(const velri_context *ctx, velri_device_id d, s
     return req_align < min_a ? min_a : req_align;
 }
 
-static size_t device_hard_slab_limit(const velri_device_caps *caps) {
+size_t velri_plan_device_hard_limit(const velri_device_caps *caps) {
     size_t lim = SIZE_MAX;
     if (caps->max_alloc_bytes > 0U && caps->max_alloc_bytes < lim) {
         lim = caps->max_alloc_bytes;
@@ -153,9 +135,9 @@ static velri_status pack_group_into_slabs(velri_plan *plan, velri_device_id d,
         return VELRI_OK;
     }
     const velri_device_caps *caps = &plan->ctx->devices[d].caps;
-    size_t hard_limit = device_hard_slab_limit(caps);
+    size_t hard_limit = velri_plan_device_hard_limit(caps);
     if (owner_dev != d) {
-        size_t owner_lim = device_hard_slab_limit(&plan->ctx->devices[owner_dev].caps);
+        size_t owner_lim = velri_plan_device_hard_limit(&plan->ctx->devices[owner_dev].caps);
         if (owner_lim < hard_limit) {
             hard_limit = owner_lim;
         }
@@ -248,8 +230,8 @@ static velri_status pack_group_into_slabs(velri_plan *plan, velri_device_id d,
 
     uint32_t n_open = sl->count - group_start;
     for (uint32_t s = 0U; s < n_open; ++s) {
-        uint32_t idx = group_start + s;
-        st = finalize_arena(&cursors[s], &sl->bytes[idx], &sl->aligns[idx]);
+        velri_slab_entry *e = &sl->entries[group_start + s];
+        st = finalize_arena(&cursors[s], &e->bytes, &e->align);
         if (st != VELRI_OK) {
             goto done;
         }
@@ -276,22 +258,15 @@ velri_status velri_plan_pack_weight_slabs(velri_plan *plan, bool allocate_slabs)
             if (ps->kind != VELRI_STORAGE_WEIGHT || ps->device_id != d) {
                 continue;
             }
-            if (n_items == item_cap) {
-                uint32_t ncap = item_cap ? (item_cap * 2U) : 64U;
-                slab_item *ni = (slab_item *)realloc(items, (size_t)ncap * sizeof(*ni));
-                if (!ni) {
-                    st = VELRI_ERR_NOMEM;
-                    goto done;
-                }
-                items = ni;
-                item_cap = ncap;
-            }
-            items[n_items++] = (slab_item){
+            st = append_slab_item(&items, &n_items, &item_cap, (slab_item){
                 .sid = i,
                 .byte_size = ps->byte_size,
                 .align = velri_plan_effective_align(ctx, d, ps->align),
                 .logical_id = ps->logical_id,
-            };
+            });
+            if (st != VELRI_OK) {
+                goto done;
+            }
         }
 
         st = pack_group_into_slabs(plan, d, d, &plan->weight_slabs[d], VELRI_ARENA_WEIGHT, items,
@@ -303,8 +278,8 @@ velri_status velri_plan_pack_weight_slabs(velri_plan *plan, bool allocate_slabs)
         if (allocate_slabs) {
             velri_slab_list *sl = &plan->weight_slabs[d];
             for (uint32_t s = 0U; s < sl->count; ++s) {
-                st = velri_device_alloc_tracked(ctx, d, sl->bytes[s], sl->aligns[s],
-                                                VELRI_ARENA_WEIGHT, &sl->handles[s]);
+                st = velri_device_alloc_tracked(ctx, d, sl->entries[s].bytes, sl->entries[s].align,
+                                                VELRI_ARENA_WEIGHT, &sl->entries[s].handle);
                 if (st != VELRI_OK) {
                     goto done;
                 }
@@ -344,6 +319,30 @@ static bool match_storage_entry(const velri_plan *plan, const velri_plan *owner,
                  velri_plan_effective_align(owner->ctx, d, ops->align));
 }
 
+static uint32_t count_tagged_storages(const velri_plan *p, velri_device_id d,
+                                      velri_storage_kind kind) {
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < p->num_user_storages; ++i) {
+        const velri_plan_storage *ps = &p->storages[i];
+        if (ps->kind == kind && ps->device_id == d && ps->logical_id != 0U) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void fill_sorted_lids(const velri_plan *p, velri_device_id d, velri_storage_kind kind,
+                             lid_pair *out, uint32_t n) {
+    uint32_t k = 0U;
+    for (uint32_t i = 0U; i < p->num_user_storages; ++i) {
+        const velri_plan_storage *ps = &p->storages[i];
+        if (ps->kind == kind && ps->device_id == d && ps->logical_id != 0U) {
+            out[k++] = (lid_pair){.logical_id = ps->logical_id, .sid = i};
+        }
+    }
+    qsort(out, n, sizeof(*out), cmp_lid_pair);
+}
+
 velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *owner,
                                      velri_storage_kind kind, uint32_t *out_peer_sid) {
     if (!plan || !owner || plan->ctx != owner->ctx) {
@@ -361,26 +360,26 @@ velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *o
                 return VELRI_ERR_INVALID;
             }
             for (uint32_t s = 0U; s < psl->count; ++s) {
-                if (psl->bytes[s] != osl->bytes[s] || psl->aligns[s] > osl->aligns[s]) {
+                const velri_slab_entry *pe = &psl->entries[s];
+                const velri_slab_entry *oe = &osl->entries[s];
+                if (pe->bytes != oe->bytes || pe->align > oe->align) {
                     return VELRI_ERR_INVALID;
                 }
                 if (kind == VELRI_STORAGE_STATE) {
-                    if (psl->needs_zero[s] != osl->needs_zero[s]) {
+                    if (pe->needs_zero != oe->needs_zero) {
                         return VELRI_ERR_INVALID;
                     }
-                    velri_device_id p_own = psl->owner_devs[s];
-                    velri_device_id o_own = osl->owner_devs[s];
-                    if (p_own != o_own) {
+                    if (pe->owner_dev != oe->owner_dev) {
                         bool ok_cross = false;
                         if (plan->ctx->devices[d].caps.is_host_memory) {
                             /* Owner UVA slab already exposes a coherent host pointer for CPU peer. */
-                            if (o_own != d && p_own == d) {
+                            if (oe->owner_dev != d && pe->owner_dev == d) {
                                 ok_cross = true;
                             }
                             /* Owner CPU slab can be zero-copy imported by UVA peer if supported. */
-                            if (o_own == d && p_own != d &&
-                                plan->ctx->devices[p_own].caps.supports_host_ptr_import &&
-                                plan->ctx->devices[p_own].vt->import_host_ptr != nullptr) {
+                            if (oe->owner_dev == d && pe->owner_dev != d &&
+                                plan->ctx->devices[pe->owner_dev].caps.supports_host_ptr_import &&
+                                plan->ctx->devices[pe->owner_dev].vt->import_host_ptr != nullptr) {
                                 ok_cross = true;
                             }
                         }
@@ -392,50 +391,23 @@ velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *o
             }
         }
 
-        /* Count tagged (logical_id != 0) and untagged (logical_id == 0) storages on (kind, d). */
-        uint32_t p_tagged = 0U, o_tagged = 0U;
-        for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-            const velri_plan_storage *ps = &plan->storages[i];
-            if (ps->kind == kind && ps->device_id == d && ps->logical_id != 0U) {
-                p_tagged++;
-            }
-        }
-        for (uint32_t j = 0U; j < owner->num_user_storages; ++j) {
-            const velri_plan_storage *ops = &owner->storages[j];
-            if (ops->kind == kind && ops->device_id == d && ops->logical_id != 0U) {
-                o_tagged++;
-            }
-        }
-        if (p_tagged != o_tagged) {
+        /* Explicit logical_id matching (order-independent across dual prefill/decode graphs). */
+        uint32_t n_tagged = count_tagged_storages(plan, d, kind);
+        if (n_tagged != count_tagged_storages(owner, d, kind)) {
             return VELRI_ERR_INVALID;
         }
-
-        /* Explicit logical_id matching (order-independent across dual prefill/decode graphs). */
-        if (p_tagged > 0U) {
-            lid_pair *pl = (lid_pair *)malloc((size_t)p_tagged * sizeof(*pl));
-            lid_pair *ol = (lid_pair *)malloc((size_t)o_tagged * sizeof(*ol));
+        if (n_tagged > 0U) {
+            lid_pair *pl = (lid_pair *)malloc((size_t)n_tagged * sizeof(*pl));
+            lid_pair *ol = (lid_pair *)malloc((size_t)n_tagged * sizeof(*ol));
             if (!pl || !ol) {
                 free(pl);
                 free(ol);
                 return VELRI_ERR_NOMEM;
             }
-            uint32_t pk = 0U, ok = 0U;
-            for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-                const velri_plan_storage *ps = &plan->storages[i];
-                if (ps->kind == kind && ps->device_id == d && ps->logical_id != 0U) {
-                    pl[pk++] = (lid_pair){.logical_id = ps->logical_id, .sid = i};
-                }
-            }
-            for (uint32_t j = 0U; j < owner->num_user_storages; ++j) {
-                const velri_plan_storage *ops = &owner->storages[j];
-                if (ops->kind == kind && ops->device_id == d && ops->logical_id != 0U) {
-                    ol[ok++] = (lid_pair){.logical_id = ops->logical_id, .sid = j};
-                }
-            }
-            qsort(pl, p_tagged, sizeof(*pl), cmp_lid_pair);
-            qsort(ol, o_tagged, sizeof(*ol), cmp_lid_pair);
+            fill_sorted_lids(plan, d, kind, pl, n_tagged);
+            fill_sorted_lids(owner, d, kind, ol, n_tagged);
             bool ok_match = true;
-            for (uint32_t k = 0U; k < p_tagged; ++k) {
+            for (uint32_t k = 0U; k < n_tagged; ++k) {
                 if (pl[k].logical_id != ol[k].logical_id ||
                     !match_storage_entry(plan, owner, d, kind, pl[k].sid, ol[k].sid)) {
                     ok_match = false;
@@ -515,7 +487,7 @@ velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner)
         velri_slab_list *psl = &plan->weight_slabs[d];
         const velri_slab_list *osl = &owner->weight_slabs[d];
         for (uint32_t s = 0U; s < psl->count; ++s) {
-            psl->handles[s] = osl->handles[s];
+            psl->entries[s].handle = osl->entries[s].handle;
         }
     }
     /* Propagate peer host-weight UVA & zero-copy DMA import requirements onto owner. */
@@ -530,14 +502,14 @@ velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner)
             if (widx < owner->num_user_storages) {
                 if (ps->uva_peer_mask != 0U) {
                     owner->storages[widx].uva_peer_mask |= ps->uva_peer_mask;
-                    st = velri_plan_ensure_weight_uva(owner, widx, ps->uva_peer_mask);
+                    st = velri_plan_attach_weight_uva(owner, widx, ps->uva_peer_mask, true);
                     if (st != VELRI_OK) {
                         return st;
                     }
                 }
                 if (ps->dma_uva_peer_mask != 0U) {
                     owner->storages[widx].dma_uva_peer_mask |= ps->dma_uva_peer_mask;
-                    velri_plan_try_import_weight_dma_uva(owner, widx, ps->dma_uva_peer_mask);
+                    (void)velri_plan_attach_weight_uva(owner, widx, ps->dma_uva_peer_mask, false);
                 }
             }
         }
@@ -545,19 +517,50 @@ velri_status velri_plan_bind_shared_weights(velri_plan *plan, velri_plan *owner)
     return VELRI_OK;
 }
 
-static velri_status append_slab_item(slab_item **arr, uint32_t *cnt, uint32_t *cap,
-                                     slab_item item) {
-    if (*cnt == *cap) {
-        uint32_t ncap = *cap ? (*cap * 2U) : 32U;
-        slab_item *na = (slab_item *)realloc(*arr, (size_t)ncap * sizeof(*na));
-        if (!na) {
-            return VELRI_ERR_NOMEM;
+static velri_status pack_state_owner_group(velri_plan *plan, velri_device_id d,
+                                           velri_device_id owner_dev,
+                                           velri_device_id match_uva_peer, size_t pref_lim,
+                                           size_t host_min_align, slab_item **zero_items,
+                                           uint32_t *zero_cap, slab_item **nozero_items,
+                                           uint32_t *nozero_cap) {
+    velri_context *ctx = plan->ctx;
+    uint32_t n_zero = 0U, n_nozero = 0U;
+    for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
+        const velri_plan_storage *ps = &plan->storages[i];
+        if (ps->device_id != d || ps->kind != VELRI_STORAGE_STATE ||
+            ps->uva_peer_dev != match_uva_peer) {
+            continue;
         }
-        *arr = na;
-        *cap = ncap;
+        size_t a = velri_plan_effective_align(ctx, d, ps->align);
+        if (owner_dev != d) {
+            size_t a1 = velri_plan_effective_align(ctx, owner_dev, ps->align);
+            if (a1 > a) {
+                a = a1;
+            }
+        }
+        slab_item item = {
+            .sid = i,
+            .byte_size = ps->byte_size,
+            .align = a,
+            .logical_id = ps->logical_id,
+        };
+        bool no_zero = (ps->flags & VELRI_STORAGE_FLAG_NO_ZERO_INIT) != 0U;
+        velri_status st = no_zero ? append_slab_item(nozero_items, &n_nozero, nozero_cap, item)
+                                  : append_slab_item(zero_items, &n_zero, zero_cap, item);
+        if (st != VELRI_OK) {
+            return st;
+        }
     }
-    (*arr)[(*cnt)++] = item;
-    return VELRI_OK;
+    /* Pack zero-init states and NO_ZERO_INIT (KV) states into disjoint dynamic slabs so
+     * slot_create / slot_reset skip zeroing gigabytes of KV cache completely. */
+    velri_status st = pack_group_into_slabs(plan, d, owner_dev, &plan->state_slabs[d],
+                                            VELRI_ARENA_STATE, *zero_items, n_zero, pref_lim,
+                                            host_min_align, true);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    return pack_group_into_slabs(plan, d, owner_dev, &plan->state_slabs[d], VELRI_ARENA_STATE,
+                                 *nozero_items, n_nozero, pref_lim, host_min_align, false);
 }
 
 velri_status velri_plan_pack_state_and_io(velri_plan *plan) {
@@ -581,7 +584,7 @@ velri_status velri_plan_pack_state_and_io(velri_plan *plan) {
             if (ua > ctx_uva_align) {
                 ctx_uva_align = ua;
             }
-            size_t ul = device_hard_slab_limit(uc);
+            size_t ul = velri_plan_device_hard_limit(uc);
             if (ul > VELRI_STATE_SLAB_LIMIT) {
                 ul = VELRI_STATE_SLAB_LIMIT;
             }
@@ -597,35 +600,8 @@ velri_status velri_plan_pack_state_and_io(velri_plan *plan) {
         size_t pref_lim = is_host ? ctx_uva_limit : VELRI_STATE_SLAB_LIMIT;
 
         /* Group 0: regular non-UVA STATE storages owned directly by `d`. */
-        uint32_t n_zero = 0U, n_nozero = 0U;
-        for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-            const velri_plan_storage *ps = &plan->storages[i];
-            if (ps->device_id != d || ps->kind != VELRI_STORAGE_STATE ||
-                ps->uva_peer_dev != VELRI_INVALID_ID) {
-                continue;
-            }
-            bool no_zero = (ps->flags & VELRI_STORAGE_FLAG_NO_ZERO_INIT) != 0U;
-            slab_item item = {
-                .sid = i,
-                .byte_size = ps->byte_size,
-                .align = velri_plan_effective_align(ctx, d, ps->align),
-                .logical_id = ps->logical_id,
-            };
-            st = no_zero ? append_slab_item(&nozero_items, &n_nozero, &nozero_cap, item)
-                         : append_slab_item(&zero_items, &n_zero, &zero_cap, item);
-            if (st != VELRI_OK) {
-                goto done;
-            }
-        }
-        /* Pack zero-init states and NO_ZERO_INIT (KV) states into disjoint dynamic slabs so
-         * slot_create / slot_reset skip zeroing gigabytes of KV cache completely. */
-        st = pack_group_into_slabs(plan, d, d, &plan->state_slabs[d], VELRI_ARENA_STATE, zero_items,
-                                   n_zero, pref_lim, host_min_align, true);
-        if (st != VELRI_OK) {
-            goto done;
-        }
-        st = pack_group_into_slabs(plan, d, d, &plan->state_slabs[d], VELRI_ARENA_STATE,
-                                   nozero_items, n_nozero, pref_lim, host_min_align, false);
+        st = pack_state_owner_group(plan, d, d, VELRI_INVALID_ID, pref_lim, host_min_align,
+                                    &zero_items, &zero_cap, &nozero_items, &nozero_cap);
         if (st != VELRI_OK) {
             goto done;
         }
@@ -636,44 +612,10 @@ velri_status velri_plan_pack_state_and_io(velri_plan *plan) {
                 if (peer == d) {
                     continue;
                 }
-                n_zero = 0U;
-                n_nozero = 0U;
-                for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
-                    const velri_plan_storage *ps = &plan->storages[i];
-                    if (ps->device_id != d || ps->kind != VELRI_STORAGE_STATE ||
-                        ps->uva_peer_dev != peer) {
-                        continue;
-                    }
-                    bool no_zero = (ps->flags & VELRI_STORAGE_FLAG_NO_ZERO_INIT) != 0U;
-                    size_t a0 = velri_plan_effective_align(ctx, d, ps->align);
-                    size_t a1 = velri_plan_effective_align(ctx, peer, ps->align);
-                    slab_item item = {
-                        .sid = i,
-                        .byte_size = ps->byte_size,
-                        .align = (a1 > a0) ? a1 : a0,
-                        .logical_id = ps->logical_id,
-                    };
-                    st = no_zero ? append_slab_item(&nozero_items, &n_nozero, &nozero_cap, item)
-                                 : append_slab_item(&zero_items, &n_zero, &zero_cap, item);
-                    if (st != VELRI_OK) {
-                        goto done;
-                    }
-                }
-                if (n_zero > 0U) {
-                    st = pack_group_into_slabs(plan, d, peer, &plan->state_slabs[d],
-                                               VELRI_ARENA_STATE, zero_items, n_zero, pref_lim,
-                                               host_min_align, true);
-                    if (st != VELRI_OK) {
-                        goto done;
-                    }
-                }
-                if (n_nozero > 0U) {
-                    st = pack_group_into_slabs(plan, d, peer, &plan->state_slabs[d],
-                                               VELRI_ARENA_STATE, nozero_items, n_nozero, pref_lim,
-                                               host_min_align, false);
-                    if (st != VELRI_OK) {
-                        goto done;
-                    }
+                st = pack_state_owner_group(plan, d, peer, peer, pref_lim, host_min_align,
+                                            &zero_items, &zero_cap, &nozero_items, &nozero_cap);
+                if (st != VELRI_OK) {
+                    goto done;
                 }
             }
         }
@@ -685,24 +627,17 @@ velri_status velri_plan_pack_state_and_io(velri_plan *plan) {
         if (!is_host) {
             for (uint32_t i = 0U; i < plan->num_user_storages; ++i) {
                 velri_plan_storage *ps = &plan->storages[i];
-                if (ps->device_id != d) {
+                if (ps->device_id != d ||
+                    (ps->kind != VELRI_STORAGE_INPUT && ps->kind != VELRI_STORAGE_OUTPUT)) {
                     continue;
                 }
-                if (ps->kind == VELRI_STORAGE_INPUT) {
-                    size_t align = velri_plan_effective_align(ctx, d, ps->align);
-                    st = bump_arena(&in_cur, ps->byte_size, align, &ps->arena_offset);
-                    if (st != VELRI_OK) {
-                        goto done;
-                    }
-                    ps->arena_kind = VELRI_ARENA_IO;
-                } else if (ps->kind == VELRI_STORAGE_OUTPUT) {
-                    size_t align = velri_plan_effective_align(ctx, d, ps->align);
-                    st = bump_arena(&out_cur, ps->byte_size, align, &ps->arena_offset);
-                    if (st != VELRI_OK) {
-                        goto done;
-                    }
-                    ps->arena_kind = VELRI_ARENA_IO;
+                arena_cursor *cur = (ps->kind == VELRI_STORAGE_INPUT) ? &in_cur : &out_cur;
+                size_t align = velri_plan_effective_align(ctx, d, ps->align);
+                st = bump_arena(cur, ps->byte_size, align, &ps->arena_offset);
+                if (st != VELRI_OK) {
+                    goto done;
                 }
+                ps->arena_kind = VELRI_ARENA_IO;
             }
         }
         st = finalize_arena(&in_cur, &plan->slot_arena_bytes[VELRI_SLOT_ARENA_INPUT][d],
@@ -740,6 +675,23 @@ static void record_kv_bound(velri_plan_dyn_bounds *b, bool is_dyn, size_t static
         }
     } else {
         min_bound(&b->has_kv_static, &b->min_kv_static_slack, slack);
+    }
+}
+
+static void record_pos_tbl_bound(velri_pos_tbl_bounds *b, bool is_dyn, size_t tbl_rows,
+                                 size_t srows, size_t spos) {
+    size_t pos_sr_slack = (tbl_rows >= srows) ? (tbl_rows - srows) : 0U;
+    size_t sp_slack = (tbl_rows >= spos) ? (tbl_rows - spos) : 0U;
+    if (is_dyn) {
+        min_bound(&b->has_dyn, &b->min_dyn_limit, tbl_rows);
+        if (pos_sr_slack < b->min_dyn_pos_static_rows_slack) {
+            b->min_dyn_pos_static_rows_slack = pos_sr_slack;
+        }
+        if (sp_slack < b->min_dyn_static_pos_slack) {
+            b->min_dyn_static_pos_slack = sp_slack;
+        }
+    } else {
+        min_bound(&b->has_static, &b->min_static_pos_slack, pos_sr_slack);
     }
 }
 
@@ -811,46 +763,27 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
             return VELRI_ERR_NOMEM;
         }
         uint32_t total_refs = 0U;
-        for (uint32_t s = 0U; s < plan->num_steps; ++s) {
-            const velri_launch_step *st = &plan->steps[s];
-            if (st->kind != VELRI_STEP_OP || st->u.op.is_region) {
-                continue;
-            }
-            const velri_resolved_op *op = &st->u.op.resolved;
-            if (op->kind != VELRI_OP_CUSTOM || !op->ext_op || !op->ext_op->validate_bind) {
-                continue;
-            }
-            for (uint32_t i = 0U; i < op->num_inputs; ++i) {
-                if (!op->input_present[i] ||
-                    (op->ext_op->weight_storage_mask & (1U << i)) == 0U) {
-                    continue;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                if (total_refs == 0U) {
+                    break;
                 }
-                velri_storage_id sid = op->inputs[i].storage_id;
-                if (sid < plan->num_user_storages) {
-                    counts[sid]++;
-                    total_refs++;
-                    if ((op->ext_op->validate_bind_mask & (1U << i)) != 0U) {
-                        plan->weight_needs_snapshot[sid] = 1U;
-                    }
+                plan->custom_bind_offsets =
+                    (uint32_t *)malloc((size_t)(plan->num_user_storages + 1U) * sizeof(uint32_t));
+                plan->custom_bind_refs = (velri_custom_bind_ref *)malloc(
+                    (size_t)total_refs * sizeof(*plan->custom_bind_refs));
+                if (!plan->custom_bind_offsets || !plan->custom_bind_refs) {
+                    free(counts);
+                    return VELRI_ERR_NOMEM;
                 }
+                uint32_t running = 0U;
+                for (uint32_t sid = 0U; sid < plan->num_user_storages; ++sid) {
+                    plan->custom_bind_offsets[sid] = running;
+                    running += counts[sid];
+                    counts[sid] = plan->custom_bind_offsets[sid];
+                }
+                plan->custom_bind_offsets[plan->num_user_storages] = running;
             }
-        }
-        if (total_refs > 0U) {
-            plan->custom_bind_offsets =
-                (uint32_t *)malloc((size_t)(plan->num_user_storages + 1U) * sizeof(uint32_t));
-            plan->custom_bind_refs =
-                (velri_custom_bind_ref *)malloc((size_t)total_refs * sizeof(*plan->custom_bind_refs));
-            if (!plan->custom_bind_offsets || !plan->custom_bind_refs) {
-                free(counts);
-                return VELRI_ERR_NOMEM;
-            }
-            uint32_t running = 0U;
-            for (uint32_t sid = 0U; sid < plan->num_user_storages; ++sid) {
-                plan->custom_bind_offsets[sid] = running;
-                running += counts[sid];
-                counts[sid] = plan->custom_bind_offsets[sid];
-            }
-            plan->custom_bind_offsets[plan->num_user_storages] = running;
             for (uint32_t s = 0U; s < plan->num_steps; ++s) {
                 const velri_launch_step *st = &plan->steps[s];
                 if (st->kind != VELRI_STEP_OP || st->u.op.is_region) {
@@ -866,9 +799,17 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
                         continue;
                     }
                     velri_storage_id sid = op->inputs[i].storage_id;
-                    if (sid < plan->num_user_storages) {
-                        uint32_t dst = counts[sid]++;
-                        plan->custom_bind_refs[dst] = (velri_custom_bind_ref){
+                    if (sid >= plan->num_user_storages) {
+                        continue;
+                    }
+                    if (pass == 0) {
+                        counts[sid]++;
+                        total_refs++;
+                        if ((op->ext_op->validate_bind_mask & (1U << i)) != 0U) {
+                            plan->weight_needs_snapshot[sid] = 1U;
+                        }
+                    } else {
+                        plan->custom_bind_refs[counts[sid]++] = (velri_custom_bind_ref){
                             .step_idx = s,
                             .input_idx = i,
                         };
@@ -883,10 +824,8 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
     velri_plan_dyn_bounds *db = &plan->dyn_bounds;
     memset(db, 0, sizeof(*db));
     db->min_kv_dyn_static_slack = SIZE_MAX;
-    db->min_rope_dyn_pos_static_rows_slack = SIZE_MAX;
-    db->min_rope_dyn_static_pos_slack = SIZE_MAX;
-    db->min_gather_dyn_pos_static_rows_slack = SIZE_MAX;
-    db->min_gather_dyn_static_pos_slack = SIZE_MAX;
+    db->pos_tbl.min_dyn_pos_static_rows_slack = SIZE_MAX;
+    db->pos_tbl.min_dyn_static_pos_slack = SIZE_MAX;
 
     for (uint32_t s = 0U; s < plan->num_steps; ++s) {
         const velri_launch_step *step = &plan->steps[s];
@@ -917,40 +856,14 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
             (void)velri_tensor_view_num_elements(&op->inputs[2], &st_n);
             size_t half = op->raw.attr.rope.rotary_dim / 2U;
             size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
-            size_t spos = op->raw.attr.rope.pos_offset;
-            size_t pos_sr_slack = (tbl_rows >= srows) ? (tbl_rows - srows) : 0U;
-            size_t sp_slack = (tbl_rows >= spos) ? (tbl_rows - spos) : 0U;
-            if (is_dyn) {
-                min_bound(&db->has_rope_dyn, &db->min_rope_dyn_pos_limit, tbl_rows);
-                if (pos_sr_slack < db->min_rope_dyn_pos_static_rows_slack) {
-                    db->min_rope_dyn_pos_static_rows_slack = pos_sr_slack;
-                }
-                if (sp_slack < db->min_rope_dyn_static_pos_slack) {
-                    db->min_rope_dyn_static_pos_slack = sp_slack;
-                }
-            } else {
-                min_bound(&db->has_rope_static, &db->min_rope_static_pos_slack, pos_sr_slack);
-            }
+            record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows,
+                                 op->raw.attr.rope.pos_offset);
             break;
         }
         case VELRI_OP_GATHER:
             if (!velri_op_gather_has_indices(op)) {
-                size_t tbl_rows = op->inputs[0].dims[0];
-                size_t spos = op->raw.attr.gather.pos_offset;
-                size_t pos_sr_slack = (tbl_rows >= srows) ? (tbl_rows - srows) : 0U;
-                size_t sp_slack = (tbl_rows >= spos) ? (tbl_rows - spos) : 0U;
-                if (is_dyn) {
-                    min_bound(&db->has_gather_dyn, &db->min_gather_dyn_pos_limit, tbl_rows);
-                    if (pos_sr_slack < db->min_gather_dyn_pos_static_rows_slack) {
-                        db->min_gather_dyn_pos_static_rows_slack = pos_sr_slack;
-                    }
-                    if (sp_slack < db->min_gather_dyn_static_pos_slack) {
-                        db->min_gather_dyn_static_pos_slack = sp_slack;
-                    }
-                } else {
-                    min_bound(&db->has_gather_static, &db->min_gather_static_pos_slack,
-                              pos_sr_slack);
-                }
+                record_pos_tbl_bound(&db->pos_tbl, is_dyn, op->inputs[0].dims[0], srows,
+                                     op->raw.attr.gather.pos_offset);
             }
             break;
         case VELRI_OP_SLICE_READ:
@@ -1097,7 +1010,7 @@ void velri_plan_compute_memory_report(velri_plan *plan) {
                 size_t packed_w = 0U;
                 const velri_slab_list *wsl = &plan->weight_slabs[d];
                 for (uint32_t s = 0U; s < wsl->count; ++s) {
-                    packed_w = velri_sat_add_size(packed_w, wsl->bytes[s]);
+                    packed_w = velri_sat_add_size(packed_w, wsl->entries[s].bytes);
                 }
                 if (packed_w > dr->weight_bytes) {
                     ovh = velri_sat_add_size(ovh, packed_w - dr->weight_bytes);
@@ -1113,7 +1026,7 @@ void velri_plan_compute_memory_report(velri_plan *plan) {
         size_t st_bytes = 0U;
         const velri_slab_list *ssl = &plan->state_slabs[d];
         for (uint32_t s = 0U; s < ssl->count; ++s) {
-            st_bytes = velri_sat_add_size(st_bytes, ssl->bytes[s]);
+            st_bytes = velri_sat_add_size(st_bytes, ssl->entries[s].bytes);
         }
         size_t st_ovh = 0U;
         if (st_bytes > dr->state_bytes) {

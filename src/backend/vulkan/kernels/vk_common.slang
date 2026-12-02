@@ -194,14 +194,18 @@ public float4 load_w4_typed(Ptr<uint8_t, Access.Read> row_bytes, uint i4, uint w
 }
 
 // Generic 16-byte push constant pointing to a full 64-bit-BDA argument block in a persistent host-BDA slab.
-public struct SlabDispatchArgs {
-    public Ptr<uint8_t, Access.Read> slab;
+public struct SlabDispatchArgs<TSlab> {
+    public Ptr<TSlab, Access.Read> slab;
     public uint grid_x;
     public uint pad;
 };
 
 public float4 apply_act4<A : IActivation>(float4 v) {
     return float4(A::apply(v.x), A::apply(v.y), A::apply(v.z), A::apply(v.w));
+}
+
+public float max4(float4 v) {
+    return max(max(v.x, v.y), max(v.z, v.w));
 }
 
 public uint pack_i8x4_scaled(float4 scaled) {
@@ -234,6 +238,16 @@ public float4 load_cache4(Ptr<CacheVector, Access.Read> p) {
     return float4(x);
 #else
     return load_a16(p);
+#endif
+}
+
+public void store_cache4(Ptr<CacheScalar> dst, float4 val) {
+#ifdef VELRI_F16_KV
+    uint lo = f32tof16(val.x) | (f32tof16(val.y) << 16u);
+    uint hi = f32tof16(val.z) | (f32tof16(val.w) << 16u);
+    Ptr<uint2>(dst)[0] = uint2(lo, hi);
+#else
+    store_f32x4_maybe_a16(dst, val);
 #endif
 }
 

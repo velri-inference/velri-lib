@@ -85,50 +85,28 @@ static void dct_ii_apply_rows(float *yr, uint32_t p2, uint32_t q, bool inverse,
     const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
     const float c0 = (float)sqrt(1.0 / (double)q);
     const float c1 = (float)sqrt(2.0 / (double)q);
+    const size_t row_step = inverse ? 1U : (size_t)q;
+    const size_t col_step = inverse ? (size_t)q : 1U;
     float tmp[VELRI_FWHT_MAX_ODD_Q];
 
     for (uint32_t p = 0U; p < p2; ++p) {
         float *seg = yr + (size_t)p * q;
-        if (dct_tbl) {
-            if (!inverse) {
-                for (uint32_t m = 0U; m < q; ++m) {
-                    const float *row = dct_tbl + (size_t)m * q;
-                    float acc = 0.0f;
-                    for (uint32_t n = 0U; n < q; ++n) {
-                        acc += row[n] * seg[n];
-                    }
-                    tmp[m] = acc;
+        for (uint32_t i = 0U; i < q; ++i) {
+            float acc = 0.0f;
+            if (dct_tbl) {
+                for (uint32_t j = 0U; j < q; ++j) {
+                    acc += dct_tbl[(size_t)i * row_step + (size_t)j * col_step] * seg[j];
                 }
             } else {
-                for (uint32_t n = 0U; n < q; ++n) {
-                    float acc = 0.0f;
-                    for (uint32_t m = 0U; m < q; ++m) {
-                        acc += dct_tbl[(size_t)m * q + n] * seg[m];
-                    }
-                    tmp[n] = acc;
+                for (uint32_t j = 0U; j < q; ++j) {
+                    uint32_t m = inverse ? j : i;
+                    uint32_t n = inverse ? i : j;
+                    float w = ((m == 0U) ? c0 : c1) *
+                              (float)cos(pi_over_2q * (double)m * (double)(2U * n + 1U));
+                    acc += w * seg[j];
                 }
             }
-        } else {
-            if (!inverse) {
-                for (uint32_t m = 0U; m < q; ++m) {
-                    float scale = (m == 0U) ? c0 : c1;
-                    float acc = 0.0f;
-                    for (uint32_t n = 0U; n < q; ++n) {
-                        float w = scale * (float)cos(pi_over_2q * (double)m * (double)(2U * n + 1U));
-                        acc += w * seg[n];
-                    }
-                    tmp[m] = acc;
-                }
-            } else {
-                for (uint32_t n = 0U; n < q; ++n) {
-                    float acc = c0 * seg[0];
-                    for (uint32_t m = 1U; m < q; ++m) {
-                        float w = c1 * (float)cos(pi_over_2q * (double)m * (double)(2U * n + 1U));
-                        acc += w * seg[m];
-                    }
-                    tmp[n] = acc;
-                }
-            }
+            tmp[i] = acc;
         }
         memcpy(seg, tmp, (size_t)q * sizeof(float));
     }

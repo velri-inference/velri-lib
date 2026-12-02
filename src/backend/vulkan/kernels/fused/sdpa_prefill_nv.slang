@@ -19,6 +19,7 @@ typealias HalfAcc   = linalg::CoopMat<half,  MemoryScope.Subgroup, 16, 16, linal
 static const uint kNvD       = uint(VELRI_NV_D);
 static const uint kNvND      = kNvD / 16u;               // 4 (D=64), 8 (D=128), 16 (D=256)
 static const uint kNvBK      = (kNvD == 256u) ? 16u : 32u;
+static const uint kNvKTiles  = kNvBK / 16u;              // 2 (BK=32), 1 (BK=16)
 static const uint kNvHalfU   = kNvD / 2u;                // uints (half2s) per row: 32, 64, 128
 static const uint kNvStrideU = kNvHalfU + 4u;            // +4 uint bank-conflict pad: 36, 68, 132
 static const uint kNvStageU  = kNvBK * kNvStrideU;       // 1152 (D64), 2176 (D128), 2112 (D256)
@@ -62,22 +63,6 @@ struct RangeMaskNV : IFunc<float, uint, uint, float> {
     }
 }
 
-uint nv_pack_h2_hi(float x, float y) {
-    return f32tof16(x) | (f32tof16(y) << 16u);
-}
-
-uint nv_pack_h2_lo(float x, float y, uint hi) {
-    float hx = widen_half(hi);
-    float hy = widen_half(hi >> 16u);
-    float rx = isfinite(hx) ? (x - hx) * 2048.0f : 0.0f;
-    float ry = isfinite(hy) ? (y - hy) * 2048.0f : 0.0f;
-    return f32tof16(rx) | (f32tof16(ry) << 16u);
-}
-
-bool nv_is_neg_inf(float x) {
-    return asuint(x) == 0xFF800000u;
-}
-
 #define NV_LOAD_RT(ARR, LAY, OFF) spirv_asm { \
     OpExtension "SPV_KHR_cooperative_matrix"; \
     OpCapability CooperativeMatrixKHR; \
@@ -93,49 +78,72 @@ bool nv_is_neg_inf(float x) {
         OpCooperativeMatrixStoreKHR %p $(TILE) $_lay $_str; \
     }; } while (false)
 
-void nv_repair_row(
-    AttentionArgs a, Ptr<float4, Access.Read> q4, Ptr<float> y_row,
-    Ptr<CacheScalar, Access.Read> k_cache, Ptr<CacheScalar, Access.Read> v_cache,
-    DenseRangeIter range, uint side)
+void nv_load_q<let COMP : bool>(
+    Ptr<float> q_base, uint q_stride, float scale,
+    out LeftTile q_hi[kNvND], out LeftTile q_lo[kNvND], out AccTile score_mul)
 {
-    static const uint kVec4 = kNvD / 4u;
-    static const uint kChunks = kNvD / 32u;
-    float high = kNegInf, mass = 0.0f;
-    for (uint t = 0u; t < range.len; ++t) {
-        uint pos = range.start + t;
-        Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-        float d = 0.0f;
-        for (uint i = 0u; i < kVec4; ++i) d += dot(load_a16(q4 + i), load_cache4(kr + i));
-        float s = d * (a.scale * kLog2E);
-        float nh = max(high, s);
-        bool neg_inf_max = nv_is_neg_inf(nh);
-        float carry = (mass == 0.0f) ? 0.0f : (neg_inf_max ? 1.0f : exp2(high - nh));
-        float w = !neg_inf_max ? exp2(s - nh) : ((s != s) ? s : 0.0f);
-        mass = mass * carry + w;
-        high = nh;
+    AccTile q_mag = AccTile(0.0f);
+    AccTile q_f32[kNvND];
+    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
+        q_f32[j] = AccTile.Load<linalg::CoopMatMatrixLayout.RowMajor>(q_base + j * 16u, 0u, q_stride);
+        q_mag = Tuple<AccTile, AccTile>(q_mag, q_f32[j]).MapElement(nv_max_abs_el);
     }
-    float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);
-    for (uint h = 0u; h < kChunks; ++h) {
-        float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-        uint c4 = h * 8u + side * 4u;
-        for (uint t = 0u; t < range.len; ++t) {
-            uint pos = range.start + t;
-            Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-            float d = 0.0f;
-            for (uint i = 0u; i < kVec4; ++i) d += dot(load_a16(q4 + i), load_cache4(kr + i));
-            float s = d * (a.scale * kLog2E);
-            float w = !nv_is_neg_inf(high) ? exp2(s - high) : ((s != s) ? s : 0.0f);
-            Ptr<CacheVector, Access.Read> vr = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos) * a.v_row_stride);
-            [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-                acc[u] = fma(float4(w), load_cache4(vr + c4 + u), acc[u]);
+    AccTile q_scale = q_mag.ReduceRow<16>(nv_max_val).MapElement(nv_nz_scale);
+    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
+        AccTile qn = q_f32[j] / q_scale;
+        q_hi[j] = LeftTile(qn);
+        if (COMP) q_lo[j] = LeftTile(qn.MapElement(nv_residual_f16_lo));
+        else q_lo[j] = q_hi[j];
+    }
+    score_mul = q_scale * (scale * kLog2E);
+}
+
+void nv_online_softmax<let COMP : bool>(
+    AttentionArgs a, uint pos, uint q_first, uint base, uint w_last_start, uint w_first_end,
+    inout AccTile sc[kNvKTiles], inout AccTile high, inout AccTile mass,
+    inout AccTile out_acc[kNvND], out LeftTile ph[kNvKTiles], out LeftTile pl[kNvKTiles])
+{
+    if (base < w_last_start || base + kNvBK > w_first_end) {
+        [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+            uint k0 = base + kt * 16u;
+            if (k0 < w_last_start || k0 + 16u > w_first_end) {
+                RangeMaskNV rm = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, k0 };
+                sc[kt] = sc[kt].MapElement(rm);
             }
         }
-        uint base_col = h * 32u + side * 16u;
-        [ForceUnroll] for (uint u = 0u; u < 4u; ++u) {
-            store_f32x4_maybe_a16(y_row + base_col + u * 4u, acc[u] * inv_mass);
-        }
     }
+    AccTile m = high;
+    [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+        m = Tuple<AccTile, AccTile>(m, sc[kt]).MapElement(nv_max_el);
+    }
+    AccTile nh = m.ReduceRow<16>(nv_max_val);
+    AccTile carry = (high - nh).MapElement(nv_exp2_el);
+    [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) out_acc[c] = out_acc[c] * carry;
+    AccTile p_sum = AccTile(0.0f);
+    [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+        sc[kt] = (sc[kt] - nh).MapElement(nv_exp2_el);
+        p_sum = (kt == 0u) ? sc[kt] : (p_sum + sc[kt]);
+        ph[kt] = LeftTile(sc[kt]);
+        if (COMP) pl[kt] = LeftTile(sc[kt].MapElement(nv_residual_f16_lo));
+        else pl[kt] = ph[kt];
+    }
+    mass = mass * carry + p_sum;
+    high = nh;
 }
+
+#ifdef VELRI_F16_KV
+void nv_store_db_u4(uint d_off, uint4 kv, uint4 vv) {
+    s_nv_db_k[d_off+0u]=kv.x; s_nv_db_k[d_off+1u]=kv.y; s_nv_db_k[d_off+2u]=kv.z; s_nv_db_k[d_off+3u]=kv.w;
+    s_nv_db_v[d_off+0u]=vv.x; s_nv_db_v[d_off+1u]=vv.y; s_nv_db_v[d_off+2u]=vv.z; s_nv_db_v[d_off+3u]=vv.w;
+}
+#else
+void nv_store_db_f32(uint d_off, float4 k0, float4 k1, float4 v0, float4 v1) {
+    s_nv_db_k[d_off+0u]=pack_half2_hi(k0.x,k0.y); s_nv_db_k[d_off+1u]=pack_half2_hi(k0.z,k0.w);
+    s_nv_db_k[d_off+2u]=pack_half2_hi(k1.x,k1.y); s_nv_db_k[d_off+3u]=pack_half2_hi(k1.z,k1.w);
+    s_nv_db_v[d_off+0u]=pack_half2_hi(v0.x,v0.y); s_nv_db_v[d_off+1u]=pack_half2_hi(v0.z,v0.w);
+    s_nv_db_v[d_off+2u]=pack_half2_hi(v1.x,v1.y); s_nv_db_v[d_off+3u]=pack_half2_hi(v1.z,v1.w);
+}
+#endif
 
 void nv_finalize_and_repair<let USE_SPLIT_SMEM : bool>(
     AttentionArgs a, uint wave, uint lane, uint pos, uint q_first, uint head,
@@ -183,7 +191,7 @@ void nv_finalize_and_repair<let USE_SPLIT_SMEM : bool>(
             DenseRangeIter range = make_dense_range_iter(pos, qr, a.rows, a.max_ctx, a.sliding_window, a.causal);
             Ptr<float4, Access.Read> q4 = Ptr<float4, Access.Read>(a.q + uint64_t(qr) * a.q_stride + uint64_t(head) * kNvD);
             Ptr<float> y_row = a.y + uint64_t(qr) * a.o_stride + uint64_t(head) * kNvD;
-            nv_repair_row(a, q4, y_row, k_cache, v_cache, range, side);
+            repair_row_to_out<kNvD>(a, q4, y_row, k_cache, v_cache, range, side);
         }
     }
 }
@@ -231,22 +239,9 @@ void nv_fa2_db<let COMP : bool>(AttentionArgs a, uint3 gtid, uint3 group)
     Ptr<CacheScalar, Access.Read> k_cache = Ptr<CacheScalar, Access.Read>(a.k_cache) + uint64_t(kv_head) * a.k_head_stride;
     Ptr<CacheScalar, Access.Read> v_cache = Ptr<CacheScalar, Access.Read>(a.v_cache) + uint64_t(kv_head) * a.v_head_stride;
 
-    LeftTile q_hi[kNvND];
-    LeftTile q_lo[kNvND];
-    AccTile q_mag = AccTile(0.0f);
-    AccTile q_f32[kNvND];
-    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
-        q_f32[j] = AccTile.Load<linalg::CoopMatMatrixLayout.RowMajor>(q_base + j * 16u, 0u, a.q_stride);
-        q_mag = Tuple<AccTile, AccTile>(q_mag, q_f32[j]).MapElement(nv_max_abs_el);
-    }
-    AccTile q_scale = q_mag.ReduceRow<16>(nv_max_val).MapElement(nv_nz_scale);
-    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
-        AccTile qn = q_f32[j] / q_scale;
-        q_hi[j] = LeftTile(qn);
-        if (COMP) q_lo[j] = LeftTile(qn.MapElement(nv_residual_f16_lo));
-        else q_lo[j] = q_hi[j];
-    }
-    AccTile score_mul = q_scale * (a.scale * kLog2E);
+    LeftTile q_hi[kNvND], q_lo[kNvND];
+    AccTile score_mul;
+    nv_load_q<COMP>(q_base, a.q_stride, a.scale, q_hi, q_lo, score_mul);
 
     AccTile high = AccTile(kLowest), mass = AccTile(0.0f);
     AccTile out_acc[kNvND];
@@ -266,18 +261,13 @@ void nv_fa2_db<let COMP : bool>(AttentionArgs a, uint3 gtid, uint3 group)
                 uint vc = c_st * kNvVecsPerThread + v;
                 uint d_off = dst0 + v * 4u;
 #ifdef VELRI_F16_KV
-                uint4 kv = load_a16(Ptr<uint4, Access.Read>(k_cache + uint64_t(t0) * a.k_row_stride) + vc);
-                uint4 vv = load_a16(Ptr<uint4, Access.Read>(v_cache + uint64_t(t0) * a.v_row_stride) + vc);
-                s_nv_db_k[d_off+0u]=kv.x; s_nv_db_k[d_off+1u]=kv.y; s_nv_db_k[d_off+2u]=kv.z; s_nv_db_k[d_off+3u]=kv.w;
-                s_nv_db_v[d_off+0u]=vv.x; s_nv_db_v[d_off+1u]=vv.y; s_nv_db_v[d_off+2u]=vv.z; s_nv_db_v[d_off+3u]=vv.w;
+                nv_store_db_u4(d_off,
+                    load_a16(Ptr<uint4, Access.Read>(k_cache + uint64_t(t0) * a.k_row_stride) + vc),
+                    load_a16(Ptr<uint4, Access.Read>(v_cache + uint64_t(t0) * a.v_row_stride) + vc));
 #else
                 Ptr<float4, Access.Read> pk = Ptr<float4, Access.Read>(k_cache + uint64_t(t0) * a.k_row_stride) + vc * 2u;
                 Ptr<float4, Access.Read> pv = Ptr<float4, Access.Read>(v_cache + uint64_t(t0) * a.v_row_stride) + vc * 2u;
-                float4 k0 = load_a16(pk), k1 = load_a16(pk + 1u), v0 = load_a16(pv), v1 = load_a16(pv + 1u);
-                s_nv_db_k[d_off+0u]=nv_pack_h2_hi(k0.x,k0.y); s_nv_db_k[d_off+1u]=nv_pack_h2_hi(k0.z,k0.w);
-                s_nv_db_k[d_off+2u]=nv_pack_h2_hi(k1.x,k1.y); s_nv_db_k[d_off+3u]=nv_pack_h2_hi(k1.z,k1.w);
-                s_nv_db_v[d_off+0u]=nv_pack_h2_hi(v0.x,v0.y); s_nv_db_v[d_off+1u]=nv_pack_h2_hi(v0.z,v0.w);
-                s_nv_db_v[d_off+2u]=nv_pack_h2_hi(v1.x,v1.y); s_nv_db_v[d_off+3u]=nv_pack_h2_hi(v1.z,v1.w);
+                nv_store_db_f32(d_off, load_a16(pk), load_a16(pk + 1u), load_a16(pv), load_a16(pv + 1u));
 #endif
             }
         } else {
@@ -315,126 +305,61 @@ void nv_fa2_db<let COMP : bool>(AttentionArgs a, uint3 gtid, uint3 group)
             }
 #endif
             bool warp_active = (base + kNvBK > w_start) && (base < w_end);
-            LeftTile ph0 = LeftTile(0.0h), ph1 = LeftTile(0.0h);
-            LeftTile pl0 = LeftTile(0.0h), pl1 = LeftTile(0.0h);
+            LeftTile ph[kNvKTiles], pl[kNvKTiles];
+            [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                ph[kt] = LeftTile(0.0h);
+                pl[kt] = LeftTile(0.0h);
+            }
             if (warp_active) {
-                if (kNvBK == 32u) {
-                    AccTile sc0, sc1;
-                    if (COMP) {
-                        sc0 = AccTile(0.0f); sc1 = AccTile(0.0f);
-                        HalfAcc sl0 = HalfAcc(0.0h), sl1 = HalfAcc(0.0h);
-                        [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                            RightTile k0 = NV_LOAD_RT(s_nv_db_k, 1u, st_off + i * 8u);
-                            RightTile k1 = NV_LOAD_RT(s_nv_db_k, 1u, st_off + 16u * kNvStrideU + i * 8u);
-                            sc0 = linalg::coopMatMulAdd<float, false>(q_hi[i], k0, sc0);
-                            sl0 = linalg::coopMatMulAdd<half,  false>(q_lo[i], k0, sl0);
-                            sc1 = linalg::coopMatMulAdd<float, false>(q_hi[i], k1, sc1);
-                            sl1 = linalg::coopMatMulAdd<half,  false>(q_lo[i], k1, sl1);
-                        }
-                        sc0 = (sc0 + AccTile(sl0) * (1.0f / 2048.0f)) * score_mul;
-                        sc1 = (sc1 + AccTile(sl1) * (1.0f / 2048.0f)) * score_mul;
-                    } else {
-                        HalfAcc h0 = HalfAcc(0.0h), h1 = HalfAcc(0.0h);
-                        [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                            h0 = linalg::coopMatMulAdd<half, false>(q_hi[i], NV_LOAD_RT(s_nv_db_k, 1u, st_off + i * 8u), h0);
-                            h1 = linalg::coopMatMulAdd<half, false>(q_hi[i], NV_LOAD_RT(s_nv_db_k, 1u, st_off + 16u * kNvStrideU + i * 8u), h1);
-                        }
-                        sc0 = AccTile(h0) * score_mul;
-                        sc1 = AccTile(h1) * score_mul;
-                    }
-
-                    if (base < w_last_start || base + 32u > w_first_end) {
-                        if (base < w_last_start || base + 16u > w_first_end) {
-                            RangeMaskNV rm0 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base };
-                            sc0 = sc0.MapElement(rm0);
-                        }
-                        if (base + 16u < w_last_start || base + 32u > w_first_end) {
-                            RangeMaskNV rm1 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base + 16u };
-                            sc1 = sc1.MapElement(rm1);
-                        }
-                    }
-
-                    AccTile nh = Tuple<AccTile, AccTile>(high, Tuple<AccTile, AccTile>(sc0, sc1).MapElement(nv_max_el)).MapElement(nv_max_el).ReduceRow<16>(nv_max_val);
-                    AccTile carry = (high - nh).MapElement(nv_exp2_el);
-                    [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) out_acc[c] = out_acc[c] * carry;
-                    sc0 = (sc0 - nh).MapElement(nv_exp2_el);
-                    sc1 = (sc1 - nh).MapElement(nv_exp2_el);
-                    mass = mass * carry + (sc0 + sc1);
-                    high = nh;
-                    ph0 = LeftTile(sc0); ph1 = LeftTile(sc1);
-                    if (COMP) {
-                        pl0 = LeftTile(sc0.MapElement(nv_residual_f16_lo));
-                        pl1 = LeftTile(sc1.MapElement(nv_residual_f16_lo));
-                    }
-                } else {
-                    AccTile sc0;
-                    if (COMP) {
-                        sc0 = AccTile(0.0f);
-                        HalfAcc sl0 = HalfAcc(0.0h);
-                        [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                            RightTile k0 = NV_LOAD_RT(s_nv_db_k, 1u, st_off + i * 8u);
-                            sc0 = linalg::coopMatMulAdd<float, false>(q_hi[i], k0, sc0);
-                            sl0 = linalg::coopMatMulAdd<half,  false>(q_lo[i], k0, sl0);
-                        }
-                        sc0 = (sc0 + AccTile(sl0) * (1.0f / 2048.0f)) * score_mul;
-                    } else {
-                        HalfAcc h0 = HalfAcc(0.0h);
-                        [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                            h0 = linalg::coopMatMulAdd<half, false>(q_hi[i], NV_LOAD_RT(s_nv_db_k, 1u, st_off + i * 8u), h0);
-                        }
-                        sc0 = AccTile(h0) * score_mul;
-                    }
-                    if (base < w_last_start || base + 16u > w_first_end) {
-                        RangeMaskNV rm0 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base };
-                        sc0 = sc0.MapElement(rm0);
-                    }
-                    AccTile nh = Tuple<AccTile, AccTile>(high, sc0).MapElement(nv_max_el).ReduceRow<16>(nv_max_val);
-                    AccTile carry = (high - nh).MapElement(nv_exp2_el);
-                    [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) out_acc[c] = out_acc[c] * carry;
-                    sc0 = (sc0 - nh).MapElement(nv_exp2_el);
-                    mass = mass * carry + sc0;
-                    high = nh;
-                    ph0 = LeftTile(sc0);
-                    if (COMP) pl0 = LeftTile(sc0.MapElement(nv_residual_f16_lo));
+                AccTile sc[kNvKTiles];
+                HalfAcc sl[kNvKTiles];
+                [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                    sc[kt] = AccTile(0.0f);
+                    sl[kt] = HalfAcc(0.0h);
                 }
+                [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
+                    [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                        RightTile kmat = NV_LOAD_RT(s_nv_db_k, 1u, st_off + kt * 16u * kNvStrideU + i * 8u);
+                        if (COMP) {
+                            sc[kt] = linalg::coopMatMulAdd<float, false>(q_hi[i], kmat, sc[kt]);
+                            sl[kt] = linalg::coopMatMulAdd<half,  false>(q_lo[i], kmat, sl[kt]);
+                        } else {
+                            sl[kt] = linalg::coopMatMulAdd<half,  false>(q_hi[i], kmat, sl[kt]);
+                        }
+                    }
+                }
+                [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                    sc[kt] = COMP ? ((sc[kt] + AccTile(sl[kt]) * (1.0f / 2048.0f)) * score_mul)
+                                  : (AccTile(sl[kt]) * score_mul);
+                }
+                nv_online_softmax<COMP>(a, pos, q_first, base, w_last_start, w_first_end,
+                                        sc, high, mass, out_acc, ph, pl);
             }
 
             if (has_next) {
                 [ForceUnroll] for (uint v = 0u; v < kNvVecsPerThread; ++v) {
                     uint d_off = nxt_off + dst0 + v * 4u;
 #ifdef VELRI_F16_KV
-                    s_nv_db_k[d_off+0u]=pK[v].x; s_nv_db_k[d_off+1u]=pK[v].y; s_nv_db_k[d_off+2u]=pK[v].z; s_nv_db_k[d_off+3u]=pK[v].w;
-                    s_nv_db_v[d_off+0u]=pV[v].x; s_nv_db_v[d_off+1u]=pV[v].y; s_nv_db_v[d_off+2u]=pV[v].z; s_nv_db_v[d_off+3u]=pV[v].w;
+                    nv_store_db_u4(d_off, pK[v], pV[v]);
 #else
-                    s_nv_db_k[d_off+0u]=nv_pack_h2_hi(nk0[v].x,nk0[v].y); s_nv_db_k[d_off+1u]=nv_pack_h2_hi(nk0[v].z,nk0[v].w);
-                    s_nv_db_k[d_off+2u]=nv_pack_h2_hi(nk1[v].x,nk1[v].y); s_nv_db_k[d_off+3u]=nv_pack_h2_hi(nk1[v].z,nk1[v].w);
-                    s_nv_db_v[d_off+0u]=nv_pack_h2_hi(nv0[v].x,nv0[v].y); s_nv_db_v[d_off+1u]=nv_pack_h2_hi(nv0[v].z,nv0[v].w);
-                    s_nv_db_v[d_off+2u]=nv_pack_h2_hi(nv1[v].x,nv1[v].y); s_nv_db_v[d_off+3u]=nv_pack_h2_hi(nv1[v].z,nv1[v].w);
+                    nv_store_db_f32(d_off, nk0[v], nk1[v], nv0[v], nv1[v]);
 #endif
                 }
             }
 
             if (warp_active) {
-                if (COMP) {
-                    [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
-                        RightTile v0 = NV_LOAD_RT(s_nv_db_v, 0u, st_off + c * 8u);
-                        out_acc[c] = linalg::coopMatMulAdd<float, false>(ph0, v0, out_acc[c]);
-                        HalfAcc corr = linalg::coopMatMulAdd<half, false>(pl0, v0, HalfAcc(0.0h));
-                        if (kNvBK == 32u) {
-                            RightTile v1 = NV_LOAD_RT(s_nv_db_v, 0u, st_off + 16u * kNvStrideU + c * 8u);
-                            out_acc[c] = linalg::coopMatMulAdd<float, false>(ph1, v1, out_acc[c]);
-                            corr = linalg::coopMatMulAdd<half, false>(pl1, v1, corr);
+                [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
+                    HalfAcc aux = HalfAcc(0.0h);
+                    [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                        RightTile vt = NV_LOAD_RT(s_nv_db_v, 0u, st_off + kt * 16u * kNvStrideU + c * 8u);
+                        if (COMP) {
+                            out_acc[c] = linalg::coopMatMulAdd<float, false>(ph[kt], vt, out_acc[c]);
+                            aux = linalg::coopMatMulAdd<half, false>(pl[kt], vt, aux);
+                        } else {
+                            aux = linalg::coopMatMulAdd<half, false>(ph[kt], vt, aux);
                         }
-                        out_acc[c] = out_acc[c] + AccTile(corr) * (1.0f / 2048.0f);
                     }
-                } else {
-                    [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
-                        HalfAcc pv = linalg::coopMatMulAdd<half, false>(ph0, NV_LOAD_RT(s_nv_db_v, 0u, st_off + c * 8u), HalfAcc(0.0h));
-                        if (kNvBK == 32u) {
-                            pv = linalg::coopMatMulAdd<half, false>(ph1, NV_LOAD_RT(s_nv_db_v, 0u, st_off + 16u * kNvStrideU + c * 8u), pv);
-                        }
-                        out_acc[c] = out_acc[c] + AccTile(pv);
-                    }
+                    out_acc[c] = out_acc[c] + (COMP ? (AccTile(aux) * (1.0f / 2048.0f)) : AccTile(aux));
                 }
             }
             if (has_next) GroupMemoryBarrierWithGroupSync();
@@ -460,18 +385,8 @@ void vk_prefill_nv_f32_comp(uniform AttentionArgs a, uint3 gtid : SV_GroupThread
     Ptr<float, Access.Read> v_cache = Ptr<float, Access.Read>(a.v_cache) + uint64_t(kv_head) * a.v_head_stride;
 
     LeftTile q_hi[kNvND], q_lo[kNvND];
-    AccTile q_mag = AccTile(0.0f), q_f32[kNvND];
-    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
-        q_f32[j] = AccTile.Load<linalg::CoopMatMatrixLayout.RowMajor>(q_base + j * 16u, 0u, a.q_stride);
-        q_mag = Tuple<AccTile, AccTile>(q_mag, q_f32[j]).MapElement(nv_max_abs_el);
-    }
-    AccTile q_scale = q_mag.ReduceRow<16>(nv_max_val).MapElement(nv_nz_scale);
-    [ForceUnroll] for (uint j = 0u; j < kNvND; ++j) {
-        AccTile qn = q_f32[j] / q_scale;
-        q_hi[j] = LeftTile(qn);
-        q_lo[j] = LeftTile(qn.MapElement(nv_residual_f16_lo));
-    }
-    AccTile score_mul = q_scale * (a.scale * kLog2E);
+    AccTile score_mul;
+    nv_load_q<true>(q_base, a.q_stride, a.scale, q_hi, q_lo, score_mul);
 
     AccTile high = AccTile(kLowest), mass = AccTile(0.0f);
     AccTile out_acc[kNvND];
@@ -491,15 +406,15 @@ void vk_prefill_nv_f32_comp(uniform AttentionArgs a, uint3 gtid : SV_GroupThread
                 Ptr<float4, Access.Read> pv = Ptr<float4, Access.Read>(v_cache + uint64_t(base + r_st) * a.v_row_stride) + vc * 2u;
                 [ForceUnroll] for (uint u = 0u; u < 2u; ++u) {
                     float4 kv = load_a16(pk + u);
-                    uint kh0 = nv_pack_h2_hi(kv.x, kv.y), kh1 = nv_pack_h2_hi(kv.z, kv.w);
+                    uint kh0 = pack_half2_hi(kv.x, kv.y), kh1 = pack_half2_hi(kv.z, kv.w);
                     s_nv_khi[d_off + u * 2u] = kh0; s_nv_khi[d_off + u * 2u + 1u] = kh1;
-                    s_nv_klo[d_off + u * 2u] = nv_pack_h2_lo(kv.x, kv.y, kh0);
-                    s_nv_klo[d_off + u * 2u + 1u] = nv_pack_h2_lo(kv.z, kv.w, kh1);
+                    s_nv_klo[d_off + u * 2u] = pack_half2_lo(kv.x, kv.y, kh0);
+                    s_nv_klo[d_off + u * 2u + 1u] = pack_half2_lo(kv.z, kv.w, kh1);
                     float4 vv = load_a16(pv + u);
-                    uint vh0 = nv_pack_h2_hi(vv.x, vv.y), vh1 = nv_pack_h2_hi(vv.z, vv.w);
+                    uint vh0 = pack_half2_hi(vv.x, vv.y), vh1 = pack_half2_hi(vv.z, vv.w);
                     s_nv_vhi[d_off + u * 2u] = vh0; s_nv_vhi[d_off + u * 2u + 1u] = vh1;
-                    s_nv_vlo[d_off + u * 2u] = nv_pack_h2_lo(vv.x, vv.y, vh0);
-                    s_nv_vlo[d_off + u * 2u + 1u] = nv_pack_h2_lo(vv.z, vv.w, vh1);
+                    s_nv_vlo[d_off + u * 2u] = pack_half2_lo(vv.x, vv.y, vh0);
+                    s_nv_vlo[d_off + u * 2u + 1u] = pack_half2_lo(vv.z, vv.w, vh1);
                 }
             }
         } else {
@@ -511,87 +426,39 @@ void vk_prefill_nv_f32_comp(uniform AttentionArgs a, uint3 gtid : SV_GroupThread
 
         bool warp_active = (base + kNvBK > w_start) && (base < w_end);
         if (warp_active) {
-            if (kNvBK == 32u) {
-                AccTile sc0 = AccTile(0.0f), sc1 = AccTile(0.0f);
-                HalfAcc sl0 = HalfAcc(0.0h), sl1 = HalfAcc(0.0h);
-                [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                    RightTile kh0 = NV_LOAD_RT(s_nv_khi, 1u, i * 8u);
-                    RightTile kl0 = NV_LOAD_RT(s_nv_klo, 1u, i * 8u);
-                    RightTile kh1 = NV_LOAD_RT(s_nv_khi, 1u, 16u * kNvStrideU + i * 8u);
-                    RightTile kl1 = NV_LOAD_RT(s_nv_klo, 1u, 16u * kNvStrideU + i * 8u);
-                    sc0 = linalg::coopMatMulAdd<float, false>(q_hi[i], kh0, sc0);
-                    sl0 = linalg::coopMatMulAdd<half,  false>(q_hi[i], kl0, sl0);
-                    sl0 = linalg::coopMatMulAdd<half,  false>(q_lo[i], kh0, sl0);
-                    sc1 = linalg::coopMatMulAdd<float, false>(q_hi[i], kh1, sc1);
-                    sl1 = linalg::coopMatMulAdd<half,  false>(q_hi[i], kl1, sl1);
-                    sl1 = linalg::coopMatMulAdd<half,  false>(q_lo[i], kh1, sl1);
+            AccTile sc[kNvKTiles];
+            HalfAcc sl[kNvKTiles];
+            [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                sc[kt] = AccTile(0.0f);
+                sl[kt] = HalfAcc(0.0h);
+            }
+            [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
+                [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                    uint koff = kt * 16u * kNvStrideU + i * 8u;
+                    RightTile kh = NV_LOAD_RT(s_nv_khi, 1u, koff);
+                    RightTile kl = NV_LOAD_RT(s_nv_klo, 1u, koff);
+                    sc[kt] = linalg::coopMatMulAdd<float, false>(q_hi[i], kh, sc[kt]);
+                    sl[kt] = linalg::coopMatMulAdd<half,  false>(q_hi[i], kl, sl[kt]);
+                    sl[kt] = linalg::coopMatMulAdd<half,  false>(q_lo[i], kh, sl[kt]);
                 }
-                sc0 = (sc0 + AccTile(sl0) * (1.0f / 2048.0f)) * score_mul;
-                sc1 = (sc1 + AccTile(sl1) * (1.0f / 2048.0f)) * score_mul;
-                if (base < w_last_start || base + 32u > w_first_end) {
-                    if (base < w_last_start || base + 16u > w_first_end) {
-                        RangeMaskNV rm0 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base };
-                        sc0 = sc0.MapElement(rm0);
-                    }
-                    if (base + 16u < w_last_start || base + 32u > w_first_end) {
-                        RangeMaskNV rm1 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base + 16u };
-                        sc1 = sc1.MapElement(rm1);
-                    }
+            }
+            [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                sc[kt] = (sc[kt] + AccTile(sl[kt]) * (1.0f / 2048.0f)) * score_mul;
+            }
+            LeftTile ph[kNvKTiles], pl[kNvKTiles];
+            nv_online_softmax<true>(a, pos, q_first, base, w_last_start, w_first_end,
+                                    sc, high, mass, out_acc, ph, pl);
+            [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
+                HalfAcc corr = HalfAcc(0.0h);
+                [ForceUnroll] for (uint kt = 0u; kt < kNvKTiles; ++kt) {
+                    uint voff = kt * 16u * kNvStrideU + c * 8u;
+                    RightTile vh = NV_LOAD_RT(s_nv_vhi, 0u, voff);
+                    RightTile vl = NV_LOAD_RT(s_nv_vlo, 0u, voff);
+                    out_acc[c] = linalg::coopMatMulAdd<float, false>(ph[kt], vh, out_acc[c]);
+                    corr = linalg::coopMatMulAdd<half, false>(ph[kt], vl, corr);
+                    corr = linalg::coopMatMulAdd<half, false>(pl[kt], vh, corr);
                 }
-                AccTile nh = Tuple<AccTile, AccTile>(high, Tuple<AccTile, AccTile>(sc0, sc1).MapElement(nv_max_el)).MapElement(nv_max_el).ReduceRow<16>(nv_max_val);
-                AccTile carry = (high - nh).MapElement(nv_exp2_el);
-                [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) out_acc[c] = out_acc[c] * carry;
-                sc0 = (sc0 - nh).MapElement(nv_exp2_el);
-                sc1 = (sc1 - nh).MapElement(nv_exp2_el);
-                mass = mass * carry + (sc0 + sc1);
-                high = nh;
-                LeftTile ph0 = LeftTile(sc0), pl0 = LeftTile(sc0.MapElement(nv_residual_f16_lo));
-                LeftTile ph1 = LeftTile(sc1), pl1 = LeftTile(sc1.MapElement(nv_residual_f16_lo));
-                [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
-                    RightTile vh0 = NV_LOAD_RT(s_nv_vhi, 0u, c * 8u);
-                    RightTile vl0 = NV_LOAD_RT(s_nv_vlo, 0u, c * 8u);
-                    RightTile vh1 = NV_LOAD_RT(s_nv_vhi, 0u, 16u * kNvStrideU + c * 8u);
-                    RightTile vl1 = NV_LOAD_RT(s_nv_vlo, 0u, 16u * kNvStrideU + c * 8u);
-                    out_acc[c] = linalg::coopMatMulAdd<float, false>(ph0, vh0, out_acc[c]);
-                    out_acc[c] = linalg::coopMatMulAdd<float, false>(ph1, vh1, out_acc[c]);
-                    HalfAcc corr = HalfAcc(0.0h);
-                    corr = linalg::coopMatMulAdd<half, false>(ph0, vl0, corr);
-                    corr = linalg::coopMatMulAdd<half, false>(pl0, vh0, corr);
-                    corr = linalg::coopMatMulAdd<half, false>(ph1, vl1, corr);
-                    corr = linalg::coopMatMulAdd<half, false>(pl1, vh1, corr);
-                    out_acc[c] = out_acc[c] + AccTile(corr) * (1.0f / 2048.0f);
-                }
-            } else {
-                AccTile sc0 = AccTile(0.0f);
-                HalfAcc sl0 = HalfAcc(0.0h);
-                [ForceUnroll] for (uint i = 0u; i < kNvND; ++i) {
-                    RightTile kh0 = NV_LOAD_RT(s_nv_khi, 1u, i * 8u);
-                    RightTile kl0 = NV_LOAD_RT(s_nv_klo, 1u, i * 8u);
-                    sc0 = linalg::coopMatMulAdd<float, false>(q_hi[i], kh0, sc0);
-                    sl0 = linalg::coopMatMulAdd<half,  false>(q_hi[i], kl0, sl0);
-                    sl0 = linalg::coopMatMulAdd<half,  false>(q_lo[i], kh0, sl0);
-                }
-                sc0 = (sc0 + AccTile(sl0) * (1.0f / 2048.0f)) * score_mul;
-                if (base < w_last_start || base + 16u > w_first_end) {
-                    RangeMaskNV rm0 = { pos, q_first, a.rows, a.max_ctx, a.sliding_window, a.causal, base };
-                    sc0 = sc0.MapElement(rm0);
-                }
-                AccTile nh = Tuple<AccTile, AccTile>(high, sc0).MapElement(nv_max_el).ReduceRow<16>(nv_max_val);
-                AccTile carry = (high - nh).MapElement(nv_exp2_el);
-                [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) out_acc[c] = out_acc[c] * carry;
-                sc0 = (sc0 - nh).MapElement(nv_exp2_el);
-                mass = mass * carry + sc0;
-                high = nh;
-                LeftTile ph0 = LeftTile(sc0), pl0 = LeftTile(sc0.MapElement(nv_residual_f16_lo));
-                [ForceUnroll] for (uint c = 0u; c < kNvND; ++c) {
-                    RightTile vh0 = NV_LOAD_RT(s_nv_vhi, 0u, c * 8u);
-                    RightTile vl0 = NV_LOAD_RT(s_nv_vlo, 0u, c * 8u);
-                    out_acc[c] = linalg::coopMatMulAdd<float, false>(ph0, vh0, out_acc[c]);
-                    HalfAcc corr = HalfAcc(0.0h);
-                    corr = linalg::coopMatMulAdd<half, false>(ph0, vl0, corr);
-                    corr = linalg::coopMatMulAdd<half, false>(pl0, vh0, corr);
-                    out_acc[c] = out_acc[c] + AccTile(corr) * (1.0f / 2048.0f);
-                }
+                out_acc[c] = out_acc[c] + AccTile(corr) * (1.0f / 2048.0f);
             }
         }
         if (base + kNvBK < wg_end) GroupMemoryBarrierWithGroupSync();

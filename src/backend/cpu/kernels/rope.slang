@@ -4,6 +4,22 @@ module rope;
 
 import numeric;
 
+void rope_rotate_head_impl<T : IElement, let HALF_MODE : bool, let INPLACE : bool>(
+    Ptr<T.Storage, Access.Read> xh, Ptr<T.Storage> yh,
+    Ptr<float, Access.Read> cos_row, Ptr<float, Access.Read> sin_row, uint half_rot)
+{
+    for (uint i = 0u; i < half_rot; ++i) {
+        uint i0 = HALF_MODE ? i : (i << 1u);
+        uint i1 = HALF_MODE ? (i + half_rot) : (i0 + 1u);
+        float y0, y1;
+        rope_rotate_pair(T::toF32(INPLACE ? yh[i0] : xh[i0]),
+                         T::toF32(INPLACE ? yh[i1] : xh[i1]),
+                         cos_row[i], sin_row[i], y0, y1);
+        yh[i0] = T::fromF32(y0);
+        yh[i1] = T::fromF32(y1);
+    }
+}
+
 public void rope_apply_head<T : IElement>(
     Ptr<T.Storage, Access.Read> xh,
     Ptr<T.Storage> yh,
@@ -16,48 +32,14 @@ public void rope_apply_head<T : IElement>(
     uint half_rot = rotary_dim >> 1u;
     bool inplace = (Ptr<T.Storage, Access.Read>(yh) == xh);
     if (mode == 0u) {
-        if (inplace) {
-            for (uint i = 0u; i < half_rot; ++i) {
-                float y0, y1;
-                rope_rotate_pair(T::toF32(yh[i]), T::toF32(yh[i + half_rot]),
-                                 cos_row[i], sin_row[i], y0, y1);
-                yh[i] = T::fromF32(y0);
-                yh[i + half_rot] = T::fromF32(y1);
-            }
-        } else {
-            for (uint i = 0u; i < half_rot; ++i) {
-                float y0, y1;
-                rope_rotate_pair(T::toF32(xh[i]), T::toF32(xh[i + half_rot]),
-                                 cos_row[i], sin_row[i], y0, y1);
-                yh[i] = T::fromF32(y0);
-                yh[i + half_rot] = T::fromF32(y1);
-            }
-        }
+        if (inplace) rope_rotate_head_impl<T, true, true>(xh, yh, cos_row, sin_row, half_rot);
+        else         rope_rotate_head_impl<T, true, false>(xh, yh, cos_row, sin_row, half_rot);
     } else {
-        if (inplace) {
-            for (uint i = 0u; i < half_rot; ++i) {
-                uint idx = i << 1u;
-                float y0, y1;
-                rope_rotate_pair(T::toF32(yh[idx]), T::toF32(yh[idx + 1u]),
-                                 cos_row[i], sin_row[i], y0, y1);
-                yh[idx] = T::fromF32(y0);
-                yh[idx + 1u] = T::fromF32(y1);
-            }
-        } else {
-            for (uint i = 0u; i < half_rot; ++i) {
-                uint idx = i << 1u;
-                float y0, y1;
-                rope_rotate_pair(T::toF32(xh[idx]), T::toF32(xh[idx + 1u]),
-                                 cos_row[i], sin_row[i], y0, y1);
-                yh[idx] = T::fromF32(y0);
-                yh[idx + 1u] = T::fromF32(y1);
-            }
-        }
+        if (inplace) rope_rotate_head_impl<T, false, true>(xh, yh, cos_row, sin_row, half_rot);
+        else         rope_rotate_head_impl<T, false, false>(xh, yh, cos_row, sin_row, half_rot);
     }
     if (!inplace) {
-        for (uint i = rotary_dim; i < head_dim; ++i) {
-            yh[i] = xh[i];
-        }
+        for (uint i = rotary_dim; i < head_dim; ++i) yh[i] = xh[i];
     }
 }
 

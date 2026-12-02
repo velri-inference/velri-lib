@@ -179,6 +179,14 @@ struct SoftmaxArgs {
     uint grid_x;
 };
 
+float4 softmax_exp4(float4 v, float row_max) {
+    return float4(
+        (v.x > kNegInfCutoff) ? fast_expf(v.x - row_max) : 0.0f,
+        (v.y > kNegInfCutoff) ? fast_expf(v.y - row_max) : 0.0f,
+        (v.z > kNegInfCutoff) ? fast_expf(v.z - row_max) : 0.0f,
+        (v.w > kNegInfCutoff) ? fast_expf(v.w - row_max) : 0.0f);
+}
+
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_softmax_f32(uniform SoftmaxArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint t = gid.y;
@@ -189,22 +197,17 @@ void vk_softmax_f32(uniform SoftmaxArgs a, uint3 gtid : SV_GroupThreadID, uint3 
         Ptr<float, Access.Read> xr = a.x + uint64_t(t) * uint64_t(a.x_t_stride) + uint64_t(row) * uint64_t(a.x_stride);
         Ptr<float> yr = a.y + uint64_t(t) * uint64_t(a.y_t_stride) + uint64_t(row) * uint64_t(a.y_stride);
 
-        bool aligned = ((a.cols & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned16(yr);
-        if (aligned) {
+        if (((a.cols & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned16(yr)) {
             uint n4 = a.cols >> 2u;
             Ptr<float4, Access.Read> xr4 = Ptr<float4, Access.Read>(xr);
             Ptr<float4> yr4 = Ptr<float4>(yr);
 
             if (a.cols <= kRowRegCacheMaxDim) {
                 float4 reg[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
-                float local_max = kNegInfSentinel;
+                float local_max = kNegInfSentinel, local_sum = 0.0f;
                 [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
-                    if (idx < n4) {
-                        float4 v = load_a16(xr4 + idx);
-                        reg[s] = v;
-                        local_max = max(local_max, max(max(v.x, v.y), max(v.z, v.w)));
-                    }
+                    if (idx < n4) { reg[s] = load_a16(xr4 + idx); local_max = max(local_max, max4(reg[s])); }
                 }
                 float row_max = wg_reduce_max(local_max, tid, kRowWgSize);
                 if (!(row_max > kNegInfCutoff)) {
@@ -214,24 +217,12 @@ void vk_softmax_f32(uniform SoftmaxArgs a, uint3 gtid : SV_GroupThreadID, uint3 
                     }
                     continue;
                 }
-
-                float local_sum = 0.0f;
                 [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
-                    if (idx < n4) {
-                        float4 v = reg[s];
-                        float4 e = float4(
-                            (v.x > kNegInfCutoff) ? fast_expf(v.x - row_max) : 0.0f,
-                            (v.y > kNegInfCutoff) ? fast_expf(v.y - row_max) : 0.0f,
-                            (v.z > kNegInfCutoff) ? fast_expf(v.z - row_max) : 0.0f,
-                            (v.w > kNegInfCutoff) ? fast_expf(v.w - row_max) : 0.0f);
-                        reg[s] = e;
-                        local_sum += e.x + e.y + e.z + e.w;
-                    }
+                    if (idx < n4) { reg[s] = softmax_exp4(reg[s], row_max); local_sum += dot(reg[s], float4(1.0f)); }
                 }
                 float total_sum = wg_reduce_sum(local_sum, tid, kRowWgSize);
                 float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
-
                 [ForceUnroll] for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
                     if (idx < n4) store_a16(yr4 + idx, reg[s] * inv_sum);
@@ -239,34 +230,22 @@ void vk_softmax_f32(uniform SoftmaxArgs a, uint3 gtid : SV_GroupThreadID, uint3 
                 continue;
             }
 
-            // Vectorized 128-bit 3-pass path for cols > 4096 (e.g. 128k/152k/262k vocab).
-            float local_max = kNegInfSentinel;
-            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
-                float4 v = load_a16(xr4 + idx);
-                local_max = max(local_max, max(max(v.x, v.y), max(v.z, v.w)));
-            }
+            float local_max = kNegInfSentinel, local_sum = 0.0f;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) local_max = max(local_max, max4(load_a16(xr4 + idx)));
             float row_max = wg_reduce_max(local_max, tid, kRowWgSize);
             if (!(row_max > kNegInfCutoff)) {
                 for (uint idx = tid; idx < n4; idx += kRowWgSize) store_a16(yr4 + idx, float4(0.0f));
                 continue;
             }
-            float local_sum = 0.0f;
             for (uint idx = tid; idx < n4; idx += kRowWgSize) {
-                float4 v = load_a16(xr4 + idx);
-                float4 e = float4(
-                    (v.x > kNegInfCutoff) ? fast_expf(v.x - row_max) : 0.0f,
-                    (v.y > kNegInfCutoff) ? fast_expf(v.y - row_max) : 0.0f,
-                    (v.z > kNegInfCutoff) ? fast_expf(v.z - row_max) : 0.0f,
-                    (v.w > kNegInfCutoff) ? fast_expf(v.w - row_max) : 0.0f);
+                float4 e = softmax_exp4(load_a16(xr4 + idx), row_max);
                 store_a16(yr4 + idx, e);
-                local_sum += e.x + e.y + e.z + e.w;
+                local_sum += dot(e, float4(1.0f));
             }
             float total_sum = wg_reduce_sum(local_sum, tid, kRowWgSize);
             float inv_sum = (total_sum > 0.0f) ? (1.0f / total_sum) : 0.0f;
             Ptr<float4, Access.Read> yr4_r = Ptr<float4, Access.Read>(yr);
-            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
-                store_a16(yr4 + idx, load_a16(yr4_r + idx) * inv_sum);
-            }
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) store_a16(yr4 + idx, load_a16(yr4_r + idx) * inv_sum);
             continue;
         }
 
@@ -398,16 +377,10 @@ void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThre
                 float local_max = 0.0f;
                 [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
                     uint idx = s * kRowWgSize + tid;
-                    if (idx < n4) {
-                        float4 v = load_a16(xr4 + idx);
-                        reg[s] = v;
-                        float4 av = abs(v);
-                        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
-                    }
+                    if (idx < n4) { reg[s] = load_a16(xr4 + idx); local_max = max(local_max, max4(abs(reg[s]))); }
                 }
-                float amax = wg_reduce_max(local_max, tid, kRowWgSize);
                 float scale, inv_scale;
-                compute_sym_i8_scale(amax, scale, inv_scale);
+                compute_sym_i8_scale(wg_reduce_max(local_max, tid, kRowWgSize), scale, inv_scale);
                 if (tid == 0u) a.scale_out[row] = scale;
                 [ForceUnroll] for (uint s = 0u; s < chunks; ++s) {
                     uint idx = s * kRowWgSize + tid;
@@ -416,13 +389,9 @@ void vk_quantize_row_f32_i8(uniform QuantizeRowArgs a, uint3 gtid : SV_GroupThre
                 continue;
             }
             float local_max = 0.0f;
-            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
-                float4 av = abs(load_a16(xr4 + idx));
-                local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
-            }
-            float amax = wg_reduce_max(local_max, tid, kRowWgSize);
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) local_max = max(local_max, max4(abs(load_a16(xr4 + idx))));
             float scale, inv_scale;
-            compute_sym_i8_scale(amax, scale, inv_scale);
+            compute_sym_i8_scale(wg_reduce_max(local_max, tid, kRowWgSize), scale, inv_scale);
             if (tid == 0u) a.scale_out[row] = scale;
             for (uint idx = tid; idx < n4; idx += kRowWgSize) {
                 qr4[idx] = inv_scale == 0.0f ? 0u : pack_i8x4_scaled(load_a16(xr4 + idx) * inv_scale);

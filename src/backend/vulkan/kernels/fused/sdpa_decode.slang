@@ -120,12 +120,12 @@ void attention_warp_partition<let D : uint, let Partial : bool, TIter : IKeyIter
         tile_high = WaveActiveMax(tile_high);
         if (base != 0u) {
             tile_high = max(high, tile_high);
-            float factor = (asuint(high) != 0xFF800000u) ? exp(high - tile_high) : 0.0f;
+            float factor = !is_neg_inf(high) ? exp(high - tile_high) : 0.0f;
             mass *= factor;
             [ForceUnroll] for (uint j = 0u; j < vectors_per_lane; ++j) acc[j] *= factor;
         }
         high = tile_high;
-        bool h_neginf = (asuint(high) == 0xFF800000u);
+        bool h_neginf = is_neg_inf(high);
         [ForceUnroll] for (uint i = 0u; i < rounds; ++i) {
             uint t = (4u * i + wave) * keys_per_wave + key;
             if (t < left) {
@@ -169,25 +169,25 @@ void attention_warp_partition<let D : uint, let Partial : bool, TIter : IKeyIter
             [ForceUnroll] for (uint w = 0u; w < 4u; ++w) {
                 value += s_value_sums[w * (D / 4u) + v_idx] * factors[w];
             }
-            store_f32x4_maybe_a16(output + (Partial ? 2u : 0u) + v_idx * 4u,
+            store_f32x4_maybe_a16(output + (Partial ? 4u : 0u) + v_idx * 4u,
                                   Partial ? value : ((mass_all == 0.0f) ? float4(0.0f) : (value / mass_all)));
         }
     }
 }
 
-void attention_aligned_partition<let D : uint, let P : uint, TIter : IKeyIter>(
+void attention_aligned_partition<let D : uint, let P : uint, let Partial : bool, TIter : IKeyIter>(
     Ptr<float, Access.Read> q, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v,
     uint k_stride, uint v_stride, float scale, Ptr<float> output, TIter keys)
 {
     if (P == 4u) {
-        attention_warp_partition<D, false, TIter>(q, k, v, k_stride, v_stride, scale, keys, output);
-    } else if (D <= 128u) {
+        attention_warp_partition<D, Partial, TIter>(q, k, v, k_stride, v_stride, scale, keys, output);
+    } else if (!Partial && D <= 128u) {
         attention_score_tile<D, P * 32u, TIter>(q, k, v, k_stride, v_stride, scale, output, keys);
     }
 }
 
 // Fast partition-parallel path for d_k <= 256 && d_v <= 256 (0 barriers per key on Wave32).
-// Split-KV stores [max, sum of weights, unnormalized values] for the reduction shader.
+// Split-KV stores [max, sum of weights, pad, pad, unnormalized values] for the reduction shader.
 void attention_partition<let P : uint, let Partial : bool, TIter : IKeyIter>(
     Ptr<float, Access.Read> q_ptr, Ptr<CacheScalar, Access.Read> k_head, Ptr<CacheScalar, Access.Read> v_head,
     uint d_k, uint d_v, uint k_row_stride, uint v_row_stride, float scale,
@@ -195,22 +195,22 @@ void attention_partition<let P : uint, let Partial : bool, TIter : IKeyIter>(
 {
     static const uint kWgSize = P << 5u;
     uint kv_len = iter.count();
-    if (!Partial && WaveGetLaneCount() == 32u && kv_len > 0u &&
-        (P == 4u || (kv_len <= kDecodeTileKeys && d_k <= 128u)) &&
+    if (WaveGetLaneCount() == 32u && kv_len > 0u &&
+        (P == 4u || (!Partial && kv_len <= kDecodeTileKeys && d_k <= 128u)) &&
         d_k == d_v && (d_k == 32u || d_k == 64u || d_k == 128u || (d_k == 256u && P == 4u)) &&
         ((k_row_stride | v_row_stride) & 3u) == 0u &&
         is_ptr_aligned16(q_ptr) && is_ptr_aligned16(k_head) && is_ptr_aligned16(v_head)) {
         if (d_k == 32u) {
-            attention_aligned_partition<32u, P, TIter>(
+            attention_aligned_partition<32u, P, Partial, TIter>(
                 q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output, iter);
         } else if (d_k == 64u) {
-            attention_aligned_partition<64u, P, TIter>(
+            attention_aligned_partition<64u, P, Partial, TIter>(
                 q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output, iter);
         } else if (d_k == 128u) {
-            attention_aligned_partition<128u, P, TIter>(
+            attention_aligned_partition<128u, P, Partial, TIter>(
                 q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output, iter);
         } else {
-            attention_warp_partition<256u, false, TIter>(
+            attention_warp_partition<256u, Partial, TIter>(
                 q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, iter, output);
         }
         return;
@@ -320,7 +320,7 @@ void attention_partition<let P : uint, let Partial : bool, TIter : IKeyIter>(
             uint d = lane + (j << 5u);
             float sum = part32_cross_sum<P>((d < d_v) ? (acc[j] * w_p) : 0.0f, tid, part, lane);
             if (part == 0u && d < d_v) {
-                if (Partial) output[2u + d] = sum;
+                if (Partial) output[4u + d] = sum;
                 else output[d] = sum * inv_l;
             }
         }
@@ -465,182 +465,33 @@ void attention_wide_impl<TIter : IKeyIter>(
     }
 }
 
-// Each workgroup computes one half of the output channels (value_slices = 2) for one query head
-// using register-resident online softmax across 8 warps and a single workgroup barrier.
-// Parameterized cleanly over D in {32, 64, 128, 256} (Gemma d=256 uses 2 float4s/lane/slice).
-void attention_decode_slice<let D : uint>(AttentionArgs a, uint head, uint slice,
-                                           DenseRangeIter keys) {
-    static const uint slice_vecs = D / 8u;                      // 4, 8, 16, 32 float4s per half
-    static const uint lanes_per_key = (D == 256u) ? 16u : slice_vecs; // 4, 8, 16, 16
-    static const uint vecs_per_lane = slice_vecs / lanes_per_key;     // 1, 1, 1, 2
-    static const uint keys_per_wg = 256u / lanes_per_key;       // 64, 32, 16, 16
+struct DecodeSdpaSmem : ISdpaSmem {
+    static void storeMeta(uint w, float m, float l) { s_m[w] = m; s_l[w] = l; }
+    static float loadM(uint w) { return s_m[w]; }
+    static float loadL(uint w) { return s_l[w]; }
+    static void storeVal(uint idx, float4 v) { s_value_sums[idx] = v; }
+    static float4 loadVal(uint idx) { return s_value_sums[idx]; }
+}
 
-    uint lane = WaveGetLaneIndex();
-    uint wave = WaveGetWaveIndex();
+void attention_decode_slice<let D : uint>(AttentionArgs a, uint head, uint slice, DenseRangeIter keys) {
+    uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
     uint tid = wave * 32u + lane;
-    uint channel = lane % lanes_per_key;
-    uint key_in_wg = tid / lanes_per_key;
-    uint kv_head = head / (a.n_heads / a.n_kv_heads);
-    Ptr<float4, Access.Read> query = Ptr<float4, Access.Read>(a.q + uint64_t(head) * D);
-    Ptr<CacheScalar> k_cache = a.k_cache + uint64_t(kv_head) * a.k_head_stride;
-    Ptr<CacheScalar> v_cache = a.v_cache + uint64_t(kv_head) * a.v_head_stride;
-
-    float4 q0[vecs_per_lane], q1[vecs_per_lane], acc[vecs_per_lane];
-    [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-        uint c_lo = u * lanes_per_key + channel;
-        q0[u] = load_a16(query + c_lo);
-        q1[u] = load_a16(query + slice_vecs + c_lo);
-        acc[u] = float4(0.0f);
+    uint gqa = a.n_heads / a.n_kv_heads;
+    uint kv_head = head / gqa;
+    bool kv_aliased = (a.k_cache == a.v_cache);
+    Ptr<float, Access.Read> k_new_h = a.k_new;
+    Ptr<float, Access.Read> v_new_h = a.v_new;
+    if (a.k_new != nullptr) {
+        k_new_h = a.k_new + uint64_t(kv_head) * D;
+        v_new_h = kv_aliased ? k_new_h : (a.v_new + uint64_t(kv_head) * D);
     }
-
-    uint current = keys.key_index(keys.len - 1u);
-    bool append = a.k_new != nullptr;
-    Ptr<float, Access.Read> k_new = a.k_new;
-    Ptr<float, Access.Read> v_new = a.v_new;
-    if (append) {
-        k_new = k_new + uint64_t(kv_head) * D;
-        v_new = (a.k_cache == a.v_cache) ? k_new : v_new + uint64_t(kv_head) * D;
-        if (slice == 0u && head % (a.n_heads / a.n_kv_heads) == 0u && tid < D) {
-            k_cache[uint64_t(current) * a.k_row_stride + tid] = CacheScalar(k_new[tid]);
-            if (a.k_cache != a.v_cache) {
-                v_cache[uint64_t(current) * a.v_row_stride + tid] = CacheScalar(v_new[tid]);
-            }
-        }
-    }
-
-    float scale_log2 = a.scale * kLog2E;
-    float m = kNegInf;
-    float l = 0.0f;
-    uint cached_len = append ? (keys.len - 1u) : keys.len;
-    uint t = key_in_wg;
-    for (; t + keys_per_wg < cached_len; t += 2u * keys_per_wg) {
-        uint pos0 = keys.key_index(t);
-        uint pos1 = keys.key_index(t + keys_per_wg);
-        Ptr<CacheVector, Access.Read> kr0 = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos0) * a.k_row_stride);
-        Ptr<CacheVector, Access.Read> kr1 = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos1) * a.k_row_stride);
-        float d0 = 0.0f, d1 = 0.0f;
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            uint c_lo = u * lanes_per_key + channel;
-            d0 += dot(q0[u], load_cache4(kr0 + c_lo)) + dot(q1[u], load_cache4(kr0 + slice_vecs + c_lo));
-            d1 += dot(q0[u], load_cache4(kr1 + c_lo)) + dot(q1[u], load_cache4(kr1 + slice_vecs + c_lo));
-        }
-        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
-            d0 += WaveReadLaneAt(d0, lane ^ step);
-            d1 += WaveReadLaneAt(d1, lane ^ step);
-        }
-        float s0 = d0 * scale_log2;
-        float s1 = d1 * scale_log2;
-        float m_new = max(m, max(s0, s1));
-        float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
-        float p0 = exp2(s0 - m_new);
-        float p1 = exp2(s1 - m_new);
-        l = l * alpha + (p0 + p1);
-        m = m_new;
-        Ptr<CacheVector, Access.Read> vr0 = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos0) * a.v_row_stride);
-        Ptr<CacheVector, Access.Read> vr1 = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos1) * a.v_row_stride);
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            uint v_idx = slice * slice_vecs + u * lanes_per_key + channel;
-            acc[u] = fma(float4(p1), load_cache4(vr1 + v_idx),
-                         fma(float4(p0), load_cache4(vr0 + v_idx), acc[u] * alpha));
-        }
-    }
-    if (t < cached_len) {
-        uint pos = keys.key_index(t);
-        Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_cache + uint64_t(pos) * a.k_row_stride);
-        float dot_qk = 0.0f;
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            uint c_lo = u * lanes_per_key + channel;
-            dot_qk += dot(q0[u], load_cache4(kr + c_lo)) + dot(q1[u], load_cache4(kr + slice_vecs + c_lo));
-        }
-        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
-            dot_qk += WaveReadLaneAt(dot_qk, lane ^ step);
-        }
-        float score = dot_qk * scale_log2;
-        float m_new = max(m, score);
-        float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
-        float p = exp2(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        Ptr<CacheVector, Access.Read> vr = Ptr<CacheVector, Access.Read>(v_cache + uint64_t(pos) * a.v_row_stride);
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            uint v_idx = slice * slice_vecs + u * lanes_per_key + channel;
-            acc[u] = fma(float4(p), load_cache4(vr + v_idx), acc[u] * alpha);
-        }
-    }
-
-    if (append && wave == 0u) {
-        Ptr<float4, Access.Read> k_new4 = Ptr<float4, Access.Read>(k_new);
-        float dot_qk = 0.0f;
-        if (lane < lanes_per_key) {
-            [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-                uint c_lo = u * lanes_per_key + channel;
-                float4 k0 = float4(vector<CacheScalar, 4>(load_a16(k_new4 + c_lo)));
-                float4 k1 = float4(vector<CacheScalar, 4>(load_a16(k_new4 + slice_vecs + c_lo)));
-                dot_qk += dot(q0[u], k0) + dot(q1[u], k1);
-            }
-        }
-        [ForceUnroll] for (uint step = lanes_per_key / 2u; step > 0u; step >>= 1u) {
-            dot_qk += WaveReadLaneAt(dot_qk, lane ^ step);
-        }
-        if (lane < lanes_per_key) {
-            float score = dot_qk * scale_log2;
-            float m_new = max(m, score);
-            float alpha = (l > 0.0f) ? exp2(m - m_new) : 0.0f;
-            float p = exp2(score - m_new);
-            l = l * alpha + p;
-            m = m_new;
-            Ptr<float4, Access.Read> v_new4 = Ptr<float4, Access.Read>(v_new);
-            [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-                uint v_idx = slice * slice_vecs + u * lanes_per_key + channel;
-                float4 vv = float4(vector<CacheScalar, 4>(load_a16(v_new4 + v_idx)));
-                acc[u] = fma(float4(p), vv, acc[u] * alpha);
-            }
-        }
-    }
-
-    [ForceUnroll] for (uint step = lanes_per_key; step < 32u; step <<= 1u) {
-        float om = WaveReadLaneAt(m, lane ^ step);
-        float ol = WaveReadLaneAt(l, lane ^ step);
-        float hi = max(m, om);
-        float fa = (l > 0.0f) ? exp2(m - hi) : 0.0f;
-        float fb = (ol > 0.0f) ? exp2(om - hi) : 0.0f;
-        m = hi;
-        l = l * fa + ol * fb;
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            float4 oa = WaveReadLaneAt(acc[u], lane ^ step);
-            acc[u] = acc[u] * fa + oa * fb;
-        }
-    }
-
-    if (lane == 0u) {
-        s_m[wave] = m;
-        s_l[wave] = l;
-    }
-    if (lane < lanes_per_key) {
-        [ForceUnroll] for (uint u = 0u; u < vecs_per_lane; ++u) {
-            s_value_sums[wave * slice_vecs + u * lanes_per_key + lane] = acc[u];
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (tid < slice_vecs) {
-        float m_tot = kNegInf;
-        [ForceUnroll] for (uint w = 0u; w < 8u; ++w) {
-            m_tot = max(m_tot, s_m[w]);
-        }
-        float l_tot = 0.0f;
-        float4 a_tot = float4(0.0f);
-        [ForceUnroll] for (uint w = 0u; w < 8u; ++w) {
-            float lw = s_l[w];
-            if (lw > 0.0f) {
-                float fb = exp2(s_m[w] - m_tot);
-                l_tot = fma(lw, fb, l_tot);
-                a_tot = fma(float4(fb), s_value_sums[w * slice_vecs + tid], a_tot);
-            }
-        }
-        store_f32x4_maybe_a16(a.y + uint64_t(head) * D + (slice * slice_vecs + tid) * 4u,
-                              (l_tot > 0.0f) ? (a_tot / l_tot) : float4(0.0f));
-    }
+    bool do_store = (slice == 0u) && ((head % gqa) == 0u);
+    sdpa_decode_2slice_core<D, true, false, DecodeSdpaSmem>(
+        a.q + uint64_t(head) * D,
+        a.k_cache + uint64_t(kv_head) * a.k_head_stride,
+        a.v_cache + uint64_t(kv_head) * a.v_head_stride,
+        a.y + uint64_t(head) * D, nullptr, k_new_h, v_new_h, do_store, kv_aliased,
+        a.k_row_stride, a.v_row_stride, a.scale, head, slice, keys, tid, lane, wave);
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
@@ -703,25 +554,6 @@ void vk_attention_splitkv_f32(uniform SplitKvArgs a, uint3 gtid : SV_GroupThread
     }
     DenseRangeIter iter = full.sub_range(sp_start, sp_len);
     uint kvh = h / (a.n_heads / a.n_kv_heads);
-    if (WaveGetLaneCount() == 32u && a.d_k == a.d_v &&
-        (a.d_k == 32u || a.d_k == 64u || a.d_k == 128u || a.d_k == 256u) &&
-        ((a.k_row_stride | a.v_row_stride) & 3u) == 0u && is_ptr_aligned16(a.q) &&
-        is_ptr_aligned16(a.k_cache + uint64_t(kvh) * a.k_head_stride) &&
-        is_ptr_aligned16(a.v_cache + uint64_t(kvh) * a.v_head_stride)) {
-        Ptr<float, Access.Read> q = a.q + uint64_t(h) * a.d_k;
-        Ptr<CacheScalar, Access.Read> k = a.k_cache + uint64_t(kvh) * a.k_head_stride;
-        Ptr<CacheScalar, Access.Read> v = a.v_cache + uint64_t(kvh) * a.v_head_stride;
-        if (a.d_k == 32u) {
-            attention_warp_partition<32u, true, DenseRangeIter>(q, k, v, a.k_row_stride, a.v_row_stride, a.scale, iter, slot_ptr);
-        } else if (a.d_k == 64u) {
-            attention_warp_partition<64u, true, DenseRangeIter>(q, k, v, a.k_row_stride, a.v_row_stride, a.scale, iter, slot_ptr);
-        } else if (a.d_k == 128u) {
-            attention_warp_partition<128u, true, DenseRangeIter>(q, k, v, a.k_row_stride, a.v_row_stride, a.scale, iter, slot_ptr);
-        } else {
-            attention_warp_partition<256u, true, DenseRangeIter>(q, k, v, a.k_row_stride, a.v_row_stride, a.scale, iter, slot_ptr);
-        }
-        return;
-    }
     attention_partition<4u, true, DenseRangeIter>(
         a.q + uint64_t(h) * a.d_k,
         Ptr<CacheScalar, Access.Read>(a.k_cache + uint64_t(kvh) * a.k_head_stride),
@@ -744,57 +576,42 @@ static const uint kMaxKvSplits = 64u;
 groupshared float s_skv_m[kMaxKvSplits];
 groupshared float s_skv_l[kMaxKvSplits];
 
-// A subgroup merges a full set of partitions (up to 64 splits) for one slice of the output head.
-// Consolidates legacy vk_attention_merge64_f32 into the single unified reduce shader.
-void attention_reduce_slice(SplitKvReduceArgs a, uint head, uint slice, uint n_splits) {
+void attention_reduce_slice_wide<let CHUNKS : uint>(SplitKvReduceArgs a, uint head, uint slice) {
     uint lane = WaveGetLaneIndex();
-    if (n_splits == 64u) {
-        Ptr<float, Access.Read> p = a.partials + (uint64_t(head) * 64u + lane) * a.part_stride;
-        float mass[2], high[2];
-        [ForceUnroll] for (uint i = 0u; i < 2u; ++i) {
-            Ptr<float, Access.Read> part = p + uint64_t(i * 32u) * a.part_stride;
-            mass[i] = part[1];
-            high[i] = mass[i] > 0.0f ? part[0] : kNegInf;
-        }
-        float largest = WaveActiveMax(max(high[0], high[1]));
-        float total = 0.0f;
-        float4 value = 0.0f;
-        [ForceUnroll] for (uint i = 0u; i < 2u; ++i) {
-            if (mass[i] > 0.0f) {
-                float factor = exp(high[i] - largest);
-                total += mass[i] * factor;
-                value = fma(float4(factor),
-                            load_f32x4_maybe_a16(p + uint64_t(i * 32u) * a.part_stride + 2u + slice * 4u),
-                            value);
-            }
-        }
-        total = WaveActiveSum(total);
-        value = WaveActiveSum(value);
-        if (lane == 0u) {
-            store_f32x4_maybe_a16(a.out + uint64_t(head) * a.d_v + 4u * slice,
-                                  total > 0.0f ? value / total : float4(0.0f));
-        }
-        return;
+    Ptr<float, Access.Read> p = a.partials + (uint64_t(head) * (CHUNKS * 32u) + lane) * a.part_stride;
+    float mass[CHUNKS], high[CHUNKS];
+    float m_local = kNegInf;
+    [ForceUnroll] for (uint i = 0u; i < CHUNKS; ++i) {
+        Ptr<float, Access.Read> part = p + uint64_t(i * 32u) * a.part_stride;
+        mass[i] = part[1];
+        high[i] = mass[i] > 0.0f ? part[0] : kNegInf;
+        m_local = max(m_local, high[i]);
     }
-    if (n_splits == 32u) {
-        Ptr<float, Access.Read> p = a.partials + (uint64_t(head) * 32u + lane) * a.part_stride;
-        float mass = p[1];
-        float high = mass > 0.0f ? p[0] : kNegInf;
-        float largest = WaveActiveMax(high);
-        float4 value = 0.0f;
-        if (mass > 0.0f) {
-            float weight = exp(high - largest);
-            mass *= weight;
-            value = load_f32x4_maybe_a16(p + 2u + slice * 4u) * weight;
+    float largest = WaveActiveMax(m_local);
+    float total = 0.0f;
+    float4 value = 0.0f;
+    [ForceUnroll] for (uint i = 0u; i < CHUNKS; ++i) {
+        if (mass[i] > 0.0f) {
+            float factor = exp(high[i] - largest);
+            total += mass[i] * factor;
+            value = fma(float4(factor),
+                        load_f32x4_maybe_a16(p + uint64_t(i * 32u) * a.part_stride + 4u + slice * 4u),
+                        value);
         }
-        mass = WaveActiveSum(mass);
-        value = WaveActiveSum(value);
-        if (lane == 0u) {
-            store_f32x4_maybe_a16(a.out + uint64_t(head) * a.d_v + slice * 4u,
-                                  mass > 0.0f ? value / mass : float4(0.0f));
-        }
-        return;
     }
+    total = WaveActiveSum(total);
+    value = WaveActiveSum(value);
+    if (lane == 0u) {
+        store_f32x4_maybe_a16(a.out + uint64_t(head) * a.d_v + 4u * slice,
+                              total > 0.0f ? value / total : float4(0.0f));
+    }
+}
+
+// A subgroup merges a full set of partitions (up to 64 splits) for one slice of the output head.
+void attention_reduce_slice(SplitKvReduceArgs a, uint head, uint slice, uint n_splits) {
+    if (n_splits == 64u) { attention_reduce_slice_wide<2u>(a, head, slice); return; }
+    if (n_splits == 32u) { attention_reduce_slice_wide<1u>(a, head, slice); return; }
+    uint lane = WaveGetLaneIndex();
     uint split = lane / 2u;
     uint channel = slice * 8u + (lane % 2u) * 4u;
     Ptr<float, Access.Read> partial = a.partials + uint64_t(head) * n_splits * a.part_stride;
@@ -812,7 +629,7 @@ void attention_reduce_slice(SplitKvReduceArgs a, uint head, uint slice, uint n_s
     if (mass > 0.0f) {
         float weight = exp(high - largest);
         mass *= weight;
-        acc = load_f32x4_maybe_a16(partial + 2u + channel) * weight;
+        acc = load_f32x4_maybe_a16(partial + 4u + channel) * weight;
     }
     [ForceUnroll] for (uint step = 2u; step < 32u; step <<= 1u) {
         acc += WaveReadLaneAt(acc, lane ^ step);
@@ -870,7 +687,7 @@ void vk_attention_splitkv_reduce_f32(uniform SplitKvReduceArgs a, uint3 gtid : S
         if (l_sp > 0.0f) {
             float w = exp(s_skv_m[sp] - m_all);
             l_all += l_sp * w;
-            acc = fma(a.partials[head_base + uint64_t(sp) * stride64 + 2u + uint64_t(tid)], w, acc);
+            acc = fma(a.partials[head_base + uint64_t(sp) * stride64 + 4u + uint64_t(tid)], w, acc);
         }
     }
     o_ptr[tid] = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
@@ -1015,10 +832,16 @@ void grouped_decode_partition<let Heads : uint, let D : uint>(
             }
             Ptr<float> dst = a.partials + (uint64_t(first_head + wave) * n_splits + split) * a.part_stride;
             if (s == 0u && lane == 0u) { dst[0] = largest; dst[1] = total; }
-            store_f32x4_maybe_a16(dst + 2u + (s * 16u + lane) * 4u, value);
+            store_f32x4_maybe_a16(dst + 4u + (s * 16u + lane) * 4u, value);
         }
         if (s + 1u < kSlabs) GroupMemoryBarrierWithGroupSync();
     }
+}
+
+void dispatch_grouped_dim<let D : uint>(SplitKvArgs a, uint3 gid, uint n_splits, DenseRangeIter keys) {
+    if (a.group_heads == 3u) grouped_decode_partition<3u, D>(a, gid.x, gid.y, n_splits, keys);
+    else if (a.group_heads == 2u) grouped_decode_partition<2u, D>(a, gid.x, gid.y, n_splits, keys);
+    else grouped_decode_partition<4u, D>(a, gid.x, gid.y, n_splits, keys);
 }
 
 [shader("compute")] [numthreads(128, 1, 1)]
@@ -1027,17 +850,9 @@ void vk_attention_grouped_f32(uniform SplitKvArgs a, uint3 gid : SV_GroupID) {
     if (gid.y >= n_splits) return;
     uint pos = cache_step_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter keys = make_dense_range_iter(pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
-    if (a.d_k == 64u) {
-        if (a.group_heads == 3u) grouped_decode_partition<3u, 64u>(a, gid.x, gid.y, n_splits, keys);
-        else if (a.group_heads == 2u) grouped_decode_partition<2u, 64u>(a, gid.x, gid.y, n_splits, keys);
-        else grouped_decode_partition<4u, 64u>(a, gid.x, gid.y, n_splits, keys);
-    } else if (a.d_k == 128u) {
-        if (a.group_heads == 3u) grouped_decode_partition<3u, 128u>(a, gid.x, gid.y, n_splits, keys);
-        else if (a.group_heads == 2u) grouped_decode_partition<2u, 128u>(a, gid.x, gid.y, n_splits, keys);
-        else grouped_decode_partition<4u, 128u>(a, gid.x, gid.y, n_splits, keys);
-    } else {
-        grouped_decode_partition<2u, 256u>(a, gid.x, gid.y, n_splits, keys);
-    }
+    if (a.d_k == 64u) dispatch_grouped_dim<64u>(a, gid, n_splits, keys);
+    else if (a.d_k == 128u) dispatch_grouped_dim<128u>(a, gid, n_splits, keys);
+    else grouped_decode_partition<2u, 256u>(a, gid.x, gid.y, n_splits, keys);
 }
 
 // ============================================================================

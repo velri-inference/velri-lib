@@ -31,6 +31,12 @@ typedef struct {
     const void *readback; /* Snapshot at plan->readback.offset after successful replay and wait. */
 } velri_slot_captured_batch;
 
+typedef struct {
+    void *handle;
+    size_t offset;
+    velri_device_id dev;
+} velri_peer_uva_entry;
+
 struct velri_slot {
     velri_plan *plan;
     velri_state_group *state_group; /* Retained shared or private STATE slab group */
@@ -51,9 +57,7 @@ struct velri_slot {
     velri_slot_captured_batch *captured;
 
     /* Optional zero-copy UVA handles importing a CPU-owned state_group slab for a GPU peer plan. */
-    void **peer_state_uva_handles[VELRI_MAX_DEVICES];
-    size_t *peer_state_uva_offsets[VELRI_MAX_DEVICES];
-    velri_device_id *peer_state_uva_devs[VELRI_MAX_DEVICES];
+    velri_peer_uva_entry *peer_state_uva[VELRI_MAX_DEVICES];
     uint32_t peer_state_uva_counts[VELRI_MAX_DEVICES];
 
     bool needs_reset;

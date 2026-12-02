@@ -17,6 +17,49 @@ static bool validate_attention_dims_scale(velri_builder *b, uint32_t n_heads, ui
     return true;
 }
 
+static bool emit_kv_slice_write(velri_builder *b, velri_device_id dev, velri_tensor src,
+                                velri_tensor cache, uint32_t max_ctx, bool ring_kv,
+                                velri_node_id *out_nid) {
+    velri_op_desc wr = velri_blocks_init_op_desc(VELRI_OP_SLICE_WRITE, 1U, 1U);
+    wr.dynamic_seq = true;
+    wr.inputs[0] = src.view_id;
+    wr.outputs[0] = cache.view_id;
+    wr.attr.slice_write.max_ctx = max_ctx;
+    wr.attr.slice_write.ring_wrap = ring_kv;
+    velri_status st = velri_graph_add_op(b->graph, &wr, dev, out_nid);
+    if (st != VELRI_OK) {
+        velri_b_set_error(b, st);
+        return false;
+    }
+    return true;
+}
+
+static bool emit_sdpa_bmm(velri_builder *b, velri_device_id dev, velri_bmm_layout layout,
+                          velri_tensor a, velri_tensor b_in, velri_tensor out, uint32_t n_heads,
+                          uint32_t n_groups, uint32_t in_dim, uint32_t out_dim, float scale,
+                          uint32_t max_ctx, bool ring_kv, velri_node_id *out_nid) {
+    velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
+    op.dynamic_seq = true;
+    op.inputs[0] = a.view_id;
+    op.inputs[1] = b_in.view_id;
+    op.outputs[0] = out.view_id;
+    op.attr.batched_matmul.layout = layout;
+    op.attr.batched_matmul.n_heads = n_heads;
+    op.attr.batched_matmul.n_groups = n_groups;
+    op.attr.batched_matmul.in_dim = in_dim;
+    op.attr.batched_matmul.out_dim = out_dim;
+    op.attr.batched_matmul.scale = scale;
+    op.attr.batched_matmul.dynamic_kv = true;
+    op.attr.batched_matmul.max_ctx = max_ctx;
+    op.attr.batched_matmul.ring_kv = ring_kv;
+    velri_status st = velri_graph_add_op(b->graph, &op, dev, out_nid);
+    if (st != VELRI_OK) {
+        velri_b_set_error(b, st);
+        return false;
+    }
+    return true;
+}
+
 static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
                               uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim_k,
@@ -78,15 +121,7 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
     velri_node_id first_node = VELRI_INVALID_ID;
     velri_node_id last_node = VELRI_INVALID_ID;
 
-    velri_op_desc k_wr = velri_blocks_init_op_desc(VELRI_OP_SLICE_WRITE, 1U, 1U);
-    k_wr.dynamic_seq = true;
-    k_wr.inputs[0] = k_in.view_id;
-    k_wr.outputs[0] = k_cache.view_id;
-    k_wr.attr.slice_write.max_ctx = eff_max_ctx;
-    k_wr.attr.slice_write.ring_wrap = ring_kv;
-    velri_status st = velri_graph_add_op(b->graph, &k_wr, compute_dev, &first_node);
-    if (st != VELRI_OK) {
-        velri_b_set_error(b, st);
+    if (!emit_kv_slice_write(b, compute_dev, k_in, k_cache, eff_max_ctx, ring_kv, &first_node)) {
         return VELRI_TENSOR_NONE;
     }
 
@@ -95,16 +130,9 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
         v_in.strides[0], k_cache.storage_id, k_cache.byte_offset, k_cache.strides[0],
         k_cache.strides[1], v_cache.storage_id, v_cache.byte_offset, v_cache.strides[0],
         v_cache.strides[1], n_kv_heads, head_dim_k, dv);
-    if (!shared_prefix_kv) {
-        velri_op_desc v_wr = velri_blocks_init_op_desc(VELRI_OP_SLICE_WRITE, 1U, 1U);
-        v_wr.dynamic_seq = true;
-        v_wr.inputs[0] = v_in.view_id;
-        v_wr.outputs[0] = v_cache.view_id;
-        v_wr.attr.slice_write.max_ctx = eff_max_ctx;
-        v_wr.attr.slice_write.ring_wrap = ring_kv;
-        if (!velri_blocks_emit_op_on(b, &v_wr, compute_dev)) {
-            return VELRI_TENSOR_NONE;
-        }
+    if (!shared_prefix_kv &&
+        !emit_kv_slice_write(b, compute_dev, v_in, v_cache, eff_max_ctx, ring_kv, nullptr)) {
+        return VELRI_TENSOR_NONE;
     }
 
     const size_t score_dims[3] = {max_t, (size_t)n_heads, cache_len};
@@ -115,21 +143,9 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
     }
     scores.is_seq_dynamic = true;
 
-    velri_op_desc qk_op = velri_blocks_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
-    qk_op.dynamic_seq = true;
-    qk_op.inputs[0] = q.view_id;
-    qk_op.inputs[1] = k_cache.view_id;
-    qk_op.outputs[0] = scores.view_id;
-    qk_op.attr.batched_matmul.layout = VELRI_BMM_SEQ_NT;
-    qk_op.attr.batched_matmul.n_heads = n_heads;
-    qk_op.attr.batched_matmul.n_groups = n_kv_heads;
-    qk_op.attr.batched_matmul.in_dim = head_dim_k;
-    qk_op.attr.batched_matmul.out_dim = (uint32_t)cache_len;
-    qk_op.attr.batched_matmul.scale = eff_scale;
-    qk_op.attr.batched_matmul.dynamic_kv = true;
-    qk_op.attr.batched_matmul.max_ctx = eff_max_ctx;
-    qk_op.attr.batched_matmul.ring_kv = ring_kv;
-    if (!velri_blocks_emit_op_on(b, &qk_op, compute_dev)) {
+    if (!emit_sdpa_bmm(b, compute_dev, VELRI_BMM_SEQ_NT, q, k_cache, scores, n_heads, n_kv_heads,
+                       head_dim_k, (uint32_t)cache_len, eff_scale, eff_max_ctx, ring_kv,
+                       nullptr)) {
         return VELRI_TENSOR_NONE;
     }
 
@@ -158,23 +174,8 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
         return VELRI_TENSOR_NONE;
     }
 
-    velri_op_desc pv_op = velri_blocks_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
-    pv_op.dynamic_seq = true;
-    pv_op.inputs[0] = scores.view_id;
-    pv_op.inputs[1] = v_cache.view_id;
-    pv_op.outputs[0] = out.view_id;
-    pv_op.attr.batched_matmul.layout = VELRI_BMM_SEQ_NN;
-    pv_op.attr.batched_matmul.n_heads = n_heads;
-    pv_op.attr.batched_matmul.n_groups = n_kv_heads;
-    pv_op.attr.batched_matmul.in_dim = (uint32_t)cache_len;
-    pv_op.attr.batched_matmul.out_dim = dv;
-    pv_op.attr.batched_matmul.scale = 1.0f;
-    pv_op.attr.batched_matmul.dynamic_kv = true;
-    pv_op.attr.batched_matmul.max_ctx = eff_max_ctx;
-    pv_op.attr.batched_matmul.ring_kv = ring_kv;
-    st = velri_graph_add_op(b->graph, &pv_op, compute_dev, &last_node);
-    if (st != VELRI_OK) {
-        velri_b_set_error(b, st);
+    if (!emit_sdpa_bmm(b, compute_dev, VELRI_BMM_SEQ_NN, scores, v_cache, out, n_heads, n_kv_heads,
+                       (uint32_t)cache_len, dv, 1.0f, eff_max_ctx, ring_kv, &last_node)) {
         return VELRI_TENSOR_NONE;
     }
 
@@ -203,7 +204,7 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
     reg.attr.sdpa.max_ctx = eff_max_ctx;
     reg.attr.sdpa.ring_kv = ring_kv;
 
-    st = velri_graph_add_region(b->graph, &reg);
+    velri_status st = velri_graph_add_region(b->graph, &reg);
     if (st != VELRI_OK) {
         velri_b_set_error(b, st);
         return VELRI_TENSOR_NONE;
@@ -292,17 +293,22 @@ static bool validate_attention_common(velri_builder *b, velri_tensor x,
     return true;
 }
 
-static size_t compute_kv_cache_slots(uint32_t max_ctx, uint32_t sliding_window, size_t max_t,
-                                     uint32_t step_hint, bool *out_ring_kv) {
+static size_t resolve_kv_slots(const velri_attention_spec *spec, size_t max_t, bool *out_ring_kv) {
     *out_ring_kv = false;
-    if (sliding_window == 0U || sliding_window >= max_ctx) {
-        return (size_t)max_ctx;
+    if (spec->kv_cache_capacity > 0U) {
+        return (size_t)spec->kv_cache_capacity;
     }
-    size_t step_tokens = (step_hint > 0U && (size_t)step_hint > max_t) ? (size_t)step_hint : max_t;
-    size_t need = (size_t)sliding_window + step_tokens - 1U;
+    if (spec->sliding_window == 0U || spec->sliding_window >= spec->max_ctx) {
+        return (size_t)spec->max_ctx;
+    }
+    size_t step_tokens =
+        (spec->kv_ring_step_tokens > 0U && (size_t)spec->kv_ring_step_tokens > max_t)
+            ? (size_t)spec->kv_ring_step_tokens
+            : max_t;
+    size_t need = (size_t)spec->sliding_window + step_tokens - 1U;
     size_t aligned = (need <= SIZE_MAX - 15U) ? ((need + 15U) & ~(size_t)15U) : need;
-    if (aligned >= (size_t)max_ctx) {
-        return (size_t)max_ctx;
+    if (aligned >= (size_t)spec->max_ctx) {
+        return (size_t)spec->max_ctx;
     }
     *out_ring_kv = true;
     return aligned;
@@ -442,11 +448,7 @@ velri_tensor velri_block_latent_attention(velri_builder *b, velri_tensor x, velr
                                                 spec->n_kv_heads, spec->head_dim, d_lat, true);
 
     bool ring_kv = false;
-    const size_t kv_slots =
-        (spec->kv_cache_capacity > 0U)
-            ? (size_t)spec->kv_cache_capacity
-            : compute_kv_cache_slots(spec->max_ctx, spec->sliding_window, x.dims[0],
-                                     spec->kv_ring_step_tokens, &ring_kv);
+    const size_t kv_slots = resolve_kv_slots(spec, x.dims[0], &ring_kv);
     const size_t dim_h[3] = {kv_slots, 1U, d_lat};
     velri_tensor h_cache = alloc_cache_state(b, prefix, spec->state_prefix, ".h_cache",
                                              spec->kv_cache_scope, VELRI_DTYPE_F32, dim_h);
@@ -575,11 +577,7 @@ velri_tensor velri_block_dense_attention(velri_builder *b, velri_tensor x, const
     }
 
     bool ring_kv = false;
-    const size_t kv_slots =
-        (spec->kv_cache_capacity > 0U)
-            ? (size_t)spec->kv_cache_capacity
-            : compute_kv_cache_slots(spec->max_ctx, spec->sliding_window, x.dims[0],
-                                     spec->kv_ring_step_tokens, &ring_kv);
+    const size_t kv_slots = resolve_kv_slots(spec, x.dims[0], &ring_kv);
     const size_t dim_kv[3] = {kv_slots, spec->n_kv_heads, spec->head_dim};
     const velri_dtype cache_dtype = spec->f16_kv ? VELRI_DTYPE_F16 : act_dtype;
     velri_tensor k_cache = alloc_cache_state(b, prefix, spec->state_prefix, ".k_cache",

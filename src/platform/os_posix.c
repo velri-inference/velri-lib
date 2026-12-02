@@ -262,22 +262,13 @@ static size_t query_process_affinity(cpu_set_t **out_set, size_t *out_bytes) {
     return 0U;
 }
 
-/* Parse `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` into `out_siblings`.
- * Fails closed (returns false) if sysfs is unavailable, malformed, or does not list `cpu`. */
-static bool read_thread_siblings(int cpu, size_t ncpus, size_t mask_bytes,
-                                 cpu_set_t *out_siblings) {
-    if (cpu < 0 || (size_t)cpu >= ncpus) {
-        return false;
-    }
-    char path[96];
-    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
-             cpu);
+/* Parse a Linux cpulist file (e.g. "0-15,32-47") into `out_set`. */
+static bool read_cpu_list_file(const char *path, size_t ncpus, size_t mask_bytes,
+                               cpu_set_t *out_set) {
     FILE *file = fopen(path, "r");
-    if (!file) {
-        return false;
-    }
-    CPU_ZERO_S(mask_bytes, out_siblings);
-    bool found_self = false;
+    if (!file) return false;
+    CPU_ZERO_S(mask_bytes, out_set);
+    bool any = false;
     bool ok = true;
     int separator = EOF;
     do {
@@ -300,14 +291,24 @@ static bool read_thread_siblings(int cpu, size_t ncpus, size_t mask_bytes,
             break;
         }
         for (unsigned i = first; i <= last; ++i) {
-            CPU_SET_S(i, mask_bytes, out_siblings);
-            if ((int)i == cpu) {
-                found_self = true;
-            }
+            CPU_SET_S(i, mask_bytes, out_set);
+            any = true;
         }
     } while (separator == ',');
     fclose(file);
-    return ok && found_self;
+    return ok && any;
+}
+
+/* Parse `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` into `out_siblings`.
+ * Fails closed (returns false) if sysfs is unavailable, malformed, or does not list `cpu`. */
+static bool read_thread_siblings(int cpu, size_t ncpus, size_t mask_bytes,
+                                 cpu_set_t *out_siblings) {
+    if (cpu < 0 || (size_t)cpu >= ncpus) return false;
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list",
+             cpu);
+    return read_cpu_list_file(path, ncpus, mask_bytes, out_siblings) &&
+           CPU_ISSET_S((size_t)cpu, mask_bytes, out_siblings);
 }
 
 /* Enumerate distinct physical cores accessible under `allowed` (one representative CPU per core).
@@ -341,45 +342,6 @@ static size_t collect_physical_cores(const cpu_set_t *allowed, size_t ncpus, siz
     CPU_FREE(visited);
     CPU_FREE(siblings);
     return n_cores;
-}
-
-/* Parse a Linux cpulist file (e.g. "0-15,32-47") into `out_set`. */
-static bool read_cpu_list_file(const char *path, size_t ncpus, size_t mask_bytes,
-                               cpu_set_t *out_set) {
-    FILE *file = fopen(path, "r");
-    if (!file) {
-        return false;
-    }
-    CPU_ZERO_S(mask_bytes, out_set);
-    bool any = false;
-    bool ok = true;
-    int separator = EOF;
-    do {
-        unsigned first = 0U, last = 0U;
-        if (fscanf(file, "%u", &first) != 1) {
-            ok = false;
-            break;
-        }
-        last = first;
-        separator = fgetc(file);
-        if (separator == '-') {
-            if (fscanf(file, "%u", &last) != 1 || last < first) {
-                ok = false;
-                break;
-            }
-            separator = fgetc(file);
-        }
-        if ((size_t)last >= ncpus) {
-            ok = false;
-            break;
-        }
-        for (unsigned i = first; i <= last; ++i) {
-            CPU_SET_S(i, mask_bytes, out_set);
-            any = true;
-        }
-    } while (separator == ',');
-    fclose(file);
-    return ok && any;
 }
 
 /* On hybrid Intel (P+E) CPUs, prefer P-cores from `/sys/devices/cpu_core/cpus` when

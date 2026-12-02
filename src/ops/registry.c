@@ -511,6 +511,29 @@ static velri_status validate_slice_write(const velri_resolved_op *op) {
     return VELRI_OK;
 }
 
+velri_status velri_op_validate_custom_layout(const velri_resolved_op *op) {
+    if (!op || op->num_inputs == 0U || op->num_outputs == 0U ||
+        op->raw.attr.custom.params_size > VELRI_EXT_OP_PARAMS_MAX ||
+        op->outputs[0].rank == 0U || op->outputs[0].dims[0] == 0U ||
+        !fits_u32(op->outputs[0].dims[0])) {
+        return VELRI_ERR_INVALID;
+    }
+    for (uint32_t o = 0U; o < op->num_outputs; ++o) {
+        for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+            if (op->input_present[i] &&
+                velri_tensor_view_overlaps(&op->inputs[i], &op->outputs[o])) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        for (uint32_t o2 = o + 1U; o2 < op->num_outputs; ++o2) {
+            if (velri_tensor_view_overlaps(&op->outputs[o], &op->outputs[o2])) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    }
+    return VELRI_OK;
+}
+
 /* ---- Top-Level Op & Region Validation ---- */
 
 velri_status velri_op_validate(const velri_resolved_op *op) {
@@ -598,30 +621,17 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     }
     case VELRI_OP_SLICE_WRITE:
         return validate_slice_write(op);
-    case VELRI_OP_CUSTOM:
+    case VELRI_OP_CUSTOM: {
+        velri_status cst = velri_op_validate_custom_layout(op);
+        if (cst != VELRI_OK) {
+            return cst;
+        }
         if (!op->ext_op || !op->ext_op->validate_op ||
-            op->raw.attr.custom.params_size > VELRI_EXT_OP_PARAMS_MAX ||
-            op->outputs[0].rank == 0U || op->outputs[0].dims[0] == 0U ||
-            !fits_u32(op->outputs[0].dims[0])) {
+            (op->raw.dynamic_seq && (op->ext_op->flags & VELRI_EXT_OP_FLAG_DYNAMIC_SEQ) == 0U)) {
             return VELRI_ERR_INVALID;
-        }
-        if (op->raw.dynamic_seq && (op->ext_op->flags & VELRI_EXT_OP_FLAG_DYNAMIC_SEQ) == 0U) {
-            return VELRI_ERR_INVALID;
-        }
-        for (uint32_t o = 0U; o < op->num_outputs; ++o) {
-            for (uint32_t i = 0U; i < op->num_inputs; ++i) {
-                if (op->input_present[i] &&
-                    velri_tensor_view_overlaps(&op->inputs[i], &op->outputs[o])) {
-                    return VELRI_ERR_INVALID;
-                }
-            }
-            for (uint32_t o2 = o + 1U; o2 < op->num_outputs; ++o2) {
-                if (velri_tensor_view_overlaps(&op->outputs[o], &op->outputs[o2])) {
-                    return VELRI_ERR_INVALID;
-                }
-            }
         }
         return op->ext_op->validate_op(op, op->ext_op->user_data);
+    }
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

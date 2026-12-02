@@ -34,47 +34,46 @@ velri_buffer_binding velri_slot_resolve_storage_binding_for_dev(const velri_slot
     }
 
     case VELRI_ARENA_STATE: {
-        const velri_slab_list *sl = &slot->state_group->slabs[ps->device_id];
+        const velri_slab_entry *se = &slot->state_group->slabs[ps->device_id].entries[ps->slab_idx];
         if (consumer_dev == ps->device_id) {
             if (de->caps.is_host_memory) {
-                b.mem_handle =
-                    sl->host_ptrs ? sl->host_ptrs[ps->slab_idx] : sl->handles[ps->slab_idx];
+                b.mem_handle = se->host_ptr ? se->host_ptr : se->handle;
                 b.is_host_ptr = true;
             } else {
-                b.mem_handle = sl->handles[ps->slab_idx];
+                b.mem_handle = se->handle;
                 b.is_host_ptr = false;
             }
             b.byte_offset = ps->arena_offset + view_byte_offset;
-            b.byte_size = sl->bytes[ps->slab_idx];
+            b.byte_size = se->bytes;
             return b;
         }
         /* Zero-copy UVA access to a host-memory STATE slab from a direct-access accelerator. */
-        if (sl->owner_devs && sl->owner_devs[ps->slab_idx] == consumer_dev) {
-            b.mem_handle = sl->handles[ps->slab_idx];
+        if (se->owner_dev == consumer_dev) {
+            b.mem_handle = se->handle;
             b.byte_offset = ps->arena_offset + view_byte_offset;
-            b.byte_size = sl->bytes[ps->slab_idx];
+            b.byte_size = se->bytes;
             b.is_host_ptr = false;
             return b;
         }
-        if (slot->peer_state_uva_handles[ps->device_id] &&
-            ps->slab_idx < slot->peer_state_uva_counts[ps->device_id] &&
-            slot->peer_state_uva_handles[ps->device_id][ps->slab_idx] &&
-            slot->peer_state_uva_devs[ps->device_id][ps->slab_idx] == consumer_dev) {
-            size_t base_off = slot->peer_state_uva_offsets[ps->device_id][ps->slab_idx];
-            b.mem_handle = slot->peer_state_uva_handles[ps->device_id][ps->slab_idx];
-            b.byte_offset = base_off + ps->arena_offset + view_byte_offset;
-            b.byte_size = base_off + sl->bytes[ps->slab_idx];
-            b.is_host_ptr = false;
-            return b;
+        if (slot->peer_state_uva[ps->device_id] &&
+            ps->slab_idx < slot->peer_state_uva_counts[ps->device_id]) {
+            const velri_peer_uva_entry *pu = &slot->peer_state_uva[ps->device_id][ps->slab_idx];
+            if (pu->handle && pu->dev == consumer_dev) {
+                b.mem_handle = pu->handle;
+                b.byte_offset = pu->offset + ps->arena_offset + view_byte_offset;
+                b.byte_size = pu->offset + se->bytes;
+                b.is_host_ptr = false;
+                return b;
+            }
         }
         return b;
     }
 
     case VELRI_ARENA_WEIGHT: {
-        const velri_slab_list *wsl = &plan->weight_slabs[ps->device_id];
-        b.mem_handle = wsl->handles[ps->slab_idx];
+        const velri_slab_entry *wse = &plan->weight_slabs[ps->device_id].entries[ps->slab_idx];
+        b.mem_handle = wse->handle;
         b.byte_offset = ps->arena_offset + view_byte_offset;
-        b.byte_size = wsl->bytes[ps->slab_idx];
+        b.byte_size = wse->bytes;
         b.is_host_ptr = false;
         return b;
     }
@@ -201,16 +200,13 @@ static velri_status validate_dynamic_params(const velri_plan *plan,
                 return VELRI_ERR_INVALID;
             }
         }
-        if (b->has_rope_dyn || b->has_rope_static || b->has_gather_dyn || b->has_gather_static) {
+        if (b->pos_tbl.has_dyn || b->pos_tbl.has_static) {
             size_t max_pos = 0U;
             st = velri_step_paged_max_pos_end(params, &max_pos);
             if (st != VELRI_OK) {
                 return st;
             }
-            if (b->has_rope_dyn && max_pos > b->min_rope_dyn_pos_limit) {
-                return VELRI_ERR_INVALID;
-            }
-            if (b->has_gather_dyn && max_pos > b->min_gather_dyn_pos_limit) {
+            if (b->pos_tbl.has_dyn && max_pos > b->pos_tbl.min_dyn_limit) {
                 return VELRI_ERR_INVALID;
             }
         }
@@ -241,53 +237,29 @@ static velri_status validate_dynamic_params(const velri_plan *plan,
         }
     }
 
-    if (b->has_rope_dyn) {
+    const velri_pos_tbl_bounds *pt = &b->pos_tbl;
+    if (pt->has_dyn) {
         if (params->has_pos_offset && params->has_seq_len) {
             size_t end_pos = 0U;
             if (velri_add_overflow_size(params->pos_offset_override, params->seq_len_override,
                                         &end_pos)) {
                 return VELRI_ERR_OVERFLOW;
             }
-            if (end_pos > b->min_rope_dyn_pos_limit) {
+            if (end_pos > pt->min_dyn_limit) {
                 return VELRI_ERR_INVALID;
             }
         } else if (params->has_pos_offset) {
-            if (params->pos_offset_override > b->min_rope_dyn_pos_static_rows_slack) {
+            if (params->pos_offset_override > pt->min_dyn_pos_static_rows_slack) {
                 return VELRI_ERR_INVALID;
             }
         } else if (params->has_seq_len) {
-            if (params->seq_len_override > b->min_rope_dyn_static_pos_slack) {
+            if (params->seq_len_override > pt->min_dyn_static_pos_slack) {
                 return VELRI_ERR_INVALID;
             }
         }
     }
-    if (b->has_rope_static && params->has_pos_offset &&
-        params->pos_offset_override > b->min_rope_static_pos_slack) {
-        return VELRI_ERR_INVALID;
-    }
-
-    if (b->has_gather_dyn) {
-        if (params->has_pos_offset && params->has_seq_len) {
-            size_t end_pos = 0U;
-            if (velri_add_overflow_size(params->pos_offset_override, params->seq_len_override,
-                                        &end_pos)) {
-                return VELRI_ERR_OVERFLOW;
-            }
-            if (end_pos > b->min_gather_dyn_pos_limit) {
-                return VELRI_ERR_INVALID;
-            }
-        } else if (params->has_pos_offset) {
-            if (params->pos_offset_override > b->min_gather_dyn_pos_static_rows_slack) {
-                return VELRI_ERR_INVALID;
-            }
-        } else if (params->has_seq_len) {
-            if (params->seq_len_override > b->min_gather_dyn_static_pos_slack) {
-                return VELRI_ERR_INVALID;
-            }
-        }
-    }
-    if (b->has_gather_static && params->has_pos_offset &&
-        params->pos_offset_override > b->min_gather_static_pos_slack) {
+    if (pt->has_static && params->has_pos_offset &&
+        params->pos_offset_override > pt->min_static_pos_slack) {
         return VELRI_ERR_INVALID;
     }
 

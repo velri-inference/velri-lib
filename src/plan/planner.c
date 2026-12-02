@@ -177,8 +177,8 @@ void velri_plan_release(velri_plan *plan) {
                 velri_device_entry *de = &plan->ctx->devices[d];
                 velri_slab_list *wsl = &plan->weight_slabs[d];
                 for (uint32_t s = 0U; s < wsl->count; ++s) {
-                    if (wsl->handles[s]) {
-                        de->vt->free(de->dev, wsl->handles[s]);
+                    if (wsl->entries[s].handle) {
+                        de->vt->free(de->dev, wsl->entries[s].handle);
                     }
                 }
             }

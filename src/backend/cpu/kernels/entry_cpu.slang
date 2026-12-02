@@ -29,60 +29,29 @@ import flash_sdpa;
 #define VELRI_NR_F64 4
 #endif
 #define VSYM(name) VELRI_CAT(VELRI_CAT(velri_slang_, VELRI_ISA), VELRI_CAT(_, name))
+#define VELRI_EXPORT(name) [DllExport] export __extern_cpp void VSYM(name)
+
+static const uint kAttnBKSmall = (VELRI_NR_F32 >= 64) ? 64u : ((VELRI_NR_F32 >= 32) ? 32u : 16u);
 
 // ---- Linear (GEMV + L1-Packed BLIS Outer-Product GEMM) ----
 
-[DllExport] export __extern_cpp void VSYM(linear_f32)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint ws,
-    Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
-{
-    linear_slice_cpu<VELRI_MR, VELRI_NR_F32, ElemF32, ElemF32, ElemF32, EpBias>(
-        x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags),
-        scratch, (flags & kLinearFlagStreamWeights) != 0u, (flags & kLinearFlagAlignedWeights) != 0u);
-}
+#define EXPORT_LINEAR(NAME, TX, TW, EX, EW)                                                        \
+    VELRI_EXPORT(NAME)(Ptr<TX, Access.Read> x, uint xs, Ptr<TW, Access.Read> w, uint ws,           \
+                       Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,            \
+                       uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch) {         \
+        linear_slice_cpu<VELRI_MR, VELRI_NR_F32, EX, EW>(                                          \
+            x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags), \
+            scratch, (flags & kLinearFlagStreamWeights) != 0u,                                     \
+            (flags & kLinearFlagAlignedWeights) != 0u);                                            \
+    }
 
-[DllExport] export __extern_cpp void VSYM(linear_f16_f32)(
-    Ptr<ElemF16.Storage, Access.Read> x, uint xs, Ptr<ElemF16.Storage, Access.Read> w, uint ws,
-    Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
-{
-    linear_slice_cpu<VELRI_MR, VELRI_NR_F32, ElemF16, ElemF16, ElemF32, EpBias>(
-        x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags),
-        scratch, (flags & kLinearFlagStreamWeights) != 0u, (flags & kLinearFlagAlignedWeights) != 0u);
-}
+EXPORT_LINEAR(linear_f32, float, float, LinF32, LinF32)
+EXPORT_LINEAR(linear_f16_f32, ElemF16.Storage, ElemF16.Storage, LinF16, LinF16)
+EXPORT_LINEAR(linear_bf16_f32, uint16_t, uint16_t, LinBF16, LinBF16)
+EXPORT_LINEAR(linear_f32x_f16w, float, ElemF16.Storage, LinF32, LinF16)
+EXPORT_LINEAR(linear_f32x_bf16w, float, uint16_t, LinF32, LinBF16)
 
-[DllExport] export __extern_cpp void VSYM(linear_bf16_f32)(
-    Ptr<uint16_t, Access.Read> x, uint xs, Ptr<uint16_t, Access.Read> w, uint ws,
-    Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
-{
-    linear_slice_cpu<VELRI_MR, VELRI_NR_F32, ElemBF16, ElemBF16, ElemF32, EpBias>(
-        x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags),
-        scratch, (flags & kLinearFlagStreamWeights) != 0u, (flags & kLinearFlagAlignedWeights) != 0u);
-}
-
-[DllExport] export __extern_cpp void VSYM(linear_f32x_f16w)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<ElemF16.Storage, Access.Read> w, uint ws,
-    Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
-{
-    linear_slice_cpu<VELRI_MR, VELRI_NR_F32, ElemF32, ElemF16, ElemF32, EpBias>(
-        x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags),
-        scratch, (flags & kLinearFlagStreamWeights) != 0u, (flags & kLinearFlagAlignedWeights) != 0u);
-}
-
-[DllExport] export __extern_cpp void VSYM(linear_f32x_bf16w)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<uint16_t, Access.Read> w, uint ws,
-    Ptr<float, Access.Read> bias, uint flags, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
-{
-    linear_slice_cpu<VELRI_MR, VELRI_NR_F32, ElemF32, ElemBF16, ElemF32, EpBias>(
-        x, xs, w, ws, y, ys, r0, r1, c0, c1, k, make_epilogue_params(bias, bias, bias, flags),
-        scratch, (flags & kLinearFlagStreamWeights) != 0u, (flags & kLinearFlagAlignedWeights) != 0u);
-}
-
-[DllExport] export __extern_cpp void VSYM(linear_f64)(
+VELRI_EXPORT(linear_f64)(
     Ptr<double, Access.Read> x, uint xs, Ptr<double, Access.Read> w, uint ws,
     Ptr<double, Access.Read> bias, uint flags, Ptr<double> y, uint ys,
     uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch)
@@ -94,28 +63,17 @@ import flash_sdpa;
 
 // ---- Normalization ----
 
-[DllExport] export __extern_cpp void VSYM(rmsnorm_f32)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
-    Ptr<float> y, uint ys, uint r0, uint r1, uint dim, float eps, uint unit_offset)
-{
-    rmsnorm_rows_cpu<ElemF32, ElemF32>(x, xs, w, has_w, y, ys, r0, r1, dim, eps, unit_offset);
-}
+#define EXPORT_RMSNORM(NAME, T, E)                                                                 \
+    VELRI_EXPORT(NAME)(Ptr<T, Access.Read> x, uint xs, Ptr<T, Access.Read> w, uint has_w,          \
+                       Ptr<T> y, uint ys, uint r0, uint r1, uint dim, float eps, uint uo) {        \
+        rmsnorm_rows_cpu<E, E>(x, xs, w, has_w, y, ys, r0, r1, dim, eps, uo);                      \
+    }
 
-[DllExport] export __extern_cpp void VSYM(rmsnorm_bf16)(
-    Ptr<uint16_t, Access.Read> x, uint xs, Ptr<uint16_t, Access.Read> w, uint has_w,
-    Ptr<uint16_t> y, uint ys, uint r0, uint r1, uint dim, float eps, uint unit_offset)
-{
-    rmsnorm_rows_cpu<ElemBF16, ElemBF16>(x, xs, w, has_w, y, ys, r0, r1, dim, eps, unit_offset);
-}
+EXPORT_RMSNORM(rmsnorm_f32, float, ElemF32)
+EXPORT_RMSNORM(rmsnorm_bf16, uint16_t, ElemBF16)
+EXPORT_RMSNORM(rmsnorm_f16, ElemF16.Storage, ElemF16)
 
-[DllExport] export __extern_cpp void VSYM(rmsnorm_f16)(
-    Ptr<ElemF16.Storage, Access.Read> x, uint xs, Ptr<ElemF16.Storage, Access.Read> w, uint has_w,
-    Ptr<ElemF16.Storage> y, uint ys, uint r0, uint r1, uint dim, float eps, uint unit_offset)
-{
-    rmsnorm_rows_cpu<ElemF16, ElemF16>(x, xs, w, has_w, y, ys, r0, r1, dim, eps, unit_offset);
-}
-
-[DllExport] export __extern_cpp void VSYM(fused_add_rmsnorm_f32)(
+VELRI_EXPORT(fused_add_rmsnorm_f32)(
     Ptr<float> res, uint rs, Ptr<float, Access.Read> x, uint xs,
     Ptr<float, Access.Read> w, uint has_w, Ptr<float> y, uint ys,
     uint r0, uint r1, uint dim, float eps, uint unit_offset)
@@ -123,7 +81,7 @@ import flash_sdpa;
     fused_add_rmsnorm_rows_cpu(res, rs, x, xs, w, has_w, y, ys, r0, r1, dim, eps, unit_offset);
 }
 
-[DllExport] export __extern_cpp void VSYM(rms_quant_f32)(
+VELRI_EXPORT(rms_quant_f32)(
     Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
     Ptr<float> y, uint ys, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
     uint r0, uint r1, uint dim, float eps, uint unit_offset)
@@ -131,7 +89,7 @@ import flash_sdpa;
     rms_quant_rows_cpu(x, xs, w, has_w, y, ys, xi8, xi8s, scale_out, r0, r1, dim, eps, unit_offset);
 }
 
-[DllExport] export __extern_cpp void VSYM(add_rms_quant_f32)(
+VELRI_EXPORT(add_rms_quant_f32)(
     Ptr<float> res, uint rs, Ptr<float, Access.Read> delta, uint ds,
     Ptr<float, Access.Read> w, uint has_w, Ptr<float> y, uint ys,
     Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
@@ -141,7 +99,7 @@ import flash_sdpa;
                            r0, r1, dim, eps, unit_offset);
 }
 
-[DllExport] export __extern_cpp void VSYM(layernorm_f32)(
+VELRI_EXPORT(layernorm_f32)(
     Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
     Ptr<float, Access.Read> b, uint has_b, Ptr<float> y, uint ys,
     uint r0, uint r1, uint dim, float eps)
@@ -149,7 +107,7 @@ import flash_sdpa;
     layernorm_rows_cpu(x, xs, w, has_w, b, has_b, y, ys, r0, r1, dim, eps);
 }
 
-[DllExport] export __extern_cpp void VSYM(layernorm_quant_f32)(
+VELRI_EXPORT(layernorm_quant_f32)(
     Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
     Ptr<float, Access.Read> b, uint has_b, Ptr<float> y, uint ys,
     Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
@@ -161,69 +119,32 @@ import flash_sdpa;
 
 // ---- RoPE ----
 
-[DllExport] export __extern_cpp void VSYM(rope_f32)(
-    Ptr<float, Access.Read> x, uint tsx, uint hsx,
-    Ptr<float, Access.Read> cos_tbl, Ptr<float, Access.Read> sin_tbl,
-    Ptr<float> y, uint tsy, uint hsy,
-    uint t0, uint t1, uint n_heads, uint head_dim, uint rotary_dim,
-    uint pos_offset, uint mode)
-{
-    rope_tokens_cpu<ElemF32>(x, tsx, hsx, cos_tbl, sin_tbl, y, tsy, hsy,
-                             t0, t1, n_heads, head_dim, rotary_dim, pos_offset, mode);
-}
+#define EXPORT_ROPE(NAME, T, E)                                                                    \
+    VELRI_EXPORT(NAME)(Ptr<T, Access.Read> x, uint tsx, uint hsx, Ptr<float, Access.Read> ct,      \
+                       Ptr<float, Access.Read> st, Ptr<T> y, uint tsy, uint hsy, uint t0, uint t1, \
+                       uint nh, uint hd, uint rd, uint pos_offset, uint mode) {                    \
+        rope_tokens_cpu<E>(x, tsx, hsx, ct, st, y, tsy, hsy, t0, t1, nh, hd, rd, pos_offset, mode);\
+    }
 
-[DllExport] export __extern_cpp void VSYM(rope_bf16)(
-    Ptr<uint16_t, Access.Read> x, uint tsx, uint hsx,
-    Ptr<float, Access.Read> cos_tbl, Ptr<float, Access.Read> sin_tbl,
-    Ptr<uint16_t> y, uint tsy, uint hsy,
-    uint t0, uint t1, uint n_heads, uint head_dim, uint rotary_dim,
-    uint pos_offset, uint mode)
-{
-    rope_tokens_cpu<ElemBF16>(x, tsx, hsx, cos_tbl, sin_tbl, y, tsy, hsy,
-                              t0, t1, n_heads, head_dim, rotary_dim, pos_offset, mode);
-}
+EXPORT_ROPE(rope_f32, float, ElemF32)
+EXPORT_ROPE(rope_bf16, uint16_t, ElemBF16)
 
 // ---- Activations, GatedMLP, Softmax, Vector Math, FWHT, Row Quantization ----
 
-[DllExport] export __extern_cpp void VSYM(activation_silu_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActSiLU>(x, y, i0, i1, clamp_limit);
-}
+#define EXPORT_ACT(NAME, ACT)                                                                      \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float lim) {     \
+        activation_cpu<ACT>(x, y, i0, i1, lim);                                                    \
+    }
 
-[DllExport] export __extern_cpp void VSYM(activation_gelu_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActGeluTanh>(x, y, i0, i1, clamp_limit);
-}
+EXPORT_ACT(activation_silu_f32, ActSiLU)
+EXPORT_ACT(activation_gelu_f32, ActGeluTanh)
+EXPORT_ACT(activation_gelu_exact_f32, ActGeluExact)
+EXPORT_ACT(activation_relu_f32, ActReLU)
+EXPORT_ACT(activation_relu2_f32, ActReLU2)
+EXPORT_ACT(activation_identity_f32, ActIdentity)
 
-[DllExport] export __extern_cpp void VSYM(activation_gelu_exact_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActGeluExact>(x, y, i0, i1, clamp_limit);
-}
-
-[DllExport] export __extern_cpp void VSYM(activation_relu_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActReLU>(x, y, i0, i1, clamp_limit);
-}
-
-[DllExport] export __extern_cpp void VSYM(activation_relu2_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActReLU2>(x, y, i0, i1, clamp_limit);
-}
-
-[DllExport] export __extern_cpp void VSYM(activation_identity_f32)(
-    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
-{
-    activation_cpu<ActIdentity>(x, y, i0, i1, clamp_limit);
-}
-
-[DllExport] export __extern_cpp void VSYM(mask_scores_f32)(
-    Ptr<float, Access.Read> x, uint tsx, uint hsx,
-    Ptr<float> y, uint tsy, uint hsy,
+VELRI_EXPORT(mask_scores_f32)(
+    Ptr<float, Access.Read> x, uint tsx, uint hsx, Ptr<float> y, uint tsy, uint hsy,
     uint t0, uint t1, uint n_heads, uint kv_pos, uint kv_end, uint total_kv,
     uint sliding_window, uint causal)
 {
@@ -231,56 +152,56 @@ import flash_sdpa;
                     sliding_window, causal);
 }
 
-[DllExport] export __extern_cpp void VSYM(gated_silu_f32)(
-    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    Ptr<float> up_out, uint i0, uint i1, float clamp_limit)
-{
-    gated_mlp_cpu<ActSiLU>(gate, up, y, up_out, i0, i1, clamp_limit);
-}
+#define EXPORT_GATED(NAME, ACT)                                                                    \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,     \
+                       Ptr<float> up_out, uint i0, uint i1, float clamp_limit) {                   \
+        gated_mlp_cpu<ACT>(gate, up, y, up_out, i0, i1, clamp_limit);                              \
+    }
+#define EXPORT_GATED_QUANT(NAME, ACT)                                                              \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,     \
+                       Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,        \
+                       uint r0, uint r1, uint cols, float clamp_limit) {                           \
+        gated_act_quant_rows_cpu<ACT>(gate, up, y, up_out, xi8, xi8s, scale_out,                   \
+                                      r0, r1, cols, clamp_limit);                                  \
+    }
 
-[DllExport] export __extern_cpp void VSYM(gated_gelu_f32)(
-    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    Ptr<float> up_out, uint i0, uint i1, float clamp_limit)
-{
-    gated_mlp_cpu<ActGeluTanh>(gate, up, y, up_out, i0, i1, clamp_limit);
-}
+EXPORT_GATED(gated_silu_f32, ActSiLU)
+EXPORT_GATED(gated_gelu_f32, ActGeluTanh)
+EXPORT_GATED_QUANT(gated_silu_quant_f32, ActSiLU)
+EXPORT_GATED_QUANT(gated_gelu_quant_f32, ActGeluTanh)
 
-[DllExport] export __extern_cpp void VSYM(softmax_f32)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<float> y, uint ys,
-    uint r0, uint r1, uint cols)
+VELRI_EXPORT(softmax_f32)(
+    Ptr<float, Access.Read> x, uint xs, Ptr<float> y, uint ys, uint r0, uint r1, uint cols)
 {
     softmax_rows_cpu(x, xs, y, ys, r0, r1, cols);
 }
 
-[DllExport] export __extern_cpp void VSYM(softmax_chunk_stats_f32)(
-    Ptr<float, Access.Read> xr, uint c0, uint c1,
-    Ptr<float> out_max, Ptr<float> out_sum)
+VELRI_EXPORT(softmax_chunk_stats_f32)(
+    Ptr<float, Access.Read> xr, uint c0, uint c1, Ptr<float> out_max, Ptr<float> out_sum)
 {
     softmax_chunk_stats_cpu(xr, c0, c1, out_max, out_sum);
 }
 
-[DllExport] export __extern_cpp void VSYM(softmax_chunk_norm_f32)(
-    Ptr<float, Access.Read> xr, Ptr<float> yr, uint c0, uint c1,
-    float global_max, float inv_sum)
+VELRI_EXPORT(softmax_chunk_norm_f32)(
+    Ptr<float, Access.Read> xr, Ptr<float> yr, uint c0, uint c1, float global_max, float inv_sum)
 {
     softmax_chunk_norm_cpu(xr, yr, c0, c1, global_max, inv_sum);
 }
 
-[DllExport] export __extern_cpp void VSYM(vec_axpby_f32)(
+VELRI_EXPORT(vec_axpby_f32)(
     float alpha, Ptr<float, Access.Read> a, float beta, Ptr<float, Access.Read> b,
     Ptr<float> y, uint i0, uint i1)
 {
     axpby_cpu(alpha, a, beta, b, y, i0, i1);
 }
 
-[DllExport] export __extern_cpp void VSYM(vec_mul_f32)(
-    Ptr<float, Access.Read> a, Ptr<float, Access.Read> b, Ptr<float> y,
-    uint i0, uint i1)
+VELRI_EXPORT(vec_mul_f32)(
+    Ptr<float, Access.Read> a, Ptr<float, Access.Read> b, Ptr<float> y, uint i0, uint i1)
 {
     mul_cpu(a, b, y, i0, i1);
 }
 
-[DllExport] export __extern_cpp void VSYM(fwht_f32)(
+VELRI_EXPORT(fwht_f32)(
     Ptr<float, Access.Read> x, uint xs, Ptr<uint8_t, Access.Read> suh, uint suh_mode,
     Ptr<float> y, uint ys, uint r0, uint r1, uint cols, uint block_size)
 {
@@ -293,321 +214,99 @@ import flash_sdpa;
     }
 }
 
-[DllExport] export __extern_cpp void VSYM(quantize_row_f32_i8)(
+VELRI_EXPORT(quantize_row_f32_i8)(
     Ptr<float, Access.Read> x, uint xs, Ptr<int8_t> xi8, uint xi8s,
     Ptr<float> scale_out, uint r0, uint r1, uint cols)
 {
     quantize_rows_f32_i8_cpu(x, xs, xi8, xi8s, scale_out, r0, r1, cols);
 }
 
-[DllExport] export __extern_cpp void VSYM(gated_silu_quant_f32)(
-    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
-    uint r0, uint r1, uint cols, float clamp_limit)
-{
-    gated_act_quant_rows_cpu<ActSiLU>(gate, up, y, up_out, xi8, xi8s, scale_out,
-                                      r0, r1, cols, clamp_limit);
-}
-
-[DllExport] export __extern_cpp void VSYM(gated_gelu_quant_f32)(
-    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
-    uint r0, uint r1, uint cols, float clamp_limit)
-{
-    gated_act_quant_rows_cpu<ActGeluTanh>(gate, up, y, up_out, xi8, xi8s, scale_out,
-                                          r0, r1, cols, clamp_limit);
-}
-
 // ---- Embedding, CopyLastRow, KV Append, Attention, and Batched Linear ----
 
-[DllExport] export __extern_cpp void VSYM(embedding_f32)(
-    Ptr<float, Access.Read> table, uint table_stride,
-    Ptr<int32_t, Access.Read> ids, uint has_ids,
-    uint vocab, uint pos_offset,
-    Ptr<float> out, uint out_stride,
-    uint r0, uint r1, uint dim)
-{
-    embedding_rows_cpu<ElemF32>(table, table_stride, ids, has_ids, vocab, pos_offset,
-                                out, out_stride, r0, r1, dim);
-}
+#define EXPORT_EMBED(NAME, T, E)                                                                   \
+    VELRI_EXPORT(NAME)(Ptr<T, Access.Read> table, uint ts, Ptr<int32_t, Access.Read> ids,          \
+                       uint has_ids, uint vocab, uint pos_offset, Ptr<float> out, uint os,         \
+                       uint r0, uint r1, uint dim) {                                               \
+        embedding_rows_cpu<E>(table, ts, ids, has_ids, vocab, pos_offset, out, os, r0, r1, dim);   \
+    }
 
-[DllExport] export __extern_cpp void VSYM(embedding_f16_f32)(
-    Ptr<ElemF16.Storage, Access.Read> table, uint table_stride,
-    Ptr<int32_t, Access.Read> ids, uint has_ids,
-    uint vocab, uint pos_offset,
-    Ptr<float> out, uint out_stride,
-    uint r0, uint r1, uint dim)
-{
-    embedding_rows_cpu<ElemF16>(table, table_stride, ids, has_ids, vocab, pos_offset,
-                                out, out_stride, r0, r1, dim);
-}
+EXPORT_EMBED(embedding_f32, float, ElemF32)
+EXPORT_EMBED(embedding_f16_f32, ElemF16.Storage, ElemF16)
+EXPORT_EMBED(embedding_bf16_f32, uint16_t, ElemBF16)
 
-[DllExport] export __extern_cpp void VSYM(embedding_bf16_f32)(
-    Ptr<uint16_t, Access.Read> table, uint table_stride,
-    Ptr<int32_t, Access.Read> ids, uint has_ids,
-    uint vocab, uint pos_offset,
-    Ptr<float> out, uint out_stride,
-    uint r0, uint r1, uint dim)
-{
-    embedding_rows_cpu<ElemBF16>(table, table_stride, ids, has_ids, vocab, pos_offset,
-                                 out, out_stride, r0, r1, dim);
-}
-
-[DllExport] export __extern_cpp void VSYM(copy_last_row_f32)(
-    Ptr<float, Access.Read> x, uint x_stride,
-    Ptr<float> y, uint src_row, uint dim)
+VELRI_EXPORT(copy_last_row_f32)(
+    Ptr<float, Access.Read> x, uint x_stride, Ptr<float> y, uint src_row, uint dim)
 {
     copy_last_row_cpu(x, x_stride, y, src_row, dim);
 }
 
-[DllExport] export __extern_cpp void VSYM(kv_append_f32)(
-    Ptr<float, Access.Read> k_in, uint k_stride,
-    Ptr<float, Access.Read> v_in, uint v_stride,
-    Ptr<float> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float> v_cache, uint v_head_stride, uint v_row_stride,
-    uint same_kv_cache, uint kvh0, uint kvh1,
-    uint active_t, uint kv_pos, uint d_k, uint d_v, uint ring_cap)
-{
-    kv_append_cpu<ElemF32>(k_in, k_stride, v_in, v_stride,
-                           k_cache, k_head_stride, k_row_stride,
-                           v_cache, v_head_stride, v_row_stride,
-                           same_kv_cache, kvh0, kvh1, active_t, kv_pos, d_k, d_v, ring_cap);
-}
+#define EXPORT_KV_APPEND(NAME, T, E)                                                               \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> k_in, uint ks, Ptr<float, Access.Read> v_in,        \
+                       uint vs, Ptr<T> kc, uint khs, uint krs, Ptr<T> vc, uint vhs, uint vrs,      \
+                       uint same_kv, uint kvh0, uint kvh1, uint active_t, uint kv_pos,             \
+                       uint d_k, uint d_v, uint ring_cap) {                                        \
+        kv_append_cpu<E>(k_in, ks, v_in, vs, kc, khs, krs, vc, vhs, vrs,                           \
+                         same_kv, kvh0, kvh1, active_t, kv_pos, d_k, d_v, ring_cap);               \
+    }
 
-[DllExport] export __extern_cpp void VSYM(kv_append_f16kv)(
-    Ptr<float, Access.Read> k_in, uint k_stride,
-    Ptr<float, Access.Read> v_in, uint v_stride,
-    Ptr<ElemF16.Storage> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage> v_cache, uint v_head_stride, uint v_row_stride,
-    uint same_kv_cache, uint kvh0, uint kvh1,
-    uint active_t, uint kv_pos, uint d_k, uint d_v, uint ring_cap)
-{
-    kv_append_cpu<ElemF16>(k_in, k_stride, v_in, v_stride,
-                           k_cache, k_head_stride, k_row_stride,
-                           v_cache, v_head_stride, v_row_stride,
-                           same_kv_cache, kvh0, kvh1, active_t, kv_pos, d_k, d_v, ring_cap);
-}
+EXPORT_KV_APPEND(kv_append_f32, float, ElemF32)
+EXPORT_KV_APPEND(kv_append_f16kv, ElemF16.Storage, ElemF16)
 
-[DllExport] export __extern_cpp void VSYM(attention_small_f32)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out, uint o_stride,
-    uint w0, uint w1, uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    static const uint kAttnBK = (VELRI_NR_F32 >= 64) ? 64u : ((VELRI_NR_F32 >= 32) ? 32u : 16u);
-    attention_rows_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF32, kAttnBK>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        out, o_stride, w0, w1, active_t, n_heads, n_kv_heads,
-        d_k, d_v, kv_pos, scale, sliding_window, causal, cache_cap);
-}
+#define EXPORT_ATTN(NAME, T, E, MAXD, BK)                                                          \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> q, uint qs, Ptr<T, Access.Read> kc, uint khs,       \
+                       uint krs, Ptr<T, Access.Read> vc, uint vhs, uint vrs, Ptr<float> out,       \
+                       uint os, uint w0, uint w1, uint active_t, uint nh, uint nkvh, uint d_k,     \
+                       uint d_v, uint kv_pos, float scale, uint sw, uint causal, uint cap) {       \
+        attention_rows_cpu_impl<MAXD, MAXD, E, BK>(                                                \
+            q, qs, kc, khs, krs, vc, vhs, vrs, out, os, w0, w1, active_t, nh, nkvh,                \
+            d_k, d_v, kv_pos, scale, sw, causal, cap);                                             \
+    }
+#define EXPORT_ATTN_SPLITKV(NAME, T, E, MAXD)                                                      \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> q, uint qs, Ptr<T, Access.Read> kc, uint khs,       \
+                       uint krs, Ptr<T, Access.Read> vc, uint vhs, uint vrs, Ptr<float> partials,  \
+                       uint ps, uint task0, uint task1, uint n_splits, uint active_t, uint nh,     \
+                       uint nkvh, uint d_k, uint d_v, uint kv_pos, float scale, uint sw,           \
+                       uint causal, uint cap) {                                                    \
+        attention_splitkv_cpu_impl<MAXD, MAXD, E>(                                                 \
+            q, qs, kc, khs, krs, vc, vhs, vrs, partials, ps, task0, task1, n_splits,               \
+            active_t, nh, nkvh, d_k, d_v, kv_pos, scale, sw, causal, cap);                         \
+    }
+#define EXPORT_ATTN_PAGED(NAME, T, E, MAXD)                                                        \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> qr, Ptr<T, Access.Read> kc, uint khs, uint krs,     \
+                       Ptr<T, Access.Read> vc, uint vhs, uint vrs, Ptr<float> orow,                \
+                       Ptr<uint, Access.Read> bt, uint bt_off, uint kv_len_before, uint local_t,   \
+                       uint seq_len, uint bshift, uint bmask, uint h0, uint h1, uint nh,           \
+                       uint nkvh, uint d_k, uint d_v, float scale, uint sw, uint causal) {         \
+        attention_paged_cpu_impl<MAXD, MAXD, E>(                                                   \
+            qr, kc, khs, krs, vc, vhs, vrs, orow, bt, bt_off, kv_len_before, local_t, seq_len,     \
+            bshift, bmask, h0, h1, nh, nkvh, d_k, d_v, scale, sw, causal);                         \
+    }
 
-[DllExport] export __extern_cpp void VSYM(attention_small_f16kv)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out, uint o_stride,
-    uint w0, uint w1, uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    static const uint kAttnBK = (VELRI_NR_F32 >= 64) ? 64u : ((VELRI_NR_F32 >= 32) ? 32u : 16u);
-    attention_rows_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF16, kAttnBK>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        out, o_stride, w0, w1, active_t, n_heads, n_kv_heads,
-        d_k, d_v, kv_pos, scale, sliding_window, causal, cache_cap);
-}
+EXPORT_ATTN(attention_small_f32, float, LinF32, kAttnFastHeadDim, kAttnBKSmall)
+EXPORT_ATTN(attention_small_f16kv, ElemF16.Storage, LinF16, kAttnFastHeadDim, kAttnBKSmall)
+EXPORT_ATTN(attention_wide_f32, float, LinF32, kAttnMaxHeadDim, 32u)
+EXPORT_ATTN(attention_wide_f16kv, ElemF16.Storage, LinF16, kAttnMaxHeadDim, 32u)
+EXPORT_ATTN_SPLITKV(attention_splitkv_small_f32, float, LinF32, kAttnFastHeadDim)
+EXPORT_ATTN_SPLITKV(attention_splitkv_small_f16kv, ElemF16.Storage, LinF16, kAttnFastHeadDim)
+EXPORT_ATTN_SPLITKV(attention_splitkv_wide_f32, float, LinF32, kAttnMaxHeadDim)
+EXPORT_ATTN_SPLITKV(attention_splitkv_wide_f16kv, ElemF16.Storage, LinF16, kAttnMaxHeadDim)
 
-[DllExport] export __extern_cpp void VSYM(attention_wide_f32)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out, uint o_stride,
-    uint w0, uint w1, uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_rows_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF32>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        out, o_stride, w0, w1, active_t, n_heads, n_kv_heads,
-        d_k, d_v, kv_pos, scale, sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_wide_f16kv)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out, uint o_stride,
-    uint w0, uint w1, uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_rows_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF16>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        out, o_stride, w0, w1, active_t, n_heads, n_kv_heads,
-        d_k, d_v, kv_pos, scale, sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_splitkv_small_f32)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> partials, uint partial_stride,
-    uint task0, uint task1, uint n_splits,
-    uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_splitkv_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF32>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        partials, partial_stride, task0, task1, n_splits,
-        active_t, n_heads, n_kv_heads, d_k, d_v, kv_pos, scale,
-        sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_splitkv_small_f16kv)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> partials, uint partial_stride,
-    uint task0, uint task1, uint n_splits,
-    uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_splitkv_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF16>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        partials, partial_stride, task0, task1, n_splits,
-        active_t, n_heads, n_kv_heads, d_k, d_v, kv_pos, scale,
-        sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_splitkv_wide_f32)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> partials, uint partial_stride,
-    uint task0, uint task1, uint n_splits,
-    uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_splitkv_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF32>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        partials, partial_stride, task0, task1, n_splits,
-        active_t, n_heads, n_kv_heads, d_k, d_v, kv_pos, scale,
-        sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_splitkv_wide_f16kv)(
-    Ptr<float, Access.Read> q, uint q_stride,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> partials, uint partial_stride,
-    uint task0, uint task1, uint n_splits,
-    uint active_t, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, uint kv_pos, float scale,
-    uint sliding_window, uint causal, uint cache_cap)
-{
-    attention_splitkv_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF16>(
-        q, q_stride, k_cache, k_head_stride, k_row_stride,
-        v_cache, v_head_stride, v_row_stride,
-        partials, partial_stride, task0, task1, n_splits,
-        active_t, n_heads, n_kv_heads, d_k, d_v, kv_pos, scale,
-        sliding_window, causal, cache_cap);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_splitkv_reduce_f32)(
-    Ptr<float, Access.Read> partials, uint partial_stride,
-    Ptr<float> out, uint o_stride,
+VELRI_EXPORT(attention_splitkv_reduce_f32)(
+    Ptr<float, Access.Read> partials, uint partial_stride, Ptr<float> out, uint o_stride,
     uint w0, uint w1, uint n_splits, uint active_t, uint d_v)
 {
     attention_splitkv_reduce_cpu(partials, partial_stride, out, o_stride,
                                  w0, w1, n_splits, active_t, d_v);
 }
 
-[DllExport] export __extern_cpp void VSYM(attention_paged_small_f32)(
-    Ptr<float, Access.Read> q_row,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out_row,
-    Ptr<uint, Access.Read> block_table, uint bt_off,
-    uint kv_len_before, uint local_t, uint seq_len,
-    uint block_shift, uint block_mask,
-    uint h0, uint h1, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, float scale, uint sliding_window, uint causal)
-{
-    attention_paged_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF32>(
-        q_row, k_cache, k_head_stride, k_row_stride, v_cache, v_head_stride, v_row_stride,
-        out_row, block_table, bt_off, kv_len_before, local_t, seq_len, block_shift, block_mask,
-        h0, h1, n_heads, n_kv_heads, d_k, d_v, scale, sliding_window, causal);
-}
+EXPORT_ATTN_PAGED(attention_paged_small_f32, float, LinF32, kAttnFastHeadDim)
+EXPORT_ATTN_PAGED(attention_paged_small_f16kv, ElemF16.Storage, LinF16, kAttnFastHeadDim)
+EXPORT_ATTN_PAGED(attention_paged_wide_f32, float, LinF32, kAttnMaxHeadDim)
+EXPORT_ATTN_PAGED(attention_paged_wide_f16kv, ElemF16.Storage, LinF16, kAttnMaxHeadDim)
 
-[DllExport] export __extern_cpp void VSYM(attention_paged_small_f16kv)(
-    Ptr<float, Access.Read> q_row,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out_row,
-    Ptr<uint, Access.Read> block_table, uint bt_off,
-    uint kv_len_before, uint local_t, uint seq_len,
-    uint block_shift, uint block_mask,
-    uint h0, uint h1, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, float scale, uint sliding_window, uint causal)
-{
-    attention_paged_cpu_impl<kAttnFastHeadDim, kAttnFastHeadDim, ElemF16>(
-        q_row, k_cache, k_head_stride, k_row_stride, v_cache, v_head_stride, v_row_stride,
-        out_row, block_table, bt_off, kv_len_before, local_t, seq_len, block_shift, block_mask,
-        h0, h1, n_heads, n_kv_heads, d_k, d_v, scale, sliding_window, causal);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_paged_wide_f32)(
-    Ptr<float, Access.Read> q_row,
-    Ptr<float, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<float, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out_row,
-    Ptr<uint, Access.Read> block_table, uint bt_off,
-    uint kv_len_before, uint local_t, uint seq_len,
-    uint block_shift, uint block_mask,
-    uint h0, uint h1, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, float scale, uint sliding_window, uint causal)
-{
-    attention_paged_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF32>(
-        q_row, k_cache, k_head_stride, k_row_stride, v_cache, v_head_stride, v_row_stride,
-        out_row, block_table, bt_off, kv_len_before, local_t, seq_len, block_shift, block_mask,
-        h0, h1, n_heads, n_kv_heads, d_k, d_v, scale, sliding_window, causal);
-}
-
-[DllExport] export __extern_cpp void VSYM(attention_paged_wide_f16kv)(
-    Ptr<float, Access.Read> q_row,
-    Ptr<ElemF16.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
-    Ptr<ElemF16.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
-    Ptr<float> out_row,
-    Ptr<uint, Access.Read> block_table, uint bt_off,
-    uint kv_len_before, uint local_t, uint seq_len,
-    uint block_shift, uint block_mask,
-    uint h0, uint h1, uint n_heads, uint n_kv_heads,
-    uint d_k, uint d_v, float scale, uint sliding_window, uint causal)
-{
-    attention_paged_cpu_impl<kAttnMaxHeadDim, kAttnMaxHeadDim, ElemF16>(
-        q_row, k_cache, k_head_stride, k_row_stride, v_cache, v_head_stride, v_row_stride,
-        out_row, block_table, bt_off, kv_len_before, local_t, seq_len, block_shift, block_mask,
-        h0, h1, n_heads, n_kv_heads, d_k, d_v, scale, sliding_window, causal);
-}
-
-[DllExport] export __extern_cpp void VSYM(batched_linear_f32)(
-    Ptr<float, Access.Read> x, uint x_stride,
-    Ptr<float, Access.Read> w, uint w_stride,
-    Ptr<float, Access.Read> bias, uint has_bias,
-    Ptr<float> y, uint y_stride,
+VELRI_EXPORT(batched_linear_f32)(
+    Ptr<float, Access.Read> x, uint x_stride, Ptr<float, Access.Read> w, uint w_stride,
+    Ptr<float, Access.Read> bias, uint has_bias, Ptr<float> y, uint y_stride,
     uint w0, uint w1, uint n_heads, uint n_groups,
     uint in_dim, uint out_dim, uint weight_transposed, float scale)
 {
@@ -615,46 +314,22 @@ import flash_sdpa;
                             w0, w1, n_heads, n_groups, in_dim, out_dim, weight_transposed, scale);
 }
 
-[DllExport] export __extern_cpp void VSYM(bmm_seq_nt_f32)(
-    Ptr<float, Access.Read> a, uint a_stride,
-    Ptr<float, Access.Read> b, uint b_head_stride, uint b_row_stride,
-    Ptr<float> y, uint y_tok_stride, uint y_head_stride,
-    uint w0, uint w1, uint n_heads, uint n_groups,
-    uint in_dim, uint active_cols, float scale)
-{
-    bmm_seq_nt_cpu<ElemF32>(a, a_stride, b, b_head_stride, b_row_stride, y, y_tok_stride,
-                            y_head_stride, w0, w1, n_heads, n_groups, in_dim, active_cols, scale);
-}
+#define EXPORT_BMM_NT(NAME, T, E)                                                                  \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> a, uint as, Ptr<T, Access.Read> b, uint bhs,        \
+                       uint brs, Ptr<float> y, uint yts, uint yhs, uint w0, uint w1, uint nh,      \
+                       uint ng, uint in_dim, uint active_cols, float scale) {                      \
+        bmm_seq_nt_cpu<E>(a, as, b, bhs, brs, y, yts, yhs, w0, w1, nh, ng, in_dim, active_cols,    \
+                          scale);                                                                  \
+    }
+#define EXPORT_BMM_NN(NAME, T, E)                                                                  \
+    VELRI_EXPORT(NAME)(Ptr<float, Access.Read> a, uint ats, uint ahs, Ptr<T, Access.Read> b,       \
+                       uint bhs, uint brs, Ptr<float> y, uint ys, uint w0, uint w1, uint nh,       \
+                       uint ng, uint active_in, uint out_dim, float scale) {                       \
+        bmm_seq_nn_cpu<E>(a, ats, ahs, b, bhs, brs, y, ys, w0, w1, nh, ng, active_in, out_dim,     \
+                          scale);                                                                  \
+    }
 
-[DllExport] export __extern_cpp void VSYM(bmm_seq_nt_f16kv)(
-    Ptr<float, Access.Read> a, uint a_stride,
-    Ptr<ElemF16.Storage, Access.Read> b, uint b_head_stride, uint b_row_stride,
-    Ptr<float> y, uint y_tok_stride, uint y_head_stride,
-    uint w0, uint w1, uint n_heads, uint n_groups,
-    uint in_dim, uint active_cols, float scale)
-{
-    bmm_seq_nt_cpu<ElemF16>(a, a_stride, b, b_head_stride, b_row_stride, y, y_tok_stride,
-                            y_head_stride, w0, w1, n_heads, n_groups, in_dim, active_cols, scale);
-}
-
-[DllExport] export __extern_cpp void VSYM(bmm_seq_nn_f32)(
-    Ptr<float, Access.Read> a, uint a_tok_stride, uint a_head_stride,
-    Ptr<float, Access.Read> b, uint b_head_stride, uint b_row_stride,
-    Ptr<float> y, uint y_stride,
-    uint w0, uint w1, uint n_heads, uint n_groups,
-    uint active_in, uint out_dim, float scale)
-{
-    bmm_seq_nn_cpu<ElemF32>(a, a_tok_stride, a_head_stride, b, b_head_stride, b_row_stride,
-                            y, y_stride, w0, w1, n_heads, n_groups, active_in, out_dim, scale);
-}
-
-[DllExport] export __extern_cpp void VSYM(bmm_seq_nn_f16kv)(
-    Ptr<float, Access.Read> a, uint a_tok_stride, uint a_head_stride,
-    Ptr<ElemF16.Storage, Access.Read> b, uint b_head_stride, uint b_row_stride,
-    Ptr<float> y, uint y_stride,
-    uint w0, uint w1, uint n_heads, uint n_groups,
-    uint active_in, uint out_dim, float scale)
-{
-    bmm_seq_nn_cpu<ElemF16>(a, a_tok_stride, a_head_stride, b, b_head_stride, b_row_stride,
-                            y, y_stride, w0, w1, n_heads, n_groups, active_in, out_dim, scale);
-}
+EXPORT_BMM_NT(bmm_seq_nt_f32, float, ElemF32)
+EXPORT_BMM_NT(bmm_seq_nt_f16kv, ElemF16.Storage, ElemF16)
+EXPORT_BMM_NN(bmm_seq_nn_f32, float, ElemF32)
+EXPORT_BMM_NN(bmm_seq_nn_f16kv, ElemF16.Storage, ElemF16)

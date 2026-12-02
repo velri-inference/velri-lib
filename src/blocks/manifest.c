@@ -235,16 +235,20 @@ static bool rehash_srcdev_tab(struct velri_manifest_index *idx, uint32_t new_cap
     return true;
 }
 
+static bool ensure_srcdev_tab_cap(struct velri_manifest_index *idx) {
+    if (idx->srcdev_cap == 0U) {
+        return rehash_srcdev_tab(idx, MANIFEST_HASH_INIT_CAP);
+    }
+    if ((uint64_t)(idx->srcdev_count + 1U) * 2ULL <= (uint64_t)idx->srcdev_cap) {
+        return true;
+    }
+    return idx->srcdev_cap <= UINT32_MAX / 2U && rehash_srcdev_tab(idx, idx->srcdev_cap * 2U);
+}
+
 static bool insert_srcdev(struct velri_manifest_index *idx, const char *source_name,
                           velri_device_id dev, uint32_t weight_idx) {
-    if (idx->srcdev_cap == 0U) {
-        if (!rehash_srcdev_tab(idx, MANIFEST_HASH_INIT_CAP)) {
-            return false;
-        }
-    } else if ((uint64_t)(idx->srcdev_count + 1U) * 2ULL > (uint64_t)idx->srcdev_cap) {
-        if (idx->srcdev_cap > UINT32_MAX / 2U || !rehash_srcdev_tab(idx, idx->srcdev_cap * 2U)) {
-            return false;
-        }
+    if (!ensure_srcdev_tab_cap(idx)) {
+        return false;
     }
     uint64_t hash = fnv1a_srcdev(source_name, dev);
     uint32_t mask = idx->srcdev_cap - 1U;
@@ -461,12 +465,9 @@ static velri_tensor alloc_registered_tensor(velri_builder *b, velri_storage_kind
     *entries = (velri_manifest_entry *)new_entries;
 
     /* Reserve srcdev hash slot before mutating graph so allocation cannot fail halfway. */
-    if (is_weight && idx->srcdev_cap > 0U &&
-        (uint64_t)(idx->srcdev_count + 1U) * 2ULL > (uint64_t)idx->srcdev_cap) {
-        if (idx->srcdev_cap > UINT32_MAX / 2U || !rehash_srcdev_tab(idx, idx->srcdev_cap * 2U)) {
-            velri_b_set_error(b, VELRI_ERR_NOMEM);
-            return VELRI_TENSOR_NONE;
-        }
+    if (is_weight && !ensure_srcdev_tab_cap(idx)) {
+        velri_b_set_error(b, VELRI_ERR_NOMEM);
+        return VELRI_TENSOR_NONE;
     }
 
     velri_tensor t = velri_blocks_alloc_tensor_ex(b, kind, store_dev, dtype, rank, dims_copy,

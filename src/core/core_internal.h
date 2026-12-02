@@ -24,12 +24,16 @@ enum {
 #define VELRI_RAM_STAGING_CAP_BYTES ((size_t)16U * 1024U * 1024U)
 
 typedef struct {
-    void **handles;
-    void **host_ptrs;            /* Optional (UVA-shared STATE slabs): coherent CPU host pointer */
-    velri_device_id *owner_devs; /* Device owning `handles[s]` (differs from home_dev on UVA) */
-    size_t *bytes;
-    size_t *aligns;
-    bool *needs_zero; /* Optional (STATE slabs only): true iff slab contains zero-init states */
+    void *handle;
+    void *host_ptr;            /* Optional (UVA-shared STATE slabs): coherent CPU host pointer */
+    velri_device_id owner_dev; /* Device owning `handle` (differs from home_dev on UVA) */
+    size_t bytes;
+    size_t align;
+    bool needs_zero; /* Optional (STATE slabs only): true iff slab contains zero-init states */
+} velri_slab_entry;
+
+typedef struct {
+    velri_slab_entry *entries;
     uint32_t count;
     uint32_t cap;
 } velri_slab_list;
@@ -182,6 +186,15 @@ typedef struct {
 } velri_custom_bind_ref;
 
 typedef struct {
+    bool has_dyn;
+    size_t min_dyn_limit;
+    size_t min_dyn_pos_static_rows_slack;
+    size_t min_dyn_static_pos_slack;
+    bool has_static;
+    size_t min_static_pos_slack;
+} velri_pos_tbl_bounds;
+
+typedef struct {
     bool has_dyn_seq;
     size_t min_dyn_seq_rows;
     bool has_slice_read_dyn;
@@ -193,19 +206,7 @@ typedef struct {
     bool has_kv_static;
     size_t min_kv_static_slack;
 
-    bool has_rope_dyn;
-    size_t min_rope_dyn_pos_limit;
-    size_t min_rope_dyn_pos_static_rows_slack;
-    size_t min_rope_dyn_static_pos_slack;
-    bool has_rope_static;
-    size_t min_rope_static_pos_slack;
-
-    bool has_gather_dyn;
-    size_t min_gather_dyn_pos_limit;
-    size_t min_gather_dyn_pos_static_rows_slack;
-    size_t min_gather_dyn_static_pos_slack;
-    bool has_gather_static;
-    size_t min_gather_static_pos_slack;
+    velri_pos_tbl_bounds pos_tbl; /* Unified RoPE + positional-Gather bounds */
 } velri_plan_dyn_bounds;
 
 typedef struct {
@@ -313,10 +314,8 @@ struct velri_plan {
 void velri_slab_list_free_meta(velri_slab_list *sl);
 
 velri_status velri_plan_prepare_host_weights(velri_plan *plan);
-velri_status velri_plan_ensure_weight_uva(velri_plan *owner, uint32_t storage_id,
-                                          uint32_t dev_mask);
-void velri_plan_try_import_weight_dma_uva(velri_plan *owner, uint32_t storage_id,
-                                          uint32_t dev_mask);
+velri_status velri_plan_attach_weight_uva(velri_plan *owner, uint32_t storage_id,
+                                          uint32_t dev_mask, bool allow_alloc_fallback);
 velri_status velri_plan_layout_match(const velri_plan *plan, const velri_plan *owner,
                                      velri_storage_kind kind, uint32_t *out_peer_sid);
 void velri_plan_retain(velri_plan *plan);

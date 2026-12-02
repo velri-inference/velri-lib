@@ -63,36 +63,45 @@ struct velri_pool {
     alignas(64) velri_pool_job jobs[VELRI_POOL_MAX_JOBS];
 };
 
+static bool claim_and_run_tasks(velri_pool *pool, uint32_t job_idx, velri_pool_job *job, size_t nt,
+                                velri_parallel_fn fn, void *ctx) {
+    const uint64_t job_bit = UINT64_C(1) << job_idx;
+    bool ran_any = false;
+    for (;;) {
+        if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= nt) break;
+        size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
+        if (t >= nt) break;
+        if (t + 1U == nt) {
+            atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit, memory_order_release);
+        }
+        fn(ctx, t, nt);
+        atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+        ran_any = true;
+        if (t + 1U == nt) break;
+    }
+    return ran_any;
+}
+
 static bool run_job_tasks(velri_pool *pool, uint32_t job_idx) {
     velri_pool_job *job = &pool->jobs[job_idx];
     atomic_fetch_add_explicit(&job->readers, 1, memory_order_seq_cst);
     bool ran_any = false;
     if (atomic_load_explicit(&job->active, memory_order_seq_cst)) {
-        const size_t nt = job->num_tasks;
-        velri_parallel_fn fn = job->fn;
-        void *ctx = job->ctx;
-        for (;;) {
-            if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= nt) {
-                break;
-            }
-            size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
-            if (t >= nt) {
-                break;
-            }
-            if (t + 1U == nt) {
-                atomic_fetch_and_explicit(&pool->runnable_mask, ~(UINT64_C(1) << job_idx),
-                                          memory_order_release);
-            }
-            fn(ctx, t, nt);
-            atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
-            ran_any = true;
-            if (t + 1U == nt) {
-                break;
-            }
-        }
+        ran_any = claim_and_run_tasks(pool, job_idx, job, job->num_tasks, job->fn, job->ctx);
     }
     atomic_fetch_sub_explicit(&job->readers, 1, memory_order_release);
     return ran_any;
+}
+
+static bool spin_wait_work(velri_pool *pool, int iters) {
+    for (int spin = 0; spin < iters; ++spin) {
+        velri_os_cpu_relax();
+        if (atomic_load_explicit(&pool->runnable_mask, memory_order_acquire) != 0U ||
+            atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool worker_try_steal(velri_pool *pool, size_t wid, uint32_t *rot) {
@@ -142,37 +151,18 @@ static void worker_loop(void *arg) {
         }
 
         /* Fast pause spin before reading monotonic clock (avoids vDSO on back-to-back ops). */
-        bool woke = false;
-        for (int spin = 0; spin < 512; ++spin) {
-            velri_os_cpu_relax();
-            if (atomic_load_explicit(&pool->runnable_mask, memory_order_acquire) != 0U ||
-                atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
-                woke = true;
-                break;
-            }
-        }
-        if (woke) {
-            continue;
-        }
+        if (spin_wait_work(pool, 512)) continue;
 
         /* Short bounded spin (~200 us) before parking to avoid 100%-CPU idle burn. */
         const uint64_t deadline = velri_os_monotonic_ns() + kPoolSpinNs;
+        bool woke = false;
         do {
-            for (int spin = 0; spin < 256; ++spin) {
-                velri_os_cpu_relax();
-                if (atomic_load_explicit(&pool->runnable_mask, memory_order_acquire) != 0U ||
-                    atomic_load_explicit(&pool->stopping, memory_order_relaxed)) {
-                    woke = true;
-                    break;
-                }
-            }
-            if (woke) {
+            if (spin_wait_work(pool, 256)) {
+                woke = true;
                 break;
             }
         } while (velri_os_monotonic_ns() < deadline);
-        if (woke) {
-            continue;
-        }
+        if (woke) continue;
 
         /* Park on shared condition variable using Dekker check against runnable_mask/stopping. */
         velri_os_mutex_lock(pool->wake_mtx);
@@ -429,23 +419,7 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     g_tls_worker_scratch = job->caller_scratch;
 
     const uint64_t job_bit = UINT64_C(1) << job_idx;
-    for (;;) {
-        if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= num_tasks) {
-            break;
-        }
-        size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
-        if (t >= num_tasks) {
-            break;
-        }
-        if (t + 1U == num_tasks) {
-            atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit, memory_order_release);
-        }
-        fn(ctx, t, num_tasks);
-        atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
-        if (t + 1U == num_tasks) {
-            break;
-        }
-    }
+    (void)claim_and_run_tasks(pool, job_idx, job, num_tasks, fn, ctx);
 
     while (atomic_load_explicit(&job->done_tasks, memory_order_acquire) < num_tasks) {
         velri_os_cpu_relax();

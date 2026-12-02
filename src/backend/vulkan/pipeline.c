@@ -18,130 +18,9 @@ typedef struct {
 } vk_pipe_spec;
 
 static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
-    [PIPE_RMSNORM_F32]                  = {spv_vk_rmsnorm_f32, spv_vk_rmsnorm_f32_bytes, VK_CAP_NONE},
-    [PIPE_RMSNORM_BF16]                 = {spv_vk_rmsnorm_bf16, spv_vk_rmsnorm_bf16_bytes, VK_CAP_INT16},
-    [PIPE_RMSNORM_F16]                  = {spv_vk_rmsnorm_f16, spv_vk_rmsnorm_f16_bytes, VK_CAP_F16_I8},
-    [PIPE_FUSED_ADD_RMSNORM_F32]        = {spv_vk_fused_add_rmsnorm_f32, spv_vk_fused_add_rmsnorm_f32_bytes, VK_CAP_NONE},
-    [PIPE_LAYERNORM_F32]                = {spv_vk_layernorm_f32, spv_vk_layernorm_f32_bytes, VK_CAP_NONE},
-    [PIPE_ROPE_F32]                     = {spv_vk_rope_f32, spv_vk_rope_f32_bytes, VK_CAP_NONE},
-    [PIPE_ROPE_BF16]                    = {spv_vk_rope_bf16, spv_vk_rope_bf16_bytes, VK_CAP_INT16},
-    [PIPE_ACT_SILU_F32]                 = {spv_vk_activation_silu_f32, spv_vk_activation_silu_f32_bytes, VK_CAP_NONE},
-    [PIPE_ACT_GELU_F32]                 = {spv_vk_activation_gelu_f32, spv_vk_activation_gelu_f32_bytes, VK_CAP_NONE},
-    [PIPE_ACT_GELU_EXACT_F32]           = {spv_vk_activation_gelu_exact_f32, spv_vk_activation_gelu_exact_f32_bytes, VK_CAP_NONE},
-    [PIPE_ACT_RELU_F32]                 = {spv_vk_activation_relu_f32, spv_vk_activation_relu_f32_bytes, VK_CAP_NONE},
-    [PIPE_ACT_RELU2_F32]                = {spv_vk_activation_relu2_f32, spv_vk_activation_relu2_f32_bytes, VK_CAP_NONE},
-    [PIPE_ACT_IDENTITY_F32]             = {spv_vk_activation_identity_f32, spv_vk_activation_identity_f32_bytes, VK_CAP_NONE},
-    [PIPE_GATED_SILU_F32]               = {spv_vk_gated_silu_f32, spv_vk_gated_silu_f32_bytes, VK_CAP_NONE},
-    [PIPE_GATED_GELU_F32]               = {spv_vk_gated_gelu_f32, spv_vk_gated_gelu_f32_bytes, VK_CAP_NONE},
-    [PIPE_VEC_AXPBY_F32]                = {spv_vk_vec_axpby_f32, spv_vk_vec_axpby_f32_bytes, VK_CAP_NONE},
-    [PIPE_VEC_MUL_F32]                  = {spv_vk_vec_mul_f32, spv_vk_vec_mul_f32_bytes, VK_CAP_NONE},
-    [PIPE_MASK_F32]                     = {spv_vk_mask_f32, spv_vk_mask_f32_bytes, VK_CAP_NONE},
-    [PIPE_SOFTMAX_F32]                  = {spv_vk_softmax_f32, spv_vk_softmax_f32_bytes, VK_CAP_NONE},
-    [PIPE_FWHT_F32]                     = {spv_vk_fwht_f32, spv_vk_fwht_f32_bytes, VK_CAP_F16_I8},
-    [PIPE_ORTHO_DCT_FWHT_F32]           = {spv_vk_ortho_dct_fwht_f32, spv_vk_ortho_dct_fwht_f32_bytes, VK_CAP_F16_I8},
-    [PIPE_ORTHO_HADAMARD_STRIDED_F32]   = {spv_vk_ortho_hadamard_strided_f32, spv_vk_ortho_hadamard_strided_f32_bytes, VK_CAP_F16_I8},
-    [PIPE_QUANTIZE_ROW_F32_I8]          = {spv_vk_quantize_row_f32_i8, spv_vk_quantize_row_f32_i8_bytes, VK_CAP_F16_I8},
-    [PIPE_ARGMAX_F32]                   = {spv_vk_argmax_f32, spv_vk_argmax_f32_bytes, VK_CAP_NONE},
-    [PIPE_RMS_QUANT]                    = {spv_vk_rms_quant, spv_vk_rms_quant_bytes, VK_CAP_F16_I8},
-    [PIPE_ADD_RMS_QUANT]                = {spv_vk_add_rms_quant, spv_vk_add_rms_quant_bytes, VK_CAP_F16_I8},
-    [PIPE_GATED_SILU_QUANT]             = {spv_vk_gated_silu_quant, spv_vk_gated_silu_quant_bytes, VK_CAP_F16_I8},
-    [PIPE_PREFILL_ROPE_KV_F32]          = {spv_vk_prefill_rope_kv_f32, spv_vk_prefill_rope_kv_f32_bytes, VK_CAP_NONE},
-    [PIPE_PREFILL_ROPE_KV_F16KV]        = {spv_vk_prefill_rope_kv_f16kv, spv_vk_prefill_rope_kv_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_RMS_QKV_F32]                  = {spv_vk_rms_qkv_f32, spv_vk_rms_qkv_f32_bytes, VK_CAP_NONE},
-    [PIPE_RMS_QKV_F16KV]                = {spv_vk_rms_qkv_f16kv, spv_vk_rms_qkv_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_RMS_GATED_GEMV_F32]           = {spv_vk_rms_gated_gemv_f32, spv_vk_rms_gated_gemv_f32_bytes, VK_CAP_NONE},
-    [PIPE_GEMV_F32]                     = {spv_vk_gemv_f32, spv_vk_gemv_f32_bytes, VK_CAP_NONE},
-    [PIPE_GEMV_F16]                     = {spv_vk_gemv_f16, spv_vk_gemv_f16_bytes, VK_CAP_F16_I8},
-    [PIPE_GEMV_BF16]                    = {spv_vk_gemv_bf16, spv_vk_gemv_bf16_bytes, VK_CAP_INT16},
-    [PIPE_GEMV_F32X_F16W]               = {spv_vk_gemv_f32x_f16w, spv_vk_gemv_f32x_f16w_bytes, VK_CAP_F16_KV},
-    [PIPE_GEMV_F32X_BF16W]              = {spv_vk_gemv_f32x_bf16w, spv_vk_gemv_f32x_bf16w_bytes, VK_CAP_INT16},
-    [PIPE_GEMV_W8A8]                    = {spv_vk_gemv_w8a8, spv_vk_gemv_w8a8_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
-    [PIPE_GEMM_SHORT_F32]               = {spv_vk_gemm_short_f32, spv_vk_gemm_short_f32_bytes, VK_CAP_F32_GEMM},
-    [PIPE_GEMV_ROWS_F32]                = {spv_vk_gemv_rows_f32, spv_vk_gemv_rows_f32_bytes, VK_CAP_NONE},
-    [PIPE_GEMM_F32]                     = {spv_vk_gemm_f32, spv_vk_gemm_f32_bytes, VK_CAP_F32_GEMM | VK_CAP_SHARED_32K},
-    [PIPE_GEMM_F32_128x256]             = {spv_vk_gemm_f32_128x256, spv_vk_gemm_f32_128x256_bytes, VK_CAP_F32_GEMM | VK_CAP_SHARED_32K},
-    [PIPE_SPLITK_REDUCE]                = {spv_vk_splitk_reduce, spv_vk_splitk_reduce_bytes, VK_CAP_NONE},
-    [PIPE_SPLITK_REDUCE_W8A8]           = {spv_vk_splitk_reduce_w8a8, spv_vk_splitk_reduce_w8a8_bytes, VK_CAP_NONE},
-    [PIPE_GEMM_COOPMAT_F16]             = {spv_vk_gemm_coopmat_f16, spv_vk_gemm_coopmat_f16_bytes, VK_CAP_CM_F16},
-    [PIPE_GEMM_COOPMAT_BF16]            = {spv_vk_gemm_coopmat_bf16, spv_vk_gemm_coopmat_bf16_bytes, VK_CAP_CM_BF16},
-    [PIPE_GEMM_COOPMAT_W8A8]            = {spv_vk_gemm_coopmat_w8a8, spv_vk_gemm_coopmat_w8a8_bytes, VK_CAP_CM_I8},
-    [PIPE_GEMM_COOPMAT_W8A8_128_K128]   = {spv_vk_gemm_coopmat_w8a8_128_k128, spv_vk_gemm_coopmat_w8a8_128_k128_bytes, VK_CAP_CM_I8 | VK_CAP_SHARED_48K},
-    [PIPE_GEMM_COOPMAT_F16_64]          = {spv_vk_gemm_coopmat_f16_64, spv_vk_gemm_coopmat_f16_64_bytes, VK_CAP_CM_F16},
-    [PIPE_GEMM_F32_AS_F16]              = {spv_vk_gemm_f32_as_f16, spv_vk_gemm_f32_as_f16_bytes, VK_CAP_CM_F16},
-    [PIPE_GEMM_F32X_F16W]               = {spv_vk_gemm_f32x_f16w, spv_vk_gemm_f32x_f16w_bytes, VK_CAP_CM_F16},
-    [PIPE_GEMM_F32X_F16W_128]           = {spv_vk_gemm_f32x_f16w_128, spv_vk_gemm_f32x_f16w_128_bytes, VK_CAP_CM_F16},
-    [PIPE_GEMM_F32X_BF16W]              = {spv_vk_gemm_f32x_bf16w, spv_vk_gemm_f32x_bf16w_bytes, VK_CAP_CM_BF16},
-    [PIPE_GEMM_F32X_BF16W_128]          = {spv_vk_gemm_f32x_bf16w_128, spv_vk_gemm_f32x_bf16w_128_bytes, VK_CAP_CM_BF16},
-    [PIPE_GEMM_COOPMAT_BF16_64]         = {spv_vk_gemm_coopmat_bf16_64, spv_vk_gemm_coopmat_bf16_64_bytes, VK_CAP_CM_BF16},
-    [PIPE_GEMM_SHORT_W8A8]              = {spv_vk_gemm_short_w8a8, spv_vk_gemm_short_w8a8_bytes, VK_CAP_CM_I8},
-    [PIPE_GEMM_COOPMAT_W8A8_64]         = {spv_vk_gemm_coopmat_w8a8_64, spv_vk_gemm_coopmat_w8a8_64_bytes, VK_CAP_CM_I8},
-    [PIPE_GEMM_COOPMAT_W8A8_64_K128]    = {spv_vk_gemm_coopmat_w8a8_64_k128, spv_vk_gemm_coopmat_w8a8_64_k128_bytes, VK_CAP_CM_I8},
-    [PIPE_GEMM_COOPMAT_W8A8_128x64]     = {spv_vk_gemm_coopmat_w8a8_128x64, spv_vk_gemm_coopmat_w8a8_128x64_bytes, VK_CAP_CM_I8 | VK_CAP_SHARED_32K},
-    [PIPE_GEMM_COOPMAT_W8A8_MULTI]      = {spv_vk_gemm_coopmat_w8a8_multi, spv_vk_gemm_coopmat_w8a8_multi_bytes, VK_CAP_CM_I8},
-    [PIPE_GEMM_COOPMAT_W8A8_MULTI_K128] = {spv_vk_gemm_coopmat_w8a8_multi_k128, spv_vk_gemm_coopmat_w8a8_multi_k128_bytes, VK_CAP_CM_I8 | VK_CAP_SHARED_48K},
-    [PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128] = {spv_vk_gemm_coopmat_w8a8_multi_64_k128, spv_vk_gemm_coopmat_w8a8_multi_64_k128_bytes, VK_CAP_CM_I8},
-    [PIPE_EMBEDDING_F32]                = {spv_vk_embedding_f32, spv_vk_embedding_f32_bytes, VK_CAP_NONE},
-    [PIPE_EMBEDDING_F16_F32]            = {spv_vk_embedding_f16_f32, spv_vk_embedding_f16_f32_bytes, VK_CAP_F16_KV},
-    [PIPE_EMBEDDING_BF16_F32]           = {spv_vk_embedding_bf16_f32, spv_vk_embedding_bf16_f32_bytes, VK_CAP_INT16},
-    [PIPE_COPY_LAST_ROW_F32]            = {spv_vk_copy_last_row_f32, spv_vk_copy_last_row_f32_bytes, VK_CAP_NONE},
-    [PIPE_KV_APPEND_F32]                = {spv_vk_kv_append_f32, spv_vk_kv_append_f32_bytes, VK_CAP_NONE},
-    [PIPE_KV_APPEND_F16KV]              = {spv_vk_kv_append_f16kv, spv_vk_kv_append_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_DECODE_F32]         = {spv_vk_attention_decode_f32, spv_vk_attention_decode_f32_bytes, VK_CAP_NONE},
-    [PIPE_ATTENTION_DECODE_F16KV]       = {spv_vk_attention_decode_f16kv, spv_vk_attention_decode_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_PREFILL_F32]        = {spv_vk_attention_prefill_f32, spv_vk_attention_prefill_f32_bytes, VK_CAP_NONE},
-    [PIPE_ATTENTION_PREFILL_F16KV]      = {spv_vk_attention_prefill_f16kv, spv_vk_attention_prefill_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_FLASH_ATTENTION_F32]          = {spv_vk_flash_attention_f32, spv_vk_flash_attention_f32_bytes, VK_CAP_NONE},
-    [PIPE_FLASH_ATTENTION_F16KV]        = {spv_vk_flash_attention_f16kv, spv_vk_flash_attention_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_PREFILL_FA2_D64_F32]          = {spv_vk_prefill_fa2_d64_f32, spv_vk_prefill_fa2_d64_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D64_F16KV]        = {spv_vk_prefill_fa2_d64_f16kv, spv_vk_prefill_fa2_d64_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D64_COMP_F16KV]   = {spv_vk_prefill_fa2_d64_comp_f16kv, spv_vk_prefill_fa2_d64_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D128_F32]         = {spv_vk_prefill_fa2_d128_f32, spv_vk_prefill_fa2_d128_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D128_F16KV]       = {spv_vk_prefill_fa2_d128_f16kv, spv_vk_prefill_fa2_d128_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D128_COMP_F16KV]  = {spv_vk_prefill_fa2_d128_comp_f16kv, spv_vk_prefill_fa2_d128_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D256_F32]         = {spv_vk_prefill_fa2_d256_f32, spv_vk_prefill_fa2_d256_f32_bytes, VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D256_F16KV]       = {spv_vk_prefill_fa2_d256_f16kv, spv_vk_prefill_fa2_d256_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_FA2_D256_COMP_F16KV]  = {spv_vk_prefill_fa2_d256_comp_f16kv, spv_vk_prefill_fa2_d256_comp_f16kv_bytes, VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D64_F32_COMP]      = {spv_vk_prefill_nv_d64_f32_comp, spv_vk_prefill_nv_d64_f32_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D64_F32_FAST]      = {spv_vk_prefill_nv_d64_f32_fast, spv_vk_prefill_nv_d64_f32_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D64_F16KV_COMP]    = {spv_vk_prefill_nv_d64_f16kv_comp, spv_vk_prefill_nv_d64_f16kv_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D64_F16KV_FAST]    = {spv_vk_prefill_nv_d64_f16kv_fast, spv_vk_prefill_nv_d64_f16kv_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D128_F32_COMP]     = {spv_vk_prefill_nv_d128_f32_comp, spv_vk_prefill_nv_d128_f32_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D128_F32_FAST]     = {spv_vk_prefill_nv_d128_f32_fast, spv_vk_prefill_nv_d128_f32_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D128_F16KV_COMP]   = {spv_vk_prefill_nv_d128_f16kv_comp, spv_vk_prefill_nv_d128_f16kv_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D128_F16KV_FAST]   = {spv_vk_prefill_nv_d128_f16kv_fast, spv_vk_prefill_nv_d128_f16kv_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D256_F32_COMP]     = {spv_vk_prefill_nv_d256_f32_comp, spv_vk_prefill_nv_d256_f32_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D256_F32_FAST]     = {spv_vk_prefill_nv_d256_f32_fast, spv_vk_prefill_nv_d256_f32_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D256_F16KV_COMP]   = {spv_vk_prefill_nv_d256_f16kv_comp, spv_vk_prefill_nv_d256_f16kv_comp_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_PREFILL_NV_D256_F16KV_FAST]   = {spv_vk_prefill_nv_d256_f16kv_fast, spv_vk_prefill_nv_d256_f16kv_fast_bytes, VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE},
-    [PIPE_ATTENTION_WIDE_F32]           = {spv_vk_attention_wide_f32, spv_vk_attention_wide_f32_bytes, VK_CAP_NONE},
-    [PIPE_ATTENTION_WIDE_F16KV]         = {spv_vk_attention_wide_f16kv, spv_vk_attention_wide_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_SPLITKV_F32]        = {spv_vk_attention_splitkv_f32, spv_vk_attention_splitkv_f32_bytes, VK_CAP_NONE},
-    [PIPE_ATTENTION_SPLITKV_F16KV]      = {spv_vk_attention_splitkv_f16kv, spv_vk_attention_splitkv_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_GROUPED_F16KV]      = {spv_vk_attention_grouped_f16kv, spv_vk_attention_grouped_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_PAGED_F32]          = {spv_vk_attention_paged_f32, spv_vk_attention_paged_f32_bytes, VK_CAP_NONE},
-    [PIPE_ATTENTION_PAGED_F16KV]        = {spv_vk_attention_paged_f16kv, spv_vk_attention_paged_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_ATTENTION_SPLITKV_REDUCE_F32] = {spv_vk_attention_splitkv_reduce_f32, spv_vk_attention_splitkv_reduce_f32_bytes, VK_CAP_NONE},
-    [PIPE_SDPA_INDIRECT_SETUP]          = {spv_vk_sdpa_indirect_setup, spv_vk_sdpa_indirect_setup_bytes, VK_CAP_NONE},
-    [PIPE_BATCHED_LINEAR_NT_F32]        = {spv_vk_batched_linear_nt_f32, spv_vk_batched_linear_nt_f32_bytes, VK_CAP_NONE},
-    [PIPE_BATCHED_LINEAR_NN_F32]        = {spv_vk_batched_linear_nn_f32, spv_vk_batched_linear_nn_f32_bytes, VK_CAP_NONE},
-    [PIPE_BMM_SEQ_NT_F32]               = {spv_vk_bmm_seq_nt_f32, spv_vk_bmm_seq_nt_f32_bytes, VK_CAP_NONE},
-    [PIPE_BMM_SEQ_NT_F16KV]             = {spv_vk_bmm_seq_nt_f16kv, spv_vk_bmm_seq_nt_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_BMM_SEQ_NN_F32]               = {spv_vk_bmm_seq_nn_f32, spv_vk_bmm_seq_nn_f32_bytes, VK_CAP_NONE},
-    [PIPE_BMM_SEQ_NN_F16KV]             = {spv_vk_bmm_seq_nn_f16kv, spv_vk_bmm_seq_nn_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_W8_FAST_EMBED]                = {spv_vk_w8_fast_embed, spv_vk_w8_fast_embed_bytes, VK_CAP_NONE},
-    [PIPE_W8_FAST_PREMETA_RMS_QUANT]    = {spv_vk_w8_fast_premeta_rms_quant, spv_vk_w8_fast_premeta_rms_quant_bytes, VK_CAP_F16_I8},
-    [PIPE_W8_FAST_QKV_F32]              = {spv_vk_w8_fast_qkv_f32, spv_vk_w8_fast_qkv_f32_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
-    [PIPE_W8_FAST_QKV_F16KV]            = {spv_vk_w8_fast_qkv_f16kv, spv_vk_w8_fast_qkv_f16kv_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT | VK_CAP_F16_KV},
-    [PIPE_W8_FAST_SDPA_GQA2_F32]        = {spv_vk_w8_fast_sdpa_gqa2_f32, spv_vk_w8_fast_sdpa_gqa2_f32_bytes, VK_CAP_NONE},
-    [PIPE_W8_FAST_SDPA_GQA2_F16KV]      = {spv_vk_w8_fast_sdpa_gqa2_f16kv, spv_vk_w8_fast_sdpa_gqa2_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_W8_FAST_SDPA_SHORT_F32]       = {spv_vk_w8_fast_sdpa_short_f32, spv_vk_w8_fast_sdpa_short_f32_bytes, VK_CAP_NONE},
-    [PIPE_W8_FAST_SDPA_SHORT_F16KV]     = {spv_vk_w8_fast_sdpa_short_f16kv, spv_vk_w8_fast_sdpa_short_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_W8_FAST_SDPA_F32]             = {spv_vk_w8_fast_sdpa_f32, spv_vk_w8_fast_sdpa_f32_bytes, VK_CAP_NONE},
-    [PIPE_W8_FAST_SDPA_F16KV]           = {spv_vk_w8_fast_sdpa_f16kv, spv_vk_w8_fast_sdpa_f16kv_bytes, VK_CAP_F16_KV},
-    [PIPE_W8_FAST_SDPA_REDUCE_F32]      = {spv_vk_w8_fast_sdpa_reduce_f32, spv_vk_w8_fast_sdpa_reduce_f32_bytes, VK_CAP_NONE},
-    [PIPE_W8_FAST_GEMV_RES_S]           = {spv_vk_w8_fast_gemv_res_s, spv_vk_w8_fast_gemv_res_s_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
-    [PIPE_W8_FAST_GEMV_RES]             = {spv_vk_w8_fast_gemv_res, spv_vk_w8_fast_gemv_res_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
-    [PIPE_W8_FAST_GATED]                = {spv_vk_w8_fast_gated, spv_vk_w8_fast_gated_bytes, VK_CAP_F16_I8 | VK_CAP_INT_DOT},
+#define VK_PIPE_SPEC(NAME, SPV, CAPS) [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS)},
+    VK_PIPELINES(VK_PIPE_SPEC)
+#undef VK_PIPE_SPEC
 };
 
 static bool has_pipe_caps(const velri_backend_device *dev, int id) {
@@ -270,16 +149,6 @@ void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spi
     out->max_scratch_bytes = (size_t)VK_SPLITK_MAX_BYTES;
 }
 
-static uint64_t hash_spirv_words(const uint32_t *words, size_t bytes) {
-    uint64_t h = 14695981039346656037ULL;
-    const uint8_t *p = (const uint8_t *)words;
-    for (size_t i = 0U; i < bytes; ++i) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spirv_shader *sh) {
     if (!dev || !dev->device || !sh || !sh->spirv_words || sh->spirv_bytes < 20U ||
         (sh->spirv_bytes & 3U) != 0U || !sh->entry_name || sh->entry_name[0] == '\0' ||
@@ -291,7 +160,7 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
     if ((caps.caps_mask & sh->req_caps) != sh->req_caps) {
         return VK_NULL_HANDLE;
     }
-    uint64_t code_hash = hash_spirv_words(sh->spirv_words, sh->spirv_bytes);
+    uint64_t code_hash = velri_vk_fnv1a64(sh->spirv_words, sh->spirv_bytes);
 
     velri_os_mutex_lock(dev->pipe_mtx);
     for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
@@ -456,10 +325,10 @@ bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, u
 
 bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
                              uint32_t *out_part_stride, size_t *out_bytes) {
-    if (n_splits == 0U || n_heads == 0U || d_v == 0U || d_v > UINT32_MAX - 5U) {
+    if (n_splits == 0U || n_heads == 0U || d_v == 0U || d_v > UINT32_MAX - 7U) {
         return false;
     }
-    uint32_t part_stride = ((d_v + 2U) + 3U) & ~3U;
+    uint32_t part_stride = ((d_v + 4U) + 3U) & ~3U;
     size_t tmp = 0U, elems = 0U, bytes = 0U;
     if (velri_mul_overflow_size((size_t)n_heads, (size_t)n_splits, &tmp) ||
         velri_mul_overflow_size(tmp, (size_t)part_stride, &elems) ||
@@ -565,17 +434,22 @@ static void select_coopmat_plan(const velri_backend_device *dev, uint32_t rows, 
     }
 }
 
+static void vk_reset_prepared_op(struct velri_prepared_op *p) {
+    *p = (struct velri_prepared_op){
+        .pipe_id = -1,
+        .alt_pipe_id = -1,
+        .reduce_pipe_id = -1,
+        .stage2_decode_pipe_id = -1,
+        .stage2_prefill_pipe_id = -1,
+        .stage2_splitkv_pipe_id = -1,
+        .stage3_splitkv_reduce_pipe_id = -1,
+        .split_k = 1U,
+    };
+}
+
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan) {
-    memset(out_plan, 0, sizeof(*out_plan));
-    out_plan->pipe_id = -1;
-    out_plan->alt_pipe_id = -1;
-    out_plan->reduce_pipe_id = -1;
-    out_plan->stage2_decode_pipe_id = -1;
-    out_plan->stage2_prefill_pipe_id = -1;
-    out_plan->stage2_splitkv_pipe_id = -1;
-    out_plan->stage3_splitkv_reduce_pipe_id = -1;
-    out_plan->split_k = 1U;
+    vk_reset_prepared_op(out_plan);
 
     switch (op->kind) {
     case VELRI_OP_LINEAR: {
@@ -680,19 +554,23 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
         if (op->inputs[0].dtype == VELRI_DTYPE_F32) out_plan->pipe_id = PIPE_ROPE_F32;
         else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) out_plan->pipe_id = PIPE_ROPE_BF16;
         break;
-    case VELRI_OP_ACTIVATION:
-        if (op->raw.attr.activation.kind == VELRI_ACT_SILU) out_plan->pipe_id = PIPE_ACT_SILU_F32;
-        else if (op->raw.attr.activation.kind == VELRI_ACT_GELU_TANH)
-            out_plan->pipe_id = PIPE_ACT_GELU_F32;
-        else if (op->raw.attr.activation.kind == VELRI_ACT_GELU_EXACT)
-            out_plan->pipe_id = PIPE_ACT_GELU_EXACT_F32;
-        else if (op->raw.attr.activation.kind == VELRI_ACT_RELU)
-            out_plan->pipe_id = PIPE_ACT_RELU_F32;
-        else if (op->raw.attr.activation.kind == VELRI_ACT_RELU2)
-            out_plan->pipe_id = PIPE_ACT_RELU2_F32;
-        else if (op->raw.attr.activation.kind == VELRI_ACT_IDENTITY)
-            out_plan->pipe_id = PIPE_ACT_IDENTITY_F32;
+    case VELRI_OP_ACTIVATION: {
+        static const struct { velri_act_kind k; int pid; } k_act_pipes[] = {
+            {VELRI_ACT_SILU, PIPE_ACT_SILU_F32},
+            {VELRI_ACT_GELU_TANH, PIPE_ACT_GELU_F32},
+            {VELRI_ACT_GELU_EXACT, PIPE_ACT_GELU_EXACT_F32},
+            {VELRI_ACT_RELU, PIPE_ACT_RELU_F32},
+            {VELRI_ACT_RELU2, PIPE_ACT_RELU2_F32},
+            {VELRI_ACT_IDENTITY, PIPE_ACT_IDENTITY_F32},
+        };
+        for (size_t i = 0U; i < sizeof(k_act_pipes) / sizeof(k_act_pipes[0]); ++i) {
+            if (op->raw.attr.activation.kind == k_act_pipes[i].k) {
+                out_plan->pipe_id = k_act_pipes[i].pid;
+                break;
+            }
+        }
         break;
+    }
     case VELRI_OP_SOFTMAX:
         out_plan->pipe_id = PIPE_SOFTMAX_F32;
         break;
@@ -844,15 +722,7 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            const velri_resolved_region *reg,
                                            struct velri_prepared_op *out_plan) {
-    memset(out_plan, 0, sizeof(*out_plan));
-    out_plan->pipe_id = -1;
-    out_plan->alt_pipe_id = -1;
-    out_plan->reduce_pipe_id = -1;
-    out_plan->stage2_decode_pipe_id = -1;
-    out_plan->stage2_prefill_pipe_id = -1;
-    out_plan->stage2_splitkv_pipe_id = -1;
-    out_plan->stage3_splitkv_reduce_pipe_id = -1;
-    out_plan->split_k = 1U;
+    vk_reset_prepared_op(out_plan);
 
     if (reg->kind != VELRI_REGION_SDPA) {
         return VELRI_ERR_UNSUPPORTED;
@@ -1048,152 +918,118 @@ velri_status velri_vk_query_operation(const velri_backend_device *dev,
     return velri_vk_resolve_op_pipes(dev, op, &plan);
 }
 
-velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
-                                 velri_prepared_op **out_prepared) {
-    if (!dev || !op || !out_prepared) {
-        return VELRI_ERR_INVALID;
-    }
-    *out_prepared = nullptr;
-    velri_status st = velri_op_validate(op);
-    if (st != VELRI_OK) {
-        return st;
-    }
-    struct velri_prepared_op plan;
-    st = velri_vk_resolve_op_pipes(dev, op, &plan);
-    if (st != VELRI_OK) {
-        return st;
-    }
-    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
-    if (!res) {
-        return VELRI_ERR_NOMEM;
-    }
-
-    /* Activate device under dev->mtx, then compile shaders OFF dev->mtx under dev->pipe_mtx. */
+static velri_status vk_activate_and_compile_pipes(velri_backend_device *dev, const int *req,
+                                                  size_t n_req, const int *batch, size_t n_batch) {
     velri_os_mutex_lock(dev->mtx);
-    st = velri_vk_activate_locked(dev);
+    velri_status st = velri_vk_activate_locked(dev);
+    velri_os_mutex_unlock(dev->mtx);
+    if (st != VELRI_OK) return st;
+    if (n_batch > 0U) {
+        velri_vk_precompile_pipes(dev, batch, n_batch);
+    }
+    for (size_t i = 0U; i < n_req; ++i) {
+        if (req[i] >= 0 && !velri_vk_get_pipe(dev, req[i])) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+    }
+    return VELRI_OK;
+}
+
+static velri_status vk_commit_prepared_plan(velri_backend_device *dev,
+                                            const struct velri_prepared_op *plan,
+                                            bool splitk_required,
+                                            velri_prepared_op **out_prepared) {
+    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
+    if (!res) return VELRI_ERR_NOMEM;
+    velri_os_mutex_lock(dev->mtx);
+    velri_status st = velri_vk_splitk_reserve_locked(
+        dev, plan->splitk_bytes, splitk_required ? 0U : plan->splitk_bytes, splitk_required);
+    if (st == VELRI_OK && dev->live_prepared_ops < UINT32_MAX) {
+        dev->live_prepared_ops++;
+        uint32_t target = dev->live_prepared_ops;
+        if (target > VK_ENC_SCRATCH_MAX_PREPARE_CAP) target = VK_ENC_SCRATCH_MAX_PREPARE_CAP;
+        (void)velri_vk_ensure_enc_scratch(&dev->ring[0].enc_scratch,
+                                          &dev->ring[0].enc_scratch_cap, target);
+        (void)velri_vk_ensure_arg_buf_locked(dev, &dev->ring[0].arg_buf, VK_ARG_BUF_INIT_BYTES);
+    }
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) {
         free(res);
         return st;
     }
+    *res = *plan;
+    *out_prepared = res;
+    return VELRI_OK;
+}
+
+velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
+                                 velri_prepared_op **out_prepared) {
+    if (!dev || !op || !out_prepared) return VELRI_ERR_INVALID;
+    *out_prepared = nullptr;
+    velri_status st = velri_op_validate(op);
+    struct velri_prepared_op plan;
+    if (st == VELRI_OK) st = velri_vk_resolve_op_pipes(dev, op, &plan);
+    if (st != VELRI_OK) return st;
 
     if (plan.is_custom) {
+        st = vk_activate_and_compile_pipes(dev, nullptr, 0U, nullptr, 0U);
+        if (st != VELRI_OK) return st;
         size_t psize = 0U;
         const velri_ext_spirv_provider_v1 *prov = (const velri_ext_spirv_provider_v1 *)
             velri_ext_op_find_provider(op->ext_op, VELRI_EXT_ABI_SPIRV_BDA_V1, &psize);
         velri_ext_spirv_caps caps;
         velri_vk_fill_ext_spirv_caps(dev, &caps);
         uint32_t compiled = 0U;
-        if (!prov || psize != sizeof(*prov)) {
-            st = VELRI_ERR_UNSUPPORTED;
-        }
-        for (uint32_t i = 0U; st == VELRI_OK && i < prov->num_shaders; ++i) {
+        if (!prov || psize != sizeof(*prov)) return VELRI_ERR_UNSUPPORTED;
+        for (uint32_t i = 0U; i < prov->num_shaders; ++i) {
             const velri_ext_spirv_shader *sh = &prov->shaders[i];
-            if ((caps.caps_mask & sh->req_caps) != sh->req_caps) {
-                continue;
-            }
-            if (!velri_vk_get_ext_pipe(dev, sh)) {
-                st = VELRI_ERR_UNSUPPORTED;
-                break;
-            }
+            if ((caps.caps_mask & sh->req_caps) != sh->req_caps) continue;
+            if (!velri_vk_get_ext_pipe(dev, sh)) return VELRI_ERR_UNSUPPORTED;
             compiled++;
         }
-        if (st == VELRI_OK && compiled == 0U) {
-            st = VELRI_ERR_UNSUPPORTED;
-        }
-        if (st == VELRI_OK &&
-            (plan.custom_builtin_mask & VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W) != 0U &&
-            !velri_vk_get_pipe(dev, PIPE_GEMM_F32X_F16W)) {
-            st = VELRI_ERR_UNSUPPORTED;
+        if (compiled == 0U ||
+            ((plan.custom_builtin_mask & VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W) != 0U &&
+             !velri_vk_get_pipe(dev, PIPE_GEMM_F32X_F16W))) {
+            return VELRI_ERR_UNSUPPORTED;
         }
     } else {
         int batch_ids[32];
         size_t n_batch = 0U;
-        const int req_pipes[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
+        const int req[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
         for (size_t i = 0U; i < 3U; ++i) {
-            if (req_pipes[i] >= 0) batch_ids[n_batch++] = req_pipes[i];
+            if (req[i] >= 0) batch_ids[n_batch++] = req[i];
         }
         collect_optional_op_pipes(dev, op, &plan, batch_ids, &n_batch);
-        velri_vk_precompile_pipes(dev, batch_ids, n_batch);
-        for (size_t i = 0U; i < 3U; ++i) {
-            if (req_pipes[i] >= 0 && !velri_vk_get_pipe(dev, req_pipes[i])) {
-                st = VELRI_ERR_UNSUPPORTED;
-                break;
-            }
-        }
-        if (st == VELRI_OK && plan.short_w8a8) {
+        st = vk_activate_and_compile_pipes(dev, req, 3U, batch_ids, n_batch);
+        if (st != VELRI_OK) return st;
+        if (plan.short_w8a8) {
             plan.short_w8a8 = (velri_vk_get_pipe(dev, PIPE_GEMM_SHORT_W8A8) != VK_NULL_HANDLE);
         }
     }
-
-    if (st == VELRI_OK) {
-        velri_os_mutex_lock(dev->mtx);
-        st = velri_vk_splitk_reserve_locked(dev, plan.splitk_bytes, 0U, true);
-        if (st == VELRI_OK && dev->live_prepared_ops < UINT32_MAX) {
-            dev->live_prepared_ops++;
-            uint32_t target = dev->live_prepared_ops;
-            if (target > VK_ENC_SCRATCH_MAX_PREPARE_CAP) target = VK_ENC_SCRATCH_MAX_PREPARE_CAP;
-            (void)velri_vk_ensure_enc_scratch(&dev->ring[0].enc_scratch,
-                                              &dev->ring[0].enc_scratch_cap, target);
-            (void)velri_vk_ensure_arg_buf_locked(dev, &dev->ring[0].arg_buf,
-                                                 VK_ARG_BUF_INIT_BYTES);
-        }
-        velri_os_mutex_unlock(dev->mtx);
-    }
-
-    if (st != VELRI_OK) {
-        free(res);
-        return st;
-    }
-    *res = plan;
-    *out_prepared = res;
-    return VELRI_OK;
+    return vk_commit_prepared_plan(dev, &plan, true, out_prepared);
 }
 
 velri_status velri_vk_query_region(const velri_backend_device *dev,
                                    const velri_resolved_region *reg) {
-    if (!dev || !reg) {
-        return VELRI_ERR_INVALID;
-    }
+    if (!dev || !reg) return VELRI_ERR_INVALID;
     velri_status st = velri_region_validate(reg);
-    if (st != VELRI_OK) {
-        return st;
-    }
+    if (st != VELRI_OK) return st;
     struct velri_prepared_op plan;
     return velri_vk_resolve_region_pipes(dev, reg, &plan);
 }
 
 velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_resolved_region *reg,
                                      velri_prepared_op **out_prepared) {
-    if (!dev || !reg || !out_prepared) {
-        return VELRI_ERR_INVALID;
-    }
+    if (!dev || !reg || !out_prepared) return VELRI_ERR_INVALID;
     *out_prepared = nullptr;
     velri_status st = velri_region_validate(reg);
-    if (st != VELRI_OK) {
-        return st;
-    }
     struct velri_prepared_op plan;
-    st = velri_vk_resolve_region_pipes(dev, reg, &plan);
-    if (st != VELRI_OK) {
-        return st;
-    }
-    velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
-    if (!res) {
-        return VELRI_ERR_NOMEM;
-    }
-
-    velri_os_mutex_lock(dev->mtx);
-    st = velri_vk_activate_locked(dev);
-    velri_os_mutex_unlock(dev->mtx);
-    if (st != VELRI_OK) {
-        free(res);
-        return st;
-    }
+    if (st == VELRI_OK) st = velri_vk_resolve_region_pipes(dev, reg, &plan);
+    if (st != VELRI_OK) return st;
 
     int batch_ids[24];
     size_t n_batch = 0U;
-    const int req_pipes[5] = {
+    const int req[5] = {
         plan.pipe_id,
         plan.stage2_decode_pipe_id,
         plan.stage2_prefill_pipe_id,
@@ -1201,38 +1037,12 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
         plan.stage3_splitkv_reduce_pipe_id,
     };
     for (size_t i = 0U; i < 5U; ++i) {
-        if (req_pipes[i] >= 0) batch_ids[n_batch++] = req_pipes[i];
+        if (req[i] >= 0) batch_ids[n_batch++] = req[i];
     }
     collect_optional_region_pipes(dev, reg, &plan, batch_ids, &n_batch);
-    velri_vk_precompile_pipes(dev, batch_ids, n_batch);
-    for (size_t i = 0U; i < 5U; ++i) {
-        if (req_pipes[i] >= 0 && !velri_vk_get_pipe(dev, req_pipes[i])) {
-            st = VELRI_ERR_UNSUPPORTED;
-            break;
-        }
-    }
-
-    if (st == VELRI_OK) {
-        velri_os_mutex_lock(dev->mtx);
-        (void)velri_vk_splitk_reserve_locked(dev, plan.splitk_bytes, plan.splitk_bytes, false);
-        if (dev->live_prepared_ops < UINT32_MAX) {
-            dev->live_prepared_ops++;
-            uint32_t target = dev->live_prepared_ops;
-            if (target > VK_ENC_SCRATCH_MAX_PREPARE_CAP) target = VK_ENC_SCRATCH_MAX_PREPARE_CAP;
-            (void)velri_vk_ensure_enc_scratch(&dev->ring[0].enc_scratch,
-                                              &dev->ring[0].enc_scratch_cap, target);
-            (void)velri_vk_ensure_arg_buf_locked(dev, &dev->ring[0].arg_buf,
-                                                 VK_ARG_BUF_INIT_BYTES);
-        }
-        velri_os_mutex_unlock(dev->mtx);
-    }
-    if (st != VELRI_OK) {
-        free(res);
-        return st;
-    }
-    *res = plan;
-    *out_prepared = res;
-    return VELRI_OK;
+    st = vk_activate_and_compile_pipes(dev, req, 5U, batch_ids, n_batch);
+    if (st != VELRI_OK) return st;
+    return vk_commit_prepared_plan(dev, &plan, false, out_prepared);
 }
 
 void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {

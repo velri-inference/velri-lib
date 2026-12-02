@@ -22,42 +22,116 @@ static const uint kApStrideF64 = uint(VELRI_KC + VELRI_AP_PAD_F64);
 static const uint kGemvRowThreshold = 4u;
 
 // ============================================================================
+// 0. CPU-Local Precision & Epilogue Traits (Unifies F32/F16/BF16 and FP64)
+// ============================================================================
+public interface ILinearElem<Acc : __BuiltinFloatingPointType> {
+    associatedtype Storage;
+    static const bool kIsNative;
+    static Acc toAcc(Storage v);
+    static Storage fromAcc(Acc v);
+    static vector<Acc, 4> load4(Ptr<Storage, Access.Read> p);
+    static vector<Acc, 4> load4Aligned(Ptr<Storage, Access.Read> p);
+}
+
+#define DEFINE_LIN_F32(NAME, E)                                                                    \
+    public struct NAME : ILinearElem<float> {                                                      \
+        public typealias Storage = E.Storage;                                                      \
+        public static const bool kIsNative = E.kIsNativeF32;                                       \
+        [ForceInline] public static float toAcc(E.Storage v) { return E::toF32(v); }               \
+        [ForceInline] public static E.Storage fromAcc(float v) { return E::fromF32(v); }           \
+        [ForceInline] public static float4 load4(Ptr<E.Storage, Access.Read> p) {                  \
+            return E::load4F32(p);                                                                 \
+        }                                                                                          \
+        [ForceInline] public static float4 load4Aligned(Ptr<E.Storage, Access.Read> p) {           \
+            return E::load4F32Aligned(p);                                                          \
+        }                                                                                          \
+    }
+
+DEFINE_LIN_F32(LinF32, ElemF32)
+DEFINE_LIN_F32(LinF16, ElemF16)
+DEFINE_LIN_F32(LinBF16, ElemBF16)
+
+struct LinF64 : ILinearElem<double> {
+    typealias Storage = double;
+    static const bool kIsNative = true;
+    [ForceInline] static double toAcc(double v) { return v; }
+    [ForceInline] static double fromAcc(double v) { return v; }
+    [ForceInline] static double4 load4(Ptr<double, Access.Read> p) {
+        return double4(p[0], p[1], p[2], p[3]);
+    }
+    [ForceInline] static double4 load4Aligned(Ptr<double, Access.Read> p) {
+        return Ptr<double4, Access.Read>(p)[0];
+    }
+}
+
+interface ILinearEp<Acc : __BuiltinFloatingPointType> {
+    associatedtype Params;
+    static bool isIdentity(Params p);
+    static Acc apply(Acc v, uint row, uint col, Params p);
+}
+
+struct LinEpF32 : ILinearEp<float> {
+    typealias Params = EpilogueParams;
+    [ForceInline] static bool isIdentity(EpilogueParams p) { return EpBias::isIdentity(p); }
+    [ForceInline] static float apply(float v, uint row, uint col, EpilogueParams p) {
+        return EpBias::apply(v, row, col, p);
+    }
+}
+
+struct F64BiasParams {
+    Ptr<double, Access.Read> bias;
+    uint has_bias;
+}
+
+struct LinEpF64 : ILinearEp<double> {
+    typealias Params = F64BiasParams;
+    [ForceInline] static bool isIdentity(F64BiasParams p) { return p.has_bias == 0u; }
+    [ForceInline] static double apply(double v, uint row, uint col, F64BiasParams p) {
+        return (p.has_bias != 0u) ? (v + p.bias[col]) : v;
+    }
+}
+
+// ============================================================================
 // 1. Streaming GEMV (rows < 4): 4-col register blocking, zero packing overhead
 // ============================================================================
-void gemv_4rows<TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
+void gemv_4rows<Acc : __BuiltinFloatingPointType,
+                TX : ILinearElem<Acc>, TW : ILinearElem<Acc>, TY : ILinearElem<Acc>,
+                Ep : ILinearEp<Acc>>(
     Ptr<TX.Storage, Access.Read> xr,
     Ptr<TW.Storage, Access.Read> w, uint w_stride,
     Ptr<TY.Storage> yr,
-    uint row, uint col, uint k, EpilogueParams ep)
+    uint row, uint col, uint k, Ep.Params ep)
 {
     uint64_t ws = uint64_t(w_stride);
     Ptr<TW.Storage, Access.Read> w0 = w + uint64_t(col + 0u) * ws;
     Ptr<TW.Storage, Access.Read> w1 = w + uint64_t(col + 1u) * ws;
     Ptr<TW.Storage, Access.Read> w2 = w + uint64_t(col + 2u) * ws;
     Ptr<TW.Storage, Access.Read> w3 = w + uint64_t(col + 3u) * ws;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    Acc s0 = Acc(0), s1 = Acc(0), s2 = Acc(0), s3 = Acc(0);
     for (uint i = 0u; i < k; ++i) {
-        float xv = TX::toF32(xr[i]);
-        s0 += xv * TW::toF32(w0[i]);
-        s1 += xv * TW::toF32(w1[i]);
-        s2 += xv * TW::toF32(w2[i]);
-        s3 += xv * TW::toF32(w3[i]);
+        Acc xv = TX::toAcc(xr[i]);
+        s0 += xv * TW::toAcc(w0[i]);
+        s1 += xv * TW::toAcc(w1[i]);
+        s2 += xv * TW::toAcc(w2[i]);
+        s3 += xv * TW::toAcc(w3[i]);
     }
-    yr[col + 0u] = TY::fromF32(Ep::apply(s0, row, col + 0u, ep));
-    yr[col + 1u] = TY::fromF32(Ep::apply(s1, row, col + 1u, ep));
-    yr[col + 2u] = TY::fromF32(Ep::apply(s2, row, col + 2u, ep));
-    yr[col + 3u] = TY::fromF32(Ep::apply(s3, row, col + 3u, ep));
+    yr[col + 0u] = TY::fromAcc(Ep::apply(s0, row, col + 0u, ep));
+    yr[col + 1u] = TY::fromAcc(Ep::apply(s1, row, col + 1u, ep));
+    yr[col + 2u] = TY::fromAcc(Ep::apply(s2, row, col + 2u, ep));
+    yr[col + 3u] = TY::fromAcc(Ep::apply(s3, row, col + 3u, ep));
 }
 
-void gemv_1row<TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
+void gemv_1row<Acc : __BuiltinFloatingPointType,
+               TX : ILinearElem<Acc>, TW : ILinearElem<Acc>, TY : ILinearElem<Acc>,
+               Ep : ILinearEp<Acc>>(
     Ptr<TX.Storage, Access.Read> xr,
     Ptr<TW.Storage, Access.Read> wc,
     Ptr<TY.Storage> yr,
-    uint row, uint col, uint k, EpilogueParams ep)
+    uint row, uint col, uint k, Ep.Params ep)
 {
-    float s = 0.0f;
-    for (uint i = 0u; i < k; ++i) s += TX::toF32(xr[i]) * TW::toF32(wc[i]);
-    yr[col] = TY::fromF32(Ep::apply(s, row, col, ep));
+    Acc s = Acc(0);
+    for (uint i = 0u; i < k; ++i) s += TX::toAcc(xr[i]) * TW::toAcc(wc[i]);
+    yr[col] = TY::fromAcc(Ep::apply(s, row, col, ep));
 }
 
 // ============================================================================
@@ -88,16 +162,18 @@ void gemv_1row<TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
     dst4[(p + 3u) * W4 + j4 + 1u] = vector<T, 4>(a4.w, a5.w, a6.w, a7.w);
 }
 
-[ForceInline] float4 load4_f32_opt<T : IElement, let ALIGNED : bool>(
+[ForceInline] vector<Acc, 4> load4_opt<Acc : __BuiltinFloatingPointType,
+                                       T : ILinearElem<Acc>, let ALIGNED : bool>(
     Ptr<T.Storage, Access.Read> p)
 {
-    if (ALIGNED) return T::load4F32Aligned(p);
-    return T::load4F32(p);
+    if (ALIGNED) return T::load4Aligned(p);
+    return T::load4(p);
 }
 
-[ForceInline] uint pack_b_f32_vec<T : IElement, let NR : int, let ALIGNED : bool>(
+[ForceInline] uint pack_b_vec<Acc : __BuiltinFloatingPointType, T : ILinearElem<Acc>,
+                              let NR : int, let ALIGNED : bool>(
     Ptr<T.Storage, Access.Read> src, uint64_t s64, uint col0, uint nr,
-    uint64_t k64, uint kc, Ptr<float4> dst4)
+    uint64_t k64, uint kc, Ptr<vector<Acc, 4>> dst4)
 {
     static const uint W4 = uint(NR) >> 2u;
     uint kc8 = kc & ~7u;
@@ -115,30 +191,30 @@ void gemv_1row<TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
         uint j4 = j >> 2u;
         uint p = 0u;
         for (; p < kc8; p += 8u) {
-            float4 a0 = load4_f32_opt<T, ALIGNED>(s0 + p), a1 = load4_f32_opt<T, ALIGNED>(s1 + p);
-            float4 a2 = load4_f32_opt<T, ALIGNED>(s2 + p), a3 = load4_f32_opt<T, ALIGNED>(s3 + p);
-            float4 a4 = load4_f32_opt<T, ALIGNED>(s4 + p), a5 = load4_f32_opt<T, ALIGNED>(s5 + p);
-            float4 a6 = load4_f32_opt<T, ALIGNED>(s6 + p), a7 = load4_f32_opt<T, ALIGNED>(s7 + p);
-            float4 b0 = load4_f32_opt<T, ALIGNED>(s0 + p + 4u), b1 = load4_f32_opt<T, ALIGNED>(s1 + p + 4u);
-            float4 b2 = load4_f32_opt<T, ALIGNED>(s2 + p + 4u), b3 = load4_f32_opt<T, ALIGNED>(s3 + p + 4u);
-            float4 b4 = load4_f32_opt<T, ALIGNED>(s4 + p + 4u), b5 = load4_f32_opt<T, ALIGNED>(s5 + p + 4u);
-            float4 b6 = load4_f32_opt<T, ALIGNED>(s6 + p + 4u), b7 = load4_f32_opt<T, ALIGNED>(s7 + p + 4u);
-            transpose4x8_store<float>(a0, a1, a2, a3, a4, a5, a6, a7, dst4, p, W4, j4);
-            transpose4x8_store<float>(b0, b1, b2, b3, b4, b5, b6, b7, dst4, p + 4u, W4, j4);
+            vector<Acc, 4> a0 = load4_opt<Acc, T, ALIGNED>(s0 + p), a1 = load4_opt<Acc, T, ALIGNED>(s1 + p);
+            vector<Acc, 4> a2 = load4_opt<Acc, T, ALIGNED>(s2 + p), a3 = load4_opt<Acc, T, ALIGNED>(s3 + p);
+            vector<Acc, 4> a4 = load4_opt<Acc, T, ALIGNED>(s4 + p), a5 = load4_opt<Acc, T, ALIGNED>(s5 + p);
+            vector<Acc, 4> a6 = load4_opt<Acc, T, ALIGNED>(s6 + p), a7 = load4_opt<Acc, T, ALIGNED>(s7 + p);
+            vector<Acc, 4> b0 = load4_opt<Acc, T, ALIGNED>(s0 + p + 4u), b1 = load4_opt<Acc, T, ALIGNED>(s1 + p + 4u);
+            vector<Acc, 4> b2 = load4_opt<Acc, T, ALIGNED>(s2 + p + 4u), b3 = load4_opt<Acc, T, ALIGNED>(s3 + p + 4u);
+            vector<Acc, 4> b4 = load4_opt<Acc, T, ALIGNED>(s4 + p + 4u), b5 = load4_opt<Acc, T, ALIGNED>(s5 + p + 4u);
+            vector<Acc, 4> b6 = load4_opt<Acc, T, ALIGNED>(s6 + p + 4u), b7 = load4_opt<Acc, T, ALIGNED>(s7 + p + 4u);
+            transpose4x8_store<Acc>(a0, a1, a2, a3, a4, a5, a6, a7, dst4, p, W4, j4);
+            transpose4x8_store<Acc>(b0, b1, b2, b3, b4, b5, b6, b7, dst4, p + 4u, W4, j4);
         }
         for (; p < kc4; p += 4u) {
-            transpose4x8_store<float>(
-                load4_f32_opt<T, ALIGNED>(s0 + p), load4_f32_opt<T, ALIGNED>(s1 + p),
-                load4_f32_opt<T, ALIGNED>(s2 + p), load4_f32_opt<T, ALIGNED>(s3 + p),
-                load4_f32_opt<T, ALIGNED>(s4 + p), load4_f32_opt<T, ALIGNED>(s5 + p),
-                load4_f32_opt<T, ALIGNED>(s6 + p), load4_f32_opt<T, ALIGNED>(s7 + p),
+            transpose4x8_store<Acc>(
+                load4_opt<Acc, T, ALIGNED>(s0 + p), load4_opt<Acc, T, ALIGNED>(s1 + p),
+                load4_opt<Acc, T, ALIGNED>(s2 + p), load4_opt<Acc, T, ALIGNED>(s3 + p),
+                load4_opt<Acc, T, ALIGNED>(s4 + p), load4_opt<Acc, T, ALIGNED>(s5 + p),
+                load4_opt<Acc, T, ALIGNED>(s6 + p), load4_opt<Acc, T, ALIGNED>(s7 + p),
                 dst4, p, W4, j4);
         }
         for (; p < kc; ++p) {
-            dst4[p * W4 + j4]      = float4(T::toF32(s0[p]), T::toF32(s1[p]),
-                                            T::toF32(s2[p]), T::toF32(s3[p]));
-            dst4[p * W4 + j4 + 1u] = float4(T::toF32(s4[p]), T::toF32(s5[p]),
-                                            T::toF32(s6[p]), T::toF32(s7[p]));
+            dst4[p * W4 + j4]      = vector<Acc, 4>(T::toAcc(s0[p]), T::toAcc(s1[p]),
+                                                    T::toAcc(s2[p]), T::toAcc(s3[p]));
+            dst4[p * W4 + j4 + 1u] = vector<Acc, 4>(T::toAcc(s4[p]), T::toAcc(s5[p]),
+                                                    T::toAcc(s6[p]), T::toAcc(s7[p]));
         }
     }
     for (; nr - j >= 4u; j += 4u) {
@@ -149,227 +225,144 @@ void gemv_1row<TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
         uint j4 = j >> 2u;
         uint p = 0u;
         for (; p < kc4; p += 4u) {
-            transpose4x4_store<float>(
-                load4_f32_opt<T, ALIGNED>(s0 + p), load4_f32_opt<T, ALIGNED>(s1 + p),
-                load4_f32_opt<T, ALIGNED>(s2 + p), load4_f32_opt<T, ALIGNED>(s3 + p),
+            transpose4x4_store<Acc>(
+                load4_opt<Acc, T, ALIGNED>(s0 + p), load4_opt<Acc, T, ALIGNED>(s1 + p),
+                load4_opt<Acc, T, ALIGNED>(s2 + p), load4_opt<Acc, T, ALIGNED>(s3 + p),
                 dst4, p, W4, j4);
         }
         for (; p < kc; ++p) {
-            dst4[p * W4 + j4] = float4(T::toF32(s0[p]), T::toF32(s1[p]),
-                                       T::toF32(s2[p]), T::toF32(s3[p]));
+            dst4[p * W4 + j4] = vector<Acc, 4>(T::toAcc(s0[p]), T::toAcc(s1[p]),
+                                               T::toAcc(s2[p]), T::toAcc(s3[p]));
         }
     }
     return j;
 }
 
-public void pack_b_f32<T : IElement, let NR : int, let ALLOW_ALIGNED : bool = true>(
+public void pack_b_impl<Acc : __BuiltinFloatingPointType, T : ILinearElem<Acc>,
+                        let NR : int, let ALLOW_ALIGNED : bool = true>(
     Ptr<T.Storage, Access.Read> src, uint stride, uint col0, uint nr,
-    uint k0, uint kc, Ptr<float4> dst4, bool aligned_src = false)
+    uint k0, uint kc, Ptr<vector<Acc, 4>> dst4, bool aligned_src = false)
 {
     uint64_t s64 = uint64_t(stride);
     uint64_t k64 = uint64_t(k0);
-    Ptr<float> dst = Ptr<float>(dst4);
+    Ptr<Acc> dst = Ptr<Acc>(dst4);
     uint j = (ALLOW_ALIGNED && aligned_src && (k0 & 3u) == 0u && (stride & 3u) == 0u)
-                 ? pack_b_f32_vec<T, NR, true>(src, s64, col0, nr, k64, kc, dst4)
-                 : pack_b_f32_vec<T, NR, false>(src, s64, col0, nr, k64, kc, dst4);
+                 ? pack_b_vec<Acc, T, NR, true>(src, s64, col0, nr, k64, kc, dst4)
+                 : pack_b_vec<Acc, T, NR, false>(src, s64, col0, nr, k64, kc, dst4);
     for (; j < nr; ++j) {
         Ptr<T.Storage, Access.Read> sj = src + uint64_t(col0 + j) * s64 + k64;
-        for (uint p = 0u; p < kc; ++p) dst[p * uint(NR) + j] = T::toF32(sj[p]);
+        for (uint p = 0u; p < kc; ++p) dst[p * uint(NR) + j] = T::toAcc(sj[p]);
     }
     if (nr < uint(NR)) {
         for (uint p = 0u; p < kc; ++p) {
-            for (uint jj = nr; jj < uint(NR); ++jj) dst[p * uint(NR) + jj] = 0.0f;
+            for (uint jj = nr; jj < uint(NR); ++jj) dst[p * uint(NR) + jj] = Acc(0);
         }
     }
 }
 
-void pack_a_f32<T : IElement, let MR : int>(
-    Ptr<T.Storage, Access.Read> src, uint stride, uint row0, uint mr,
-    uint k0, uint kc, Ptr<float> dst)
+void pack_a_rows<Acc : __BuiltinFloatingPointType, T : ILinearElem<Acc>, let AP_STRIDE : uint>(
+    Ptr<T.Storage, Access.Read> src, uint stride, uint row0, uint rows, uint pad_to,
+    uint k0, uint kc, Ptr<Acc> dst)
 {
     uint64_t s64 = uint64_t(stride);
     uint64_t k64 = uint64_t(k0);
-    for (uint r = 0u; r < mr; ++r) {
+    for (uint r = 0u; r < rows; ++r) {
         Ptr<T.Storage, Access.Read> sr = src + uint64_t(row0 + r) * s64 + k64;
-        Ptr<float> dr = dst + r * kApStrideF32;
-        for (uint p = 0u; p < kc; ++p) dr[p] = T::toF32(sr[p]);
+        Ptr<Acc> dr = dst + r * AP_STRIDE;
+        for (uint p = 0u; p < kc; ++p) dr[p] = T::toAcc(sr[p]);
     }
-    if (mr < uint(MR)) {
-        for (uint r = mr; r < uint(MR); ++r) {
-            Ptr<float> dr = dst + r * kApStrideF32;
-            for (uint p = 0u; p < kc; ++p) dr[p] = 0.0f;
-        }
-    }
-}
-
-void pack_b_f64<let NR : int>(
-    Ptr<double, Access.Read> src, uint stride, uint col0, uint nr,
-    uint k0, uint kc, Ptr<double4> dst4, bool aligned_src = false)
-{
-    static const uint W4 = uint(NR) >> 2u;
-    uint64_t s64 = uint64_t(stride);
-    uint64_t k64 = uint64_t(k0);
-    Ptr<double> dst = Ptr<double>(dst4);
-    uint j = 0u;
-    if (aligned_src && (k0 & 3u) == 0u && (stride & 3u) == 0u) {
-        uint kc4 = kc >> 2u;
-        for (; nr - j >= 8u; j += 8u) {
-            Ptr<double, Access.Read> b0 = src + uint64_t(col0 + j + 0u) * s64 + k64;
-            Ptr<double, Access.Read> b1 = src + uint64_t(col0 + j + 1u) * s64 + k64;
-            Ptr<double, Access.Read> b2 = src + uint64_t(col0 + j + 2u) * s64 + k64;
-            Ptr<double, Access.Read> b3 = src + uint64_t(col0 + j + 3u) * s64 + k64;
-            Ptr<double, Access.Read> b4 = src + uint64_t(col0 + j + 4u) * s64 + k64;
-            Ptr<double, Access.Read> b5 = src + uint64_t(col0 + j + 5u) * s64 + k64;
-            Ptr<double, Access.Read> b6 = src + uint64_t(col0 + j + 6u) * s64 + k64;
-            Ptr<double, Access.Read> b7 = src + uint64_t(col0 + j + 7u) * s64 + k64;
-            Ptr<double4, Access.Read> v0 = Ptr<double4, Access.Read>(b0);
-            Ptr<double4, Access.Read> v1 = Ptr<double4, Access.Read>(b1);
-            Ptr<double4, Access.Read> v2 = Ptr<double4, Access.Read>(b2);
-            Ptr<double4, Access.Read> v3 = Ptr<double4, Access.Read>(b3);
-            Ptr<double4, Access.Read> v4 = Ptr<double4, Access.Read>(b4);
-            Ptr<double4, Access.Read> v5 = Ptr<double4, Access.Read>(b5);
-            Ptr<double4, Access.Read> v6 = Ptr<double4, Access.Read>(b6);
-            Ptr<double4, Access.Read> v7 = Ptr<double4, Access.Read>(b7);
-            uint j4 = j >> 2u;
-            uint p4 = 0u;
-            for (; kc4 - p4 >= 2u; p4 += 2u) {
-                double4 a0 = v0[p4], a1 = v1[p4], a2 = v2[p4], a3 = v3[p4];
-                double4 a4 = v4[p4], a5 = v5[p4], a6 = v6[p4], a7 = v7[p4];
-                double4 c0 = v0[p4 + 1u], c1 = v1[p4 + 1u], c2 = v2[p4 + 1u], c3 = v3[p4 + 1u];
-                double4 c4 = v4[p4 + 1u], c5 = v5[p4 + 1u], c6 = v6[p4 + 1u], c7 = v7[p4 + 1u];
-                uint p = p4 << 2u;
-                transpose4x8_store<double>(a0, a1, a2, a3, a4, a5, a6, a7, dst4, p, W4, j4);
-                transpose4x8_store<double>(c0, c1, c2, c3, c4, c5, c6, c7, dst4, p + 4u, W4, j4);
-            }
-            for (; p4 < kc4; ++p4) {
-                transpose4x8_store<double>(v0[p4], v1[p4], v2[p4], v3[p4],
-                                           v4[p4], v5[p4], v6[p4], v7[p4],
-                                           dst4, p4 << 2u, W4, j4);
-            }
-            for (uint p = kc4 << 2u; p < kc; ++p) {
-                dst4[p * W4 + j4]      = double4(b0[p], b1[p], b2[p], b3[p]);
-                dst4[p * W4 + j4 + 1u] = double4(b4[p], b5[p], b6[p], b7[p]);
-            }
-        }
-        for (; nr - j >= 4u; j += 4u) {
-            Ptr<double, Access.Read> b0 = src + uint64_t(col0 + j + 0u) * s64 + k64;
-            Ptr<double, Access.Read> b1 = src + uint64_t(col0 + j + 1u) * s64 + k64;
-            Ptr<double, Access.Read> b2 = src + uint64_t(col0 + j + 2u) * s64 + k64;
-            Ptr<double, Access.Read> b3 = src + uint64_t(col0 + j + 3u) * s64 + k64;
-            Ptr<double4, Access.Read> v0 = Ptr<double4, Access.Read>(b0);
-            Ptr<double4, Access.Read> v1 = Ptr<double4, Access.Read>(b1);
-            Ptr<double4, Access.Read> v2 = Ptr<double4, Access.Read>(b2);
-            Ptr<double4, Access.Read> v3 = Ptr<double4, Access.Read>(b3);
-            uint j4 = j >> 2u;
-            for (uint p4 = 0u; p4 < kc4; ++p4) {
-                transpose4x4_store<double>(v0[p4], v1[p4], v2[p4], v3[p4], dst4, p4 << 2u, W4, j4);
-            }
-            for (uint p = kc4 << 2u; p < kc; ++p) {
-                dst4[p * W4 + j4] = double4(b0[p], b1[p], b2[p], b3[p]);
-            }
-        }
-    } else {
-        for (; nr - j >= 4u; j += 4u) {
-            Ptr<double, Access.Read> s0 = src + uint64_t(col0 + j + 0u) * s64 + k64;
-            Ptr<double, Access.Read> s1 = src + uint64_t(col0 + j + 1u) * s64 + k64;
-            Ptr<double, Access.Read> s2 = src + uint64_t(col0 + j + 2u) * s64 + k64;
-            Ptr<double, Access.Read> s3 = src + uint64_t(col0 + j + 3u) * s64 + k64;
-            uint j4 = j >> 2u;
-            uint p = 0u;
-            for (; kc - p >= 4u; p += 4u) {
-                transpose4x4_store<double>(
-                    double4(s0[p], s0[p+1u], s0[p+2u], s0[p+3u]),
-                    double4(s1[p], s1[p+1u], s1[p+2u], s1[p+3u]),
-                    double4(s2[p], s2[p+1u], s2[p+2u], s2[p+3u]),
-                    double4(s3[p], s3[p+1u], s3[p+2u], s3[p+3u]),
-                    dst4, p, W4, j4);
-            }
-            for (; p < kc; ++p) {
-                dst4[p * W4 + j4] = double4(s0[p], s1[p], s2[p], s3[p]);
-            }
-        }
-    }
-    for (; j < nr; ++j) {
-        Ptr<double, Access.Read> sj = src + uint64_t(col0 + j) * s64 + k64;
-        for (uint p = 0u; p < kc; ++p) dst[p * uint(NR) + j] = sj[p];
-    }
-    if (nr < uint(NR)) {
-        for (uint p = 0u; p < kc; ++p) {
-            for (uint jj = nr; jj < uint(NR); ++jj) dst[p * uint(NR) + jj] = 0.0;
-        }
-    }
-}
-
-void pack_a_f64<let MR : int>(
-    Ptr<double, Access.Read> src, uint stride, uint row0, uint mr,
-    uint k0, uint kc, Ptr<double> dst)
-{
-    uint64_t s64 = uint64_t(stride);
-    uint64_t k64 = uint64_t(k0);
-    for (uint r = 0u; r < mr; ++r) {
-        Ptr<double, Access.Read> sr = src + uint64_t(row0 + r) * s64 + k64;
-        Ptr<double> dr = dst + r * kApStrideF64;
-        for (uint p = 0u; p < kc; ++p) dr[p] = sr[p];
-    }
-    if (mr < uint(MR)) {
-        for (uint r = mr; r < uint(MR); ++r) {
-            Ptr<double> dr = dst + r * kApStrideF64;
-            for (uint p = 0u; p < kc; ++p) dr[p] = 0.0;
-        }
+    for (uint r = rows; r < pad_to; ++r) {
+        Ptr<Acc> dr = dst + r * AP_STRIDE;
+        for (uint p = 0u; p < kc; ++p) dr[p] = Acc(0);
     }
 }
 
 // ============================================================================
 // 3. Unified Zero-Spill L1-Packed BLIS Outer-Product Microkernels
 // ============================================================================
-[ForceInline] void gemm_mk_f32_rank1<let MR : int, let NR : int>(
-    Ptr<float, Access.Read> arow[MR], Ptr<float, Access.Read> bp, uint64_t p, inout float c[MR * NR])
+[ForceInline] void gemm_mk_rank1<Acc : __BuiltinFloatingPointType, let MR : int, let NR : int>(
+    Ptr<Acc, Access.Read> arow[MR], Ptr<Acc, Access.Read> bp, uint64_t p, inout Acc c[MR * NR])
 {
-    Ptr<float, Access.Read> brow = bp + p * uint64_t(NR);
+    Ptr<Acc, Access.Read> brow = bp + p * uint64_t(NR);
     [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
-        float av = arow[r][p];
+        Acc av = arow[r][p];
         for (uint j = 0u; j < uint(NR); ++j) {
             c[r * uint(NR) + j] += av * brow[j];
         }
     }
 }
 
-public void gemm_mk_f32<let MR : int, let NR : int, let ZERO_INIT : bool>(
-    Ptr<float, Access.Read> ap, uint lda, Ptr<float, Access.Read> bp,
-    Ptr<float, Access.Read> c_src, uint lds, Ptr<float> c_dst, uint ldd, uint kc)
+void gemm_mk_impl<Acc : __BuiltinFloatingPointType, let MR : int, let NR : int,
+                  let ZERO_INIT : bool, let IS_F64 : bool>(
+    Ptr<Acc, Access.Read> ap, uint lda, Ptr<Acc, Access.Read> bp,
+    Ptr<Acc, Access.Read> c_src, uint lds, Ptr<Acc> c_dst, uint ldd, uint kc)
 {
     uint64_t lda64 = uint64_t(lda);
     uint64_t lds64 = uint64_t(lds);
     uint64_t ldd64 = uint64_t(ldd);
     uint64_t kc64 = uint64_t(kc);
-    Ptr<float, Access.Read> arow[MR];
+    Ptr<Acc, Access.Read> arow[MR];
     [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) arow[r] = ap + uint64_t(r) * lda64;
-    float c[MR * NR];
+    if (IS_F64 && NR < 32) {
+        static const uint W4 = uint(NR) >> 2u;
+        vector<Acc, 4> c[MR * (NR / 4)];
+        if (ZERO_INIT) {
+            [ForceUnroll] for (uint i = 0u; i < uint(MR) * W4; ++i) c[i] = vector<Acc, 4>(Acc(0));
+        } else {
+            [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
+                Ptr<Acc, Access.Read> cr = c_src + uint64_t(r) * lds64;
+                [ForceUnroll] for (uint j = 0u; j < W4; ++j)
+                    c[r * W4 + j] = vector<Acc, 4>(cr[j*4u], cr[j*4u+1u], cr[j*4u+2u], cr[j*4u+3u]);
+            }
+        }
+        Ptr<vector<Acc, 4>, Access.Read> bp4 = Ptr<vector<Acc, 4>, Access.Read>(bp);
+        for (uint p = 0u; p < kc; ++p) {
+            Ptr<vector<Acc, 4>, Access.Read> brow4 = bp4 + p * W4;
+            Acc a[MR];
+            [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) a[r] = arow[r][p];
+            [ForceUnroll] for (uint j = 0u; j < W4; ++j) {
+                vector<Acc, 4> b = brow4[j];
+                [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
+                    c[r * W4 + j] += a[r] * b;
+                }
+            }
+        }
+        [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
+            Ptr<Acc> cr = c_dst + uint64_t(r) * ldd64;
+            [ForceUnroll] for (uint j = 0u; j < W4; ++j) {
+                vector<Acc, 4> v = c[r * W4 + j];
+                cr[j*4u+0u] = v.x; cr[j*4u+1u] = v.y; cr[j*4u+2u] = v.z; cr[j*4u+3u] = v.w;
+            }
+        }
+        return;
+    }
+
+    Acc c[MR * NR];
     if (ZERO_INIT) {
-        for (uint i = 0u; i < uint(MR * NR); ++i) c[i] = 0.0f;
+        for (uint i = 0u; i < uint(MR * NR); ++i) c[i] = Acc(0);
     } else {
         for (uint r = 0u; r < uint(MR); ++r) {
-            Ptr<float, Access.Read> cr = c_src + uint64_t(r) * lds64;
+            Ptr<Acc, Access.Read> cr = c_src + uint64_t(r) * lds64;
             for (uint j = 0u; j < uint(NR); ++j) c[r * uint(NR) + j] = cr[j];
         }
     }
-    if (NR >= 64) {
+    if (!IS_F64 && NR >= 64) {
         uint64_t p = 0ULL;
         for (; kc64 - p >= 4ULL; p += 4ULL) {
             [ForceUnroll] for (uint64_t u = 0ULL; u < 4ULL; ++u) {
-                gemm_mk_f32_rank1<MR, NR>(arow, bp, p + u, c);
+                gemm_mk_rank1<Acc, MR, NR>(arow, bp, p + u, c);
             }
         }
         for (; p < kc64; ++p) {
-            gemm_mk_f32_rank1<MR, NR>(arow, bp, p, c);
+            gemm_mk_rank1<Acc, MR, NR>(arow, bp, p, c);
         }
     } else {
         for (uint64_t p = 0ULL; p < kc64; ++p) {
-            Ptr<float, Access.Read> brow = bp + p * uint64_t(NR);
-            float a[MR];
+            Ptr<Acc, Access.Read> brow = bp + p * uint64_t(NR);
+            Acc a[MR];
             [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) a[r] = arow[r][p];
             for (uint j = 0u; j < uint(NR); ++j) {
-                float b = brow[j];
+                Acc b = brow[j];
                 [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
                     c[r * uint(NR) + j] += a[r] * b;
                 }
@@ -377,78 +370,16 @@ public void gemm_mk_f32<let MR : int, let NR : int, let ZERO_INIT : bool>(
         }
     }
     for (uint r = 0u; r < uint(MR); ++r) {
-        Ptr<float> cr = c_dst + uint64_t(r) * ldd64;
+        Ptr<Acc> cr = c_dst + uint64_t(r) * ldd64;
         for (uint j = 0u; j < uint(NR); ++j) cr[j] = c[r * uint(NR) + j];
     }
 }
 
-void gemm_mk_f64<let MR : int, let NR : int, let ZERO_INIT : bool>(
-    Ptr<double, Access.Read> ap, uint lda, Ptr<double> bp,
-    Ptr<double> c_src, uint lds, Ptr<double> c_dst, uint ldd, uint kc)
+public void gemm_mk_f32<let MR : int, let NR : int, let ZERO_INIT : bool>(
+    Ptr<float, Access.Read> ap, uint lda, Ptr<float, Access.Read> bp,
+    Ptr<float, Access.Read> c_src, uint lds, Ptr<float> c_dst, uint ldd, uint kc)
 {
-    uint64_t lda64 = uint64_t(lda);
-    uint64_t lds64 = uint64_t(lds);
-    uint64_t ldd64 = uint64_t(ldd);
-    uint64_t kc64 = uint64_t(kc);
-    Ptr<double, Access.Read> arow[MR];
-    [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) arow[r] = ap + uint64_t(r) * lda64;
-    if (NR >= 32) {
-        double c[MR * NR];
-        if (ZERO_INIT) {
-            for (uint i = 0u; i < uint(MR * NR); ++i) c[i] = 0.0;
-        } else {
-            for (uint r = 0u; r < uint(MR); ++r) {
-                Ptr<double> cr = c_src + uint64_t(r) * lds64;
-                for (uint j = 0u; j < uint(NR); ++j) c[r * uint(NR) + j] = cr[j];
-            }
-        }
-        for (uint64_t p = 0ULL; p < kc64; ++p) {
-            Ptr<double> brow = bp + p * uint64_t(NR);
-            double a[MR];
-            [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) a[r] = arow[r][p];
-            for (uint j = 0u; j < uint(NR); ++j) {
-                double b = brow[j];
-                [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
-                    c[r * uint(NR) + j] += a[r] * b;
-                }
-            }
-        }
-        for (uint r = 0u; r < uint(MR); ++r) {
-            Ptr<double> cr = c_dst + uint64_t(r) * ldd64;
-            for (uint j = 0u; j < uint(NR); ++j) cr[j] = c[r * uint(NR) + j];
-        }
-    } else {
-        static const uint W4 = uint(NR) >> 2u;
-        double4 c[MR * (NR / 4)];
-        if (ZERO_INIT) {
-            [ForceUnroll] for (uint i = 0u; i < uint(MR) * W4; ++i) c[i] = double4(0.0);
-        } else {
-            [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
-                Ptr<double> cr = c_src + uint64_t(r) * lds64;
-                [ForceUnroll] for (uint j = 0u; j < W4; ++j)
-                    c[r * W4 + j] = double4(cr[j*4u], cr[j*4u+1u], cr[j*4u+2u], cr[j*4u+3u]);
-            }
-        }
-        Ptr<double4> bp4 = Ptr<double4>(bp);
-        for (uint p = 0u; p < kc; ++p) {
-            Ptr<double4> brow4 = bp4 + p * W4;
-            double a[MR];
-            [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) a[r] = arow[r][p];
-            [ForceUnroll] for (uint j = 0u; j < W4; ++j) {
-                double4 b = brow4[j];
-                [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
-                    c[r * W4 + j] += a[r] * b;
-                }
-            }
-        }
-        [ForceUnroll] for (uint r = 0u; r < uint(MR); ++r) {
-            Ptr<double> cr = c_dst + uint64_t(r) * ldd64;
-            [ForceUnroll] for (uint j = 0u; j < W4; ++j) {
-                double4 v = c[r * W4 + j];
-                cr[j*4u+0u] = v.x; cr[j*4u+1u] = v.y; cr[j*4u+2u] = v.z; cr[j*4u+3u] = v.w;
-            }
-        }
-    }
+    gemm_mk_impl<float, MR, NR, ZERO_INIT, false>(ap, lda, bp, c_src, lds, c_dst, ldd, kc);
 }
 
 // Split an MC panel for MR == 6 into 6-row tiles + 4-row tail tiles (rem==2 -> 4+4).
@@ -457,176 +388,103 @@ void gemm_mk_f64<let MR : int, let NR : int, let ZERO_INIT : bool>(
     return (rem == 2u && mc >= 8u) ? (mc - 8u) : (mc - rem);
 }
 
-void linear_mc_step_f32<let TILE_MR : int, let NR : int, TX : IElement, TY : IElement, Ep : IEpilogue,
-                        let ZERO_INIT : bool>(
+void linear_mc_step<Acc : __BuiltinFloatingPointType, let TILE_MR : int, let NR : int,
+                    let AP_STRIDE : uint, let IS_F64 : bool,
+                    TX : ILinearElem<Acc>, TY : ILinearElem<Acc>, Ep : ILinearEp<Acc>,
+                    let ZERO_INIT : bool>(
     Ptr<TX.Storage, Access.Read> x, uint x_stride,
-    Ptr<float> ap, Ptr<float, Access.Read> ap_rd, Ptr<float> bp, Ptr<float> c_tile,
+    Ptr<Acc> ap, Ptr<Acc, Access.Read> ap_rd, Ptr<Acc> bp, Ptr<Acc> c_tile,
     Ptr<TY.Storage> y, uint y_stride,
-    uint row0, uint mr, uint col0, uint nr, uint k0, uint kc, bool last_k, EpilogueParams ep)
+    uint row0, uint mr, uint col0, uint nr, uint k0, uint kc, bool last_k, Ep.Params ep)
 {
-    bool direct_y = last_k && TY.kIsNativeF32 && Ep::isIdentity(ep) &&
+    bool direct_y = last_k && TY.kIsNative && Ep::isIdentity(ep) &&
                     mr == uint(TILE_MR) && nr == uint(NR);
-    Ptr<float> c_dst = direct_y
-        ? (Ptr<float>(y) + uint64_t(row0) * uint64_t(y_stride) + uint64_t(col0))
+    Ptr<Acc> c_dst = direct_y
+        ? (Ptr<Acc>(y) + uint64_t(row0) * uint64_t(y_stride) + uint64_t(col0))
         : c_tile;
     uint ldd = direct_y ? y_stride : uint(NR);
 
-    Ptr<float, Access.Read> bp_rd = Ptr<float, Access.Read>(bp);
-    Ptr<float, Access.Read> ct_rd = Ptr<float, Access.Read>(c_tile);
-    if (TX.kIsNativeF32 && mr == uint(TILE_MR)) {
-        Ptr<float, Access.Read> xp =
-            Ptr<float, Access.Read>(x) + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0);
-        gemm_mk_f32<TILE_MR, NR, ZERO_INIT>(xp, x_stride, bp_rd, ct_rd, uint(NR), c_dst, ldd, kc);
+    Ptr<Acc, Access.Read> bp_rd = Ptr<Acc, Access.Read>(bp);
+    Ptr<Acc, Access.Read> ct_rd = Ptr<Acc, Access.Read>(c_tile);
+    if (TX.kIsNative && mr == uint(TILE_MR)) {
+        Ptr<Acc, Access.Read> xp =
+            Ptr<Acc, Access.Read>(x) + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0);
+        gemm_mk_impl<Acc, TILE_MR, NR, ZERO_INIT, IS_F64>(
+            xp, x_stride, bp_rd, ct_rd, uint(NR), c_dst, ldd, kc);
     } else {
-        pack_a_f32<TX, TILE_MR>(x, x_stride, row0, mr, k0, kc, ap);
-        gemm_mk_f32<TILE_MR, NR, ZERO_INIT>(ap_rd, kApStrideF32, bp_rd, ct_rd, uint(NR), c_dst, ldd, kc);
+        pack_a_rows<Acc, TX, AP_STRIDE>(x, x_stride, row0, mr, uint(TILE_MR), k0, kc, ap);
+        gemm_mk_impl<Acc, TILE_MR, NR, ZERO_INIT, IS_F64>(
+            ap_rd, AP_STRIDE, bp_rd, ct_rd, uint(NR), c_dst, ldd, kc);
     }
     if (last_k && !direct_y) {
         for (uint r = 0u; r < mr; ++r) {
             uint rr = row0 + r;
             Ptr<TY.Storage> yr = y + uint64_t(rr) * uint64_t(y_stride) + uint64_t(col0);
             for (uint j = 0u; j < nr; ++j)
-                yr[j] = TY::fromF32(Ep::apply(c_tile[r * uint(NR) + j], rr, col0 + j, ep));
+                yr[j] = TY::fromAcc(Ep::apply(c_tile[r * uint(NR) + j], rr, col0 + j, ep));
         }
     }
 }
 
-void linear_mc_panel_f32<let MR : int, let NR : int, TX : IElement, TY : IElement, Ep : IEpilogue,
-                         let ZERO_INIT : bool>(
+void linear_mc_panel<Acc : __BuiltinFloatingPointType, let MR : int, let NR : int,
+                     let AP_STRIDE : uint, let IS_F64 : bool,
+                     TX : ILinearElem<Acc>, TY : ILinearElem<Acc>, Ep : ILinearEp<Acc>,
+                     let ZERO_INIT : bool>(
     Ptr<TX.Storage, Access.Read> x, uint x_stride,
-    Ptr<float> ap, Ptr<float, Access.Read> ap_rd, Ptr<float> bp, Ptr<float> c_buf,
+    Ptr<Acc> ap, Ptr<Acc, Access.Read> ap_rd, Ptr<Acc> bp, Ptr<Acc> c_buf,
     Ptr<TY.Storage> y, uint y_stride,
-    uint rb, uint mc, uint cb, uint nr, uint k0, uint kc, bool last_k, EpilogueParams ep)
+    uint rb, uint mc, uint cb, uint nr, uint k0, uint kc, bool last_k, Ep.Params ep)
 {
     if (MR == 6) {
         uint m6 = mc_split_m6(mc);
         uint rm = 0u;
         for (; rm < m6; rm += 6u) {
-            linear_mc_step_f32<6, NR, TX, TY, Ep, ZERO_INIT>(
+            linear_mc_step<Acc, 6, NR, AP_STRIDE, IS_F64, TX, TY, Ep, ZERO_INIT>(
                 x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
                 rb + rm, 6u, cb, nr, k0, kc, last_k, ep);
         }
         for (; rm < mc; rm += 4u) {
             uint mr = min(4u, mc - rm);
-            linear_mc_step_f32<4, NR, TX, TY, Ep, ZERO_INIT>(
+            linear_mc_step<Acc, 4, NR, AP_STRIDE, IS_F64, TX, TY, Ep, ZERO_INIT>(
                 x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
                 rb + rm, mr, cb, nr, k0, kc, last_k, ep);
         }
     } else {
         for (uint rm = 0u; rm < mc; rm += uint(MR)) {
             uint mr = min(uint(MR), mc - rm);
-            linear_mc_step_f32<MR, NR, TX, TY, Ep, ZERO_INIT>(
+            linear_mc_step<Acc, MR, NR, AP_STRIDE, IS_F64, TX, TY, Ep, ZERO_INIT>(
                 x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
                 rb + rm, mr, cb, nr, k0, kc, last_k, ep);
         }
     }
 }
 
-void linear_mc_step_f64<let TILE_MR : int, let NR : int, let ZERO_INIT : bool>(
-    Ptr<double, Access.Read> x, uint x_stride,
-    Ptr<double> ap, Ptr<double, Access.Read> ap_rd, Ptr<double> bp, Ptr<double> c_tile,
-    Ptr<double> y, uint y_stride,
-    Ptr<double, Access.Read> bias, uint has_bias,
-    uint row0, uint mr, uint col0, uint nr, uint k0, uint kc, bool last_k)
-{
-    bool direct_y = last_k && has_bias == 0u && mr == uint(TILE_MR) && nr == uint(NR);
-    Ptr<double> c_dst = direct_y
-        ? (y + uint64_t(row0) * uint64_t(y_stride) + uint64_t(col0))
-        : c_tile;
-    uint ldd = direct_y ? y_stride : uint(NR);
-
-    if (mr == uint(TILE_MR)) {
-        Ptr<double, Access.Read> xp = x + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0);
-        gemm_mk_f64<TILE_MR, NR, ZERO_INIT>(xp, x_stride, bp, c_tile, uint(NR), c_dst, ldd, kc);
-    } else {
-        pack_a_f64<TILE_MR>(x, x_stride, row0, mr, k0, kc, ap);
-        gemm_mk_f64<TILE_MR, NR, ZERO_INIT>(ap_rd, kApStrideF64, bp, c_tile, uint(NR), c_dst, ldd, kc);
-    }
-    if (last_k && !direct_y) {
-        for (uint r = 0u; r < mr; ++r) {
-            Ptr<double> yr = y + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(col0);
-            for (uint j = 0u; j < nr; ++j)
-                yr[j] = c_tile[r * uint(NR) + j] + (has_bias != 0u ? bias[col0 + j] : 0.0);
-        }
-    }
-}
-
-void linear_mc_panel_f64<let MR : int, let NR : int, let ZERO_INIT : bool>(
-    Ptr<double, Access.Read> x, uint x_stride,
-    Ptr<double> ap, Ptr<double, Access.Read> ap_rd, Ptr<double> bp, Ptr<double> c_buf,
-    Ptr<double> y, uint y_stride,
-    Ptr<double, Access.Read> bias, uint has_bias,
-    uint rb, uint mc, uint cb, uint nr, uint k0, uint kc, bool last_k)
-{
-    if (MR == 6) {
-        uint m6 = mc_split_m6(mc);
-        uint rm = 0u;
-        for (; rm < m6; rm += 6u) {
-            linear_mc_step_f64<6, NR, ZERO_INIT>(
-                x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
-                bias, has_bias, rb + rm, 6u, cb, nr, k0, kc, last_k);
-        }
-        for (; rm < mc; rm += 4u) {
-            uint mr = min(4u, mc - rm);
-            linear_mc_step_f64<4, NR, ZERO_INIT>(
-                x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
-                bias, has_bias, rb + rm, mr, cb, nr, k0, kc, last_k);
-        }
-    } else {
-        for (uint rm = 0u; rm < mc; rm += uint(MR)) {
-            uint mr = min(uint(MR), mc - rm);
-            linear_mc_step_f64<MR, NR, ZERO_INIT>(
-                x, x_stride, ap, ap_rd, bp, c_buf + rm * uint(NR), y, y_stride,
-                bias, has_bias, rb + rm, mr, cb, nr, k0, kc, last_k);
-        }
-    }
-}
-
 // ============================================================================
-// 4. Unified Floating-Point Linear (F32, F16->F32, BF16->F32, F32xBF16)
+// 4. Unified 5-Loop Large-Batch BLIS + Top-Level Floating-Point Linear
 // ============================================================================
-// Large-batch 5-loop BLIS helpers (MR == 6, nrows > kMC): pack NC = kNcTiles * NR
-// columns of B once per (MB, KC) block and pack non-native A (F16/BF16) once per
-// MC rows across all NC strips, avoiding redundant DRAM repacking and conversion.
-void pack_a_panel_f32<T : IElement>(
-    Ptr<T.Storage, Access.Read> src, uint stride, uint row0, uint mc,
-    uint k0, uint kc, Ptr<float> dst)
-{
-    uint64_t s64 = uint64_t(stride);
-    uint64_t k64 = uint64_t(k0);
-    for (uint r = 0u; r < mc; ++r) {
-        Ptr<T.Storage, Access.Read> sr = src + uint64_t(row0 + r) * s64 + k64;
-        Ptr<float> dr = dst + r * kApStrideF32;
-        for (uint p = 0u; p < kc; ++p) dr[p] = T::toF32(sr[p]);
-    }
-    for (uint r = mc; r < mc + 3u; ++r) {
-        Ptr<float> dr = dst + r * kApStrideF32;
-        for (uint p = 0u; p < kc; ++p) dr[p] = 0.0f;
-    }
-}
-
-[ForceInline] void blis_step_f32<let TILE_MR : int, let NR : int,
-                                 TX : IElement, TY : IElement, Ep : IEpilogue,
-                                 let PACK_A : bool>(
+[ForceInline] void blis_step<Acc : __BuiltinFloatingPointType, let TILE_MR : int, let NR : int,
+                             let AP_STRIDE : uint, let IS_F64 : bool,
+                             TX : ILinearElem<Acc>, TY : ILinearElem<Acc>, Ep : ILinearEp<Acc>,
+                             let PACK_A : bool>(
     Ptr<TX.Storage, Access.Read> x, uint x_stride,
-    Ptr<float> ap_wr, Ptr<float, Access.Read> ap_rd, Ptr<float> bp, Ptr<float> ct_ptr,
+    Ptr<Acc> ap_wr, Ptr<Acc, Access.Read> ap_rd, Ptr<Acc> bp, Ptr<Acc> ct_ptr,
     Ptr<TY.Storage> y, uint y_stride,
     uint row0, uint rm, uint mr, uint cb, uint nr, uint k0, uint kc,
-    bool first, bool last, EpilogueParams ep)
+    bool first, bool last, Ep.Params ep)
 {
-    Ptr<float, Access.Read> bp_rd = Ptr<float, Access.Read>(bp);
+    Ptr<Acc, Access.Read> bp_rd = Ptr<Acc, Access.Read>(bp);
     if (mr == uint(TILE_MR) && nr == uint(NR)) {
-        Ptr<float> ytile = Ptr<float>(y) + uint64_t(row0) * uint64_t(y_stride) + uint64_t(cb);
-        Ptr<float, Access.Read> yt_rd = Ptr<float, Access.Read>(ytile);
-        Ptr<float, Access.Read> aptr = PACK_A
-            ? (ap_rd + rm * kApStrideF32)
-            : (Ptr<float, Access.Read>(x) + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0));
-        uint lda = PACK_A ? kApStrideF32 : x_stride;
-        if (first) gemm_mk_f32<TILE_MR, NR, true>(aptr, lda, bp_rd, yt_rd, y_stride, ytile, y_stride, kc);
-        else gemm_mk_f32<TILE_MR, NR, false>(aptr, lda, bp_rd, yt_rd, y_stride, ytile, y_stride, kc);
+        Ptr<Acc> ytile = Ptr<Acc>(y) + uint64_t(row0) * uint64_t(y_stride) + uint64_t(cb);
+        Ptr<Acc, Access.Read> yt_rd = Ptr<Acc, Access.Read>(ytile);
+        Ptr<Acc, Access.Read> aptr = PACK_A
+            ? (ap_rd + rm * AP_STRIDE)
+            : (Ptr<Acc, Access.Read>(x) + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0));
+        uint lda = PACK_A ? AP_STRIDE : x_stride;
+        if (first) gemm_mk_impl<Acc, TILE_MR, NR, true, IS_F64>(aptr, lda, bp_rd, yt_rd, y_stride, ytile, y_stride, kc);
+        else       gemm_mk_impl<Acc, TILE_MR, NR, false, IS_F64>(aptr, lda, bp_rd, yt_rd, y_stride, ytile, y_stride, kc);
         if (last && !Ep::isIdentity(ep)) {
             for (uint r = 0u; r < uint(TILE_MR); ++r) {
-                Ptr<float> yr = ytile + uint64_t(r) * uint64_t(y_stride);
+                Ptr<Acc> yr = ytile + uint64_t(r) * uint64_t(y_stride);
                 for (uint j = 0u; j < uint(NR); ++j) yr[j] = Ep::apply(yr[j], row0 + r, cb + j, ep);
             }
         }
@@ -634,21 +492,21 @@ void pack_a_panel_f32<T : IElement>(
     }
     if (!first) {
         for (uint r = 0u; r < mr; ++r) {
-            Ptr<float> yr = Ptr<float>(y) + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
+            Ptr<Acc> yr = Ptr<Acc>(y) + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
             for (uint j = 0u; j < nr; ++j) ct_ptr[r * uint(NR) + j] = yr[j];
-            for (uint j = nr; j < uint(NR); ++j) ct_ptr[r * uint(NR) + j] = 0.0f;
+            for (uint j = nr; j < uint(NR); ++j) ct_ptr[r * uint(NR) + j] = Acc(0);
         }
     }
-    Ptr<float, Access.Read> aptr = ap_rd + rm * kApStrideF32;
+    Ptr<Acc, Access.Read> aptr = ap_rd + rm * AP_STRIDE;
     if (!PACK_A) {
-        pack_a_f32<TX, TILE_MR>(x, x_stride, row0, mr, k0, kc, ap_wr);
+        pack_a_rows<Acc, TX, AP_STRIDE>(x, x_stride, row0, mr, uint(TILE_MR), k0, kc, ap_wr);
         aptr = ap_rd;
     }
-    Ptr<float, Access.Read> ct_rd = Ptr<float, Access.Read>(ct_ptr);
-    if (first) gemm_mk_f32<TILE_MR, NR, true>(aptr, kApStrideF32, bp_rd, ct_rd, uint(NR), ct_ptr, uint(NR), kc);
-    else gemm_mk_f32<TILE_MR, NR, false>(aptr, kApStrideF32, bp_rd, ct_rd, uint(NR), ct_ptr, uint(NR), kc);
+    Ptr<Acc, Access.Read> ct_rd = Ptr<Acc, Access.Read>(ct_ptr);
+    if (first) gemm_mk_impl<Acc, TILE_MR, NR, true, IS_F64>(aptr, AP_STRIDE, bp_rd, ct_rd, uint(NR), ct_ptr, uint(NR), kc);
+    else       gemm_mk_impl<Acc, TILE_MR, NR, false, IS_F64>(aptr, AP_STRIDE, bp_rd, ct_rd, uint(NR), ct_ptr, uint(NR), kc);
     for (uint r = 0u; r < mr; ++r) {
-        Ptr<float> yr = Ptr<float>(y) + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
+        Ptr<Acc> yr = Ptr<Acc>(y) + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
         if (last && !Ep::isIdentity(ep)) {
             for (uint j = 0u; j < nr; ++j) yr[j] = Ep::apply(ct_ptr[r * uint(NR) + j], row0 + r, cb + j, ep);
         } else {
@@ -657,27 +515,30 @@ void pack_a_panel_f32<T : IElement>(
     }
 }
 
-void blis_f32_large<let MR : int, let NR : int,
-                    TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
+void blis_large<Acc : __BuiltinFloatingPointType, let MR : int, let NR : int,
+                let AP_STRIDE : uint, let IS_F64 : bool,
+                TX : ILinearElem<Acc>, TW : ILinearElem<Acc>, TY : ILinearElem<Acc>,
+                Ep : ILinearEp<Acc>>(
     Ptr<TX.Storage, Access.Read> x, uint x_stride,
     Ptr<TW.Storage, Access.Read> w, uint w_stride,
     Ptr<TY.Storage> y, uint y_stride,
     uint r0, uint r1, uint c0, uint c1, uint k,
-    EpilogueParams ep, bool aligned_w, Ptr<uint8_t> scratch)
+    Ep.Params ep, bool aligned_w, Ptr<uint8_t> scratch)
 {
-    static const int kNcTiles = TX.kIsNativeF32 ? 1 : 2;
+    static const int kNcTiles = (IS_F64 || !TX.kIsNative) ? 2 : 1;
     static const uint kNC = uint(kNcTiles * NR);
     static const uint kMcBlis = 192u;
     static const uint kMbBlis = 1024u;
-    static const bool kPackA = !TX.kIsNativeF32;
-    static const uint kBpBytes = uint(kNcTiles) * kKC * uint(NR) * 4u;
-    Ptr<float4> bp_all = Ptr<float4>(scratch);
-    Ptr<float> bp_base = Ptr<float>(scratch);
-    Ptr<float> ap_wr = Ptr<float>(scratch + kBpBytes);
-    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(scratch + kBpBytes);
-    float c_tail[MR * NR];
-    c_tail[0] = 0.0f;
-    Ptr<float> ct_ptr = &c_tail[0];
+    static const bool kPackA = !TX.kIsNative;
+    static const uint kElemBytes = IS_F64 ? 8u : 4u;
+    static const uint kBpBytes = uint(kNcTiles) * kKC * uint(NR) * kElemBytes;
+    Ptr<vector<Acc, 4>> bp_all = Ptr<vector<Acc, 4>>(scratch);
+    Ptr<Acc> bp_base = Ptr<Acc>(scratch);
+    Ptr<Acc> ap_wr = Ptr<Acc>(scratch + kBpBytes);
+    Ptr<Acc, Access.Read> ap_rd = Ptr<Acc, Access.Read>(scratch + kBpBytes);
+    Acc c_tail[MR * NR];
+    c_tail[0] = Acc(0);
+    Ptr<Acc> ct_ptr = &c_tail[0];
 
     for (uint jc = c0; jc < c1;) {
         uint nc = min(kNC, c1 - jc);
@@ -691,29 +552,30 @@ void blis_f32_large<let MR : int, let NR : int,
                 for (uint t = 0u; t < n_tiles; ++t) {
                     uint cb = jc + t * uint(NR);
                     uint nr = min(uint(NR), c1 - cb);
-                    pack_b_f32<TW, NR>(w, w_stride, cb, nr, k0, kc,
-                                       bp_all + t * kKC * (uint(NR) >> 2u), aligned_w);
+                    pack_b_impl<Acc, TW, NR>(w, w_stride, cb, nr, k0, kc,
+                                             bp_all + t * kKC * (uint(NR) >> 2u), aligned_w);
                 }
                 for (uint ic = 0u; ic < mb;) {
                     uint mc = min(kMcBlis, mb - ic);
                     uint row_base = rb + ic;
-                    if (kPackA) pack_a_panel_f32<TX>(x, x_stride, row_base, mc, k0, kc, ap_wr);
+                    if (kPackA)
+                        pack_a_rows<Acc, TX, AP_STRIDE>(x, x_stride, row_base, mc, mc + 3u, k0, kc, ap_wr);
                     uint m6 = mc_split_m6(mc);
                     for (uint t = 0u; t < n_tiles; ++t) {
                         uint cb = jc + t * uint(NR);
                         uint nr = min(uint(NR), c1 - cb);
-                        Ptr<float> bp = bp_base + t * kKC * uint(NR);
+                        Ptr<Acc> bp = bp_base + t * kKC * uint(NR);
                         uint rm = 0u;
                         if (nr == uint(NR)) {
                             for (; rm < m6; rm += 6u) {
-                                blis_step_f32<6, NR, TX, TY, Ep, kPackA>(
+                                blis_step<Acc, 6, NR, AP_STRIDE, IS_F64, TX, TY, Ep, kPackA>(
                                     x, x_stride, ap_wr, ap_rd, bp, ct_ptr, y, y_stride,
                                     row_base + rm, rm, 6u, cb, nr, k0, kc, first, last, ep);
                             }
                         }
                         for (; rm < mc;) {
                             uint mr = min(4u, mc - rm);
-                            blis_step_f32<4, NR, TX, TY, Ep, kPackA>(
+                            blis_step<Acc, 4, NR, AP_STRIDE, IS_F64, TX, TY, Ep, kPackA>(
                                 x, x_stride, ap_wr, ap_rd, bp, ct_ptr, y, y_stride,
                                 row_base + rm, rm, mr, cb, nr, k0, kc, first, last, ep);
                             rm += mr;
@@ -729,14 +591,16 @@ void blis_f32_large<let MR : int, let NR : int,
     }
 }
 
-public void linear_slice_cpu<let MR : int, let NR : int,
-                             TX : IElement, TW : IElement, TY : IElement, Ep : IEpilogue>(
+void linear_slice_impl<Acc : __BuiltinFloatingPointType, let MR : int, let NR : int,
+                       let AP_STRIDE : uint, let IS_F64 : bool,
+                       TX : ILinearElem<Acc>, TW : ILinearElem<Acc>, TY : ILinearElem<Acc>,
+                       Ep : ILinearEp<Acc>>(
     Ptr<TX.Storage, Access.Read> x, uint x_stride,
     Ptr<TW.Storage, Access.Read> w, uint w_stride,
     Ptr<TY.Storage> y, uint y_stride,
     uint r0, uint r1, uint c0, uint c1, uint k,
-    EpilogueParams ep, Ptr<uint8_t> scratch,
-    bool stream_weights = false, bool aligned_w = false)
+    Ep.Params ep, Ptr<uint8_t> scratch,
+    bool stream_weights, bool aligned_w)
 {
     static_assert(NR > 0 && (NR % 4) == 0, "NR must be a positive multiple of 4");
     static_assert(VELRI_MC % MR == 0, "VELRI_MC must be divisible by MR");
@@ -747,35 +611,34 @@ public void linear_slice_cpu<let MR : int, let NR : int,
             Ptr<TX.Storage, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
             Ptr<TY.Storage> yr = y + uint64_t(r) * uint64_t(y_stride);
             if (stream_weights) {
-                // Traverse a dense matrix sequentially while the activation stays in cache.
                 for (uint c = c0; c < c1; ++c)
-                    gemv_1row<TX, TW, TY, Ep>(xr, w + uint64_t(c) * uint64_t(w_stride),
-                                              yr, r, c, k, ep);
+                    gemv_1row<Acc, TX, TW, TY, Ep>(
+                        xr, w + uint64_t(c) * uint64_t(w_stride), yr, r, c, k, ep);
                 continue;
             }
             uint c = c0;
-            for (; c1 - c >= 4u; c += 4u) {
-                gemv_4rows<TX, TW, TY, Ep>(xr, w, w_stride, yr, r, c, k, ep);
-            }
-            for (; c < c1; ++c) {
-                gemv_1row<TX, TW, TY, Ep>(xr, w + uint64_t(c) * uint64_t(w_stride), yr, r, c, k, ep);
-            }
+            for (; c1 - c >= 4u; c += 4u)
+                gemv_4rows<Acc, TX, TW, TY, Ep>(xr, w, w_stride, yr, r, c, k, ep);
+            for (; c < c1; ++c)
+                gemv_1row<Acc, TX, TW, TY, Ep>(
+                    xr, w + uint64_t(c) * uint64_t(w_stride), yr, r, c, k, ep);
         }
         return;
     }
-    if (MR == 6 && TY.kIsNativeF32 && nrows > kMC) {
-        blis_f32_large<MR, NR, TX, TW, TY, Ep>(
+    if (MR == 6 && TY.kIsNative && nrows > kMC) {
+        blis_large<Acc, MR, NR, AP_STRIDE, IS_F64, TX, TW, TY, Ep>(
             x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k, ep, aligned_w, scratch);
         return;
     }
 
-    static const uint kBpBytes = kKC * uint(NR) * 4u;
-    static const uint kApBytes = ((uint(MR) * kApStrideF32 * 4u) + 63u) & ~63u;
-    Ptr<float4> bp4 = Ptr<float4>(scratch);
-    Ptr<float> bp = Ptr<float>(scratch);
-    Ptr<float> ap_wr = Ptr<float>(scratch + kBpBytes);
-    Ptr<float, Access.Read> ap_rd = Ptr<float, Access.Read>(scratch + kBpBytes);
-    Ptr<float> cb_ptr = Ptr<float>(scratch + kBpBytes + kApBytes);
+    static const uint kElemBytes = IS_F64 ? 8u : 4u;
+    static const uint kBpBytes = kKC * uint(NR) * kElemBytes;
+    static const uint kApBytes = ((uint(MR) * AP_STRIDE * kElemBytes) + 63u) & ~63u;
+    Ptr<vector<Acc, 4>> bp4 = Ptr<vector<Acc, 4>>(scratch);
+    Ptr<Acc> bp = Ptr<Acc>(scratch);
+    Ptr<Acc> ap_wr = Ptr<Acc>(scratch + kBpBytes);
+    Ptr<Acc, Access.Read> ap_rd = Ptr<Acc, Access.Read>(scratch + kBpBytes);
+    Ptr<Acc> cb_ptr = Ptr<Acc>(scratch + kBpBytes + kApBytes);
 
     for (uint cb = c0; cb < c1;) {
         uint nr = min(uint(NR), c1 - cb);
@@ -783,14 +646,16 @@ public void linear_slice_cpu<let MR : int, let NR : int,
             uint mc = min(kMC, r1 - rb);
             for (uint k0 = 0u; k0 < k;) {
                 uint kc = min(kKC, k - k0);
-                pack_b_f32<TW, NR>(w, w_stride, cb, nr, k0, kc, bp4, aligned_w);
+                pack_b_impl<Acc, TW, NR>(w, w_stride, cb, nr, k0, kc, bp4, aligned_w);
                 bool last = (k0 + kc == k);
                 if (k0 == 0u) {
-                    linear_mc_panel_f32<MR, NR, TX, TY, Ep, true>(
-                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride, rb, mc, cb, nr, k0, kc, last, ep);
+                    linear_mc_panel<Acc, MR, NR, AP_STRIDE, IS_F64, TX, TY, Ep, true>(
+                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride,
+                        rb, mc, cb, nr, k0, kc, last, ep);
                 } else {
-                    linear_mc_panel_f32<MR, NR, TX, TY, Ep, false>(
-                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride, rb, mc, cb, nr, k0, kc, last, ep);
+                    linear_mc_panel<Acc, MR, NR, AP_STRIDE, IS_F64, TX, TY, Ep, false>(
+                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride,
+                        rb, mc, cb, nr, k0, kc, last, ep);
                 }
                 k0 += kc;
             }
@@ -800,115 +665,18 @@ public void linear_slice_cpu<let MR : int, let NR : int,
     }
 }
 
-// ============================================================================
-// 5. Native FP64 Linear (Streaming GEMV + Scatter-Free L1-Packed BLIS GEMM)
-// ============================================================================
-[ForceInline] void blis_step_f64<let TILE_MR : int, let NR : int>(
-    Ptr<double, Access.Read> x, uint x_stride,
-    Ptr<double> ap_wr, Ptr<double, Access.Read> ap_rd, Ptr<double> bp, Ptr<double> ct_ptr,
-    Ptr<double> y, uint y_stride, Ptr<double, Access.Read> bias, uint has_bias,
-    uint row0, uint mr, uint cb, uint nr, uint k0, uint kc, bool first, bool last)
+public void linear_slice_cpu<let MR : int, let NR : int,
+                             TX : ILinearElem<float>, TW : ILinearElem<float>>(
+    Ptr<TX.Storage, Access.Read> x, uint x_stride,
+    Ptr<TW.Storage, Access.Read> w, uint w_stride,
+    Ptr<float> y, uint y_stride,
+    uint r0, uint r1, uint c0, uint c1, uint k,
+    EpilogueParams ep, Ptr<uint8_t> scratch,
+    bool stream_weights = false, bool aligned_w = false)
 {
-    if (mr == uint(TILE_MR) && nr == uint(NR)) {
-        Ptr<double> ytile = y + uint64_t(row0) * uint64_t(y_stride) + uint64_t(cb);
-        Ptr<double, Access.Read> aptr = x + uint64_t(row0) * uint64_t(x_stride) + uint64_t(k0);
-        if (first) gemm_mk_f64<TILE_MR, NR, true>(aptr, x_stride, bp, ytile, y_stride, ytile, y_stride, kc);
-        else gemm_mk_f64<TILE_MR, NR, false>(aptr, x_stride, bp, ytile, y_stride, ytile, y_stride, kc);
-        if (last && has_bias != 0u) {
-            for (uint r = 0u; r < uint(TILE_MR); ++r) {
-                Ptr<double> yr = ytile + uint64_t(r) * uint64_t(y_stride);
-                for (uint j = 0u; j < uint(NR); ++j) yr[j] += bias[cb + j];
-            }
-        }
-        return;
-    }
-    if (!first) {
-        for (uint r = 0u; r < mr; ++r) {
-            Ptr<double> yr = y + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
-            for (uint j = 0u; j < nr; ++j) ct_ptr[r * uint(NR) + j] = yr[j];
-            for (uint j = nr; j < uint(NR); ++j) ct_ptr[r * uint(NR) + j] = 0.0;
-        }
-    }
-    pack_a_f64<TILE_MR>(x, x_stride, row0, mr, k0, kc, ap_wr);
-    if (first) gemm_mk_f64<TILE_MR, NR, true>(ap_rd, kApStrideF64, bp, ct_ptr, uint(NR), ct_ptr, uint(NR), kc);
-    else gemm_mk_f64<TILE_MR, NR, false>(ap_rd, kApStrideF64, bp, ct_ptr, uint(NR), ct_ptr, uint(NR), kc);
-    for (uint r = 0u; r < mr; ++r) {
-        Ptr<double> yr = y + uint64_t(row0 + r) * uint64_t(y_stride) + uint64_t(cb);
-        if (last && has_bias != 0u) {
-            for (uint j = 0u; j < nr; ++j) yr[j] = ct_ptr[r * uint(NR) + j] + bias[cb + j];
-        } else {
-            for (uint j = 0u; j < nr; ++j) yr[j] = ct_ptr[r * uint(NR) + j];
-        }
-    }
-}
-
-void blis_f64_large<let MR : int, let NR : int>(
-    Ptr<double, Access.Read> x, uint x_stride,
-    Ptr<double, Access.Read> w, uint w_stride,
-    Ptr<double, Access.Read> bias, uint has_bias,
-    Ptr<double> y, uint y_stride,
-    uint r0, uint r1, uint c0, uint c1, uint k, bool aligned_w, Ptr<uint8_t> scratch)
-{
-    static const int kNcTiles = 2;
-    static const uint kNC = uint(kNcTiles * NR);
-    static const uint kMcBlis = 192u;
-    static const uint kMbBlis = 1024u;
-    static const uint kBpBytes = uint(kNcTiles) * kKC * uint(NR) * 8u;
-    Ptr<double4> bp_all = Ptr<double4>(scratch);
-    Ptr<double> bp_base = Ptr<double>(scratch);
-    Ptr<double> ap_wr = Ptr<double>(scratch + kBpBytes);
-    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(scratch + kBpBytes);
-    double c_tail[MR * NR];
-    c_tail[0] = 0.0;
-    Ptr<double> ct_ptr = &c_tail[0];
-
-    for (uint jc = c0; jc < c1;) {
-        uint nc = min(kNC, c1 - jc);
-        uint n_tiles = (nc + uint(NR) - 1u) / uint(NR);
-        for (uint rb = r0; rb < r1;) {
-            uint mb = min(kMbBlis, r1 - rb);
-            for (uint k0 = 0u; k0 < k;) {
-                uint kc = min(kKC, k - k0);
-                bool first = (k0 == 0u);
-                bool last = (k0 + kc == k);
-                for (uint t = 0u; t < n_tiles; ++t) {
-                    uint cb = jc + t * uint(NR);
-                    uint nr = min(uint(NR), c1 - cb);
-                    pack_b_f64<NR>(w, w_stride, cb, nr, k0, kc,
-                                   bp_all + t * kKC * (uint(NR) >> 2u), aligned_w);
-                }
-                for (uint ic = 0u; ic < mb;) {
-                    uint mc = min(kMcBlis, mb - ic);
-                    uint row_base = rb + ic;
-                    uint m6 = mc_split_m6(mc);
-                    for (uint t = 0u; t < n_tiles; ++t) {
-                        uint cb = jc + t * uint(NR);
-                        uint nr = min(uint(NR), c1 - cb);
-                        Ptr<double> bp = bp_base + t * kKC * uint(NR);
-                        uint rm = 0u;
-                        if (nr == uint(NR)) {
-                            for (; rm < m6; rm += 6u) {
-                                blis_step_f64<6, NR>(
-                                    x, x_stride, ap_wr, ap_rd, bp, ct_ptr, y, y_stride,
-                                    bias, has_bias, row_base + rm, 6u, cb, nr, k0, kc, first, last);
-                            }
-                        }
-                        for (; rm < mc;) {
-                            uint mr = min(4u, mc - rm);
-                            blis_step_f64<4, NR>(
-                                x, x_stride, ap_wr, ap_rd, bp, ct_ptr, y, y_stride,
-                                bias, has_bias, row_base + rm, mr, cb, nr, k0, kc, first, last);
-                            rm += mr;
-                        }
-                    }
-                    ic += mc;
-                }
-                k0 += kc;
-            }
-            rb += mb;
-        }
-        jc += nc;
-    }
+    linear_slice_impl<float, MR, NR, kApStrideF32, false, TX, TW, LinF32, LinEpF32>(
+        x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k,
+        ep, scratch, stream_weights, aligned_w);
 }
 
 public void linear_f64_slice_cpu<let MR : int, let NR : int>(
@@ -919,84 +687,10 @@ public void linear_f64_slice_cpu<let MR : int, let NR : int>(
     uint r0, uint r1, uint c0, uint c1, uint k, Ptr<uint8_t> scratch,
     bool stream_weights = false, bool aligned_w = false)
 {
-    static_assert(NR > 0 && (NR % 4) == 0, "NR must be a positive multiple of 4");
-    static_assert(VELRI_MC % MR == 0, "VELRI_MC must be divisible by MR");
-    if (r0 >= r1 || c0 >= c1) return;
-    uint has_bias = flags & kEpFlagBias;
-    uint nrows = r1 - r0;
-    uint64_t ws64 = uint64_t(w_stride);
-    if (nrows < kGemvRowThreshold || k == 0u) {
-        for (uint r = r0; r < r1; ++r) {
-            Ptr<double, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
-            Ptr<double> yr = y + uint64_t(r) * uint64_t(y_stride);
-            if (stream_weights) {
-                for (uint c = c0; c < c1; ++c) {
-                    Ptr<double, Access.Read> wc = w + uint64_t(c) * ws64;
-                    double s = 0.0;
-                    for (uint i = 0u; i < k; ++i) s += xr[i] * wc[i];
-                    yr[c] = s + (has_bias != 0u ? bias[c] : 0.0);
-                }
-                continue;
-            }
-            uint c = c0;
-            for (; c1 - c >= 4u; c += 4u) {
-                Ptr<double, Access.Read> w0 = w + uint64_t(c + 0u) * ws64;
-                Ptr<double, Access.Read> w1 = w + uint64_t(c + 1u) * ws64;
-                Ptr<double, Access.Read> w2 = w + uint64_t(c + 2u) * ws64;
-                Ptr<double, Access.Read> w3 = w + uint64_t(c + 3u) * ws64;
-                double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-                for (uint i = 0u; i < k; ++i) {
-                    double xv = xr[i];
-                    s0 += xv * w0[i]; s1 += xv * w1[i]; s2 += xv * w2[i]; s3 += xv * w3[i];
-                }
-                yr[c + 0u] = s0 + (has_bias != 0u ? bias[c + 0u] : 0.0);
-                yr[c + 1u] = s1 + (has_bias != 0u ? bias[c + 1u] : 0.0);
-                yr[c + 2u] = s2 + (has_bias != 0u ? bias[c + 2u] : 0.0);
-                yr[c + 3u] = s3 + (has_bias != 0u ? bias[c + 3u] : 0.0);
-            }
-            for (; c < c1; ++c) {
-                Ptr<double, Access.Read> wc = w + uint64_t(c) * ws64;
-                double s = 0.0;
-                for (uint i = 0u; i < k; ++i) s += xr[i] * wc[i];
-                yr[c] = s + (has_bias != 0u ? bias[c] : 0.0);
-            }
-        }
-        return;
-    }
-    if (MR == 6 && nrows > kMC) {
-        blis_f64_large<MR, NR>(
-            x, x_stride, w, w_stride, bias, has_bias, y, y_stride, r0, r1, c0, c1, k, aligned_w,
-            scratch);
-        return;
-    }
-
-    static const uint kBpBytes = kKC * uint(NR) * 8u;
-    static const uint kApBytes = ((uint(MR) * kApStrideF64 * 8u) + 63u) & ~63u;
-    Ptr<double4> bp4 = Ptr<double4>(scratch);
-    Ptr<double> bp = Ptr<double>(scratch);
-    Ptr<double> ap_wr = Ptr<double>(scratch + kBpBytes);
-    Ptr<double, Access.Read> ap_rd = Ptr<double, Access.Read>(scratch + kBpBytes);
-    Ptr<double> cb_ptr = Ptr<double>(scratch + kBpBytes + kApBytes);
-
-    for (uint cb = c0; cb < c1;) {
-        uint nr = min(uint(NR), c1 - cb);
-        for (uint rb = r0; rb < r1;) {
-            uint mc = min(kMC, r1 - rb);
-            for (uint k0 = 0u; k0 < k;) {
-                uint kc = min(kKC, k - k0);
-                pack_b_f64<NR>(w, w_stride, cb, nr, k0, kc, bp4, aligned_w);
-                bool last = (k0 + kc == k);
-                if (k0 == 0u) {
-                    linear_mc_panel_f64<MR, NR, true>(
-                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride, bias, has_bias, rb, mc, cb, nr, k0, kc, last);
-                } else {
-                    linear_mc_panel_f64<MR, NR, false>(
-                        x, x_stride, ap_wr, ap_rd, bp, cb_ptr, y, y_stride, bias, has_bias, rb, mc, cb, nr, k0, kc, last);
-                }
-                k0 += kc;
-            }
-            rb += mc;
-        }
-        cb += nr;
-    }
+    F64BiasParams ep;
+    ep.bias = bias;
+    ep.has_bias = flags & kEpFlagBias;
+    linear_slice_impl<double, MR, NR, kApStrideF64, true, LinF64, LinF64, LinF64, LinEpF64>(
+        x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k,
+        ep, scratch, stream_weights, aligned_w);
 }

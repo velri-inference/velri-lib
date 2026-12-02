@@ -4,28 +4,27 @@ module elementwise;
 import numeric;
 import activations;
 
+void activation_impl<A : IActivation, let CLAMP : bool, let INPLACE : bool>(
+    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
+{
+    for (uint i = i0; i < i1; ++i) {
+        float v = INPLACE ? y[i] : x[i];
+        if (CLAMP) v = apply_symmetric_clamp(v, clamp_limit);
+        y[i] = A::apply(v);
+    }
+}
+
 public void activation_cpu<A : IActivation>(
     Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
 {
     bool inplace = (Ptr<float, Access.Read>(y) == x);
     if (clamp_limit > 0.0f) {
-        if (inplace) {
-            for (uint i = i0; i < i1; ++i) {
-                y[i] = A::apply(apply_symmetric_clamp(y[i], clamp_limit));
-            }
-        } else {
-            for (uint i = i0; i < i1; ++i) {
-                y[i] = A::apply(apply_symmetric_clamp(x[i], clamp_limit));
-            }
-        }
+        if (inplace) activation_impl<A, true, true>(x, y, i0, i1, clamp_limit);
+        else         activation_impl<A, true, false>(x, y, i0, i1, clamp_limit);
     } else if (inplace) {
-        for (uint i = i0; i < i1; ++i) {
-            y[i] = A::apply(y[i]);
-        }
+        activation_impl<A, false, true>(x, y, i0, i1, clamp_limit);
     } else {
-        for (uint i = i0; i < i1; ++i) {
-            y[i] = A::apply(x[i]);
-        }
+        activation_impl<A, false, false>(x, y, i0, i1, clamp_limit);
     }
 }
 
@@ -38,49 +37,28 @@ public void mask_scores_cpu(
     bool inplace = (Ptr<float, Access.Read>(y) == x) && (tsx == tsy) && (hsx == hsy);
     bool is_causal = (causal_flags & 1u) != 0u;
     bool ring_wrapped = ((causal_flags & 2u) != 0u) && (kv_end > 0u) && (total_kv > kv_end);
-    if (ring_wrapped) {
-        uint rem = total_kv % kv_end;
-        uint base = total_kv - rem;
-        for (uint t = t0; t < t1; ++t) {
-            uint q_pos = kv_pos + t;
-            uint max_j = (is_causal && (q_pos + 1u) < total_kv) ? (q_pos + 1u) : total_kv;
-            uint min_j = (sliding_window > 0u && max_j > sliding_window)
-                             ? (max_j - sliding_window)
-                             : 0u;
-            for (uint h = 0u; h < n_heads; ++h) {
-                Ptr<float, Access.Read> xr = x + uint64_t(t) * uint64_t(tsx) + uint64_t(h) * uint64_t(hsx);
-                Ptr<float> yr = y + uint64_t(t) * uint64_t(tsy) + uint64_t(h) * uint64_t(hsy);
-                for (uint s = 0u; s < kv_end; ++s) {
-                    uint logical_j = (s < rem) ? (base + s) : (base - kv_end + s);
-                    if (logical_j < min_j || logical_j >= max_j) {
-                        yr[s] = kNegInfSentinel;
-                    } else if (!inplace) {
-                        yr[s] = xr[s];
-                    }
-                }
-            }
-        }
-        return;
-    }
+    uint rem = ring_wrapped ? (total_kv % kv_end) : 0u;
+    uint base = total_kv - rem;
+    uint limit_kv = ring_wrapped ? total_kv : kv_end;
     for (uint t = t0; t < t1; ++t) {
         uint q_pos = kv_pos + t;
-        uint max_j = (is_causal && (q_pos + 1u) < kv_end) ? (q_pos + 1u) : kv_end;
-        uint min_j = (sliding_window > 0u && max_j > sliding_window)
-                         ? (max_j - sliding_window)
-                         : 0u;
+        uint max_j = (is_causal && (q_pos + 1u) < limit_kv) ? (q_pos + 1u) : limit_kv;
+        uint min_j = (sliding_window > 0u && max_j > sliding_window) ? (max_j - sliding_window) : 0u;
         for (uint h = 0u; h < n_heads; ++h) {
             Ptr<float, Access.Read> xr = x + uint64_t(t) * uint64_t(tsx) + uint64_t(h) * uint64_t(hsx);
             Ptr<float> yr = y + uint64_t(t) * uint64_t(tsy) + uint64_t(h) * uint64_t(hsy);
-            for (uint j = 0u; j < min_j && j < kv_end; ++j) {
-                yr[j] = kNegInfSentinel;
-            }
-            if (!inplace) {
-                for (uint j = min_j; j < max_j; ++j) {
-                    yr[j] = xr[j];
+            if (ring_wrapped) {
+                for (uint s = 0u; s < kv_end; ++s) {
+                    uint logical_j = (s < rem) ? (base + s) : (base - kv_end + s);
+                    if (logical_j < min_j || logical_j >= max_j) yr[s] = kNegInfSentinel;
+                    else if (!inplace)                           yr[s] = xr[s];
                 }
-            }
-            for (uint j = max_j; j < kv_end; ++j) {
-                yr[j] = kNegInfSentinel;
+            } else {
+                for (uint j = 0u; j < min_j && j < kv_end; ++j) yr[j] = kNegInfSentinel;
+                if (!inplace) {
+                    for (uint j = min_j; j < max_j; ++j) yr[j] = xr[j];
+                }
+                for (uint j = max_j; j < kv_end; ++j) yr[j] = kNegInfSentinel;
             }
         }
     }
@@ -95,35 +73,12 @@ float row_max_f32_cpu(Ptr<float, Access.Read> xr, uint cols) {
     return m;
 }
 
-public void softmax_rows_cpu(
+void softmax_rows_impl<let USE_TMP : bool>(
     Ptr<float, Access.Read> x, uint x_stride,
-    Ptr<float> y, uint y_stride,
-    uint r0, uint r1, uint cols)
+    Ptr<float> y, uint y_stride, uint r0, uint r1, uint cols)
 {
-    if (cols <= 4096u) {
-        float tmp[4096];
-        for (uint r = r0; r < r1; ++r) {
-            Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
-            Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
-            float m = row_max_f32_cpu(xr, cols);
-            if (!(m > kNegInfCutoff)) {
-                for (uint c = 0u; c < cols; ++c) yr[c] = 0.0f;
-                continue;
-            }
-            float sum = 0.0f;
-            for (uint c = 0u; c < cols; ++c) {
-                float v = xr[c];
-                float e = select(v > kNegInfCutoff, fast_expf(v - m), 0.0f);
-                tmp[c] = e;
-                sum += e;
-            }
-            float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-            for (uint c = 0u; c < cols; ++c) {
-                yr[c] = tmp[c] * inv_sum;
-            }
-        }
-        return;
-    }
+    float tmp[USE_TMP ? 4096 : 1];
+    tmp[0] = 0.0f;
     for (uint r = r0; r < r1; ++r) {
         Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
         Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
@@ -136,14 +91,24 @@ public void softmax_rows_cpu(
         for (uint c = 0u; c < cols; ++c) {
             float v = xr[c];
             float e = select(v > kNegInfCutoff, fast_expf(v - m), 0.0f);
-            yr[c] = e;
+            if (USE_TMP) tmp[c] = e;
+            else         yr[c] = e;
             sum += e;
         }
         float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
         for (uint c = 0u; c < cols; ++c) {
-            yr[c] *= inv_sum;
+            yr[c] = (USE_TMP ? tmp[c] : yr[c]) * inv_sum;
         }
     }
+}
+
+public void softmax_rows_cpu(
+    Ptr<float, Access.Read> x, uint x_stride,
+    Ptr<float> y, uint y_stride,
+    uint r0, uint r1, uint cols)
+{
+    if (cols <= 4096u) softmax_rows_impl<true>(x, x_stride, y, y_stride, r0, r1, cols);
+    else               softmax_rows_impl<false>(x, x_stride, y, y_stride, r0, r1, cols);
 }
 
 public void softmax_chunk_stats_cpu(

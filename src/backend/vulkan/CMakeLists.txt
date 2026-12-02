@@ -120,132 +120,72 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
     set(${out_header} "${header_path}" PARENT_SCOPE)
 endfunction()
 
-set(VELRI_VK_PROD_SPECS
-    "${_vk_kernels}/norm.slang|vk_rmsnorm_f32"
-    "${_vk_kernels}/norm.slang|vk_rmsnorm_bf16"
-    "${_vk_kernels}/norm.slang|vk_rmsnorm_f16"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_fused_add_rmsnorm_f32"
-    "${_vk_kernels}/norm.slang|vk_layernorm_f32"
-    "${_vk_kernels}/rope.slang|vk_rope_f32"
-    "${_vk_kernels}/rope.slang|vk_rope_bf16"
-    "${_vk_kernels}/elementwise.slang|vk_activation_silu_f32"
-    "${_vk_kernels}/elementwise.slang|vk_activation_gelu_f32"
-    "${_vk_kernels}/elementwise.slang|vk_activation_gelu_exact_f32"
-    "${_vk_kernels}/elementwise.slang|vk_activation_relu_f32"
-    "${_vk_kernels}/elementwise.slang|vk_activation_relu2_f32"
-    "${_vk_kernels}/elementwise.slang|vk_activation_identity_f32"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_gated_silu_f32"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_gated_gelu_f32"
-    "${_vk_kernels}/elementwise.slang|vk_vec_axpby_f32"
-    "${_vk_kernels}/elementwise.slang|vk_vec_mul_f32"
-    "${_vk_kernels}/elementwise.slang|vk_mask_f32"
-    "${_vk_kernels}/elementwise.slang|vk_softmax_f32"
-    "${_vk_kernels}/elementwise.slang|vk_fwht_f32"
-    "${_vk_kernels}/ortho.slang|vk_ortho_dct_fwht_f32"
-    "${_vk_kernels}/ortho.slang|vk_ortho_hadamard_strided_f32"
-    "${_vk_kernels}/elementwise.slang|vk_quantize_row_f32_i8"
-    "${_vk_kernels}/elementwise.slang|vk_argmax_f32"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_rms_quant"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_add_rms_quant"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_gated_silu_quant"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f32"
-    "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f16kv"
-    "${_vk_kernels}/gemv.slang|vk_gemv_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_qkv_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_qkv_f16kv"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_gated_gemv_f32"
-    "${_vk_kernels}/gemv.slang|vk_gemv_f16"
-    "${_vk_kernels}/gemv.slang|vk_gemv_bf16"
-    "${_vk_kernels}/gemv.slang|vk_gemv_f32x_f16w"
-    "${_vk_kernels}/gemv.slang|vk_gemv_f32x_bf16w"
-    "${_vk_kernels}/gemv.slang|vk_gemv_w8a8"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_embed"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_premeta_rms_quant"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_qkv_f32"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_qkv_f16kv"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_gqa2_f32"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_gqa2_f16kv"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_short_f32"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_short_f16kv"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_f32"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_f16kv"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_sdpa_reduce_f32"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gemv_res_s"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gemv_res"
-    "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_gated"
-    "${_vk_kernels}/gemm_f32.slang|vk_gemm_f32"
-    "${_vk_kernels}/gemm_f32.slang|vk_gemm_f32_128x256"
-    "${_vk_kernels}/gemm_short.slang|vk_gemm_short_f32"
-    "${_vk_kernels}/gemv.slang|vk_gemv_rows_f32"
-    "${_vk_kernels}/gemm_f32.slang|vk_splitk_reduce"
-    "${_vk_kernels}/gemm_f32.slang|vk_splitk_reduce_w8a8"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_f16"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_bf16"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_128_k128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_f16_64"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_f32_as_f16"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_f32x_f16w"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_f32x_f16w_128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_f32x_bf16w"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_f32x_bf16w_128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_bf16_64"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_128x64"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_64_k128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi_k128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_coopmat_w8a8_multi_64_k128"
-    "${_vk_kernels}/gemm_coopmat.slang|vk_gemm_short_w8a8"
-    "${_vk_kernels}/gather_copy.slang|vk_embedding_f32"
-    "${_vk_kernels}/gather_copy.slang|vk_embedding_f16_f32"
-    "${_vk_kernels}/gather_copy.slang|vk_embedding_bf16_f32"
-    "${_vk_kernels}/gather_copy.slang|vk_copy_last_row_f32"
-    "${_vk_kernels}/gather_copy.slang|vk_kv_append_f32"
-    "${_vk_kernels}/gather_copy.slang|vk_kv_append_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_decode_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_decode_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_prefill_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_prefill_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_flash_attention_f32"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_flash_attention_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_f32"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d64_comp_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_f32"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d128_comp_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_f32"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill.slang|vk_prefill_fa2_d256_comp_f16kv"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f32_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f32_fast"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_fast"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f32_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f32_fast"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f16kv_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f16kv_fast"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f32_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f32_fast"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f16kv_comp"
-    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f16kv_fast"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_splitkv_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_splitkv_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_splitkv_reduce_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_grouped_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_paged_f32"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_paged_f16kv"
-    "${_vk_kernels}/fused/sdpa_decode.slang|vk_sdpa_indirect_setup"
-    "${_vk_kernels}/batched_linear.slang|vk_batched_linear_nt_f32"
-    "${_vk_kernels}/batched_linear.slang|vk_batched_linear_nn_f32"
-    "${_vk_kernels}/batched_linear.slang|vk_bmm_seq_nt_f32"
-    "${_vk_kernels}/batched_linear.slang|vk_bmm_seq_nt_f16kv"
-    "${_vk_kernels}/batched_linear.slang|vk_bmm_seq_nn_f32"
-    "${_vk_kernels}/batched_linear.slang|vk_bmm_seq_nn_f16kv"
-)
+macro(velri_vk_add_specs list_var src)
+    foreach(_e IN ITEMS ${ARGN})
+        list(APPEND ${list_var} "${src}|${_e}")
+    endforeach()
+endmacro()
+
+set(VELRI_VK_PROD_SPECS)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/norm.slang"
+    vk_rmsnorm_f32 vk_rmsnorm_bf16 vk_rmsnorm_f16 vk_layernorm_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/rope.slang"
+    vk_rope_f32 vk_rope_bf16)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/elementwise.slang"
+    vk_activation_silu_f32 vk_activation_gelu_f32 vk_activation_gelu_exact_f32
+    vk_activation_relu_f32 vk_activation_relu2_f32 vk_activation_identity_f32
+    vk_vec_axpby_f32 vk_vec_mul_f32 vk_mask_f32 vk_softmax_f32 vk_fwht_f32
+    vk_quantize_row_f32_i8 vk_argmax_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/ortho.slang"
+    vk_ortho_dct_fwht_f32 vk_ortho_hadamard_strided_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/batch_fusion.slang"
+    vk_fused_add_rmsnorm_f32 vk_gated_silu_f32 vk_gated_gelu_f32
+    vk_rms_quant vk_add_rms_quant vk_gated_silu_quant
+    vk_prefill_rope_kv_f32 vk_prefill_rope_kv_f16kv)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/gemv.slang"
+    vk_gemv_f32 vk_gemv_f16 vk_gemv_bf16 vk_gemv_f32x_f16w vk_gemv_f32x_bf16w
+    vk_gemv_w8a8 vk_gemv_rows_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/decode_fusion.slang"
+    vk_rms_qkv_f32 vk_rms_qkv_f16kv vk_rms_gated_gemv_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/w8_fast_decode.slang"
+    vk_w8_fast_embed vk_w8_fast_premeta_rms_quant vk_w8_fast_qkv_f32 vk_w8_fast_qkv_f16kv
+    vk_w8_fast_sdpa_gqa2_f32 vk_w8_fast_sdpa_gqa2_f16kv
+    vk_w8_fast_sdpa_short_f32 vk_w8_fast_sdpa_short_f16kv
+    vk_w8_fast_sdpa_f32 vk_w8_fast_sdpa_f16kv vk_w8_fast_sdpa_reduce_f32
+    vk_w8_fast_gemv_res_s vk_w8_fast_gemv_res vk_w8_fast_gated)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/gemm_f32.slang"
+    vk_gemm_f32 vk_gemm_f32_128x256 vk_splitk_reduce vk_splitk_reduce_w8a8)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/gemm_short.slang"
+    vk_gemm_short_f32)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/gemm_coopmat.slang"
+    vk_gemm_coopmat_f16 vk_gemm_coopmat_bf16 vk_gemm_coopmat_w8a8
+    vk_gemm_coopmat_w8a8_128_k128 vk_gemm_coopmat_f16_64 vk_gemm_f32_as_f16
+    vk_gemm_f32x_f16w vk_gemm_f32x_f16w_128 vk_gemm_f32x_bf16w vk_gemm_f32x_bf16w_128
+    vk_gemm_coopmat_bf16_64 vk_gemm_coopmat_w8a8_128x64 vk_gemm_coopmat_w8a8_64
+    vk_gemm_coopmat_w8a8_64_k128 vk_gemm_coopmat_w8a8_multi
+    vk_gemm_coopmat_w8a8_multi_k128 vk_gemm_coopmat_w8a8_multi_64_k128 vk_gemm_short_w8a8)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/gather_copy.slang"
+    vk_embedding_f32 vk_embedding_f16_f32 vk_embedding_bf16_f32
+    vk_copy_last_row_f32 vk_kv_append_f32 vk_kv_append_f16kv)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/sdpa_decode.slang"
+    vk_attention_decode_f32 vk_attention_decode_f16kv
+    vk_attention_prefill_f32 vk_attention_prefill_f16kv
+    vk_attention_wide_f32 vk_attention_wide_f16kv
+    vk_attention_splitkv_f32 vk_attention_splitkv_f16kv vk_attention_splitkv_reduce_f32
+    vk_attention_grouped_f16kv vk_attention_paged_f32 vk_attention_paged_f16kv
+    vk_sdpa_indirect_setup)
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/sdpa_prefill.slang"
+    vk_flash_attention_f32 vk_flash_attention_f16kv)
+foreach(_d 64 128 256)
+    velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/sdpa_prefill.slang"
+        vk_prefill_fa2_d${_d}_f32 vk_prefill_fa2_d${_d}_f16kv vk_prefill_fa2_d${_d}_comp_f16kv)
+    velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
+        vk_prefill_nv_d${_d}_f32_comp vk_prefill_nv_d${_d}_f32_fast
+        vk_prefill_nv_d${_d}_f16kv_comp vk_prefill_nv_d${_d}_f16kv_fast)
+endforeach()
+velri_vk_add_specs(VELRI_VK_PROD_SPECS "${_vk_kernels}/batched_linear.slang"
+    vk_batched_linear_nt_f32 vk_batched_linear_nn_f32
+    vk_bmm_seq_nt_f32 vk_bmm_seq_nt_f16kv vk_bmm_seq_nn_f32 vk_bmm_seq_nn_f16kv)
 
 set(VELRI_VK_ABI_HEADER "${_vk_gen}/velri_vk_abi.h")
 velri_compile_vk_shaders(VELRI_VK_SHADER_HEADER

@@ -9,7 +9,7 @@ import key_iter;
 import linear;
 
 void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
-                               TIter : IKeyIter, TKV : IElement, let PARTIAL : bool = false>(
+                               TIter : IKeyIter, TKV : ILinearElem<float>, let PARTIAL : bool = false>(
     Ptr<float, Access.Read> q_ptr,
     Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
     Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
@@ -62,10 +62,10 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             for (uint d = 0u; d < d_k; ++d) {
                 float qd = qv[d];
-                d0 += qd * TKV::toF32(k0[d]);
-                d1 += qd * TKV::toF32(k1[d]);
-                d2 += qd * TKV::toF32(k2[d]);
-                d3 += qd * TKV::toF32(k3[d]);
+                d0 += qd * TKV::toAcc(k0[d]);
+                d1 += qd * TKV::toAcc(k1[d]);
+                d2 += qd * TKV::toAcc(k2[d]);
+                d3 += qd * TKV::toAcc(k3[d]);
             }
             float s0 = d0 * scale;
             float s1 = d1 * scale;
@@ -84,7 +84,7 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
             Ptr<TKV.Storage, Access.Read> k_row = k_head + uint64_t(iter.key_index(pos + kj)) * krs64;
             float dot = 0.0f;
             for (uint d = 0u; d < d_k; ++d) {
-                dot += qv[d] * TKV::toF32(k_row[d]);
+                dot += qv[d] * TKV::toAcc(k_row[d]);
             }
             float s = dot * scale;
             scores[kj] = s;
@@ -132,10 +132,10 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
             Ptr<TKV.Storage, Access.Read> v3 = v_head + uint64_t(iter.key_index(pos + vj + 3u)) * vrs64;
             for (uint d = 0u; d < d_v; ++d) {
                 float a = acc[d];
-                a += p0 * TKV::toF32(v0[d]);
-                a += p1 * TKV::toF32(v1[d]);
-                a += p2 * TKV::toF32(v2[d]);
-                a += p3 * TKV::toF32(v3[d]);
+                a += p0 * TKV::toAcc(v0[d]);
+                a += p1 * TKV::toAcc(v1[d]);
+                a += p2 * TKV::toAcc(v2[d]);
+                a += p3 * TKV::toAcc(v3[d]);
                 acc[d] = a;
             }
         }
@@ -143,7 +143,7 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
             float pj = probs[vj];
             Ptr<TKV.Storage, Access.Read> v_row = v_head + uint64_t(iter.key_index(pos + vj)) * vrs64;
             for (uint d = 0u; d < d_v; ++d) {
-                acc[d] += pj * TKV::toF32(v_row[d]);
+                acc[d] += pj * TKV::toAcc(v_row[d]);
             }
         }
 
@@ -162,278 +162,6 @@ void attention_online_core_cpu<let MAX_DK : uint, let MAX_DV : uint,
         for (uint d = 0u; d < d_v; ++d) {
             o_ptr[d] = acc[d] * inv_l;
         }
-    }
-}
-
-float softmax_tile_row_cpu(
-    float scores[32], out float probs[32], uint bk,
-    uint pos, uint r_start, uint r_len, bool interior,
-    inout float m, inout float l)
-{
-    if (interior) {
-        float blk_max = kNegInfSentinel;
-        if (bk == 32u) {
-            for (uint j = 0u; j < 32u; ++j) {
-                float s = scores[j];
-                blk_max = select(s > blk_max, s, blk_max);
-            }
-        } else {
-            for (uint j = 0u; j < bk; ++j) {
-                float s = scores[j];
-                blk_max = select(s > blk_max, s, blk_max);
-            }
-        }
-        float m_new = select(blk_max > m, blk_max, m);
-        float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
-        l *= alpha;
-        float blk_l = 0.0f;
-        if (bk == 32u) {
-            for (uint j = 0u; j < 32u; ++j) {
-                float p = fast_expf(scores[j] - m_new);
-                probs[j] = p;
-                blk_l += p;
-            }
-        } else {
-            for (uint j = 0u; j < bk; ++j) {
-                float p = fast_expf(scores[j] - m_new);
-                probs[j] = p;
-                blk_l += p;
-            }
-        }
-        l += blk_l;
-        m = m_new;
-        return alpha;
-    }
-
-    uint r_end = r_start + r_len;
-    float blk_max = kNegInfSentinel;
-    bool any_vis = false;
-    for (uint j = 0u; j < bk; ++j) {
-        uint key = pos + j;
-        if (key >= r_start && key < r_end) {
-            float s = scores[j];
-            blk_max = select(s > blk_max, s, blk_max);
-            any_vis = true;
-        }
-    }
-    if (!any_vis) {
-        for (uint j = 0u; j < bk; ++j) probs[j] = 0.0f;
-        return 1.0f;
-    }
-    float m_new = select(blk_max > m, blk_max, m);
-    float alpha = (l > 0.0f && m_new > m) ? fast_expf(m - m_new) : 1.0f;
-    l *= alpha;
-    float blk_l = 0.0f;
-    for (uint j = 0u; j < bk; ++j) {
-        uint key = pos + j;
-        float p = (key >= r_start && key < r_end) ? fast_expf(scores[j] - m_new) : 0.0f;
-        probs[j] = p;
-        blk_l += p;
-    }
-    l += blk_l;
-    m = m_new;
-    return alpha;
-}
-
-// Q-tiled (MR=4, BK=32) online Flash SDPA microkernel for head_dim == 64.
-// Reuses every K and V vector across 4 query rows and holds all 4x64 outputs in 16 ZMM regs.
-void attention_online_q4_fixed<let DK : uint, let DV : uint, TKV : IElement>(
-    Ptr<float, Access.Read> q0_ptr, Ptr<float, Access.Read> q1_ptr,
-    Ptr<float, Access.Read> q2_ptr, Ptr<float, Access.Read> q3_ptr,
-    Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
-    Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
-    Ptr<float> o0_ptr, Ptr<float> o1_ptr, Ptr<float> o2_ptr, Ptr<float> o3_ptr,
-    float scale, DenseRangeIter r0, DenseRangeIter r1, DenseRangeIter r2, DenseRangeIter r3)
-{
-    uint start_all = r0.start;
-    uint end_all = r3.start + r3.len;
-    if (start_all >= end_all) {
-        for (uint d = 0u; d < DV; ++d) {
-            o0_ptr[d] = 0.0f; o1_ptr[d] = 0.0f; o2_ptr[d] = 0.0f; o3_ptr[d] = 0.0f;
-        }
-        return;
-    }
-    uint common_start = r3.start;
-    uint common_end = r0.start + r0.len;
-
-    float q0[DK], q1[DK], q2[DK], q3[DK];
-    float acc0[DV], acc1[DV], acc2[DV], acc3[DV];
-    for (uint d = 0u; d < DK; ++d) {
-        q0[d] = q0_ptr[d]; q1[d] = q1_ptr[d]; q2[d] = q2_ptr[d]; q3[d] = q3_ptr[d];
-    }
-    for (uint d = 0u; d < DV; ++d) {
-        acc0[d] = 0.0f; acc1[d] = 0.0f; acc2[d] = 0.0f; acc3[d] = 0.0f;
-    }
-
-    float m0 = kNegInfSentinel, m1 = kNegInfSentinel, m2 = kNegInfSentinel, m3 = kNegInfSentinel;
-    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
-    float s0[32], s1[32], s2[32], s3[32];
-    float p0[32], p1[32], p2[32], p3[32];
-
-    for (uint pos = start_all; pos < end_all;) {
-        uint bk = min(32u, end_all - pos);
-        uint kj = 0u;
-        // 2-key unroll: 16 Q ZMMs + 8 dot ZMMs + 2 K ZMMs = 26 <= 32 ZMMs (zero stack spills).
-        for (; kj + 2u <= bk; kj += 2u) {
-            Ptr<TKV.Storage, Access.Read> k0 = k_head + uint64_t(pos + kj + 0u) * krs64;
-            Ptr<TKV.Storage, Access.Read> k1 = k_head + uint64_t(pos + kj + 1u) * krs64;
-            float d00 = 0.0f, d01 = 0.0f;
-            float d10 = 0.0f, d11 = 0.0f;
-            float d20 = 0.0f, d21 = 0.0f;
-            float d30 = 0.0f, d31 = 0.0f;
-            for (uint d = 0u; d < DK; ++d) {
-                float qa = q0[d], qb = q1[d], qc = q2[d], qd = q3[d];
-                float ka = TKV::toF32(k0[d]), kb = TKV::toF32(k1[d]);
-                d00 += qa * ka; d01 += qa * kb;
-                d10 += qb * ka; d11 += qb * kb;
-                d20 += qc * ka; d21 += qc * kb;
-                d30 += qd * ka; d31 += qd * kb;
-            }
-            s0[kj + 0u] = d00 * scale; s0[kj + 1u] = d01 * scale;
-            s1[kj + 0u] = d10 * scale; s1[kj + 1u] = d11 * scale;
-            s2[kj + 0u] = d20 * scale; s2[kj + 1u] = d21 * scale;
-            s3[kj + 0u] = d30 * scale; s3[kj + 1u] = d31 * scale;
-        }
-        for (; kj < bk; ++kj) {
-            Ptr<TKV.Storage, Access.Read> kk = k_head + uint64_t(pos + kj) * krs64;
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-            for (uint d = 0u; d < DK; ++d) {
-                float kv = TKV::toF32(kk[d]);
-                d0 += q0[d] * kv; d1 += q1[d] * kv; d2 += q2[d] * kv; d3 += q3[d] * kv;
-            }
-            s0[kj] = d0 * scale; s1[kj] = d1 * scale; s2[kj] = d2 * scale; s3[kj] = d3 * scale;
-        }
-
-        bool interior = (pos >= common_start) && (pos + bk <= common_end);
-        float a0 = softmax_tile_row_cpu(s0, p0, bk, pos, r0.start, r0.len, interior, m0, l0);
-        float a1 = softmax_tile_row_cpu(s1, p1, bk, pos, r1.start, r1.len, interior, m1, l1);
-        float a2 = softmax_tile_row_cpu(s2, p2, bk, pos, r2.start, r2.len, interior, m2, l2);
-        float a3 = softmax_tile_row_cpu(s3, p3, bk, pos, r3.start, r3.len, interior, m3, l3);
-        if (a0 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc0[d] *= a0; }
-        if (a1 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc1[d] *= a1; }
-        if (a2 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc2[d] *= a2; }
-        if (a3 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc3[d] *= a3; }
-
-        uint vj = 0u;
-        for (; vj + 2u <= bk; vj += 2u) {
-            float w0a = p0[vj + 0u], w1a = p1[vj + 0u], w2a = p2[vj + 0u], w3a = p3[vj + 0u];
-            float w0b = p0[vj + 1u], w1b = p1[vj + 1u], w2b = p2[vj + 1u], w3b = p3[vj + 1u];
-            Ptr<TKV.Storage, Access.Read> va = v_head + uint64_t(pos + vj + 0u) * vrs64;
-            Ptr<TKV.Storage, Access.Read> vb = v_head + uint64_t(pos + vj + 1u) * vrs64;
-            for (uint d = 0u; d < DV; ++d) {
-                float vda = TKV::toF32(va[d]);
-                float vdb = TKV::toF32(vb[d]);
-                acc0[d] += w0a * vda + w0b * vdb;
-                acc1[d] += w1a * vda + w1b * vdb;
-                acc2[d] += w2a * vda + w2b * vdb;
-                acc3[d] += w3a * vda + w3b * vdb;
-            }
-        }
-        for (; vj < bk; ++vj) {
-            float w0 = p0[vj], w1 = p1[vj], w2 = p2[vj], w3 = p3[vj];
-            Ptr<TKV.Storage, Access.Read> vrow = v_head + uint64_t(pos + vj) * vrs64;
-            for (uint d = 0u; d < DV; ++d) {
-                float vd = TKV::toF32(vrow[d]);
-                acc0[d] += w0 * vd;
-                acc1[d] += w1 * vd;
-                acc2[d] += w2 * vd;
-                acc3[d] += w3 * vd;
-            }
-        }
-        pos += bk;
-    }
-
-    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
-    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    float inv2 = (l2 > 0.0f) ? (1.0f / l2) : 0.0f;
-    float inv3 = (l3 > 0.0f) ? (1.0f / l3) : 0.0f;
-    for (uint d = 0u; d < DV; ++d) {
-        o0_ptr[d] = acc0[d] * inv0;
-        o1_ptr[d] = acc1[d] * inv1;
-        o2_ptr[d] = acc2[d] * inv2;
-        o3_ptr[d] = acc3[d] * inv3;
-    }
-}
-
-// Q-tiled (MR=2, BK=32) online Flash SDPA microkernel for head_dim == 128 (2x128 = 16 ZMM regs).
-void attention_online_q2_fixed<let DK : uint, let DV : uint, TKV : IElement>(
-    Ptr<float, Access.Read> q0_ptr, Ptr<float, Access.Read> q1_ptr,
-    Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
-    Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
-    Ptr<float> o0_ptr, Ptr<float> o1_ptr,
-    float scale, DenseRangeIter r0, DenseRangeIter r1)
-{
-    uint start_all = r0.start;
-    uint end_all = r1.start + r1.len;
-    if (start_all >= end_all) {
-        for (uint d = 0u; d < DV; ++d) { o0_ptr[d] = 0.0f; o1_ptr[d] = 0.0f; }
-        return;
-    }
-    uint common_start = r1.start;
-    uint common_end = r0.start + r0.len;
-
-    float q0[DK], q1[DK];
-    float acc0[DV], acc1[DV];
-    for (uint d = 0u; d < DK; ++d) { q0[d] = q0_ptr[d]; q1[d] = q1_ptr[d]; }
-    for (uint d = 0u; d < DV; ++d) { acc0[d] = 0.0f; acc1[d] = 0.0f; }
-
-    float m0 = kNegInfSentinel, m1 = kNegInfSentinel;
-    float l0 = 0.0f, l1 = 0.0f;
-    float s0[32], s1[32], p0[32], p1[32];
-
-    for (uint pos = start_all; pos < end_all;) {
-        uint bk = min(32u, end_all - pos);
-        uint kj = 0u;
-        for (; kj + 4u <= bk; kj += 4u) {
-            Ptr<TKV.Storage, Access.Read> k0 = k_head + uint64_t(pos + kj + 0u) * krs64;
-            Ptr<TKV.Storage, Access.Read> k1 = k_head + uint64_t(pos + kj + 1u) * krs64;
-            Ptr<TKV.Storage, Access.Read> k2 = k_head + uint64_t(pos + kj + 2u) * krs64;
-            Ptr<TKV.Storage, Access.Read> k3 = k_head + uint64_t(pos + kj + 3u) * krs64;
-            float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
-            float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
-            for (uint d = 0u; d < DK; ++d) {
-                float qa = q0[d], qb = q1[d];
-                float ka = TKV::toF32(k0[d]), kb = TKV::toF32(k1[d]);
-                float kc = TKV::toF32(k2[d]), kd = TKV::toF32(k3[d]);
-                d00 += qa * ka; d01 += qa * kb; d02 += qa * kc; d03 += qa * kd;
-                d10 += qb * ka; d11 += qb * kb; d12 += qb * kc; d13 += qb * kd;
-            }
-            s0[kj + 0u] = d00 * scale; s0[kj + 1u] = d01 * scale; s0[kj + 2u] = d02 * scale; s0[kj + 3u] = d03 * scale;
-            s1[kj + 0u] = d10 * scale; s1[kj + 1u] = d11 * scale; s1[kj + 2u] = d12 * scale; s1[kj + 3u] = d13 * scale;
-        }
-        for (; kj < bk; ++kj) {
-            Ptr<TKV.Storage, Access.Read> kk = k_head + uint64_t(pos + kj) * krs64;
-            float d0 = 0.0f, d1 = 0.0f;
-            for (uint d = 0u; d < DK; ++d) {
-                float kv = TKV::toF32(kk[d]);
-                d0 += q0[d] * kv; d1 += q1[d] * kv;
-            }
-            s0[kj] = d0 * scale; s1[kj] = d1 * scale;
-        }
-
-        bool interior = (pos >= common_start) && (pos + bk <= common_end);
-        float a0 = softmax_tile_row_cpu(s0, p0, bk, pos, r0.start, r0.len, interior, m0, l0);
-        float a1 = softmax_tile_row_cpu(s1, p1, bk, pos, r1.start, r1.len, interior, m1, l1);
-        if (a0 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc0[d] *= a0; }
-        if (a1 != 1.0f) { for (uint d = 0u; d < DV; ++d) acc1[d] *= a1; }
-
-        for (uint j = 0u; j < bk; ++j) {
-            float w0 = p0[j], w1 = p1[j];
-            Ptr<TKV.Storage, Access.Read> vj = v_head + uint64_t(pos + j) * vrs64;
-            for (uint d = 0u; d < DV; ++d) {
-                float vd = TKV::toF32(vj[d]);
-                acc0[d] += w0 * vd;
-                acc1[d] += w1 * vd;
-            }
-        }
-        pos += bk;
-    }
-
-    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
-    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    for (uint d = 0u; d < DV; ++d) {
-        o0_ptr[d] = acc0[d] * inv0;
-        o1_ptr[d] = acc1[d] * inv1;
     }
 }
 
@@ -499,6 +227,130 @@ void attention_online_q2_fixed<let DK : uint, let DV : uint, TKV : IElement>(
     return alpha;
 }
 
+// Q-tiled (MQ=4/2, BK=32) online Flash SDPA microkernel for fixed head dims (64/128/256).
+// Reuses every K and V vector across MQ query rows while keeping Q and acc in ZMM regs.
+void attention_online_qm_fixed<let MQ : uint, let DK : uint, let DV : uint,
+                               let KU : uint, let VU : uint, TKV : ILinearElem<float>>(
+    Ptr<float, Access.Read> q_base, uint64_t qs64,
+    Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
+    Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
+    Ptr<float> o_base, uint64_t os64,
+    float scale, uint kv_pos, uint t0, uint active_t, uint sliding_window, uint causal)
+{
+    DenseRangeIter rr[MQ];
+    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+        rr[r] = make_dense_range_iter(kv_pos, t0 + r, active_t, 0xFFFFFFFFu, sliding_window, causal);
+    }
+    uint start_all = rr[0].start;
+    uint end_all = rr[MQ - 1u].start + rr[MQ - 1u].len;
+    if (start_all >= end_all) {
+        [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+            Ptr<float> op = o_base + uint64_t(r) * os64;
+            for (uint d = 0u; d < DV; ++d) op[d] = 0.0f;
+        }
+        return;
+    }
+    uint common_start = rr[MQ - 1u].start;
+    uint common_end = rr[0].start + rr[0].len;
+
+    float q[MQ * DK];
+    float acc[MQ * DV];
+    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+        Ptr<float, Access.Read> qp = q_base + uint64_t(r) * qs64;
+        for (uint d = 0u; d < DK; ++d) q[r * DK + d] = qp[d];
+    }
+    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+        for (uint d = 0u; d < DV; ++d) acc[r * DV + d] = 0.0f;
+    }
+
+    float m[MQ], l[MQ];
+    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) { m[r] = kNegInfSentinel; l[r] = 0.0f; }
+
+    float sp_buf[MQ * 32u];
+    sp_buf[0] = 0.0f;
+    Ptr<float> sp = &sp_buf[0];
+
+    for (uint pos = start_all; pos < end_all;) {
+        uint bk = min(32u, end_all - pos);
+        uint kj = 0u;
+        for (; kj + KU <= bk; kj += KU) {
+            Ptr<TKV.Storage, Access.Read> kp[KU];
+            [ForceUnroll] for (uint u = 0u; u < KU; ++u)
+                kp[u] = k_head + uint64_t(pos + kj + u) * krs64;
+            float dot[MQ * KU];
+            [ForceUnroll] for (uint i = 0u; i < MQ * KU; ++i) dot[i] = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float kv[KU];
+                [ForceUnroll] for (uint u = 0u; u < KU; ++u) kv[u] = TKV::toAcc(kp[u][d]);
+                [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+                    float qr = q[r * DK + d];
+                    [ForceUnroll] for (uint u = 0u; u < KU; ++u) dot[r * KU + u] += qr * kv[u];
+                }
+            }
+            [ForceUnroll] for (uint r = 0u; r < MQ; ++r)
+                [ForceUnroll] for (uint u = 0u; u < KU; ++u)
+                    sp[r * 32u + kj + u] = dot[r * KU + u];
+        }
+        for (; kj < bk; ++kj) {
+            Ptr<TKV.Storage, Access.Read> kk = k_head + uint64_t(pos + kj) * krs64;
+            float dot[MQ];
+            [ForceUnroll] for (uint r = 0u; r < MQ; ++r) dot[r] = 0.0f;
+            for (uint d = 0u; d < DK; ++d) {
+                float kv = TKV::toAcc(kk[d]);
+                [ForceUnroll] for (uint r = 0u; r < MQ; ++r) dot[r] += q[r * DK + d] * kv;
+            }
+            [ForceUnroll] for (uint r = 0u; r < MQ; ++r) sp[r * 32u + kj] = dot[r];
+        }
+
+        bool interior = (pos >= common_start) && (pos + bk <= common_end);
+        [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+            float alpha = softmax_tile_row_inplace_cpu<32u>(
+                sp + r * 32u, bk, scale, pos, rr[r].start, rr[r].len, interior, m[r], l[r]);
+            if (alpha != 1.0f) {
+                for (uint d = 0u; d < DV; ++d) acc[r * DV + d] *= alpha;
+            }
+        }
+
+        uint vj = 0u;
+        if (VU > 1u) {
+            for (; vj + VU <= bk; vj += VU) {
+                Ptr<TKV.Storage, Access.Read> vp[VU];
+                float w[MQ * VU];
+                [ForceUnroll] for (uint u = 0u; u < VU; ++u) {
+                    vp[u] = v_head + uint64_t(pos + vj + u) * vrs64;
+                    [ForceUnroll] for (uint r = 0u; r < MQ; ++r)
+                        w[r * VU + u] = sp[r * 32u + vj + u];
+                }
+                for (uint d = 0u; d < DV; ++d) {
+                    float vv[VU];
+                    [ForceUnroll] for (uint u = 0u; u < VU; ++u) vv[u] = TKV::toAcc(vp[u][d]);
+                    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+                        float a = acc[r * DV + d];
+                        [ForceUnroll] for (uint u = 0u; u < VU; ++u) a += w[r * VU + u] * vv[u];
+                        acc[r * DV + d] = a;
+                    }
+                }
+            }
+        }
+        for (; vj < bk; ++vj) {
+            float w[MQ];
+            [ForceUnroll] for (uint r = 0u; r < MQ; ++r) w[r] = sp[r * 32u + vj];
+            Ptr<TKV.Storage, Access.Read> vrow = v_head + uint64_t(pos + vj) * vrs64;
+            for (uint d = 0u; d < DV; ++d) {
+                float vd = TKV::toAcc(vrow[d]);
+                [ForceUnroll] for (uint r = 0u; r < MQ; ++r) acc[r * DV + d] += w[r] * vd;
+            }
+        }
+        pos += bk;
+    }
+
+    [ForceUnroll] for (uint r = 0u; r < MQ; ++r) {
+        float inv = (l[r] > 0.0f) ? (1.0f / l[r]) : 0.0f;
+        Ptr<float> op = o_base + uint64_t(r) * os64;
+        for (uint d = 0u; d < DV; ++d) op[d] = acc[r * DV + d] * inv;
+    }
+}
+
 [ForceInline] void attn_run_gemm_rows<let QT : uint, let NR : int, let ZERO_INIT : bool>(
     Ptr<float, Access.Read> a, uint lda, Ptr<float, Access.Read> b,
     Ptr<float, Access.Read> c_src, uint lds, Ptr<float> c_dst, uint ldd, uint kc)
@@ -525,7 +377,7 @@ void attention_online_q2_fixed<let DK : uint, let DV : uint, TKV : IElement>(
 // Reuses linear.slang's pack_b_f32 + gemm_mk_f32 (zero gathers/scatters, zero horizontal
 // dot reductions, direct zero-copy PV on contiguous F32 V when DV == 64 on AVX-512).
 void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, let QT : uint,
-                                 TKV : IElement>(
+                                 TKV : ILinearElem<float>>(
     Ptr<float, Access.Read> q_base, uint64_t qs64,
     Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
     Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
@@ -591,14 +443,14 @@ void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, le
     }
 
     static const uint kPvNr = (BK >= 32u) ? 64u : 16u;
-    bool direct_v = TKV.kIsNativeF32 && (BK >= 32u) && (DV == 64u) && (vrs64 == 64ULL);
+    bool direct_v = TKV.kIsNative && (BK >= 32u) && (DV == 64u) && (vrs64 == 64ULL);
 
     for (uint pos = start_all; pos < end_all;) {
         uint bk = min(BK, end_all - pos);
         bool first_tile = (pos == start_all);
 
         // 1. Pack K[pos..pos+bk) into kt4[DK x BK] and compute S[QT x BK] = Q[QT x DK] * kt.
-        pack_b_f32<TKV, int(BK), false>(k_head, uint(krs64), pos, bk, 0u, DK, &kt4[0], false);
+        pack_b_impl<float, TKV, int(BK), false>(k_head, uint(krs64), pos, bk, 0u, DK, &kt4[0], false);
         attn_run_gemm_rows<QT, int(BK), true>(
             q_rd, DK, kt_rd, sp_rd, BK, sp_wr, BK, DK);
 
@@ -627,7 +479,7 @@ void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, le
                 for (uint j = 0u; j < bk; ++j) {
                     Ptr<TKV.Storage, Access.Read> vj = v_head + uint64_t(pos + j) * vrs64 + d0;
                     Ptr<float> vt = kt_wr + j * kPvNr;
-                    for (uint d = 0u; d < kPvNr; ++d) vt[d] = TKV::toF32(vj[d]);
+                    for (uint d = 0u; d < kPvNr; ++d) vt[d] = TKV::toAcc(vj[d]);
                 }
                 if (first_tile) {
                     attn_run_gemm_rows<QT, int(kPvNr), true>(
@@ -651,8 +503,42 @@ void attention_online_gemm_fixed<let DK : uint, let DV : uint, let BK : uint, le
     }
 }
 
+void attention_run_fixed_d<let D : uint, let GEMM_BK : uint, let QT_BIG : uint, let QT_SMALL : uint,
+                           let MQ : uint, let KU : uint, let VU : uint, let OUTER_BK : uint,
+                           TKV : ILinearElem<float>>(
+    Ptr<float, Access.Read> q_head, uint64_t qs64,
+    Ptr<TKV.Storage, Access.Read> k_head, uint64_t krs64,
+    Ptr<TKV.Storage, Access.Read> v_head, uint64_t vrs64,
+    Ptr<float> o_head, uint64_t os64,
+    inout uint t, uint t_hi, uint active_t, uint kv_pos, float scale,
+    uint sliding_window, uint causal_bit)
+{
+    if (OUTER_BK >= 32u) {
+        for (; t_hi - t >= QT_BIG; t += QT_BIG) {
+            attention_online_gemm_fixed<D, D, GEMM_BK, QT_BIG, TKV>(
+                q_head + uint64_t(t) * qs64, qs64, k_head, krs64, v_head, vrs64,
+                o_head + uint64_t(t) * os64, os64,
+                scale, kv_pos, t, active_t, sliding_window, causal_bit);
+        }
+        if (QT_SMALL < QT_BIG) {
+            for (; t_hi - t >= QT_SMALL; t += QT_SMALL) {
+                attention_online_gemm_fixed<D, D, GEMM_BK, QT_SMALL, TKV>(
+                    q_head + uint64_t(t) * qs64, qs64, k_head, krs64, v_head, vrs64,
+                    o_head + uint64_t(t) * os64, os64,
+                    scale, kv_pos, t, active_t, sliding_window, causal_bit);
+            }
+        }
+    }
+    for (; t_hi - t >= MQ; t += MQ) {
+        attention_online_qm_fixed<MQ, D, D, KU, VU, TKV>(
+            q_head + uint64_t(t) * qs64, qs64, k_head, krs64, v_head, vrs64,
+            o_head + uint64_t(t) * os64, os64,
+            scale, kv_pos, t, active_t, sliding_window, causal_bit);
+    }
+}
+
 public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint,
-                                    TKV : IElement = ElemF32, let BK : uint = 32u>(
+                                    TKV : ILinearElem<float> = LinF32, let BK : uint = 32u>(
     Ptr<float, Access.Read> q, uint q_stride,
     Ptr<TKV.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
     Ptr<TKV.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
@@ -696,83 +582,20 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint,
         uint64_t o_h_off = uint64_t(h) * dv64;
 
         uint t = t_lo;
-        if (!ring_wrapped && MAX_DK == 256u && d_k == 64u && d_v == 64u) {
-            if (BK >= 32u) {
-                for (; t_hi - t >= 32u; t += 32u) {
-                    attention_online_gemm_fixed<64u, 64u, BK, 32u, TKV>(
-                        q + uint64_t(t) * qs64 + q_h_off, qs64,
-                        k_head, krs64, v_head, vrs64,
-                        out + uint64_t(t) * os64 + o_h_off, os64,
-                        scale, kv_pos, t, active_t, sliding_window, causal_bit);
-                }
-                for (; t_hi - t >= 16u; t += 16u) {
-                    attention_online_gemm_fixed<64u, 64u, BK, 16u, TKV>(
-                        q + uint64_t(t) * qs64 + q_h_off, qs64,
-                        k_head, krs64, v_head, vrs64,
-                        out + uint64_t(t) * os64 + o_h_off, os64,
-                        scale, kv_pos, t, active_t, sliding_window, causal_bit);
-                }
-            }
-            for (; t_hi - t >= 4u; t += 4u) {
-                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                DenseRangeIter r2 = make_dense_range_iter(kv_pos, t + 2u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                DenseRangeIter r3 = make_dense_range_iter(kv_pos, t + 3u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                attention_online_q4_fixed<64u, 64u, TKV>(
-                    q + uint64_t(t + 0u) * qs64 + q_h_off,
-                    q + uint64_t(t + 1u) * qs64 + q_h_off,
-                    q + uint64_t(t + 2u) * qs64 + q_h_off,
-                    q + uint64_t(t + 3u) * qs64 + q_h_off,
-                    k_head, krs64, v_head, vrs64,
-                    out + uint64_t(t + 0u) * os64 + o_h_off,
-                    out + uint64_t(t + 1u) * os64 + o_h_off,
-                    out + uint64_t(t + 2u) * os64 + o_h_off,
-                    out + uint64_t(t + 3u) * os64 + o_h_off,
-                    scale, r0, r1, r2, r3);
-            }
-        } else if (!ring_wrapped && MAX_DK == 256u && d_k == 128u && d_v == 128u) {
-            if (BK >= 32u) {
-                static const uint kBk128 = (BK >= 32u) ? 32u : BK;
-                for (; t_hi - t >= 16u; t += 16u) {
-                    attention_online_gemm_fixed<128u, 128u, kBk128, 16u, TKV>(
-                        q + uint64_t(t) * qs64 + q_h_off, qs64,
-                        k_head, krs64, v_head, vrs64,
-                        out + uint64_t(t) * os64 + o_h_off, os64,
-                        scale, kv_pos, t, active_t, sliding_window, causal_bit);
-                }
-            }
-            for (; t_hi - t >= 2u; t += 2u) {
-                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                attention_online_q2_fixed<128u, 128u, TKV>(
-                    q + uint64_t(t + 0u) * qs64 + q_h_off,
-                    q + uint64_t(t + 1u) * qs64 + q_h_off,
-                    k_head, krs64, v_head, vrs64,
-                    out + uint64_t(t + 0u) * os64 + o_h_off,
-                    out + uint64_t(t + 1u) * os64 + o_h_off,
-                    scale, r0, r1);
-            }
-        } else if (!ring_wrapped && MAX_DK == 256u && d_k == 256u && d_v == 256u) {
-            if (BK >= 32u) {
-                static const uint kBk256 = (BK >= 32u) ? 32u : BK;
-                for (; t_hi - t >= 8u; t += 8u) {
-                    attention_online_gemm_fixed<256u, 256u, kBk256, 8u, TKV>(
-                        q + uint64_t(t) * qs64 + q_h_off, qs64,
-                        k_head, krs64, v_head, vrs64,
-                        out + uint64_t(t) * os64 + o_h_off, os64,
-                        scale, kv_pos, t, active_t, sliding_window, causal_bit);
-                }
-            }
-            for (; t_hi - t >= 2u; t += 2u) {
-                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
-                attention_online_q2_fixed<256u, 256u, TKV>(
-                    q + uint64_t(t + 0u) * qs64 + q_h_off,
-                    q + uint64_t(t + 1u) * qs64 + q_h_off,
-                    k_head, krs64, v_head, vrs64,
-                    out + uint64_t(t + 0u) * os64 + o_h_off,
-                    out + uint64_t(t + 1u) * os64 + o_h_off,
-                    scale, r0, r1);
+        if (!ring_wrapped && MAX_DK == 256u && d_k == d_v) {
+            static const uint kBk32 = (BK >= 32u) ? 32u : BK;
+            if (d_k == 64u) {
+                attention_run_fixed_d<64u, BK, 32u, 16u, 4u, 2u, 2u, BK, TKV>(
+                    q + q_h_off, qs64, k_head, krs64, v_head, vrs64, out + o_h_off, os64,
+                    t, t_hi, active_t, kv_pos, scale, sliding_window, causal_bit);
+            } else if (d_k == 128u) {
+                attention_run_fixed_d<128u, kBk32, 16u, 16u, 2u, 4u, 1u, BK, TKV>(
+                    q + q_h_off, qs64, k_head, krs64, v_head, vrs64, out + o_h_off, os64,
+                    t, t_hi, active_t, kv_pos, scale, sliding_window, causal_bit);
+            } else if (d_k == 256u) {
+                attention_run_fixed_d<256u, kBk32, 8u, 8u, 2u, 4u, 1u, BK, TKV>(
+                    q + q_h_off, qs64, k_head, krs64, v_head, vrs64, out + o_h_off, os64,
+                    t, t_hi, active_t, kv_pos, scale, sliding_window, causal_bit);
             }
         }
         for (; t < t_hi; ++t) {
@@ -788,7 +611,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint,
 
 // FlashDecoding Split-KV Phase 1: partition each (h, t) key sequence across `n_splits` chunks
 // and emit unnormalized (acc[0..d_v-1], m, l) partials at `partials[task * partial_stride]`.
-public void attention_splitkv_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, TKV : IElement>(
+public void attention_splitkv_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, TKV : ILinearElem<float>>(
     Ptr<float, Access.Read> q, uint q_stride,
     Ptr<TKV.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
     Ptr<TKV.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,
@@ -895,7 +718,7 @@ public void attention_splitkv_reduce_cpu(
 }
 
 // Block-paged ragged-batch attention over a single query row `q` (`[n_heads * d_k]`) and head range `[h0, h1)`.
-public void attention_paged_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, TKV : IElement>(
+public void attention_paged_cpu_impl<let MAX_DK : uint, let MAX_DV : uint, TKV : ILinearElem<float>>(
     Ptr<float, Access.Read> q_row,
     Ptr<TKV.Storage, Access.Read> k_cache, uint k_head_stride, uint k_row_stride,
     Ptr<TKV.Storage, Access.Read> v_cache, uint v_head_stride, uint v_row_stride,

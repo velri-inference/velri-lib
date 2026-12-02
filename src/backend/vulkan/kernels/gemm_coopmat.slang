@@ -541,10 +541,9 @@ struct W8PrefillMultiSlab {
 void coopmat_w8a8_multi_dispatch<let WG_M : int, let WG_N : int, let WARP_M : int, let WARP_N : int,
                                  let NTHREADS : int, S : ICoopSmemTile<WG_M, WG_N, WARP_M, WARP_N>,
                                  let EP_BATCH : int>(
-    SlabDispatchArgs push, uint3 gtid, uint3 gid)
+    SlabDispatchArgs<W8PrefillMultiSlab> push, uint3 gtid, uint3 gid)
 {
-    Ptr<W8PrefillMultiSlab, Access.Read> sp = Ptr<W8PrefillMultiSlab, Access.Read>(push.slab);
-    W8PrefillMultiSlab s = sp[0];
+    W8PrefillMultiSlab s = push.slab[0];
     uint grid_y = (s.rows + uint(WG_M) - 1u) / uint(WG_M);
     uint2 tile = swizzle_tile_rows(gid, s.total_grid_x, grid_y, 4u);
     uint local_tx = tile.x;
@@ -577,16 +576,16 @@ void coopmat_w8a8_multi_dispatch<let WG_M : int, let WG_N : int, let WARP_M : in
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void vk_gemm_coopmat_w8a8_multi(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void vk_gemm_coopmat_w8a8_multi(uniform SlabDispatchArgs<W8PrefillMultiSlab> push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     coopmat_w8a8_multi_dispatch<128, 128, 4, 2, 256, CoopSmem128, 2>(push, gtid, gid);
 }
 
 [shader("compute")] [numthreads(512, 1, 1)]
-void vk_gemm_coopmat_w8a8_multi_k128(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void vk_gemm_coopmat_w8a8_multi_k128(uniform SlabDispatchArgs<W8PrefillMultiSlab> push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     coopmat_w8a8_multi_dispatch<128, 128, 2, 2, 512, CoopSmem128_K128, 1>(push, gtid, gid);
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void vk_gemm_coopmat_w8a8_multi_64_k128(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+void vk_gemm_coopmat_w8a8_multi_64_k128(uniform SlabDispatchArgs<W8PrefillMultiSlab> push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     coopmat_w8a8_multi_dispatch<64, 64, 2, 1, 256, CoopSmem64_K128, 1>(push, gtid, gid);
 }

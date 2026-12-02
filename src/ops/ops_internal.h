@@ -61,6 +61,7 @@ typedef struct {
 /* Declarative op & region metadata tables and validators (implemented in `src/ops/registry.c`). */
 const velri_op_meta *velri_op_get_meta(velri_op_kind kind);
 velri_linear_mode velri_linear_classify(const velri_linear_desc *d);
+velri_status velri_op_validate_custom_layout(const velri_resolved_op *op);
 velri_status velri_op_validate(const velri_resolved_op *op);
 velri_status velri_op_validate_step_params(const velri_resolved_op *op,
                                            const velri_step_params *params);

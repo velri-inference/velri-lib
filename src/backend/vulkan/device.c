@@ -462,9 +462,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 #else
     bool ext_nv_sm = false;
 #endif
-#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
-    dev->ext_memory_budget = has_ext(exts, nexts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-#endif
     free(exts);
 
 #ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
@@ -479,7 +476,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_sm);
         if (smp.shaderSMCount > 0U && smp.shaderWarpsPerSM >= 16U) {
             dev->sm_count = smp.shaderSMCount;
-            dev->warps_per_sm = smp.shaderWarpsPerSM;
             dev->caps_mask |= VK_CAP_NV_SM_BUILTINS;
             uint64_t wgs = (uint64_t)smp.shaderSMCount * 4ULL;
             if (wgs < 64ULL) wgs = 64ULL;
@@ -882,16 +878,6 @@ static void format_pipe_cache_filename(const VkPhysicalDeviceProperties *props, 
              (unsigned)props->deviceID, (unsigned)props->driverVersion, uuid_hex);
 }
 
-static uint64_t fnv1a_64_bytes(const void *data, size_t len) {
-    const uint8_t *p = (const uint8_t *)data;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0U; i < len; ++i) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 static void init_pipeline_cache(velri_backend_device *dev) {
     void *init_data = nullptr;
     size_t init_bytes = 0U;
@@ -900,7 +886,7 @@ static void init_pipeline_cache(velri_backend_device *dev) {
         if (velri_os_cache_read(dev->pipe_cache_file, VK_PIPE_CACHE_MAX_BYTES, &init_data,
                                 &init_bytes) &&
             init_bytes > 0U) {
-            init_hash = fnv1a_64_bytes(init_data, init_bytes);
+            init_hash = velri_vk_fnv1a64(init_data, init_bytes);
         }
     }
     VkPipelineCacheCreateInfo ci = {
@@ -965,7 +951,7 @@ void velri_vk_save_pipe_cache(velri_backend_device *dev) {
         return;
     }
 
-    uint64_t h = fnv1a_64_bytes(buf, sz);
+    uint64_t h = velri_vk_fnv1a64(buf, sz);
     bool wrote_or_same = (sz == prev_bytes && h == prev_hash);
     if (!wrote_or_same) {
         wrote_or_same = velri_os_cache_write_atomic(cache_file, buf, sz);
@@ -982,10 +968,10 @@ void velri_vk_save_pipe_cache(velri_backend_device *dev) {
 }
 
 static void release_logical_device(velri_backend_device *dev) {
+#define VK_DESTROY(FN, H) \
+    do { if ((H) && dev->FN) dev->FN(dev->device, (H), nullptr); (H) = VK_NULL_HANDLE; } while (0)
     if (dev->device) {
-        if (dev->queue && dev->vkQueueWaitIdle) {
-            dev->vkQueueWaitIdle(dev->queue);
-        }
+        if (dev->queue && dev->vkQueueWaitIdle) dev->vkQueueWaitIdle(dev->queue);
         if (dev->has_dedicated_xfer_queue && dev->xfer_queue && dev->vkQueueWaitIdle) {
             dev->vkQueueWaitIdle(dev->xfer_queue);
         }
@@ -993,82 +979,48 @@ static void release_logical_device(velri_backend_device *dev) {
 
         velri_vk_free_splitk_pool_locked(dev);
         velri_vk_free_buf_locked(dev, dev->argmax_part_buf);
-        dev->argmax_part_buf = nullptr;
         velri_vk_free_buf_locked(dev, dev->argmax_out_buf);
+        dev->argmax_part_buf = nullptr;
         dev->argmax_out_buf = nullptr;
         velri_vk_free_all_step_slabs_locked(dev);
         velri_vk_destroy_upload_ring_locked(dev);
 
         for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
             velri_vk_free_buf_locked(dev, dev->ring[i].arg_buf);
-            dev->ring[i].arg_buf = nullptr;
             free(dev->ring[i].enc_scratch);
-            dev->ring[i].enc_scratch = nullptr;
-            dev->ring[i].enc_scratch_cap = 0U;
-            if (dev->ring[i].fence && dev->vkDestroyFence) {
-                dev->vkDestroyFence(dev->device, dev->ring[i].fence, nullptr);
-            }
-            if (dev->ring[i].pool && dev->vkDestroyCommandPool) {
-                dev->vkDestroyCommandPool(dev->device, dev->ring[i].pool, nullptr);
-            }
+            VK_DESTROY(vkDestroyFence, dev->ring[i].fence);
+            VK_DESTROY(vkDestroyCommandPool, dev->ring[i].pool);
+            dev->ring[i] = (struct velri_completion){.splitk_pool_idx = -1};
         }
 
-        if (dev->stage_map && dev->vkUnmapMemory) {
-            dev->vkUnmapMemory(dev->device, dev->stage_mem);
-        }
-        if (dev->stage_buf && dev->vkDestroyBuffer) {
-            dev->vkDestroyBuffer(dev->device, dev->stage_buf, nullptr);
-        }
-        if (dev->stage_mem && dev->vkFreeMemory) {
-            dev->vkFreeMemory(dev->device, dev->stage_mem, nullptr);
-        }
+        if (dev->stage_map && dev->vkUnmapMemory) dev->vkUnmapMemory(dev->device, dev->stage_mem);
         dev->stage_map = nullptr;
-        dev->stage_buf = VK_NULL_HANDLE;
-        dev->stage_mem = VK_NULL_HANDLE;
+        VK_DESTROY(vkDestroyBuffer, dev->stage_buf);
+        VK_DESTROY(vkFreeMemory, dev->stage_mem);
 
         velri_vk_free_all_mem_blocks_locked(dev);
 
-        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) {
-            if (dev->pipes[i] && dev->vkDestroyPipeline) {
-                dev->vkDestroyPipeline(dev->device, dev->pipes[i], nullptr);
-            }
-            dev->pipes[i] = VK_NULL_HANDLE;
-        }
+        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) VK_DESTROY(vkDestroyPipeline, dev->pipes[i]);
         for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
-            if (dev->ext_pipes[i].pipe && dev->vkDestroyPipeline) {
-                dev->vkDestroyPipeline(dev->device, dev->ext_pipes[i].pipe, nullptr);
-            }
+            VK_DESTROY(vkDestroyPipeline, dev->ext_pipes[i].pipe);
         }
         free(dev->ext_pipes);
         dev->ext_pipes = nullptr;
         dev->num_ext_pipes = 0U;
         dev->cap_ext_pipes = 0U;
-        if (dev->pipe_cache && dev->vkDestroyPipelineCache) {
-            dev->vkDestroyPipelineCache(dev->device, dev->pipe_cache, nullptr);
-            dev->pipe_cache = VK_NULL_HANDLE;
-        }
-        if (dev->pipe_layout && dev->vkDestroyPipelineLayout) {
-            dev->vkDestroyPipelineLayout(dev->device, dev->pipe_layout, nullptr);
-        }
-        if (dev->xfer_fence && dev->vkDestroyFence) {
-            dev->vkDestroyFence(dev->device, dev->xfer_fence, nullptr);
-        }
-        if (dev->xfer_pool && dev->vkDestroyCommandPool) {
-            dev->vkDestroyCommandPool(dev->device, dev->xfer_pool, nullptr);
-        }
-        if (dev->xfer_timeline && dev->vkDestroySemaphore) {
-            dev->vkDestroySemaphore(dev->device, dev->xfer_timeline, nullptr);
-        }
-        if (dev->compute_timeline && dev->vkDestroySemaphore) {
-            dev->vkDestroySemaphore(dev->device, dev->compute_timeline, nullptr);
-        }
-        if (dev->vkDestroyDevice) {
-            dev->vkDestroyDevice(dev->device, nullptr);
-        }
+        VK_DESTROY(vkDestroyPipelineCache, dev->pipe_cache);
+        VK_DESTROY(vkDestroyPipelineLayout, dev->pipe_layout);
+        VK_DESTROY(vkDestroyFence, dev->xfer_fence);
+        VK_DESTROY(vkDestroyCommandPool, dev->xfer_pool);
+        VK_DESTROY(vkDestroySemaphore, dev->xfer_timeline);
+        VK_DESTROY(vkDestroySemaphore, dev->compute_timeline);
+        if (dev->vkDestroyDevice) dev->vkDestroyDevice(dev->device, nullptr);
+        dev->device = VK_NULL_HANDLE;
+        dev->queue = VK_NULL_HANDLE;
+        dev->xfer_queue = VK_NULL_HANDLE;
+        dev->xfer_cmd = VK_NULL_HANDLE;
     }
-    free(dev->capture_scratch);
-    dev->capture_scratch = nullptr;
-    dev->capture_scratch_cap = 0U;
+#undef VK_DESTROY
 }
 
 static void velri_vk_close_device(velri_backend_device *dev) {
@@ -1146,39 +1098,18 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
 }
 
 velri_status velri_vk_activate_locked(velri_backend_device *dev) {
-    if (dev->device) {
-        return VELRI_OK;
-    }
+    if (dev->device) return VELRI_OK;
     velri_status st = init_logical_resources(dev);
-    if (st != VELRI_OK) {
-        release_logical_device(dev);
-        dev->device = VK_NULL_HANDLE;
-        dev->queue = VK_NULL_HANDLE;
-        dev->xfer_queue = VK_NULL_HANDLE;
-        dev->xfer_timeline = VK_NULL_HANDLE;
-        dev->compute_timeline = VK_NULL_HANDLE;
-        dev->pipe_layout = VK_NULL_HANDLE;
-        dev->xfer_pool = VK_NULL_HANDLE;
-        dev->xfer_cmd = VK_NULL_HANDLE;
-        dev->xfer_fence = VK_NULL_HANDLE;
-        memset(dev->ring, 0, sizeof(dev->ring));
-        for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
-            dev->ring[i].splitk_pool_idx = -1;
-        }
-    }
+    if (st != VELRI_OK) release_logical_device(dev);
     return st;
 }
 
 static bool parse_vk_u32(const char *s, uint32_t *out) {
-    if (!s || s[0] == '\0' || s[0] == '-') {
-        return false;
-    }
+    if (!s || s[0] == '\0' || s[0] == '-') return false;
     errno = 0;
     char *end = nullptr;
     unsigned long v = strtoul(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || v > (unsigned long)UINT32_MAX) {
-        return false;
-    }
+    if (errno != 0 || !end || *end != '\0' || v > (unsigned long)UINT32_MAX) return false;
     *out = (uint32_t)v;
     return true;
 }
@@ -1190,79 +1121,86 @@ static bool parse_vk_bool(const char *s, bool *out) {
     return false;
 }
 
+typedef enum { VK_OPT_POS_U32, VK_OPT_BITS_16_32, VK_OPT_BOOL } vk_opt_kind;
+typedef enum {
+    VK_OPT_PREFILL_CHUNK = 0,
+    VK_OPT_PREFILL_ATTN_BITS,
+    VK_OPT_PREFILL_MATMUL_BITS,
+    VK_OPT_DEFER_SECONDARY,
+    VK_OPT_UVA,
+} vk_opt_id;
+
+typedef struct {
+    const char *key;
+    vk_opt_id id;
+    vk_opt_kind kind;
+    bool default_bool;
+    bool always_compat;
+} vk_opt_spec;
+
+static const vk_opt_spec k_vk_opt_specs[] = {
+    {"prefill-chunk-size",      VK_OPT_PREFILL_CHUNK,       VK_OPT_POS_U32,    false, true},
+    {"prefill-attention-bits",  VK_OPT_PREFILL_ATTN_BITS,   VK_OPT_BITS_16_32, false, false},
+    {"prefill-matmul-bits",     VK_OPT_PREFILL_MATMUL_BITS, VK_OPT_BITS_16_32, false, false},
+    {"defer-secondary-devices", VK_OPT_DEFER_SECONDARY,     VK_OPT_BOOL,       true,  false},
+    {"uva",                     VK_OPT_UVA,                 VK_OPT_BOOL,       true,  false},
+};
+
+static const vk_opt_spec *find_vk_opt(const char *key) {
+    if (!key) return nullptr;
+    for (size_t i = 0U; i < sizeof(k_vk_opt_specs) / sizeof(k_vk_opt_specs[0]); ++i) {
+        if (strcmp(key, k_vk_opt_specs[i].key) == 0) return &k_vk_opt_specs[i];
+    }
+    return nullptr;
+}
+
 static velri_status velri_vk_validate_option(const char *key, const char *value, char *err_msg,
                                              size_t err_cap) {
-    if (!key || !value) {
+    if (!key || !value) return VELRI_ERR_INVALID;
+    const vk_opt_spec *sp = find_vk_opt(key);
+    if (!sp) {
+        if (err_msg && err_cap) snprintf(err_msg, err_cap, "unknown backends.vulkan option '%s'", key);
         return VELRI_ERR_INVALID;
     }
-    if (strcmp(key, "prefill-chunk-size") == 0) {
-        uint32_t v = 0U;
-        if (!parse_vk_u32(value, &v) || v == 0U) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap,
-                         "backends.vulkan.prefill-chunk-size must be a positive integer");
-            }
-            return VELRI_ERR_INVALID;
-        }
-        return VELRI_OK;
+    uint32_t u = 0U;
+    bool b = false;
+    bool ok = false;
+    const char *expect = "";
+    if (sp->kind == VK_OPT_POS_U32) {
+        ok = parse_vk_u32(value, &u) && u > 0U;
+        expect = "a positive integer";
+    } else if (sp->kind == VK_OPT_BITS_16_32) {
+        ok = parse_vk_u32(value, &u) && (u == 16U || u == 32U);
+        expect = "16 or 32";
+    } else {
+        ok = parse_vk_bool(value, &b);
+        expect = "true or false";
     }
-    if (strcmp(key, "prefill-attention-bits") == 0 || strcmp(key, "prefill-matmul-bits") == 0) {
-        uint32_t v = 0U;
-        if (!parse_vk_u32(value, &v) || (v != 16U && v != 32U)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.vulkan.%s must be 16 or 32", key);
-            }
-            return VELRI_ERR_INVALID;
-        }
-        return VELRI_OK;
+    if (!ok) {
+        if (err_msg && err_cap) snprintf(err_msg, err_cap, "backends.vulkan.%s must be %s", key, expect);
+        return VELRI_ERR_INVALID;
     }
-    if (strcmp(key, "defer-secondary-devices") == 0 || strcmp(key, "uva") == 0) {
-        bool b = false;
-        if (!parse_vk_bool(value, &b)) {
-            if (err_msg && err_cap) {
-                snprintf(err_msg, err_cap, "backends.vulkan.%s must be true or false", key);
-            }
-            return VELRI_ERR_INVALID;
-        }
-        return VELRI_OK;
-    }
-    if (err_msg && err_cap) {
-        snprintf(err_msg, err_cap, "unknown backends.vulkan option '%s'", key);
-    }
-    return VELRI_ERR_INVALID;
+    return VELRI_OK;
 }
 
 static velri_status velri_vk_open_device(uint32_t local_index, const velri_backend_option *opts,
                                          uint32_t num_opts, velri_backend_device **out_dev) {
-    if (!out_dev) {
-        return VELRI_ERR_INVALID;
-    }
+    if (!out_dev) return VELRI_ERR_INVALID;
     *out_dev = nullptr;
 
-    bool defer_secondary = true;
-    bool allow_f16_matmul = false;
-    bool allow_f16_attention = false;
-    bool enable_uva = true;
+    bool defer_secondary = true, allow_f16_matmul = false, allow_f16_attention = false, enable_uva = true;
     uint32_t prefill_chunk = 0U;
     for (uint32_t i = 0U; i < num_opts; ++i) {
         velri_status vst = velri_vk_validate_option(opts[i].key, opts[i].value, nullptr, 0U);
-        if (vst != VELRI_OK) {
-            return vst;
-        }
-        if (strcmp(opts[i].key, "prefill-chunk-size") == 0) {
-            (void)parse_vk_u32(opts[i].value, &prefill_chunk);
-        } else if (strcmp(opts[i].key, "prefill-attention-bits") == 0) {
-            uint32_t bits = 32U;
-            (void)parse_vk_u32(opts[i].value, &bits);
-            allow_f16_attention = (bits == 16U);
-        } else if (strcmp(opts[i].key, "prefill-matmul-bits") == 0) {
-            uint32_t bits = 32U;
-            (void)parse_vk_u32(opts[i].value, &bits);
-            allow_f16_matmul = (bits == 16U);
-        } else if (strcmp(opts[i].key, "defer-secondary-devices") == 0) {
-            (void)parse_vk_bool(opts[i].value, &defer_secondary);
-        } else if (strcmp(opts[i].key, "uva") == 0) {
-            (void)parse_vk_bool(opts[i].value, &enable_uva);
+        if (vst != VELRI_OK) return vst;
+        const vk_opt_spec *sp = find_vk_opt(opts[i].key);
+        uint32_t u = 0U;
+        switch (sp->id) {
+        case VK_OPT_PREFILL_CHUNK:      (void)parse_vk_u32(opts[i].value, &prefill_chunk); break;
+        case VK_OPT_PREFILL_ATTN_BITS:  (void)parse_vk_u32(opts[i].value, &u); allow_f16_attention = (u == 16U); break;
+        case VK_OPT_PREFILL_MATMUL_BITS:(void)parse_vk_u32(opts[i].value, &u); allow_f16_matmul = (u == 16U); break;
+        case VK_OPT_DEFER_SECONDARY:    (void)parse_vk_bool(opts[i].value, &defer_secondary); break;
+        case VK_OPT_UVA:                (void)parse_vk_bool(opts[i].value, &enable_uva); break;
         }
     }
 
@@ -1355,30 +1293,16 @@ static velri_status velri_vk_query_caps(const velri_backend_device *dev,
 
 static bool velri_vk_option_compatible(const char *key, const char *active_or_null,
                                        const char *requested) {
-    if (!key || !requested) {
-        return false;
-    }
-    if (strcmp(key, "prefill-chunk-size") == 0) {
-        return true;
-    }
-    if (strcmp(key, "defer-secondary-devices") == 0 || strcmp(key, "uva") == 0) {
-        bool req_b = false;
-        if (!parse_vk_bool(requested, &req_b)) {
-            return false;
-        }
-        bool act_b = true;
-        if (active_or_null && !parse_vk_bool(active_or_null, &act_b)) {
-            return false;
-        }
+    const vk_opt_spec *sp = requested ? find_vk_opt(key) : nullptr;
+    if (!sp) return false;
+    if (sp->always_compat) return true;
+    if (sp->kind == VK_OPT_BOOL) {
+        bool req_b = false, act_b = sp->default_bool;
+        if (!parse_vk_bool(requested, &req_b)) return false;
+        if (active_or_null && !parse_vk_bool(active_or_null, &act_b)) return false;
         return act_b == req_b;
     }
-    if (active_or_null) {
-        return strcmp(active_or_null, requested) == 0;
-    }
-    if (strcmp(key, "prefill-attention-bits") == 0 || strcmp(key, "prefill-matmul-bits") == 0) {
-        return strcmp(requested, "32") == 0;
-    }
-    return false;
+    return strcmp(active_or_null ? active_or_null : "32", requested) == 0;
 }
 
 static const velri_backend_vtable g_vk_vtable = {

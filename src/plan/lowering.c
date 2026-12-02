@@ -60,15 +60,58 @@ static inline uint32_t *coherence_slot(coherence_state *cs, velri_storage_id sid
     return &cs->valid_copy[(size_t)sid * VELRI_MAX_DEVICES + dev];
 }
 
-static size_t device_hard_limit(const velri_device_caps *caps) {
-    size_t lim = SIZE_MAX;
-    if (caps->max_alloc_bytes > 0U && caps->max_alloc_bytes < lim) {
-        lim = caps->max_alloc_bytes;
+static void coherence_reset_owner(coherence_state *cs, velri_storage_id sid,
+                                  velri_device_id owner_dev, uint32_t owner_idx,
+                                  velri_device_id uva_peer_dev) {
+    for (uint32_t d = 0U; d < VELRI_MAX_DEVICES; ++d) {
+        *coherence_slot(cs, sid, d) = UINT32_MAX;
     }
-    if (caps->max_buffer_bytes > 0U && caps->max_buffer_bytes < lim) {
-        lim = caps->max_buffer_bytes;
+    *coherence_slot(cs, sid, owner_dev) = owner_idx;
+    if (uva_peer_dev != VELRI_INVALID_ID) {
+        *coherence_slot(cs, sid, uva_peer_dev) = owner_idx;
     }
-    return lim;
+    cs->owner_dev[sid] = owner_dev;
+    cs->owner_idx[sid] = owner_idx;
+}
+
+static velri_status region_check_single_dev(const velri_context *ctx, const velri_graph *graph,
+                                            const velri_graph_region *reg,
+                                            velri_device_id *out_dev) {
+    velri_device_id dev = graph->nodes[reg->first_node].device_id;
+    if (dev >= ctx->num_devices) {
+        return VELRI_ERR_NOT_FOUND;
+    }
+    for (uint32_t k = reg->first_node + 1U; k <= reg->last_node; ++k) {
+        if (graph->nodes[k].device_id != dev) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+    }
+    if (!ctx->devices[dev].vt->prepare_region) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    *out_dev = dev;
+    return VELRI_OK;
+}
+
+static bool try_reserve_uva_budget(const velri_context *ctx, velri_device_id acc, size_t raw_bytes,
+                                   size_t req_align, bool pad_page_align, size_t *uva_used) {
+    const velri_device_caps *caps = &ctx->devices[acc].caps;
+    size_t align = (pad_page_align && caps->supports_host_ptr_import && caps->host_ptr_import_align)
+                       ? caps->host_ptr_import_align
+                       : velri_plan_effective_align(ctx, acc, req_align);
+    size_t base = raw_bytes;
+    size_t need_sz = 0U, next_used = 0U;
+    if ((pad_page_align && velri_add_overflow_size(raw_bytes, align, &base)) ||
+        velri_align_up_overflow(base, align, &need_sz) ||
+        need_sz > velri_plan_device_hard_limit(caps) ||
+        velri_add_overflow_size(uva_used[acc], need_sz, &next_used)) {
+        return false;
+    }
+    if (caps->direct_host_budget_bytes != 0U && next_used > caps->direct_host_budget_bytes) {
+        return false;
+    }
+    uva_used[acc] = next_used;
+    return true;
 }
 
 static velri_status select_node_device(velri_context *ctx, const velri_resolved_op *resolved,
@@ -232,14 +275,8 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
         }
         if (reg_idx < graph->num_regions && graph->regions[reg_idx].first_node == n) {
             const velri_graph_region *reg = &graph->regions[reg_idx];
-            velri_device_id rdev = graph->nodes[reg->first_node].device_id;
-            bool same_dev = (rdev < ctx->num_devices);
-            for (uint32_t k = reg->first_node + 1U; same_dev && k <= reg->last_node; ++k) {
-                if (graph->nodes[k].device_id != rdev) {
-                    same_dev = false;
-                }
-            }
-            if (same_dev && ctx->devices[rdev].vt->prepare_region != nullptr) {
+            velri_device_id rdev = 0U;
+            if (region_check_single_dev(ctx, graph, reg, &rdev) == VELRI_OK) {
                 velri_resolved_region rr;
                 velri_graph_resolve_region(graph, reg, &rr);
                 velri_status qst = ctx->devices[rdev].vt->query_region
@@ -344,18 +381,9 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 acc++;
             }
             const velri_device_entry *ade = &ctx->devices[acc];
-            if (ade->caps.supports_direct_host_access && ade->vt->alloc_shared_host != nullptr) {
-                size_t align = velri_plan_effective_align(ctx, acc, ps->align);
-                size_t aligned_sz = 0U, next_used = 0U;
-                size_t hlim = device_hard_limit(&ade->caps);
-                size_t budget = ade->caps.direct_host_budget_bytes;
-                if (!velri_align_up_overflow(ps->byte_size, align, &aligned_sz) &&
-                    aligned_sz <= hlim &&
-                    !velri_add_overflow_size(uva_used[acc], aligned_sz, &next_used) &&
-                    (budget == 0U || next_used <= budget)) {
-                    ps->uva_peer_dev = acc;
-                    uva_used[acc] = next_used;
-                }
+            if (ade->caps.supports_direct_host_access && ade->vt->alloc_shared_host != nullptr &&
+                try_reserve_uva_budget(ctx, acc, ps->byte_size, ps->align, false, uva_used)) {
+                ps->uva_peer_dev = acc;
             }
         }
     }
@@ -365,75 +393,45 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
      * stream via hardware copy-engine DMA into VRAM scratch (Pass 2b) to achieve full PCIe
      * bandwidth instead of SM PCIe read-tag saturation. */
     const size_t k_discrete_dma_min_bytes = 256U * 1024U;
-    for (uint32_t sid = 0U; sid < graph->num_storages; ++sid) {
-        velri_plan_storage *ps = &plan->storages[sid];
-        const storage_access_meta *m = &meta[sid];
-        if (ps->kind != VELRI_STORAGE_WEIGHT || ps->byte_size == 0U ||
-            !ctx->devices[ps->device_id].caps.is_host_memory || m->acc_mask == 0U) {
-            continue;
-        }
-        for (uint32_t acc = 0U; acc < ctx->num_devices && acc < 32U; ++acc) {
-            if (((m->acc_mask >> acc) & 1U) == 0U ||
-                ((m->high_reuse_acc_mask >> acc) & 1U) != 0U) {
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t sid = 0U; sid < graph->num_storages; ++sid) {
+            velri_plan_storage *ps = &plan->storages[sid];
+            const storage_access_meta *m = &meta[sid];
+            if (ps->kind != VELRI_STORAGE_WEIGHT || ps->byte_size == 0U ||
+                !ctx->devices[ps->device_id].caps.is_host_memory || m->acc_mask == 0U) {
                 continue;
             }
-            const velri_device_entry *ade = &ctx->devices[acc];
-            bool is_dense_scan = ((m->dense_scan_acc_mask >> acc) & 1U) != 0U;
-            if (!ade->caps.is_uma && ade->caps.supports_async_transfer && is_dense_scan &&
-                ps->byte_size > k_discrete_dma_min_bytes) {
-                continue;
-            }
-            if (!ade->caps.supports_direct_host_access ||
-                (!ade->vt->import_host_ptr && !ade->vt->alloc_shared_host)) {
-                continue;
-            }
-            size_t page_a = (ade->caps.supports_host_ptr_import && ade->caps.host_ptr_import_align)
-                                ? ade->caps.host_ptr_import_align
-                                : velri_plan_effective_align(ctx, acc, ps->align);
-            size_t padded = 0U, need_sz = 0U, next_used = 0U;
-            size_t hlim = device_hard_limit(&ade->caps);
-            size_t budget = ade->caps.direct_host_budget_bytes;
-            if (!velri_add_overflow_size(ps->byte_size, page_a, &padded) &&
-                !velri_align_up_overflow(padded, page_a, &need_sz) && need_sz <= hlim &&
-                !velri_add_overflow_size(uva_used[acc], need_sz, &next_used) &&
-                (budget == 0U || next_used <= budget)) {
-                ps->uva_peer_mask |= (1U << acc);
-                uva_used[acc] = next_used;
-            }
-        }
-    }
-
-    /* Pass 2b: Opportunistic zero-copy UVA host-pointer import for streamed dense WEIGHTs on
-     * discrete async-DMA accelerators (avoids CPU staging memcpy without duplicating RAM). */
-    for (uint32_t sid = 0U; sid < graph->num_storages; ++sid) {
-        velri_plan_storage *ps = &plan->storages[sid];
-        const storage_access_meta *m = &meta[sid];
-        if (ps->kind != VELRI_STORAGE_WEIGHT || ps->byte_size == 0U ||
-            !ctx->devices[ps->device_id].caps.is_host_memory || m->acc_mask == 0U) {
-            continue;
-        }
-        for (uint32_t acc = 0U; acc < ctx->num_devices && acc < 32U; ++acc) {
-            if (((m->acc_mask >> acc) & 1U) == 0U || ((ps->uva_peer_mask >> acc) & 1U) != 0U) {
-                continue;
-            }
-            const velri_device_entry *ade = &ctx->devices[acc];
-            if (ade->caps.is_uma || !ade->caps.supports_async_transfer ||
-                !ade->caps.supports_host_ptr_import || !ade->vt->import_host_ptr ||
-                !ade->vt->copy_uva_to_device_async) {
-                continue;
-            }
-            size_t page_a = ade->caps.host_ptr_import_align
-                                ? ade->caps.host_ptr_import_align
-                                : velri_plan_effective_align(ctx, acc, ps->align);
-            size_t padded = 0U, need_sz = 0U, next_used = 0U;
-            size_t hlim = device_hard_limit(&ade->caps);
-            size_t budget = ade->caps.direct_host_budget_bytes;
-            if (!velri_add_overflow_size(ps->byte_size, page_a, &padded) &&
-                !velri_align_up_overflow(padded, page_a, &need_sz) && need_sz <= hlim &&
-                !velri_add_overflow_size(uva_used[acc], need_sz, &next_used) &&
-                (budget == 0U || next_used <= budget)) {
-                ps->dma_uva_peer_mask |= (1U << acc);
-                uva_used[acc] = next_used;
+            for (uint32_t acc = 0U; acc < ctx->num_devices && acc < 32U; ++acc) {
+                if (((m->acc_mask >> acc) & 1U) == 0U) {
+                    continue;
+                }
+                const velri_device_entry *ade = &ctx->devices[acc];
+                if (pass == 0) {
+                    bool is_dense_scan = ((m->dense_scan_acc_mask >> acc) & 1U) != 0U;
+                    if (((m->high_reuse_acc_mask >> acc) & 1U) != 0U ||
+                        (!ade->caps.is_uma && ade->caps.supports_async_transfer && is_dense_scan &&
+                         ps->byte_size > k_discrete_dma_min_bytes) ||
+                        !ade->caps.supports_direct_host_access ||
+                        (!ade->vt->import_host_ptr && !ade->vt->alloc_shared_host)) {
+                        continue;
+                    }
+                    if (try_reserve_uva_budget(ctx, acc, ps->byte_size, ps->align, true,
+                                               uva_used)) {
+                        ps->uva_peer_mask |= (1U << acc);
+                    }
+                } else {
+                    /* Pass 2b: Opportunistic zero-copy UVA host-pointer import for streamed dense
+                     * WEIGHTs on discrete async-DMA accelerators (avoids CPU staging memcpy). */
+                    if (((ps->uva_peer_mask >> acc) & 1U) != 0U || ade->caps.is_uma ||
+                        !ade->caps.supports_async_transfer || !ade->caps.supports_host_ptr_import ||
+                        !ade->vt->import_host_ptr || !ade->vt->copy_uva_to_device_async) {
+                        continue;
+                    }
+                    if (try_reserve_uva_budget(ctx, acc, ps->byte_size, ps->align, true,
+                                               uva_used)) {
+                        ps->dma_uva_peer_mask |= (1U << acc);
+                    }
+                }
             }
         }
     }
@@ -578,6 +576,18 @@ static velri_status emit_ram_transfer(velri_plan_builder *pb, velri_device_id sr
         }
     }
     return VELRI_OK;
+}
+
+static void fill_kv_slice_spec(transfer_slice_spec *sp, const storage_access_meta *m,
+                               velri_transfer_slice_kind kind, uint32_t sliding_window) {
+    sp->slice_kind = kind;
+    sp->row_bytes = m->kv_token_bytes;
+    sp->max_rows = m->kv_phys_cap;
+    sp->logical_max_ctx = m->kv_logical_max_ctx;
+    sp->kv_static_rows = m->kv_static_rows;
+    sp->ring_kv = m->kv_ring;
+    sp->is_dynamic_seq = m->kv_is_dyn;
+    sp->sliding_window = sliding_window;
 }
 
 static transfer_slice_spec make_default_slice_spec(const velri_plan *plan, velri_storage_id sid,
@@ -772,16 +782,10 @@ static velri_status lower_resolve_outputs(velri_plan_builder *pb, coherence_stat
                     transfer_slice_spec sp =
                         make_default_slice_spec(plan, sid, cs->owner_dev[sid], chosen_dev);
                     if (meta && sid < plan->num_user_storages && meta[sid].kv_eligible) {
-                        sp.slice_kind = VELRI_XFER_KV_ACTIVE_READ;
-                        sp.row_bytes = meta[sid].kv_token_bytes;
-                        sp.max_rows = meta[sid].kv_phys_cap;
-                        sp.logical_max_ctx = meta[sid].kv_logical_max_ctx;
-                        sp.kv_static_rows = meta[sid].kv_static_rows;
-                        sp.ring_kv = meta[sid].kv_ring;
-                        sp.is_dynamic_seq = meta[sid].kv_is_dyn;
                         /* Only prune pre-window history for lowered SDPA regions (un-lowered
                          * BMM_SEQ_NN multiplies 0.0 * V_cache[j], unsafe if shadow holds NaN). */
-                        sp.sliding_window = is_region ? sdpa_sw : 0U;
+                        fill_kv_slice_spec(&sp, &meta[sid], VELRI_XFER_KV_ACTIVE_READ,
+                                           is_region ? sdpa_sw : 0U);
                     }
                     velri_status st = emit_ram_transfer(pb, cs->owner_dev[sid], cs->owner_idx[sid],
                                                         chosen_dev, dst_idx,
@@ -824,25 +828,14 @@ static velri_status emit_flush_storage(velri_plan_builder *pb, coherence_state *
     transfer_slice_spec sp =
         make_default_slice_spec(plan, sid, cs->owner_dev[sid], home_dev);
     if (meta && sid < plan->num_user_storages && meta[sid].kv_eligible) {
-        sp.slice_kind = VELRI_XFER_KV_APPEND_WRITE;
-        sp.row_bytes = meta[sid].kv_token_bytes;
-        sp.max_rows = meta[sid].kv_phys_cap;
-        sp.logical_max_ctx = meta[sid].kv_logical_max_ctx;
-        sp.kv_static_rows = meta[sid].kv_static_rows;
-        sp.ring_kv = meta[sid].kv_ring;
-        sp.is_dynamic_seq = meta[sid].kv_is_dyn;
+        fill_kv_slice_spec(&sp, &meta[sid], VELRI_XFER_KV_APPEND_WRITE, 0U);
     }
     velri_status st = emit_ram_transfer(pb, cs->owner_dev[sid], cs->owner_idx[sid], home_dev, sid,
                                         plan->storages[sid].byte_size, &sp);
     if (st != VELRI_OK) {
         return st;
     }
-    for (uint32_t d = 0U; d < VELRI_MAX_DEVICES; ++d) {
-        *coherence_slot(cs, sid, d) = UINT32_MAX;
-    }
-    *coherence_slot(cs, sid, home_dev) = sid;
-    cs->owner_dev[sid] = home_dev;
-    cs->owner_idx[sid] = sid;
+    coherence_reset_owner(cs, sid, home_dev, sid, VELRI_INVALID_ID);
     return VELRI_OK;
 }
 
@@ -911,21 +904,10 @@ static velri_status lower_step_common(velri_plan_builder *pb, coherence_state *c
         const velri_plan_storage *ps = &plan->storages[sid];
         if (ps->kind == VELRI_STORAGE_STATE && ps->uva_peer_dev != VELRI_INVALID_ID &&
             (chosen_dev == ps->device_id || chosen_dev == ps->uva_peer_dev)) {
-            for (uint32_t d = 0U; d < VELRI_MAX_DEVICES; ++d) {
-                *coherence_slot(cs, sid, d) = UINT32_MAX;
-            }
-            *coherence_slot(cs, sid, ps->device_id) = sid;
-            *coherence_slot(cs, sid, ps->uva_peer_dev) = sid;
-            cs->owner_dev[sid] = ps->device_id;
-            cs->owner_idx[sid] = sid;
-            continue;
+            coherence_reset_owner(cs, sid, ps->device_id, sid, ps->uva_peer_dev);
+        } else {
+            coherence_reset_owner(cs, sid, chosen_dev, out_storage_idx[o], VELRI_INVALID_ID);
         }
-        for (uint32_t d = 0U; d < VELRI_MAX_DEVICES; ++d) {
-            *coherence_slot(cs, sid, d) = UINT32_MAX;
-        }
-        *coherence_slot(cs, sid, chosen_dev) = out_storage_idx[o];
-        cs->owner_dev[sid] = chosen_dev;
-        cs->owner_idx[sid] = out_storage_idx[o];
     }
 
     weight_shadow_cache_advance(wcache, chosen_dev, &cur_w);
@@ -1031,20 +1013,15 @@ static velri_status try_lower_graph_region(velri_plan_builder *pb, const velri_g
     *out_consumed = false;
     velri_context *ctx = pb->plan->ctx;
 
-    velri_device_id dev = graph->nodes[reg->first_node].device_id;
-    if (dev >= ctx->num_devices) {
-        return VELRI_ERR_NOT_FOUND;
-    }
-    for (uint32_t k = reg->first_node + 1U; k <= reg->last_node; ++k) {
-        if (graph->nodes[k].device_id != dev) {
-            return VELRI_OK;
-        }
-    }
-
-    velri_device_entry *de = &ctx->devices[dev];
-    if (!de->vt->prepare_region) {
+    velri_device_id dev = 0U;
+    velri_status chk = region_check_single_dev(ctx, graph, reg, &dev);
+    if (chk == VELRI_ERR_UNSUPPORTED) {
         return VELRI_OK;
     }
+    if (chk != VELRI_OK) {
+        return chk;
+    }
+    velri_device_entry *de = &ctx->devices[dev];
 
     velri_resolved_region resolved;
     velri_graph_resolve_region(graph, reg, &resolved);
