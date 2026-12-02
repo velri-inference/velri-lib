@@ -57,16 +57,12 @@ static velri_status apply_backend_lifetime_extensions(const velri_plan *plan, ui
         const velri_device_entry *de = &plan->ctx->devices[dev];
         uint32_t run_len = run_end - s;
         if (de->vt->plan_extend_lifetimes && run_len > 1U) {
-            if (run_len > lcap) {
-                velri_lifetime_step *nb =
-                    (velri_lifetime_step *)realloc(lsteps, (size_t)run_len * sizeof(*nb));
-                if (!nb) {
-                    free(lsteps);
-                    return VELRI_ERR_NOMEM;
-                }
-                lsteps = nb;
-                lcap = run_len;
+            void *nb = nullptr;
+            if (!velri_vec_ensure(lsteps, &nb, &lcap, 0U, run_len, sizeof(*lsteps))) {
+                free(lsteps);
+                return VELRI_ERR_NOMEM;
             }
+            lsteps = (velri_lifetime_step *)nb;
             for (uint32_t k = 0U; k < run_len; ++k) {
                 const velri_launch_step *st = &plan->steps[s + k];
                 lsteps[k] = (velri_lifetime_step){

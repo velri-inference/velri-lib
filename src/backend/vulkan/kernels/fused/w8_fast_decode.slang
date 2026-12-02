@@ -8,6 +8,7 @@ import numeric;
 import activations;
 import epilogue;
 import key_iter;
+#include "vk_constants.h"
 
 static const uint kFastWg256 = 256u;
 static const uint kFastWarps8 = 8u;
@@ -818,7 +819,9 @@ void fast_sdpa_split_core<let D : uint, let H : uint>(
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_w8_fast_sdpa_f32(uniform FastSdpaArgs a, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint g_heads = a.indirect_entry[11], n_splits = a.indirect_entry[9], sp = gid.y;
+    uint g_heads = a.indirect_entry[VELRI_VK_SDPA_IND_GROUP_WORD];
+    uint n_splits = a.indirect_entry[VELRI_VK_SDPA_IND_SPLITS_WORD];
+    uint sp = gid.y;
     if (sp >= n_splits) return;
     DenseRangeIter full_iter = make_dense_range_iter(a.step[2], 0u, 1u, a.max_ctx, a.sliding_window, a.causal_flags);
     uint total_kv = full_iter.count();
@@ -876,7 +879,7 @@ struct FastSdpaReduceArgs {
 void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_GroupID) {
     uint h = gid.x;
     if (h >= a.n_heads) return;
-    uint n_splits = a.indirect_entry[9];
+    uint n_splits = a.indirect_entry[VELRI_VK_SDPA_IND_SPLITS_WORD];
     uint lane = WaveGetLaneIndex();
     uint wave = WaveGetWaveIndex();
     Ptr<float, Access.Read> base_p = a.partials + uint64_t(h) * n_splits * a.part_stride;

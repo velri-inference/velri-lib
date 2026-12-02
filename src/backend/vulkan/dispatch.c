@@ -258,7 +258,7 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
 
     const uint32_t nh = reg->raw.attr.sdpa.n_heads;
     const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
-    const uint32_t min_len = velri_vk_splitkv_min_len(dev, reg);
+    const vk_splitkv_cfg skv_cfg = velri_vk_splitkv_config(dev, reg);
     const uint32_t same_kv = ((ob[1] == ob[2]) ? 1U : 0U) | (reg->raw.attr.sdpa.ring_kv ? 2U : 0U);
     const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
     uint32_t s_base = 0U;
@@ -342,7 +342,7 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
     uint32_t value_slices = 0U;
     uint64_t k_new = 0ULL, v_new = 0ULL;
     bool inline_append = false;
-    if (decode && min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && ib[0] != ob[0] &&
+    if (decode && skv_cfg.mode == VK_SPLITKV_MODE_SLICED && ib[0] != ob[0] &&
         ((ib[0] | ib[1] | ib[2] | ob[1] | ob[2]) & 15ULL) == 0ULL) {
         value_slices = 2U;
         gy2 = 2U;

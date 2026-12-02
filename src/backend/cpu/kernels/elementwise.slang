@@ -202,11 +202,11 @@ void stockham_r2_cpu<let B : int>(Ptr<float> src, Ptr<float> dst) {
     }
 }
 
-void fwht_rows_b_cpu<let B : int, TSuh : IElement, let HAS_SUH : bool>(
-    Ptr<float, Access.Read> x, uint x_stride,
+void fwht_rows_b_cpu<let B : int, TSuh : IElement, let HAS_SUH : bool, let INVERSE : bool>(
+    Ptr<float, Access.Read> x, uint x_stride, uint x_cols,
     Ptr<TSuh.Storage, Access.Read> suh,
-    Ptr<float> y, uint y_stride,
-    uint r0, uint r1, uint cols)
+    Ptr<float> y, uint y_stride, uint y_cols,
+    uint r0, uint r1)
 {
     static const uint kB = uint(B);
     static const uint kQ = kB >> 2u;
@@ -220,19 +220,44 @@ void fwht_rows_b_cpu<let B : int, TSuh : IElement, let HAS_SUH : bool>(
     for (uint r = r0; r < r1; ++r) {
         Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
         Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
-        for (uint c0 = 0u; c0 < cols; c0 += kB) {
-            for (uint k = 0u; k < kQ; ++k) {
-                uint base = c0 + k * 4u;
-                float4 a = float4(
-                    xr[base + 0u], xr[base + 1u], xr[base + 2u], xr[base + 3u]) * norm;
-                if (HAS_SUH) {
-                    a *= TSuh::load4F32(suh + base);
+        for (uint c0 = 0u; c0 < y_cols; c0 += kB) {
+            if (c0 >= x_cols) {
+                for (uint c = 0u; c < kB; ++c) {
+                    yr[c0 + c] = 0.0f;
                 }
-                float4 h = hadamard4(a);
-                pa[k + 0u * kQ] = h.x;
-                pa[k + 1u * kQ] = h.y;
-                pa[k + 2u * kQ] = h.z;
-                pa[k + 3u * kQ] = h.w;
+                continue;
+            }
+            if (c0 + kB <= x_cols) {
+                for (uint k = 0u; k < kQ; ++k) {
+                    uint base = c0 + k * 4u;
+                    float4 a = float4(
+                        xr[base + 0u], xr[base + 1u], xr[base + 2u], xr[base + 3u]) * norm;
+                    if (!INVERSE && HAS_SUH) {
+                        a *= TSuh::load4F32(suh + base);
+                    }
+                    float4 h = hadamard4(a);
+                    pa[k + 0u * kQ] = h.x;
+                    pa[k + 1u * kQ] = h.y;
+                    pa[k + 2u * kQ] = h.z;
+                    pa[k + 3u * kQ] = h.w;
+                }
+            } else {
+                for (uint k = 0u; k < kQ; ++k) {
+                    uint base = c0 + k * 4u;
+                    float v0 = (base + 0u < x_cols) ? xr[base + 0u] : 0.0f;
+                    float v1 = (base + 1u < x_cols) ? xr[base + 1u] : 0.0f;
+                    float v2 = (base + 2u < x_cols) ? xr[base + 2u] : 0.0f;
+                    float v3 = (base + 3u < x_cols) ? xr[base + 3u] : 0.0f;
+                    float4 a = float4(v0, v1, v2, v3) * norm;
+                    if (!INVERSE && HAS_SUH) {
+                        a *= TSuh::load4F32(suh + base);
+                    }
+                    float4 h = hadamard4(a);
+                    pa[k + 0u * kQ] = h.x;
+                    pa[k + 1u * kQ] = h.y;
+                    pa[k + 2u * kQ] = h.z;
+                    pa[k + 3u * kQ] = h.w;
+                }
             }
             if (B == 16) {
                 stockham_r4_cpu<16>(pa, yr + c0);
@@ -251,21 +276,161 @@ void fwht_rows_b_cpu<let B : int, TSuh : IElement, let HAS_SUH : bool>(
                 stockham_r4_cpu<256>(pb, pa);
                 stockham_r4_cpu<256>(pa, yr + c0);
             }
+            if (INVERSE && HAS_SUH) {
+                for (uint k = 0u; k < kQ; ++k) {
+                    uint base = c0 + k * 4u;
+                    float4 s = TSuh::load4F32(suh + base);
+                    yr[base + 0u] *= s.x;
+                    yr[base + 1u] *= s.y;
+                    yr[base + 2u] *= s.z;
+                    yr[base + 3u] *= s.w;
+                }
+            }
         }
     }
 }
 
-public void fwht_rows_cpu<TSuh : IElement, let HAS_SUH : bool>(
-    Ptr<float, Access.Read> x, uint x_stride,
+void fwht_scale_pad_cpu<TSuh : IElement, let HAS_SUH : bool>(
+    Ptr<float, Access.Read> x, uint x_stride, uint x_cols,
     Ptr<TSuh.Storage, Access.Read> suh,
-    Ptr<float> y, uint y_stride,
-    uint r0, uint r1, uint cols, uint block_size)
+    Ptr<float> y, uint y_stride, uint y_cols,
+    uint r0, uint r1)
 {
-    if (block_size == 128u)      fwht_rows_b_cpu<128, TSuh, HAS_SUH>(x, x_stride, suh, y, y_stride, r0, r1, cols);
-    else if (block_size == 256u) fwht_rows_b_cpu<256, TSuh, HAS_SUH>(x, x_stride, suh, y, y_stride, r0, r1, cols);
-    else if (block_size == 64u)  fwht_rows_b_cpu<64,  TSuh, HAS_SUH>(x, x_stride, suh, y, y_stride, r0, r1, cols);
-    else if (block_size == 32u)  fwht_rows_b_cpu<32,  TSuh, HAS_SUH>(x, x_stride, suh, y, y_stride, r0, r1, cols);
-    else                         fwht_rows_b_cpu<16,  TSuh, HAS_SUH>(x, x_stride, suh, y, y_stride, r0, r1, cols);
+    uint copy_cols = (x_cols < y_cols) ? x_cols : y_cols;
+    for (uint r = r0; r < r1; ++r) {
+        Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
+        Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
+        if (HAS_SUH) {
+            for (uint c = 0u; c < copy_cols; ++c) {
+                yr[c] = xr[c] * TSuh::toF32(suh[c]);
+            }
+        } else if (Ptr<float, Access.Read>(yr) != xr) {
+            for (uint c = 0u; c < copy_cols; ++c) {
+                yr[c] = xr[c];
+            }
+        }
+        for (uint c = copy_cols; c < y_cols; ++c) {
+            yr[c] = 0.0f;
+        }
+    }
+}
+
+void dct_ii_rows_cpu<let INVERSE : bool>(
+    Ptr<float> yr, uint p2, uint q, Ptr<float, Access.Read> dct_tbl)
+{
+    float tmp[kFwhtMaxOddQ];
+    tmp[0] = 0.0f;
+    for (uint p = 0u; p < p2; ++p) {
+        Ptr<float> seg = yr + uint64_t(p) * uint64_t(q);
+        for (uint i = 0u; i < q; ++i) {
+            float acc = 0.0f;
+            if (INVERSE) {
+                for (uint j = 0u; j < q; ++j) {
+                    acc += dct_tbl[uint64_t(j) * uint64_t(q) + uint64_t(i)] * seg[j];
+                }
+            } else {
+                Ptr<float, Access.Read> row = dct_tbl + uint64_t(i) * uint64_t(q);
+                for (uint j = 0u; j < q; ++j) {
+                    acc += row[j] * seg[j];
+                }
+            }
+            tmp[i] = acc;
+        }
+        for (uint i = 0u; i < q; ++i) {
+            seg[i] = tmp[i];
+        }
+    }
+}
+
+void fwht_strided_inplace_cpu(Ptr<float> buf, uint n_pow2, uint stride) {
+    for (uint h = 1u; h < n_pow2; h <<= 1u) {
+        uint step = h << 1u;
+        for (uint p = 0u; p < n_pow2; p += step) {
+            for (uint i = 0u; i < h; ++i) {
+                Ptr<float> a = buf + uint64_t(p + i) * uint64_t(stride);
+                Ptr<float> b = buf + uint64_t(p + i + h) * uint64_t(stride);
+                for (uint m = 0u; m < stride; ++m) {
+                    float u = a[m];
+                    float v = b[m];
+                    a[m] = u + v;
+                    b[m] = u - v;
+                }
+            }
+        }
+    }
+    float inv_sqrt = 1.0f / sqrt(float(n_pow2));
+    uint total = n_pow2 * stride;
+    for (uint i = 0u; i < total; ++i) {
+        buf[i] *= inv_sqrt;
+    }
+}
+
+void ortho_kronecker_rows_cpu<TSuh : IElement, let HAS_SUH : bool, let INVERSE : bool>(
+    Ptr<float, Access.Read> x, uint x_stride, uint x_cols,
+    Ptr<TSuh.Storage, Access.Read> suh,
+    Ptr<float> y, uint y_stride, uint y_cols,
+    uint r0, uint r1, Ptr<float, Access.Read> dct_tbl)
+{
+    uint p2 = y_cols & (~y_cols + 1u);
+    uint q = y_cols / p2;
+    for (uint r = r0; r < r1; ++r) {
+        Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
+        Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
+        if (!INVERSE && HAS_SUH) {
+            for (uint c = 0u; c < x_cols; ++c) {
+                yr[c] = xr[c] * TSuh::toF32(suh[c]);
+            }
+        } else {
+            for (uint c = 0u; c < x_cols; ++c) {
+                yr[c] = xr[c];
+            }
+        }
+        for (uint c = x_cols; c < y_cols; ++c) {
+            yr[c] = 0.0f;
+        }
+        if (q > 1u) {
+            dct_ii_rows_cpu<INVERSE>(yr, p2, q, dct_tbl);
+        }
+        fwht_strided_inplace_cpu(yr, p2, q);
+        if (INVERSE && HAS_SUH) {
+            for (uint c = 0u; c < y_cols; ++c) {
+                yr[c] *= TSuh::toF32(suh[c]);
+            }
+        }
+    }
+}
+
+public void fwht_rows_cpu<TSuh : IElement, let HAS_SUH : bool, let INVERSE : bool>(
+    Ptr<float, Access.Read> x, uint x_stride, uint x_cols,
+    Ptr<TSuh.Storage, Access.Read> suh,
+    Ptr<float> y, uint y_stride, uint y_cols,
+    uint r0, uint r1, uint block_size, Ptr<float, Access.Read> dct_tbl)
+{
+    if (r0 >= r1 || y_cols == 0u || (block_size != 1u && x_cols > y_cols)) {
+        return;
+    }
+    if (block_size == 0u) {
+        ortho_kronecker_rows_cpu<TSuh, HAS_SUH, INVERSE>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1, dct_tbl);
+    } else if (block_size == 1u) {
+        fwht_scale_pad_cpu<TSuh, HAS_SUH>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    } else if (block_size == 128u) {
+        fwht_rows_b_cpu<128, TSuh, HAS_SUH, HAS_SUH ? INVERSE : false>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    } else if (block_size == 256u) {
+        fwht_rows_b_cpu<256, TSuh, HAS_SUH, HAS_SUH ? INVERSE : false>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    } else if (block_size == 64u) {
+        fwht_rows_b_cpu<64, TSuh, HAS_SUH, HAS_SUH ? INVERSE : false>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    } else if (block_size == 32u) {
+        fwht_rows_b_cpu<32, TSuh, HAS_SUH, HAS_SUH ? INVERSE : false>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    } else {
+        fwht_rows_b_cpu<16, TSuh, HAS_SUH, HAS_SUH ? INVERSE : false>(
+            x, x_stride, x_cols, suh, y, y_stride, y_cols, r0, r1);
+    }
 }
 
 float row_max_abs_f32_cpu(Ptr<float, Access.Read> xr, uint cols) {

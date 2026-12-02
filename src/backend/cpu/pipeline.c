@@ -55,15 +55,6 @@ velri_status velri_cpu_query_operation(const velri_backend_device *dev,
     if (st != VELRI_OK) {
         return st;
     }
-    if (op->kind == VELRI_OP_SLICE_WRITE && op->outputs[0].dtype != VELRI_DTYPE_F32 &&
-        op->outputs[0].dtype != VELRI_DTYPE_F16) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
-    if (op->kind == VELRI_OP_BATCHED_MATMUL &&
-        op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
-        op->inputs[1].dtype != VELRI_DTYPE_F32 && op->inputs[1].dtype != VELRI_DTYPE_F16) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
     if (op->kind == VELRI_OP_CUSTOM) {
         size_t psize = 0U;
         const velri_ext_host_provider_v1 *prov = (const velri_ext_host_provider_v1 *)

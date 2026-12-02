@@ -279,75 +279,52 @@ static const velri_manifest_entry *find_weight_on_dev(const velri_manifest *m, c
         return nullptr;
     }
     const struct velri_manifest_index *idx = m->index;
-    if (idx && idx->srcdev_tab && idx->srcdev_cap > 0U) {
-        uint64_t hash = fnv1a_srcdev(source, dev);
-        uint32_t mask = idx->srcdev_cap - 1U;
-        uint32_t pos = (uint32_t)(hash & mask);
-        for (;;) {
-            const manifest_srcdev_slot *s = &idx->srcdev_tab[pos];
-            if (s->weight_idx == 0U) {
-                return nullptr;
-            }
-            if (s->hash == hash && s->device_id == dev && strcmp(s->source_name, source) == 0) {
-                return &m->weights[s->weight_idx - 1U];
-            }
-            pos = (pos + 1U) & mask;
-        }
+    if (!idx || !idx->srcdev_tab || idx->srcdev_cap == 0U) {
+        return nullptr;
     }
-    for (uint32_t i = 0U; i < m->num_weights; ++i) {
-        if (m->weights[i].device_id == dev &&
-            strcmp(velri_manifest_weight_source(&m->weights[i]), source) == 0) {
-            return &m->weights[i];
+    uint64_t hash = fnv1a_srcdev(source, dev);
+    uint32_t mask = idx->srcdev_cap - 1U;
+    uint32_t pos = (uint32_t)(hash & mask);
+    for (;;) {
+        const manifest_srcdev_slot *s = &idx->srcdev_tab[pos];
+        if (s->weight_idx == 0U) {
+            return nullptr;
         }
+        if (s->hash == hash && s->device_id == dev && strcmp(s->source_name, source) == 0) {
+            return &m->weights[s->weight_idx - 1U];
+        }
+        pos = (pos + 1U) & mask;
     }
-    return nullptr;
 }
 
 static const velri_manifest_entry *find_weight(const velri_manifest *m, const char *name,
                                                bool include_local_ties) {
-    if (!m || !name || name[0] == '\0') {
+    if (!m || !name || name[0] == '\0' || !m->index) {
         return nullptr;
     }
-    if (m->index) {
-        uint64_t hash = fnv1a_str(name);
-        const manifest_hash_slot *s = lookup_name_slot(m, false, name, hash);
-        if (!s || s->tag == MANIFEST_SLOT_EMPTY) {
-            return nullptr;
-        }
-        if (s->tag == MANIFEST_SLOT_WEIGHT) {
-            return &m->weights[s->value - 1U];
-        }
-        if (s->tag == MANIFEST_SLOT_ALIAS) {
-            const manifest_alias *a = &m->index->aliases[s->value - 1U];
-            return (include_local_ties || a->cross_device) ? &a->entry : nullptr;
-        }
+    uint64_t hash = fnv1a_str(name);
+    const manifest_hash_slot *s = lookup_name_slot(m, false, name, hash);
+    if (!s || s->tag == MANIFEST_SLOT_EMPTY) {
         return nullptr;
     }
-    /* Fallback for stack-initialized manifests without an index. */
-    for (uint32_t i = 0U; i < m->num_weights; ++i) {
-        if (m->weights[i].name && strcmp(m->weights[i].name, name) == 0) {
-            return &m->weights[i];
-        }
+    if (s->tag == MANIFEST_SLOT_WEIGHT) {
+        return &m->weights[s->value - 1U];
+    }
+    if (s->tag == MANIFEST_SLOT_ALIAS) {
+        const manifest_alias *a = &m->index->aliases[s->value - 1U];
+        return (include_local_ties || a->cross_device) ? &a->entry : nullptr;
     }
     return nullptr;
 }
 
 static const velri_manifest_entry *find_state(const velri_manifest *m, const char *name) {
-    if (!m || !name || name[0] == '\0') {
+    if (!m || !name || name[0] == '\0' || !m->index) {
         return nullptr;
     }
-    if (m->index) {
-        uint64_t hash = fnv1a_str(name);
-        const manifest_hash_slot *s = lookup_name_slot(m, true, name, hash);
-        if (s && s->tag == MANIFEST_SLOT_STATE) {
-            return &m->states[s->value - 1U];
-        }
-        return nullptr;
-    }
-    for (uint32_t i = 0U; i < m->num_states; ++i) {
-        if (m->states[i].name && strcmp(m->states[i].name, name) == 0) {
-            return &m->states[i];
-        }
+    uint64_t hash = fnv1a_str(name);
+    const manifest_hash_slot *s = lookup_name_slot(m, true, name, hash);
+    if (s && s->tag == MANIFEST_SLOT_STATE) {
+        return &m->states[s->value - 1U];
     }
     return nullptr;
 }

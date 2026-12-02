@@ -209,6 +209,9 @@ static velri_status validate_dynamic_params(const velri_plan *plan,
             if (b->pos_tbl.has_dyn && max_pos > b->pos_tbl.min_dyn_limit) {
                 return VELRI_ERR_INVALID;
             }
+            if (b->pos_tbl.has_static && max_pos > b->pos_tbl.min_static_limit) {
+                return VELRI_ERR_INVALID;
+            }
         }
         return VELRI_OK;
     }

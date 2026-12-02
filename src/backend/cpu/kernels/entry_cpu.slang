@@ -210,15 +210,35 @@ VELRI_EXPORT(vec_mul_f32)(
 }
 
 VELRI_EXPORT(fwht_f32)(
-    Ptr<float, Access.Read> x, uint xs, Ptr<uint8_t, Access.Read> suh, uint suh_mode,
-    Ptr<float> y, uint ys, uint r0, uint r1, uint cols, uint block_size)
+    Ptr<float, Access.Read> x, uint xs, uint x_cols,
+    Ptr<uint8_t, Access.Read> suh, uint suh_mode,
+    Ptr<float> y, uint ys, uint y_cols,
+    uint r0, uint r1, uint block_size, uint inverse, Ptr<float, Access.Read> dct_tbl)
 {
     if (suh_mode == kFwhtSuhF32) {
-        fwht_rows_cpu<ElemF32, true>(x, xs, Ptr<float, Access.Read>(suh), y, ys, r0, r1, cols, block_size);
+        if (inverse != 0u) {
+            fwht_rows_cpu<ElemF32, true, true>(
+                x, xs, x_cols, Ptr<float, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        } else {
+            fwht_rows_cpu<ElemF32, true, false>(
+                x, xs, x_cols, Ptr<float, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        }
     } else if (suh_mode == kFwhtSuhF16) {
-        fwht_rows_cpu<ElemF16, true>(x, xs, Ptr<ElemF16.Storage, Access.Read>(suh), y, ys, r0, r1, cols, block_size);
+        if (inverse != 0u) {
+            fwht_rows_cpu<ElemF16, true, true>(
+                x, xs, x_cols, Ptr<ElemF16.Storage, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        } else {
+            fwht_rows_cpu<ElemF16, true, false>(
+                x, xs, x_cols, Ptr<ElemF16.Storage, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        }
     } else {
-        fwht_rows_cpu<ElemF32, false>(x, xs, Ptr<float, Access.Read>(suh), y, ys, r0, r1, cols, block_size);
+        if (inverse != 0u) {
+            fwht_rows_cpu<ElemF32, false, true>(
+                x, xs, x_cols, Ptr<float, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        } else {
+            fwht_rows_cpu<ElemF32, false, false>(
+                x, xs, x_cols, Ptr<float, Access.Read>(suh), y, ys, y_cols, r0, r1, block_size, dct_tbl);
+        }
     }
 }
 

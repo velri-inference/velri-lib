@@ -6,6 +6,7 @@ import sdpa_args;
 import key_iter;
 import reductions_wide;
 import vk_common;
+#include "vk_constants.h"
 
 // ============================================================================
 // 1. Unified Online-Softmax SDPA (d_k, d_v <= 256 fast & <= 2048 wide)
@@ -532,7 +533,7 @@ void vk_attention_splitkv_f32(uniform SplitKvArgs a, uint3 gtid : SV_GroupThread
     uint h = gid.x;
     uint sp = gid.y;
     uint tid = gtid.x;
-    uint n_splits = step_word_or(a.indirect_entry, 9u, a.n_splits, a.q);
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
     if (h >= a.n_heads || sp >= n_splits) return;
 
     uint eff_kv_pos = cache_step_pos(a.step_params, a.kv_pos, a.k_cache);
@@ -643,8 +644,8 @@ void attention_reduce_slice(SplitKvReduceArgs a, uint head, uint slice, uint n_s
 
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_attention_splitkv_reduce_f32(uniform SplitKvReduceArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    uint n_splits = step_word_or(a.indirect_entry, 9u, a.n_splits, a.partials);
-    uint value_slices = step_word_or(a.indirect_entry, 10u, a.value_slices, a.partials);
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.partials);
+    uint value_slices = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SLICES_WORD, a.value_slices, a.partials);
     if (value_slices > 0u) {
         if (WaveGetWaveIndex() == 0u) attention_reduce_slice(a, gid.x, gid.y, n_splits);
         return;
@@ -846,7 +847,7 @@ void dispatch_grouped_dim<let D : uint>(SplitKvArgs a, uint3 gid, uint n_splits,
 
 [shader("compute")] [numthreads(128, 1, 1)]
 void vk_attention_grouped_f32(uniform SplitKvArgs a, uint3 gid : SV_GroupID) {
-    uint n_splits = step_word_or(a.indirect_entry, 9u, a.n_splits, a.q);
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
     if (gid.y >= n_splits) return;
     uint pos = cache_step_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter keys = make_dense_range_iter(pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
@@ -921,51 +922,51 @@ void vk_sdpa_indirect_setup(uniform SdpaIndirectSetupArgs a, uint3 tid : SV_Disp
         }
     }
 
-    uint base = r * 12u;
+    uint base = r * VELRI_VK_SDPA_IND_ENTRY_UINTS;
     if (sp >= 2u) {
         uint g = max(d.group_heads, 1u);
         uint vs = 0u;
         if (d.allow_reduce_slice != 0u && (d.d_v % 8u) == 0u) {
             vs = d.d_v / ((sp >= 32u) ? 4u : 8u);
         }
-        // split_cmd (offset 0)
-        a.entries[base + 0u] = d.n_heads / g;
-        a.entries[base + 1u] = sp;
-        a.entries[base + 2u] = 1u;
-        // reduce_cmd (offset 12)
-        a.entries[base + 3u] = d.n_heads;
-        a.entries[base + 4u] = (vs > 0u) ? vs : 1u;
-        a.entries[base + 5u] = 1u;
-        // single_cmd (offset 24): disabled (0, 0, 0)
-        a.entries[base + 6u] = 0u;
-        a.entries[base + 7u] = 0u;
-        a.entries[base + 8u] = 0u;
-        // runtime words (offset 36..44)
-        a.entries[base + 9u] = sp;
-        a.entries[base + 10u] = vs;
-        a.entries[base + 11u] = g;
+        // split_cmd
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = d.n_heads / g;
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = sp;
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = 1u;
+        // reduce_cmd
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = d.n_heads;
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 1u] = (vs > 0u) ? vs : 1u;
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 2u] = 1u;
+        // single_cmd: disabled (0, 0, 0)
+        a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 0u;
+        // runtime words
+        a.entries[base + VELRI_VK_SDPA_IND_SPLITS_WORD] = sp;
+        a.entries[base + VELRI_VK_SDPA_IND_SLICES_WORD] = vs;
+        a.entries[base + VELRI_VK_SDPA_IND_GROUP_WORD] = g;
     } else {
         // split_cmd & reduce_cmd disabled (0, 0, 0)
-        a.entries[base + 0u] = 0u;
-        a.entries[base + 1u] = 0u;
-        a.entries[base + 2u] = 0u;
-        a.entries[base + 3u] = 0u;
-        a.entries[base + 4u] = 0u;
-        a.entries[base + 5u] = 0u;
-        // single_cmd (offset 24): can_slice_decode == 2 => GQA-2 4-slice
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 1u] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 2u] = 0u;
+        // single_cmd: can_slice_decode == 2 => GQA-2 4-slice
         if (d.can_slice_decode == 2u) {
-            a.entries[base + 6u] = d.n_heads / 2u;
-            a.entries[base + 7u] = 4u;
-            a.entries[base + 8u] = 1u;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = d.n_heads / 2u;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = 4u;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 1u;
         } else {
-            a.entries[base + 6u] = d.n_heads;
-            a.entries[base + 7u] = (d.can_slice_decode != 0u) ? 2u : 1u;
-            a.entries[base + 8u] = 1u;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = d.n_heads;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = (d.can_slice_decode != 0u) ? 2u : 1u;
+            a.entries[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 1u;
         }
         // runtime words
-        a.entries[base + 9u] = 1u;
-        a.entries[base + 10u] = 0u;
-        a.entries[base + 11u] = 1u;
+        a.entries[base + VELRI_VK_SDPA_IND_SPLITS_WORD] = 1u;
+        a.entries[base + VELRI_VK_SDPA_IND_SLICES_WORD] = 0u;
+        a.entries[base + VELRI_VK_SDPA_IND_GROUP_WORD] = 1u;
     }
 }
 

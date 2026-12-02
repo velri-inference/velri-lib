@@ -15,17 +15,25 @@ typedef struct {
     const uint32_t *code;
     size_t bytes;
     uint32_t req_caps;
+    uint32_t smem_bytes;
 } vk_pipe_spec;
 
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32 <= 32768U, "gemm_f32 exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32_128x256 <= 32768U, "gemm_f32_128x256 exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_short_f32 <= 16384U, "gemm_short_f32 exceeds 16 KiB baseline smem");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8_128_k128 <= 40960U, "w8a8_128_k128 exceeds 40 KiB smem cap");
+
 static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
-#define VK_PIPE_SPEC(NAME, SPV, CAPS) [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS)},
+#define VK_PIPE_SPEC(NAME, SPV, CAPS)                                                              \
+    [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS), VK_SPV_SMEM_BYTES_vk_##SPV},
     VK_PIPELINES(VK_PIPE_SPEC)
 #undef VK_PIPE_SPEC
 };
 
 static bool has_pipe_caps(const velri_backend_device *dev, int id) {
     return id >= 0 && id < PIPE_COUNT &&
-           (dev->caps_mask & k_pipes[id].req_caps) == k_pipes[id].req_caps;
+           (dev->caps_mask & k_pipes[id].req_caps) == k_pipes[id].req_caps &&
+           dev->max_shared_mem_bytes >= k_pipes[id].smem_bytes;
 }
 
 static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids, size_t count) {
@@ -353,12 +361,13 @@ bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
     return true;
 }
 
-uint32_t velri_vk_splitkv_min_len(const velri_backend_device *dev, const velri_resolved_region *reg) {
+vk_splitkv_cfg velri_vk_splitkv_config(const velri_backend_device *dev,
+                                       const velri_resolved_region *reg) {
     uint32_t d_k = reg->raw.attr.sdpa.head_dim_k;
     uint32_t d_v = velri_region_sdpa_dv(reg);
     if (dev->subgroup_size != 32U || d_k != d_v ||
         (d_k != 32U && d_k != 64U && d_k != 128U && d_k != 256U)) {
-        return VK_SPLITKV_MIN_KV_LEN;
+        return (vk_splitkv_cfg){VK_SPLITKV_MIN_KV_LEN, VK_SPLITKV_MODE_STD};
     }
     const velri_tensor_view *q = &reg->inputs[0], *y = &reg->outputs[0];
     const velri_tensor_view *k = &reg->outputs[1], *v = &reg->outputs[2];
@@ -367,9 +376,10 @@ uint32_t velri_vk_splitkv_min_len(const velri_backend_device *dev, const velri_r
     size_t strides = k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
     if ((q->storage_id != y->storage_id || q->byte_offset != y->byte_offset) &&
         (offsets & 15U) == 0U && (strides & 3U) == 0U) {
-        return VK_SPLITKV_SLICED_MIN_KV_LEN;
+        return (vk_splitkv_cfg){VK_SPLITKV_SLICED_MIN_KV_LEN, VK_SPLITKV_MODE_SLICED};
     }
-    return d_k == 32U ? VK_SPLITKV_MIN_KV_LEN : VK_SPLITKV_TILE_MIN_KV_LEN;
+    return (d_k == 32U) ? (vk_splitkv_cfg){VK_SPLITKV_MIN_KV_LEN, VK_SPLITKV_MODE_STD}
+                        : (vk_splitkv_cfg){VK_SPLITKV_TILE_MIN_KV_LEN, VK_SPLITKV_MODE_TILE};
 }
 
 uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_resolved_region *reg) {
@@ -419,7 +429,7 @@ void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_r
     const uint32_t d_k = reg->raw.attr.sdpa.head_dim_k;
     const uint32_t d_v = velri_region_sdpa_dv(reg);
     const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
-    const uint32_t min_len = velri_vk_splitkv_min_len(dev, reg);
+    const vk_splitkv_cfg cfg = velri_vk_splitkv_config(dev, reg);
     uint32_t split_lim = velri_vk_splitkv_limit(dev, reg);
     uint32_t group_heads = 1U;
     if (split_lim == 64U && f16 && (bda_or & 15ULL) == 0ULL &&
@@ -431,8 +441,7 @@ void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_r
         split_lim = 32U;
     }
     const uint32_t keys_per_split =
-        ((min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && d_v != 32U) ||
-         min_len == VK_SPLITKV_TILE_MIN_KV_LEN)
+        ((cfg.mode == VK_SPLITKV_MODE_SLICED && d_v != 32U) || cfg.mode == VK_SPLITKV_MODE_TILE)
             ? 16U
             : 64U;
     uint32_t max_cap = 1U, part_stride = 0U;
@@ -442,7 +451,8 @@ void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_r
         .n_heads = nh,
         .n_kv_heads = nkvh,
         .d_v = d_v,
-        .min_len = min_len,
+        .min_len = cfg.min_len,
+        .mode = cfg.mode,
         .split_limit = split_lim,
         .group_heads = group_heads,
         .target_wgs = dev->target_wgs,

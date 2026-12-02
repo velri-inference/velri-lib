@@ -30,18 +30,11 @@ void velri_slab_list_free_meta(velri_slab_list *sl) {
 
 static velri_status slab_list_push(velri_slab_list *sl, velri_device_id owner_dev,
                                    bool need_zero_flag, uint32_t *out_idx) {
-    if (sl->count == sl->cap) {
-        uint32_t ncap = sl->cap ? (sl->cap * 2U) : 8U;
-        if (ncap < sl->cap) {
-            return VELRI_ERR_OVERFLOW;
-        }
-        velri_slab_entry *ne = (velri_slab_entry *)realloc(sl->entries, (size_t)ncap * sizeof(*ne));
-        if (!ne) {
-            return VELRI_ERR_NOMEM;
-        }
-        sl->entries = ne;
-        sl->cap = ncap;
+    void *ne = nullptr;
+    if (!velri_vec_ensure(sl->entries, &ne, &sl->cap, sl->count, 1U, sizeof(*sl->entries))) {
+        return VELRI_ERR_NOMEM;
     }
+    sl->entries = (velri_slab_entry *)ne;
     uint32_t idx = sl->count++;
     sl->entries[idx] = (velri_slab_entry){
         .owner_dev = owner_dev,
@@ -53,15 +46,11 @@ static velri_status slab_list_push(velri_slab_list *sl, velri_device_id owner_de
 
 static velri_status append_slab_item(slab_item **arr, uint32_t *cnt, uint32_t *cap,
                                      slab_item item) {
-    if (*cnt == *cap) {
-        uint32_t ncap = *cap ? (*cap * 2U) : 32U;
-        slab_item *na = (slab_item *)realloc(*arr, (size_t)ncap * sizeof(*na));
-        if (!na) {
-            return VELRI_ERR_NOMEM;
-        }
-        *arr = na;
-        *cap = ncap;
+    void *na = nullptr;
+    if (!velri_vec_ensure(*arr, &na, cap, *cnt, 1U, sizeof(**arr))) {
+        return VELRI_ERR_NOMEM;
     }
+    *arr = (slab_item *)na;
     (*arr)[(*cnt)++] = item;
     return VELRI_OK;
 }
@@ -205,16 +194,12 @@ static velri_status pack_group_into_slabs(velri_plan *plan, velri_device_id d,
                 goto done;
             }
             best_local = new_slab_idx - group_start;
-            if (best_local >= cur_cap) {
-                uint32_t ncap = cur_cap ? (cur_cap * 2U) : 8U;
-                arena_cursor *nc = (arena_cursor *)realloc(cursors, (size_t)ncap * sizeof(*nc));
-                if (!nc) {
-                    st = VELRI_ERR_NOMEM;
-                    goto done;
-                }
-                cursors = nc;
-                cur_cap = ncap;
+            void *nc = nullptr;
+            if (!velri_vec_ensure(cursors, &nc, &cur_cap, best_local, 1U, sizeof(*cursors))) {
+                st = VELRI_ERR_NOMEM;
+                goto done;
             }
+            cursors = (arena_cursor *)nc;
             cursors[best_local] = (arena_cursor){.offset = 0U, .max_align = base_align};
         }
 
@@ -692,6 +677,9 @@ static void record_pos_tbl_bound(velri_pos_tbl_bounds *b, bool is_dyn, size_t tb
         }
     } else {
         min_bound(&b->has_static, &b->min_static_pos_slack, pos_sr_slack);
+        if (tbl_rows < b->min_static_limit) {
+            b->min_static_limit = tbl_rows;
+        }
     }
 }
 
@@ -826,6 +814,7 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
     db->min_kv_dyn_static_slack = SIZE_MAX;
     db->pos_tbl.min_dyn_pos_static_rows_slack = SIZE_MAX;
     db->pos_tbl.min_dyn_static_pos_slack = SIZE_MAX;
+    db->pos_tbl.min_static_limit = SIZE_MAX;
 
     for (uint32_t s = 0U; s < plan->num_steps; ++s) {
         const velri_launch_step *step = &plan->steps[s];

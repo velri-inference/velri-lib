@@ -1,4 +1,4 @@
-#include "velri_lib/blocks.h"
+#include "blocks_internal.h"
 
 velri_tensor velri_block_embedding(velri_builder *b, const velri_embedding_spec *spec) {
     if (!b || b->err != VELRI_OK) {

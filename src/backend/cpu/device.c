@@ -235,7 +235,6 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
     }
     dev->workers = nw;
     dev->preferred_prefill_chunk = cfg.prefill_chunk;
-    dev->affinity = cfg.affinity;
     dev->resolved_variant = velri_cpu_caps_resolve_variant(cfg.req_var);
     dev->vt = vt;
     dev->vt->tile_geometry(&dev->gemm_mr, &dev->gemm_nr_f32, &dev->gemm_nr_f64);

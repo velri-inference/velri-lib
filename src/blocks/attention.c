@@ -213,32 +213,6 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
     return out;
 }
 
-velri_tensor velri_b_attention_ex(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                  velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                                  uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim_k,
-                                  uint32_t head_dim_v, float scale, uint32_t sliding_window,
-                                  bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim_k,
-                     head_dim_v, scale, sliding_window, causal, 0U, false, false);
-}
-
-velri_tensor velri_b_attention_inplace(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                       velri_tensor v_in, velri_tensor k_cache,
-                                       velri_tensor v_cache, uint32_t n_heads, uint32_t n_kv_heads,
-                                       uint32_t head_dim, float scale, uint32_t sliding_window,
-                                       bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim, head_dim,
-                     scale, sliding_window, causal, 0U, false, true);
-}
-
-velri_tensor velri_b_attention(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                               uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-                               float scale, uint32_t sliding_window, bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim, head_dim,
-                     scale, sliding_window, causal, 0U, false, false);
-}
-
 /* ---- High-Level Attention Blocks ---- */
 
 static bool validate_attention_common(velri_builder *b, velri_tensor x,

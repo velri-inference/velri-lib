@@ -171,6 +171,7 @@ typedef struct {
     size_t min_dyn_pos_static_rows_slack;
     size_t min_dyn_static_pos_slack;
     bool has_static;
+    size_t min_static_limit;
     size_t min_static_pos_slack;
 } velri_pos_tbl_bounds;
 

@@ -102,7 +102,7 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
         return false;
     }
 
-    const bool can_slice = (pol.min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && ib[0] != ob[0] &&
+    const bool can_slice = (pol.mode == VK_SPLITKV_MODE_SLICED && ib[0] != ob[0] &&
                             ((ib[0] | ib[1] | ib[2] | ob[1] | ob[2]) & 15ULL) == 0ULL);
     const bool allow_red_slice = (dev->subgroup_size == 32U && (aa.d_v % 8U) == 0U);
     const uint32_t causal_flags =
@@ -195,22 +195,26 @@ static velri_status encode_indirect_sdpa_override(void *vctx, uint32_t item_idx,
     const VkDeviceSize base_off = (VkDeviceSize)layer_idx * (VkDeviceSize)VK_SDPA_INDIRECT_ENTRY_BYTES;
     const uint64_t entry_bda = (uint64_t)(cg->indirect_buf->bda + base_off);
 
-    /* 1) Indirect single-decode (+24) and 2) Split-KV partials (+0), mutually exclusive at runtime. */
+    /* 1) Indirect single-decode and 2) Split-KV partials, mutually exclusive at runtime. */
     velri_vk_fill_sdpa_attn_stage(pipe_single, reg, &aa, ib, ob, (uint64_t)cg->step_bda,
                                   layer->desc.can_slice_decode ? 2U : 0U, 0ULL, 0ULL, 1U, 1U,
-                                  cg->indirect_buf->buffer, base_off + 24U, &out->stages[s_base++]);
+                                  cg->indirect_buf->buffer,
+                                  base_off + (VkDeviceSize)VK_SDPA_INDIRECT_SINGLE_BYTES,
+                                  &out->stages[s_base++]);
 
     velri_vk_fill_splitkv_stage(pipe_skv, reg, &aa, ib, ob, (uint64_t)cg->splitkv_buf->bda,
                                 (uint64_t)cg->step_bda, entry_bda, layer->part_stride, 2U,
-                                layer->desc.group_heads, cg->indirect_buf->buffer, base_off + 0U,
+                                layer->desc.group_heads, cg->indirect_buf->buffer,
+                                base_off + (VkDeviceSize)VK_SDPA_INDIRECT_SPLIT_BYTES,
                                 &out->stages[s_base]);
     out->stages[s_base].no_barrier_before = true;
     s_base++;
 
-    /* 3) Indirect Split-KV reduce (+12; no-op when single-decode ran). */
+    /* 3) Indirect Split-KV reduce (no-op when single-decode ran). */
     velri_vk_fill_splitkv_reduce_stage(pipe_red, (uint64_t)cg->splitkv_buf->bda, ob[0], entry_bda,
                                        layer->desc.n_heads, aa.d_v, layer->part_stride, 2U, 0U,
-                                       cg->indirect_buf->buffer, base_off + 12U,
+                                       cg->indirect_buf->buffer,
+                                       base_off + (VkDeviceSize)VK_SDPA_INDIRECT_REDUCE_BYTES,
                                        &out->stages[s_base++]);
     out->num_stages = s_base;
     *out_handled = true;
@@ -584,14 +588,16 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 s1.out_buf = skv_bda;
 
                 if (!split_guaranteed) {
-                    set_indirect_dispatch_stage(&st, use_gqa2_4slice ? pipe_sdpa_gqa2 : pipe_sdpa_s,
-                                                &s0, sizeof(s0), cg->indirect_buf->buffer,
-                                                ind_off + 24U);
+                    set_indirect_dispatch_stage(
+                        &st, use_gqa2_4slice ? pipe_sdpa_gqa2 : pipe_sdpa_s, &s0, sizeof(s0),
+                        cg->indirect_buf->buffer,
+                        ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_SINGLE_BYTES);
                     velri_vk_record_stage(dev, cmd, &st);
                 }
 
                 set_indirect_dispatch_stage(&st, pipe_sdpa, &s1, sizeof(s1),
-                                            cg->indirect_buf->buffer, ind_off + 0U);
+                                            cg->indirect_buf->buffer,
+                                            ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_SPLIT_BYTES);
                 velri_vk_record_stage(dev, cmd, &st);
                 velri_vk_record_compute_barrier(dev, cmd);
 
@@ -606,7 +612,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                     .pad = 0U,
                 };
                 set_indirect_dispatch_stage(&st, pipe_sred, &ra, sizeof(ra),
-                                            cg->indirect_buf->buffer, ind_off + 12U);
+                                            cg->indirect_buf->buffer,
+                                            ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_REDUCE_BYTES);
                 velri_vk_record_stage(dev, cmd, &st);
                 velri_vk_record_compute_barrier(dev, cmd);
             }

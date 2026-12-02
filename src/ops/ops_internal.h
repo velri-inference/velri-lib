@@ -22,9 +22,4 @@ static_assert(VELRI_FWHT_SUH_F32 == VELRI_MATH_FWHT_SUH_F32, "fwht suh_f32 misma
 static_assert(VELRI_FWHT_SUH_F16 == VELRI_MATH_FWHT_SUH_F16, "fwht suh_f16 mismatch");
 static_assert(VELRI_FWHT_MAX_ODD_Q == VELRI_MATH_FWHT_MAX_ODD_Q, "fwht max_odd_q mismatch");
 
-velri_status velri_op_validate_step_params(const velri_resolved_op *op,
-                                           const velri_step_params *params);
-velri_status velri_region_validate_step_params(const velri_resolved_region *region,
-                                               const velri_step_params *params);
-
 #endif /* VELRI_OPS_INTERNAL_H */

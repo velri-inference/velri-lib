@@ -3345,18 +3345,18 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         CHECK_OK(velri_graph_create(&g_dec), "w3 k dec g");
         CHECK_OK(velri_graph_create(&g_ref), "w3 k ref g");
 
-        velri_builder bp, bd, br;
-        velri_b_init(&bp, g_pre, &m_pre, dev, dev, nullptr, nullptr);
-        velri_b_init(&bd, g_dec, &m_dec, dev, dev, nullptr, nullptr);
-        velri_b_init(&br, g_ref, &m_ref, dev, dev, nullptr, nullptr);
+        velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(g_pre, &m_pre, dev, dev, nullptr, nullptr, &bp), "w3 k bp create");
+        CHECK_OK(velri_b_create(g_dec, &m_dec, dev, dev, nullptr, nullptr, &bd), "w3 k bd create");
+        CHECK_OK(velri_b_create(g_ref, &m_ref, dev, dev, nullptr, nullptr, &br), "w3 k br create");
 
         const size_t xdims_p[2] = {chunk, dim};
         const size_t xdims_d[2] = {1U, dim};
-        velri_tensor xp = velri_b_input(&bp, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         xp.is_seq_dynamic = true;
-        velri_tensor xd = velri_b_input(&bd, VELRI_DTYPE_F32, 2U, xdims_d);
+        velri_tensor xd = velri_b_input(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         xd.is_seq_dynamic = true;
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims_p);
         xr.is_seq_dynamic = true;
 
         velri_attention_spec as = {
@@ -3365,8 +3365,8 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = chunk,
             .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = f16_kv,
         };
-        velri_tensor yp = velri_block_dense_attention(&bp, xp, "l0", &as);
-        velri_tensor op_out = velri_b_output(&bp, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor yp = velri_block_dense_attention(bp, xp, "l0", &as);
+        velri_tensor op_out = velri_b_output(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_p = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yp.view_id}, .outputs = {op_out.view_id}, .dynamic_seq = true,
@@ -3374,8 +3374,8 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         };
         CHECK_OK(velri_graph_add_op(g_pre, &cp_p, dev, nullptr), "w3 k pre out");
 
-        velri_tensor yd = velri_block_dense_attention(&bd, xd, "l0", &as);
-        velri_tensor od_out = velri_b_output(&bd, VELRI_DTYPE_F32, 2U, xdims_d);
+        velri_tensor yd = velri_block_dense_attention(bd, xd, "l0", &as);
+        velri_tensor od_out = velri_b_output(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         velri_op_desc cp_d = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yd.view_id}, .outputs = {od_out.view_id}, .dynamic_seq = true,
@@ -3385,17 +3385,20 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
 
         /* Unringed full max_ctx reference on the same device. */
         as.kv_ring_step_tokens = max_ctx;
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_out = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_out.view_id}, .dynamic_seq = true,
             .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(g_ref, &cp_r, dev, nullptr), "w3 k ref out");
-        CHECK_OK(velri_b_status(&bp), "w3 k bp");
-        CHECK_OK(velri_b_status(&bd), "w3 k bd");
-        CHECK_OK(velri_b_status(&br), "w3 k br");
+        CHECK_OK(velri_b_status(bp), "w3 k bp");
+        CHECK_OK(velri_b_status(bd), "w3 k bd");
+        CHECK_OK(velri_b_status(br), "w3 k br");
+        velri_b_destroy(bp);
+        velri_b_destroy(bd);
+        velri_b_destroy(br);
 
         velri_plan *p_dec = nullptr, *p_pre = nullptr, *p_ref = nullptr;
         CHECK_OK(velri_plan_prepare(ctx, g_dec, nullptr, &p_dec), "w3 k dec plan");

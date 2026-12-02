@@ -1208,10 +1208,10 @@ velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *hos
     *out_mem_handle = nullptr;
     *out_base_offset = 0U;
 #ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
-    if (!dev->enable_uva || !dev->ext_external_memory_host || dev->min_host_ptr_align == 0U) {
+    if (!dev->caps.supports_host_ptr_import || dev->caps.host_ptr_import_align == 0U) {
         return VELRI_ERR_UNSUPPORTED;
     }
-    const size_t align = dev->min_host_ptr_align;
+    const size_t align = dev->caps.host_ptr_import_align;
     const uintptr_t raw = (uintptr_t)host_ptr;
     const uintptr_t base = raw & ~(uintptr_t)(align - 1U);
     const size_t lead = (size_t)(raw - base);

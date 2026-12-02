@@ -244,22 +244,22 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     CHECK_OK(velri_graph_create(&g), "graph");
     velri_manifest man;
     velri_manifest_init(&man);
-    velri_builder b;
-    velri_b_init(&b, g, &man, vk_dev, vk_dev, nullptr, nullptr);
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, &man, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
 
     const size_t dq[2] = {1U, (size_t)NH * D};
     const size_t dkv_in[2] = {1U, (size_t)NKVH * D};
     const size_t dkv_c[3] = {MAX_CTX, NKVH, D};
-    velri_tensor q = velri_b_input(&b, VELRI_DTYPE_F32, 2U, dq);
-    velri_tensor ki = velri_b_input(&b, VELRI_DTYPE_F32, 2U, dkv_in);
-    velri_tensor vi = velri_b_input(&b, VELRI_DTYPE_F32, 2U, dkv_in);
-    velri_tensor kc = velri_b_state(&b, "k_cache", VELRI_DTYPE_F16, 3U, dkv_c);
-    velri_tensor vc = velri_b_state(&b, "v_cache", VELRI_DTYPE_F16, 3U, dkv_c);
+    velri_tensor q = velri_b_input(b, VELRI_DTYPE_F32, 2U, dq);
+    velri_tensor ki = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
+    velri_tensor vi = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
+    velri_tensor kc = velri_b_state(b, "k_cache", VELRI_DTYPE_F16, 3U, dkv_c);
+    velri_tensor vc = velri_b_state(b, "v_cache", VELRI_DTYPE_F16, 3U, dkv_c);
     const velri_attention_core_spec spec = {
         .n_heads = NH, .n_kv_heads = NKVH, .head_dim_k = D, .head_dim_v = D, .causal = true,
     };
-    velri_tensor attn_out = velri_block_attention_core(&b, q, ki, vi, kc, vc, &spec);
-    velri_tensor out = velri_b_output(&b, VELRI_DTYPE_F32, 2U, dq);
+    velri_tensor attn_out = velri_block_attention_core(b, q, ki, vi, kc, vc, &spec);
+    velri_tensor out = velri_b_output(b, VELRI_DTYPE_F32, 2U, dq);
     velri_op_desc copy_op = {
         .kind = VELRI_OP_VEC_AXPBY,
         .inputs = {attn_out.view_id, attn_out.view_id},
@@ -269,7 +269,8 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
         .attr.axpby = {.alpha = 1.0f, .beta = 0.0f},
     };
     CHECK_OK(velri_graph_add_op(g, &copy_op, vk_dev, nullptr), "add output copy op");
-    CHECK_OK(velri_b_status(&b), "build sdpa graph");
+    CHECK_OK(velri_b_status(b), "build sdpa graph");
+    velri_b_destroy(b);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare plan");
@@ -388,14 +389,14 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
     CHECK_OK(velri_graph_create(&g), "300-op graph");
     velri_manifest man;
     velri_manifest_init(&man);
-    velri_builder b;
-    velri_b_init(&b, g, &man, vk_dev, vk_dev, nullptr, nullptr);
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, &man, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
 
     const size_t dims[2] = {1U, LEN};
-    velri_tensor inp = velri_b_input(&b, VELRI_DTYPE_F32, 2U, dims);
+    velri_tensor inp = velri_b_input(b, VELRI_DTYPE_F32, 2U, dims);
     velri_tensor cur = inp;
     for (uint32_t i = 0U; i < N_OPS - 1U; ++i) {
-        velri_tensor nxt = velri_b_scratch(&b, VELRI_DTYPE_F32, 2U, dims);
+        velri_tensor nxt = velri_b_scratch(b, VELRI_DTYPE_F32, 2U, dims);
         velri_op_desc op = {
             .kind = VELRI_OP_VEC_AXPBY,
             .inputs = {cur.view_id, cur.view_id},
@@ -407,7 +408,7 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
         CHECK_OK(velri_graph_add_op(g, &op, vk_dev, nullptr), "add chain op");
         cur = nxt;
     }
-    velri_tensor out = velri_b_output(&b, VELRI_DTYPE_F32, 2U, dims);
+    velri_tensor out = velri_b_output(b, VELRI_DTYPE_F32, 2U, dims);
     velri_op_desc last = {
         .kind = VELRI_OP_VEC_AXPBY,
         .inputs = {cur.view_id, cur.view_id},
@@ -417,7 +418,8 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
         .attr.axpby = {.alpha = 1.0f, .beta = 0.0f},
     };
     CHECK_OK(velri_graph_add_op(g, &last, vk_dev, nullptr), "add last op");
-    CHECK_OK(velri_b_status(&b), "300-op build status");
+    CHECK_OK(velri_b_status(b), "300-op build status");
+    velri_b_destroy(b);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare 300-op plan");

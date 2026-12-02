@@ -129,8 +129,8 @@ typedef struct {
     X(softmax_chunk_norm_f32, (const float *, float *, uint32_t, uint32_t, float, float))          \
     X(vec_axpby_f32, (float, const float *, float, const float *, float *, uint32_t, uint32_t))    \
     X(vec_mul_f32, (const float *, const float *, float *, uint32_t, uint32_t))                    \
-    X(fwht_f32, (const float *, uint32_t, const uint8_t *, uint32_t, float *, uint32_t, uint32_t,  \
-                 uint32_t, uint32_t, uint32_t))                                                    \
+    X(fwht_f32, (const float *, uint32_t, uint32_t, const uint8_t *, uint32_t, float *, uint32_t,  \
+                 uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float *))                 \
     X(quantize_row_f32_i8, (const float *, uint32_t, int8_t *, uint32_t, float *, uint32_t,        \
                             uint32_t, uint32_t))                                                   \
     X(embedding_f32, CPU_SIG_EMBED(float))                                                         \
@@ -201,7 +201,6 @@ struct velri_backend_device {
     velri_pool *pool;
     size_t workers;
     uint32_t preferred_prefill_chunk;
-    velri_pool_affinity affinity;
     cpu_isa_variant resolved_variant;
     const slang_cpu_vtable *vt;
     const velri_w8a8_kernel *w8a8;
@@ -262,6 +261,29 @@ static inline bool cpu_spans_independent(const cpu_span *reads, size_t nr, const
     return true;
 }
 
+/* Physical host bindings can overlap even when the graph uses separate storage IDs. */
+static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *item,
+                                                    size_t packed_bytes) {
+    const velri_resolved_op *op = item->op;
+    const cpu_span y_span = cpu_output_span(item, 0U);
+    if (!y_span.bytes) {
+        return true;
+    }
+    for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+        if (!op->input_present[i]) {
+            continue;
+        }
+        const cpu_span x_span =
+            (i == 1U && packed_bytes)
+                ? (cpu_span){(uintptr_t)velri_binding_cptr(&item->inputs[i]), packed_bytes}
+                : cpu_input_span(item, i);
+        if (cpu_spans_overlap(y_span, x_span)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef enum {
     CPU_FUSED_ADD_RMS = 0,
     CPU_FUSED_RMS_QUANT,
@@ -295,6 +317,45 @@ typedef struct {
     int8_t *x_i8;
     float *scale_out;
 } cpu_fused_ctx;
+
+typedef struct {
+    velri_backend_device *dev;
+    const velri_w8a8_kernel *w8a8;
+    const int8_t *x;
+    const float *xsc;
+    const uint32_t *pre_corr;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t xs;
+    uint32_t n_ops;
+    uint32_t total_panels;
+    bool packed;
+    struct {
+        const int8_t *w;
+        const float *bias;
+        const float *wsc;
+        float *y;
+        uint32_t m;
+        uint32_t ws;
+        uint32_t ys;
+        uint32_t panel_start;
+        uint32_t n_panels;
+    } ops[3];
+} cpu_multi_w8a8_ctx;
+
+typedef enum {
+    CPU_FUSE_NONE = 0,
+    CPU_FUSE_NORM_ACT,
+    CPU_FUSE_MULTI_W8A8
+} cpu_fuse_kind;
+
+typedef struct {
+    cpu_fuse_kind kind;
+    union {
+        cpu_fused_ctx norm_act;
+        cpu_multi_w8a8_ctx multi_w8a8;
+    } u;
+} cpu_fused_plan;
 
 /* cpu_caps.c */
 const cpu_isa_info *velri_cpu_caps_info(void);
@@ -333,16 +394,8 @@ void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op 
 void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
                                      const velri_lifetime_step *steps, uint32_t num_steps,
                                      uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
-void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw);
-uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit_item *items,
-                                  uint32_t rem, cpu_fused_ctx *out);
-
-/* ortho.c */
-void velri_cpu_build_dct_table(uint32_t q, float *dct_tbl_buf);
-void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
-                              const uint8_t *suh, uint32_t suh_mode, float *y, uint32_t y_stride,
-                              uint32_t y_cols, uint32_t r0, uint32_t r1, uint32_t block_size,
-                              bool inverse, const float *dct_tbl);
+uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                  uint32_t rem, cpu_fused_plan *out);
 
 /* dispatch.c */
 velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item *item,

@@ -1,4 +1,4 @@
-#include "backend.h"
+#include "velri_vk_abi.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -410,9 +410,6 @@ static void populate_device_caps(velri_backend_device *dev,
         dev->caps.direct_host_budget_bytes =
             (host_budget > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)host_budget;
     }
-
-    snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info), "vulkan1.3-sg%u",
-             dev->subgroup_size);
 }
 
 static velri_status probe_features_and_coopmat(velri_backend_device *dev,
@@ -420,6 +417,7 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                                                const VkPhysicalDeviceVulkan13Properties *props13,
                                                vk_probed_feats *out_feats) {
     uint32_t max_smem = limits->maxComputeSharedMemorySize;
+    dev->max_shared_mem_bytes = max_smem;
     uint32_t nexts = 0U;
     dev->inst.vkEnumerateDeviceExtensionProperties(dev->phys, nullptr, &nexts, nullptr);
     VkExtensionProperties *exts =
@@ -474,7 +472,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_sm);
         if (smp.shaderSMCount > 0U && smp.shaderWarpsPerSM >= 16U) {
             dev->sm_count = smp.shaderSMCount;
-            dev->caps_mask |= VK_CAP_NV_SM_BUILTINS;
             uint64_t wgs = (uint64_t)smp.shaderSMCount * 4ULL;
             if (wgs < 64ULL) wgs = 64ULL;
             if (wgs > 512ULL) wgs = 512ULL;
@@ -520,13 +517,10 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_hp);
         if (hp.minImportedHostPointerAlignment > 0U &&
             hp.minImportedHostPointerAlignment <= (VkDeviceSize)SIZE_MAX &&
-            velri_is_pow2((size_t)hp.minImportedHostPointerAlignment)) {
-            dev->ext_external_memory_host = true;
-            dev->min_host_ptr_align = (size_t)hp.minImportedHostPointerAlignment;
-            if (dev->enable_uva && dev->caps.supports_direct_host_access) {
-                dev->caps.supports_host_ptr_import = true;
-                dev->caps.host_ptr_import_align = dev->min_host_ptr_align;
-            }
+            velri_is_pow2((size_t)hp.minImportedHostPointerAlignment) &&
+            dev->enable_uva && dev->caps.supports_direct_host_access) {
+            dev->caps.supports_host_ptr_import = true;
+            dev->caps.host_ptr_import_align = (size_t)hp.minImportedHostPointerAlignment;
         }
     }
 #else
@@ -615,17 +609,10 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         limits->maxComputeWorkGroupSize[0] >= 512U) {
         dev->caps_mask |= VK_CAP_SHARED_48K;
     }
-    if (max_smem >= VK_GEMM_F32_SMEM_BYTES) {
-        dev->caps_mask |= VK_CAP_F32_GEMM;
-    }
-#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-    if (ext_bf16 && f_bf16.shaderBFloat16Type) {
-        dev->caps_mask |= VK_CAP_BF16_EXT;
-    }
-#endif
 
     bool has_coopmat = (ext_coopmat && f_cm.cooperativeMatrix == VK_TRUE);
-    if (has_coopmat && dev->subgroup_size == 32U && max_smem >= VK_COOPMAT_128_SMEM_BYTES &&
+    if (has_coopmat && dev->subgroup_size == 32U &&
+        max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_f16_64 &&
         (dev->caps_mask & VK_CAP_F16_I8) &&
         dev->inst.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
         uint32_t ncm = 0U;
@@ -644,7 +631,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                     p->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                     p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_f16) {
                     dev->caps_mask |= VK_CAP_CM_F16;
                 }
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
@@ -654,7 +642,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && ext_bf16 &&
                     f_bf16.shaderBFloat16Type == VK_TRUE &&
-                    f_bf16.shaderBFloat16CooperativeMatrix == VK_TRUE) {
+                    f_bf16.shaderBFloat16CooperativeMatrix == VK_TRUE &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_bf16) {
                     dev->caps_mask |= VK_CAP_CM_BF16;
                 }
 #endif
@@ -662,7 +651,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->AType == VK_COMPONENT_TYPE_SINT8_KHR &&
                     p->BType == VK_COMPONENT_TYPE_SINT8_KHR &&
                     p->CType == VK_COMPONENT_TYPE_SINT32_KHR &&
-                    p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+                    p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8) {
                     dev->caps_mask |= VK_CAP_CM_I8;
                 }
             }
@@ -693,14 +683,14 @@ static velri_status create_logical_device(velri_backend_device *dev,
     }
 #endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-    bool enable_bf16 = (dev->caps_mask & (VK_CAP_BF16_EXT | VK_CAP_CM_BF16)) != 0U;
+    bool enable_bf16 = (dev->caps_mask & VK_CAP_CM_BF16) != 0U;
     if (enable_bf16) {
         en_exts[n_en_exts++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
     }
     VkPhysicalDeviceShaderBfloat16FeaturesKHR en_bf16 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-        .shaderBFloat16Type = (dev->caps_mask & VK_CAP_BF16_EXT) ? VK_TRUE : VK_FALSE,
-        .shaderBFloat16CooperativeMatrix = (dev->caps_mask & VK_CAP_CM_BF16) ? VK_TRUE : VK_FALSE,
+        .shaderBFloat16Type = enable_bf16 ? VK_TRUE : VK_FALSE,
+        .shaderBFloat16CooperativeMatrix = enable_bf16 ? VK_TRUE : VK_FALSE,
     };
     void *bf16_next = enable_bf16 ? (void *)&en_bf16 : nullptr;
 #else
