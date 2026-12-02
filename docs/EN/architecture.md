@@ -2,7 +2,7 @@
 
 [Русский](../RU/architecture.md)
 
-**Velri-lib** is the computation library living in the `velri-lib/` directory of the Velri repository. It provides mathematical operations, a unified kernel system, compute graphs, and device backends behind a common **C23 API** (`include/velri_lib/`). Implementation internals may use **C23 and C++23**; the library builds and runs tests standalone through CMake with no Python or PyTorch dependency.
+**Velri-lib** is the computation library living in the `velri-lib/` directory of the Velri repository. It provides mathematical operations, a unified kernel system, compute graphs, and device backends behind a common **C23 API** (`include/velri_lib/`). The implementation is written in **C23**; the library builds and runs tests standalone through CMake with no Python or PyTorch dependency.
 
 **Status:** the consolidated `VelriLib::velri` library (alias `VelriLib::core`) is implemented and verified today: `Storage`/`TensorView`, operation graph, liveness memory planner, plan-shared weights, device-resident state, Backend Contract v2 with batched async execution, RAM transfer bus, built-in Slang AOT CPU backend (mandatory build-time `slangc`), and opt-in Vulkan 1.3 / SPIR-V 1.6 backend ([kernels.md](kernels.md)). The earlier handwritten C23/SIMD backend is preserved on branch `archive/c23-cpu-legacy`.
 
@@ -33,7 +33,7 @@ To ensure adding a GPU API does not require rewriting math and adding an operati
 ```mermaid
 flowchart TD
     API["Public C23 API (include/velri_lib/)"] --> Core["1. Core: Tensor/Storage, Graph IR, Planner, Memory"]
-    Core --> Backends["2. Thin Device Backends (C23/C++23): memory, queues, sync, dispatch"]
+    Core --> Backends["2. Thin Device Backends (C23): memory, queues, sync, dispatch"]
     Kernels["3. Kernel Layer: Slang AOT (.spv / .o) + C23 references"] --> Backends
     Backends --> CPU["CPU (velri_pool)"]
     Backends --> VK["Vulkan (volk + VMA)"]

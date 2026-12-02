@@ -2,7 +2,7 @@
 
 [English](../EN/architecture.md)
 
-**Velri-lib** — вычислительная библиотека в каталоге `velri-lib/` репозитория Velri. Она предоставляет математические операции, единую систему кернелов, граф вычислений и бэкенды устройств за общим **C23 API** (`include/velri_lib/`). Внутри реализации допускается **C23 и C++23**; библиотека собирается и тестируется автономно через CMake без Python и PyTorch.
+**Velri-lib** — вычислительная библиотека в каталоге `velri-lib/` репозитория Velri. Она предоставляет математические операции, единую систему кернелов, граф вычислений и бэкенды устройств за общим **C23 API** (`include/velri_lib/`). Реализация написана на **C23**; библиотека собирается и тестируется автономно через CMake без Python и PyTorch.
 
 **Статус:** реализована и протестирована единая библиотека `VelriLib::velri` (алиас `VelriLib::core`): `Storage`/`TensorView`, граф операций, планировщик памяти, общие веса уровня плана, резидентное состояние устройства, Backend Contract v2 с пакетным асинхронным запуском, обмен через RAM, встроенный Slang AOT CPU-бэкенд (`slangc` обязателен при сборке) и опциональный Vulkan 1.3 / SPIR-V 1.6 бэкенд ([kernels.md](kernels.md)). Прежний ручной C23/SIMD-код сохранён на ветке `archive/c23-cpu-legacy`.
 
@@ -33,7 +33,7 @@
 ```mermaid
 flowchart TD
     API["Публичный C23 API (include/velri_lib/)"] --> Core["1. Ядро: Tensor/Storage, Graph IR, Planner, Memory"]
-    Core --> Backends["2. Тонкие device-бэкенды (C23/C++23): память, очереди, sync, запуск"]
+    Core --> Backends["2. Тонкие device-бэкенды (C23): память, очереди, sync, запуск"]
     Kernels["3. Слой кернелов: Slang AOT (.spv / .o) + C23-эталоны"] --> Backends
     Backends --> CPU["CPU (velri_pool)"]
     Backends --> VK["Vulkan (volk + VMA)"]

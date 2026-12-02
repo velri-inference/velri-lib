@@ -125,7 +125,7 @@ Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri` (alias `V
 
 ## Velri Ecosystem
 
-- **[velri-inference/velri](https://github.com/velri-inference/velri)** — Native C23/C++23 LLM inference engine built on `Velri-lib`
+- **[velri-inference/velri](https://github.com/velri-inference/velri)** — Native C23 LLM inference engine built on `Velri-lib`
 - **[velri-inference/vtq-research](https://github.com/velri-inference/vtq-research)** — **VTQ** (*Velri Trellis Quant*, `.vtq` v2) trellis weight quantization format (`1.5–6.0 bpw`)
 - **[velri-inference.github.io](https://velri-inference.github.io/)** — Unified documentation hub, architecture summary, and [`llms-full.txt`](https://velri-inference.github.io/llms-full.txt)
 

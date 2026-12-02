@@ -28,7 +28,7 @@
 
 ## Velri Ecosystem
 
-- [Velri Engine](https://github.com/velri-inference/velri): Full C23/C++23 LLM inference engine built on `Velri-lib`.
+- [Velri Engine](https://github.com/velri-inference/velri): Full C23 LLM inference engine built on `Velri-lib`.
 - [VTQ Research](https://github.com/velri-inference/vtq-research): Velri Trellis Quant (`.vtq` v2) weight quantization format and benchmarks.
 - [Velri Hub](https://velri-inference.github.io/): Unified website and full ecosystem LLM brief ([llms-full.txt](https://velri-inference.github.io/llms-full.txt)).
 
