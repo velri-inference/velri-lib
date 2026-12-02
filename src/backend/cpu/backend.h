@@ -1,8 +1,10 @@
 #ifndef VELRI_BACKEND_CPU_H
 #define VELRI_BACKEND_CPU_H
 
-#include "core_internal.h"
+#include "os.h"
 #include "pool.h"
+#include "velri_lib/backend_cpu_ext.h"
+#include "velri_lib/backend_util.h"
 #include "w8a8.h"
 
 #include <stddef.h>
@@ -16,12 +18,17 @@
 
 enum {
     CPU_MIN_ALIGN_BYTES     = 64U,
+    CPU_ATTN_FAST_HEAD_DIM  = 256U,
     CPU_FALLBACK_SLOTS      = 4U,
     CPU_SPLITKV_SLOTS       = 4U,
     CPU_SPLITKV_SLOT_FLOATS = 131072U, /* 512 KiB per slot (0 hot-path allocs) */
     CPU_CORR_CACHE_MAX_ROWS = 4096U,
     CPU_CORR_SLOTS          = 4U
 };
+
+static inline bool cpu_attn_is_wide(uint32_t dk, uint32_t dv) {
+    return dk > CPU_ATTN_FAST_HEAD_DIM || dv > CPU_ATTN_FAST_HEAD_DIM;
+}
 
 typedef enum {
     CPU_ISA_AUTO = 0,

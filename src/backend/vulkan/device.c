@@ -1297,6 +1297,29 @@ static velri_status velri_vk_query_caps(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+static velri_status velri_vk_apply_program_options(const velri_backend_device *dev,
+                                                   const velri_backend_option *opts,
+                                                   uint32_t num_opts, velri_device_caps *io_caps) {
+    (void)dev;
+    if (!io_caps || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        velri_status vst = velri_vk_validate_option(opts[i].key, opts[i].value, nullptr, 0U);
+        if (vst != VELRI_OK) {
+            return vst;
+        }
+        const vk_opt_spec *sp = find_vk_opt(opts[i].key);
+        if (sp && sp->id == VK_OPT_PREFILL_CHUNK) {
+            uint32_t chunk = 0U;
+            if (parse_vk_u32(opts[i].value, &chunk) && chunk > 0U) {
+                io_caps->preferred_prefill_chunk = chunk;
+            }
+        }
+    }
+    return VELRI_OK;
+}
+
 static bool velri_vk_option_compatible(const char *key, const char *active_or_null,
                                        const char *requested) {
     const vk_opt_spec *sp = requested ? find_vk_opt(key) : nullptr;
@@ -1319,6 +1342,7 @@ static const velri_backend_vtable g_vk_vtable = {
     .enumerate_devices = velri_vk_enumerate_devices,
     .open_device = velri_vk_open_device,
     .query_caps = velri_vk_query_caps,
+    .apply_program_options = velri_vk_apply_program_options,
     .close_device = velri_vk_close_device,
     .alloc = velri_vk_alloc,
     .free = velri_vk_free,

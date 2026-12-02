@@ -45,28 +45,8 @@ typedef enum {
     VELRI_SLOT_ARENA_COUNT = 3
 } velri_slot_arena_id;
 
-/* ---- Buffer Binding Pointer Helpers (shared by executor & host-memory backends) ---- */
-
-static inline void *velri_binding_ptr(const velri_buffer_binding *b) {
-    return (void *)((uint8_t *)b->mem_handle + b->byte_offset);
-}
-
-static inline const void *velri_binding_cptr(const velri_buffer_binding *b) {
-    return (const void *)((const uint8_t *)b->mem_handle + b->byte_offset);
-}
-
-static inline bool velri_binding_range_valid(const velri_buffer_binding *b, size_t bytes) {
-    return b && b->mem_handle && b->byte_offset <= b->byte_size &&
-           bytes <= b->byte_size - b->byte_offset;
-}
-
-/* ---- Internal Tensor-View Predicates (implemented in `src/core/tensor.c`) ---- */
-
-bool velri_tensor_view_overlaps(const velri_tensor_view *a, const velri_tensor_view *b);
-bool velri_tensor_view_identical_layout(const velri_tensor_view *a, const velri_tensor_view *b);
-bool velri_tensor_view_no_partial_overlap(const velri_tensor_view *in,
-                                          const velri_tensor_view *out);
-bool velri_tensor_view_covers_storage(const velri_tensor_view *v, size_t storage_bytes);
+/* Buffer binding helpers (`velri_binding_*`) and tensor-view predicates live in
+ * `velri_lib/backend_util.h` (included transitively via `ops_internal.h`). */
 
 /* ---- Context & Registered Backends ---- */
 
@@ -172,6 +152,7 @@ typedef struct {
     const void *host_ptr;
     size_t bound_bytes;
     void *packed_mem;
+    void *promoted_host_mem; /* Owned page-aligned RW host copy when direct import_host_ptr failed */
     uint8_t *bind_snapshot;
     size_t bind_snapshot_bytes;
     void *uva_handles[VELRI_MAX_DEVICES];

@@ -1,6 +1,6 @@
 #include "minimal_matops_backend.h"
-#include "os.h"
 #include "reference.h"
+#include "velri_lib/backend_util.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -11,55 +11,30 @@ struct minimal_matops_dev {
     uint32_t local_index;
 };
 
-static const void *bind_cptr(const velri_buffer_binding *b) {
-    return (const uint8_t *)b->mem_handle + b->byte_offset;
-}
-
-static void *bind_ptr(const velri_buffer_binding *b) {
-    return (uint8_t *)b->mem_handle + b->byte_offset;
-}
-
-static bool op_is_dynamic_seq(const velri_resolved_op *op) {
-    if (op->raw.dynamic_seq) return true;
-    switch (op->kind) {
-    case VELRI_OP_GATHER:
-    case VELRI_OP_SLICE_READ:
-    case VELRI_OP_SLICE_WRITE:
-    case VELRI_OP_MASK:
-        return true;
-    case VELRI_OP_SOFTMAX:
-        return op->inputs[0].rank == 3U && op->raw.attr.softmax.dynamic_kv;
-    case VELRI_OP_BATCHED_MATMUL:
-        return op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
-               op->raw.attr.batched_matmul.dynamic_kv;
-    default:
-        return false;
-    }
-}
-
 static size_t active_rows_for(const velri_resolved_op *op, const velri_step_params *p) {
-    size_t rows = (op->kind == VELRI_OP_GATHER) ? op->outputs[0].dims[0] : op->inputs[0].dims[0];
-    if (p && p->has_seq_len && op_is_dynamic_seq(op)) {
-        rows = p->seq_len_override;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op, p, &rows) != VELRI_OK) {
+        return velri_op_static_rows(op);
     }
-    return rows;
+    return (size_t)rows;
 }
 
 static size_t kv_pos_for(const velri_step_params *p) {
-    if (!p) return 0U;
-    if (p->has_kv_len) return p->kv_len_override;
-    if (p->has_pos_offset) return p->pos_offset_override;
-    return 0U;
+    uint32_t kv = 0U;
+    if (velri_op_resolve_kv_pos(p, &kv) != VELRI_OK) {
+        return 0U;
+    }
+    return (size_t)kv;
 }
 
 static size_t elemwise_count_for(const velri_resolved_op *op, const velri_step_params *p) {
-    size_t n = 0U;
-    (void)velri_tensor_view_num_elements(&op->inputs[0], &n);
-    if (p && p->has_seq_len && op_is_dynamic_seq(op) && op->inputs[0].rank >= 1U &&
-        op->inputs[0].dims[0] > 0U) {
-        n = p->seq_len_override * (n / op->inputs[0].dims[0]);
+    uint32_t n = 0U;
+    if (velri_op_effective_elemwise_count(op, &op->inputs[0], p, &n) != VELRI_OK) {
+        size_t fb = 0U;
+        (void)velri_tensor_view_num_elements(&op->inputs[0], &fb);
+        return fb;
     }
-    return n;
+    return (size_t)n;
 }
 
 static float clamp_sym(float v, float lim) {
@@ -163,14 +138,14 @@ static void mm_free(velri_backend_device *dev, void *h) {
 static velri_status mm_copy_to_ram(velri_backend_device *dev, void *dst_ram,
                                    const velri_buffer_binding *src, size_t bytes) {
     (void)dev;
-    if (bytes) memcpy(dst_ram, bind_cptr(src), bytes);
+    if (bytes) memcpy(dst_ram, velri_binding_cptr(src), bytes);
     return VELRI_OK;
 }
 
 static velri_status mm_copy_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
                                      const void *src_ram, size_t bytes) {
     (void)dev;
-    if (bytes) memcpy(bind_ptr(dst), src_ram, bytes);
+    if (bytes) memcpy(velri_binding_ptr(dst), src_ram, bytes);
     return VELRI_OK;
 }
 
@@ -200,13 +175,13 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t rows = active_rows_for(op, p);
         size_t m = op->inputs[1].dims[0];
         size_t k = op->inputs[0].dims[1];
-        const void *bias = (op->num_inputs > 2U && op->input_present[2]) ? bind_cptr(&item->inputs[2]) : nullptr;
-        const float *xsc = (op->num_inputs > 3U && op->input_present[3]) ? (const float *)bind_cptr(&item->inputs[3]) : nullptr;
-        const float *wsc = (op->num_inputs > 4U && op->input_present[4]) ? (const float *)bind_cptr(&item->inputs[4]) : nullptr;
+        const void *bias = (op->num_inputs > 2U && op->input_present[2]) ? velri_binding_cptr(&item->inputs[2]) : nullptr;
+        const float *xsc = (op->num_inputs > 3U && op->input_present[3]) ? (const float *)velri_binding_cptr(&item->inputs[3]) : nullptr;
+        const float *wsc = (op->num_inputs > 4U && op->input_present[4]) ? (const float *)velri_binding_cptr(&item->inputs[4]) : nullptr;
         ref_linear_run(&op->raw.attr.linear.desc, rows, m, k,
-                       bind_cptr(&item->inputs[0]), op->inputs[0].strides[0], xsc,
-                       bind_cptr(&item->inputs[1]), op->inputs[1].strides[0], wsc,
-                       bias, bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+                       velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0], xsc,
+                       velri_binding_cptr(&item->inputs[1]), op->inputs[1].strides[0], wsc,
+                       bias, velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
         return VELRI_OK;
     }
 
@@ -221,15 +196,15 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
 
         if (op->raw.attr.batched_matmul.layout == VELRI_BMM_PACKED_2D) {
             const float *bias = (op->num_inputs > 2U && op->input_present[2])
-                                    ? (const float *)bind_cptr(&item->inputs[2])
+                                    ? (const float *)velri_binding_cptr(&item->inputs[2])
                                     : nullptr;
             velri_ref_batched_linear_f32(rows, nh, ng, in_d, out_d,
                                          op->raw.attr.batched_matmul.b_transposed,
-                                         (const float *)bind_cptr(&item->inputs[0]), op->inputs[0].strides[0],
-                                         (const float *)bind_cptr(&item->inputs[1]), op->inputs[1].strides[0],
-                                         bias, (float *)bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+                                         (const float *)velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0],
+                                         (const float *)velri_binding_cptr(&item->inputs[1]), op->inputs[1].strides[0],
+                                         bias, (float *)velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
             if (sc != 1.0f) {
-                float *y = (float *)bind_ptr(&item->outputs[0]);
+                float *y = (float *)velri_binding_ptr(&item->outputs[0]);
                 size_t ys = op->outputs[0].strides[0];
                 for (size_t t = 0U; t < rows; ++t) {
                     for (size_t c = 0U; c < (size_t)nh * out_d; ++c) {
@@ -244,9 +219,9 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
             size_t cols = op->raw.attr.batched_matmul.dynamic_kv
                               ? (total < (size_t)out_d ? total : (size_t)out_d)
                               : (size_t)out_d;
-            const float *a = (const float *)bind_cptr(&item->inputs[0]);
-            const void *b = bind_cptr(&item->inputs[1]);
-            float *y = (float *)bind_ptr(&item->outputs[0]);
+            const float *a = (const float *)velri_binding_cptr(&item->inputs[0]);
+            const void *b = velri_binding_cptr(&item->inputs[1]);
+            float *y = (float *)velri_binding_ptr(&item->outputs[0]);
             velri_dtype bdt = op->inputs[1].dtype;
             size_t ats = op->inputs[0].strides[0];
             size_t bhs = op->inputs[1].strides[1], brs = op->inputs[1].strides[0];
@@ -272,9 +247,9 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t inner = op->raw.attr.batched_matmul.dynamic_kv
                            ? (total_nn < (size_t)in_d ? total_nn : (size_t)in_d)
                            : (size_t)in_d;
-        const float *a = (const float *)bind_cptr(&item->inputs[0]);
-        const void *b = bind_cptr(&item->inputs[1]);
-        float *y = (float *)bind_ptr(&item->outputs[0]);
+        const float *a = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const void *b = velri_binding_cptr(&item->inputs[1]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
         velri_dtype bdt = op->inputs[1].dtype;
         size_t ats = op->inputs[0].strides[0], ahs = op->inputs[0].strides[1];
         size_t bhs = op->inputs[1].strides[1], brs = op->inputs[1].strides[0];
@@ -297,15 +272,15 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
     }
 
     case VELRI_OP_RMSNORM: {
-        const void *w = (op->num_inputs > 1U && op->input_present[1]) ? bind_cptr(&item->inputs[1]) : nullptr;
+        const void *w = (op->num_inputs > 1U && op->input_present[1]) ? velri_binding_cptr(&item->inputs[1]) : nullptr;
         velri_dtype wdt = w ? op->inputs[1].dtype : op->inputs[0].dtype;
         size_t t_rows = active_rows_for(op, p);
         if (op->inputs[0].rank == 3U) {
             size_t nh = op->inputs[0].dims[1];
             size_t d = op->inputs[0].dims[2];
             size_t eb = velri_dtype_bytes(op->inputs[0].dtype);
-            const uint8_t *xb = (const uint8_t *)bind_cptr(&item->inputs[0]);
-            uint8_t *yb = (uint8_t *)bind_ptr(&item->outputs[0]);
+            const uint8_t *xb = (const uint8_t *)velri_binding_cptr(&item->inputs[0]);
+            uint8_t *yb = (uint8_t *)velri_binding_ptr(&item->outputs[0]);
             for (size_t t = 0U; t < t_rows; ++t) {
                 ref_rmsnorm(op->inputs[0].dtype, wdt, nh, d, op->raw.attr.rmsnorm.eps,
                             op->raw.attr.rmsnorm.unit_offset,
@@ -315,18 +290,18 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         } else {
             ref_rmsnorm(op->inputs[0].dtype, wdt, t_rows, op->inputs[0].dims[1],
                         op->raw.attr.rmsnorm.eps, op->raw.attr.rmsnorm.unit_offset,
-                        bind_cptr(&item->inputs[0]), op->inputs[0].strides[0], w,
-                        bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+                        velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0], w,
+                        velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
         }
         return VELRI_OK;
     }
 
     case VELRI_OP_LAYERNORM: {
-        const float *w = (op->num_inputs > 1U && op->input_present[1]) ? (const float *)bind_cptr(&item->inputs[1]) : nullptr;
-        const float *b = (op->num_inputs > 2U && op->input_present[2]) ? (const float *)bind_cptr(&item->inputs[2]) : nullptr;
+        const float *w = (op->num_inputs > 1U && op->input_present[1]) ? (const float *)velri_binding_cptr(&item->inputs[1]) : nullptr;
+        const float *b = (op->num_inputs > 2U && op->input_present[2]) ? (const float *)velri_binding_cptr(&item->inputs[2]) : nullptr;
         ref_layernorm_f32(active_rows_for(op, p), op->inputs[0].dims[1], op->raw.attr.layernorm.eps,
-                          (const float *)bind_cptr(&item->inputs[0]), op->inputs[0].strides[0],
-                          w, b, (float *)bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+                          (const float *)velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0],
+                          w, b, (float *)velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
         return VELRI_OK;
     }
 
@@ -334,17 +309,17 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t pos = (p && p->has_pos_offset) ? p->pos_offset_override : op->raw.attr.rope.pos_offset;
         ref_rope(op->inputs[0].dtype, active_rows_for(op, p), op->inputs[0].dims[1], op->inputs[0].dims[2],
                  op->raw.attr.rope.rotary_dim, pos,
-                 bind_cptr(&item->inputs[0]), op->inputs[0].strides[0], op->inputs[0].strides[1],
-                 (const float *)bind_cptr(&item->inputs[1]), (const float *)bind_cptr(&item->inputs[2]),
-                 bind_ptr(&item->outputs[0]), op->outputs[0].strides[0], op->outputs[0].strides[1],
+                 velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0], op->inputs[0].strides[1],
+                 (const float *)velri_binding_cptr(&item->inputs[1]), (const float *)velri_binding_cptr(&item->inputs[2]),
+                 velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0], op->outputs[0].strides[1],
                  op->raw.attr.rope.mode);
         return VELRI_OK;
     }
 
     case VELRI_OP_ACTIVATION: {
         size_t n = elemwise_count_for(op, p);
-        const float *x = (const float *)bind_cptr(&item->inputs[0]);
-        float *y = (float *)bind_ptr(&item->outputs[0]);
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
         float lim = op->raw.attr.activation.clamp_limit;
         for (size_t i = 0U; i < n; ++i) {
             y[i] = apply_act(op->raw.attr.activation.kind, clamp_sym(x[i], lim));
@@ -353,8 +328,8 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
     }
 
     case VELRI_OP_SOFTMAX: {
-        const float *x = (const float *)bind_cptr(&item->inputs[0]);
-        float *y = (float *)bind_ptr(&item->outputs[0]);
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
         size_t rows = active_rows_for(op, p);
         if (op->inputs[0].rank == 3U) {
             size_t nh = op->inputs[0].dims[1];
@@ -388,8 +363,8 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t nh = op->inputs[0].dims[1];
         uint32_t sw = op->raw.attr.mask.sliding_window;
         bool causal = op->raw.attr.mask.causal;
-        const float *x = (const float *)bind_cptr(&item->inputs[0]);
-        float *y = (float *)bind_ptr(&item->outputs[0]);
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
         size_t xts = op->inputs[0].strides[0], xhs = op->inputs[0].strides[1];
         size_t yts = op->outputs[0].strides[0], yhs = op->outputs[0].strides[1];
         for (size_t t = 0U; t < rows; ++t) {
@@ -409,39 +384,39 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
 
     case VELRI_OP_VEC_AXPBY: {
         const float *b = (op->num_inputs > 1U && op->input_present[1])
-                             ? (const float *)bind_cptr(&item->inputs[1])
+                             ? (const float *)velri_binding_cptr(&item->inputs[1])
                              : nullptr;
         ref_vec_axpby_f32(elemwise_count_for(op, p), op->raw.attr.axpby.alpha,
-                          (const float *)bind_cptr(&item->inputs[0]),
-                          op->raw.attr.axpby.beta, b, (float *)bind_ptr(&item->outputs[0]));
+                          (const float *)velri_binding_cptr(&item->inputs[0]),
+                          op->raw.attr.axpby.beta, b, (float *)velri_binding_ptr(&item->outputs[0]));
         return VELRI_OK;
     }
 
     case VELRI_OP_VEC_MUL:
-        ref_vec_mul_f32(elemwise_count_for(op, p), (const float *)bind_cptr(&item->inputs[0]),
-                        (const float *)bind_cptr(&item->inputs[1]),
-                        (float *)bind_ptr(&item->outputs[0]));
+        ref_vec_mul_f32(elemwise_count_for(op, p), (const float *)velri_binding_cptr(&item->inputs[0]),
+                        (const float *)velri_binding_cptr(&item->inputs[1]),
+                        (float *)velri_binding_ptr(&item->outputs[0]));
         return VELRI_OK;
 
     case VELRI_OP_FWHT: {
-        const void *suh = (op->num_inputs > 1U && op->input_present[1]) ? bind_cptr(&item->inputs[1]) : nullptr;
+        const void *suh = (op->num_inputs > 1U && op->input_present[1]) ? velri_binding_cptr(&item->inputs[1]) : nullptr;
         ref_fwht_f32(active_rows_for(op, p), op->inputs[0].dims[1], op->raw.attr.fwht.block_size,
-                     (const float *)bind_cptr(&item->inputs[0]), op->inputs[0].strides[0],
+                     (const float *)velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0],
                      op->raw.attr.fwht.suh_dtype, suh,
-                     (float *)bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+                     (float *)velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
         return VELRI_OK;
     }
 
     case VELRI_OP_QUANTIZE_ROW:
         ref_quantize_row_f32_i8(active_rows_for(op, p), op->inputs[0].dims[1],
-                                (const float *)bind_cptr(&item->inputs[0]), op->inputs[0].strides[0],
-                                (int8_t *)bind_ptr(&item->outputs[0]), op->outputs[0].strides[0],
-                                (float *)bind_ptr(&item->outputs[1]));
+                                (const float *)velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0],
+                                (int8_t *)velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0],
+                                (float *)velri_binding_ptr(&item->outputs[1]));
         return VELRI_OK;
 
     case VELRI_OP_GATHER: {
         const int32_t *ids = (op->num_inputs > 1U && op->input_present[1])
-                                 ? (const int32_t *)bind_cptr(&item->inputs[1])
+                                 ? (const int32_t *)velri_binding_cptr(&item->inputs[1])
                                  : nullptr;
         size_t pos = (p && p->has_pos_offset) ? p->pos_offset_override : op->raw.attr.gather.pos_offset;
         size_t vocab = op->inputs[0].dims[0];
@@ -449,8 +424,8 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t rows = active_rows_for(op, p);
         size_t ts = op->inputs[0].strides[0];
         size_t os = op->outputs[0].strides[0];
-        const void *tbl = bind_cptr(&item->inputs[0]);
-        float *out = (float *)bind_ptr(&item->outputs[0]);
+        const void *tbl = velri_binding_cptr(&item->inputs[0]);
+        float *out = (float *)velri_binding_ptr(&item->outputs[0]);
         velri_dtype tdt = op->inputs[0].dtype;
         if (tdt == VELRI_DTYPE_F32) {
             velri_ref_embedding_f32(vocab, dim, rows, pos, (const float *)tbl, ts, ids, out, os);
@@ -483,8 +458,8 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         size_t rows = active_rows_for(op, p);
         size_t off = op->raw.attr.slice_read.row_offset;
         size_t src_row = op->raw.attr.slice_read.from_end ? (rows - 1U - off) : off;
-        const float *x = (const float *)bind_cptr(&item->inputs[0]);
-        float *y = (float *)bind_ptr(&item->outputs[0]);
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
         memcpy(y, x + src_row * op->inputs[0].strides[0], op->inputs[0].dims[1] * sizeof(float));
         return VELRI_OK;
     }
@@ -498,8 +473,8 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
         bool ring_wrap = op->raw.attr.slice_write.ring_wrap && cap > 0U;
         size_t s_str = op->inputs[0].strides[0];
         size_t d_hs = op->outputs[0].strides[1], d_rs = op->outputs[0].strides[0];
-        const float *src = (const float *)bind_cptr(&item->inputs[0]);
-        void *dst = bind_ptr(&item->outputs[0]);
+        const float *src = (const float *)velri_binding_cptr(&item->inputs[0]);
+        void *dst = velri_binding_ptr(&item->outputs[0]);
         velri_dtype ddt = op->outputs[0].dtype;
         for (size_t t = 0U; t < rows; ++t) {
             size_t slot = ring_wrap ? ((kv_pos + t) % cap) : (kv_pos + t);

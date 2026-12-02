@@ -220,13 +220,15 @@ set(_vk_c_sources
     "${_vk_dir}/capture.c"
 )
 set_source_files_properties(${_vk_c_sources} PROPERTIES
-    INCLUDE_DIRECTORIES "${_vk_dir};${_vk_gen};${VELRI_VULKAN_INCLUDE_DIR}"
+    INCLUDE_DIRECTORIES "${_vk_dir};${_vk_dir}/include;${_vk_gen};${VELRI_VULKAN_INCLUDE_DIR}"
 )
 list(APPEND VELRI_BACKEND_SOURCES
     ${_vk_c_sources}
     "${VELRI_VK_SHADER_HEADER}"
     "${VELRI_VK_ABI_HEADER}"
 )
+list(APPEND VELRI_BACKEND_PUBLIC_INCLUDES "${_vk_dir}/include")
+install(DIRECTORY "${_vk_dir}/include/velri_lib" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 set(VELRI_VK_GEN_DIR "${_vk_gen}")
 
 function(velri_backend_vulkan_register_targets)
@@ -236,9 +238,6 @@ function(velri_backend_vulkan_register_targets)
             "${VELRI_VK_ABI_HEADER}")
         target_include_directories(test_vulkan_splitkv PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
             "${VELRI_VK_GEN_DIR}"
             "${VELRI_VULKAN_INCLUDE_DIR}")

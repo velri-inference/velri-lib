@@ -115,7 +115,7 @@ static bool try_reserve_uva_budget(const velri_context *ctx, velri_device_id acc
 }
 
 static velri_status select_node_device(velri_context *ctx, const velri_resolved_op *resolved,
-                                       velri_device_id preferred_dev, bool allow_cpu_fallback,
+                                       velri_device_id preferred_dev, bool allow_host_fallback,
                                        velri_device_id *out_dev) {
     if (preferred_dev >= ctx->num_devices) {
         return VELRI_ERR_NOT_FOUND;
@@ -125,7 +125,7 @@ static velri_status select_node_device(velri_context *ctx, const velri_resolved_
         *out_dev = preferred_dev;
         return VELRI_OK;
     }
-    if (!allow_cpu_fallback) {
+    if (!allow_host_fallback) {
         return VELRI_ERR_UNSUPPORTED;
     }
     for (uint32_t d = 0U; d < ctx->num_devices; ++d) {
@@ -250,7 +250,7 @@ static void record_acc_use(const velri_plan *plan, storage_access_meta *meta, ve
 /* Pre-analyze storage access patterns to classify dynamic-row IO/scratch, token-major KV caches,
  * and zero-copy UVA host STATE / WEIGHT eligibility before lowering emits transfers. */
 static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph *graph,
-                                             bool allow_cpu_fallback,
+                                             bool allow_host_fallback,
                                              storage_access_meta **out_meta) {
     *out_meta = nullptr;
     if (graph->num_storages == 0U) {
@@ -316,7 +316,7 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
         velri_device_id exec_dev = node->device_id;
         if (exec_dev < ctx->num_devices) {
             velri_device_id sel = exec_dev;
-            if (select_node_device(ctx, &op, exec_dev, allow_cpu_fallback, &sel) == VELRI_OK) {
+            if (select_node_device(ctx, &op, exec_dev, allow_host_fallback, &sel) == VELRI_OK) {
                 exec_dev = sel;
             }
         }
@@ -960,7 +960,7 @@ static velri_status lower_step_common(velri_plan_builder *pb, coherence_state *c
 static velri_status lower_graph_node(velri_plan_builder *pb, const velri_graph *graph,
                                      const velri_graph_node *node, uint32_t node_idx,
                                      const uint32_t *last_node_for_storage,
-                                     bool allow_cpu_fallback, coherence_state *cs,
+                                     bool allow_host_fallback, coherence_state *cs,
                                      const storage_access_meta *meta,
                                      weight_shadow_cache *wcache) {
     velri_resolved_op resolved;
@@ -988,7 +988,7 @@ static velri_status lower_graph_node(velri_plan_builder *pb, const velri_graph *
 
     velri_device_id chosen_dev = 0U;
     velri_status st = select_node_device(pb->plan->ctx, &resolved, node->device_id,
-                                         allow_cpu_fallback, &chosen_dev);
+                                         allow_host_fallback, &chosen_dev);
     if (st != VELRI_OK) {
         return st;
     }
@@ -1088,10 +1088,10 @@ static velri_status compute_last_storage_nodes(const velri_graph *graph, uint32_
 }
 
 velri_status velri_plan_lower_graph(velri_plan_builder *pb, const velri_graph *graph,
-                                    bool allow_cpu_fallback) {
+                                    bool allow_host_fallback) {
     velri_plan *plan = pb->plan;
     storage_access_meta *meta = nullptr;
-    velri_status st = analyze_storage_accesses(plan, graph, allow_cpu_fallback, &meta);
+    velri_status st = analyze_storage_accesses(plan, graph, allow_host_fallback, &meta);
     if (st != VELRI_OK) {
         return st;
     }
@@ -1131,7 +1131,7 @@ velri_status velri_plan_lower_graph(velri_plan_builder *pb, const velri_graph *g
             }
         }
         st = lower_graph_node(pb, graph, &graph->nodes[n], n, last_node_for_storage,
-                              allow_cpu_fallback, &cs, meta, &wcache);
+                              allow_host_fallback, &cs, meta, &wcache);
     }
 
     /* Safety net: transfer any remaining offloaded OUTPUT or STATE back to home device. */

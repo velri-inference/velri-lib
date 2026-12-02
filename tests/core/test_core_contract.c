@@ -1,7 +1,6 @@
 #include "minimal_matops_backend.h"
 #include "mock_async_backend.h"
 #include "os.h"
-#include "pool.h"
 #include "reference.h"
 #include "velri_lib/velri_lib.h"
 #include <math.h>
@@ -511,10 +510,10 @@ static void test_no_silent_cpu_fallback(velri_context *ctx, velri_device_id mock
     };
     CHECK_OK(velri_graph_add_op(g, &op, mock_dev, nullptr), "add unsupported");
     velri_plan *plan = nullptr;
-    velri_plan_options strict = {.allow_cpu_fallback = false};
+    velri_plan_options strict = {.allow_host_fallback = false};
     CHECK(velri_plan_prepare(ctx, g, &strict, &plan) == VELRI_ERR_UNSUPPORTED && !plan,
           "strict rejects without silent CPU fallback");
-    velri_plan_options fb = {.allow_cpu_fallback = true};
+    velri_plan_options fb = {.allow_host_fallback = true};
     CHECK_OK(velri_plan_prepare(ctx, g, &fb, &plan), "explicit fallback succeeds");
     velri_plan_destroy(plan);
     velri_graph_destroy(g);
@@ -1060,7 +1059,7 @@ static void test_shared_weights_and_shared_state_dual_plan(velri_context *ctx,
     CHECK_OK(velri_plan_prepare(ctx, g_dec, nullptr, &dec_plan), "prep dec");
     uint64_t allocs_after_dec_plan = atomic_load(&velri_mock_async_control()->total_allocs);
 
-    velri_plan_options share_opts = {.allow_cpu_fallback = false, .share_weights_from = dec_plan};
+    velri_plan_options share_opts = {.allow_host_fallback = false, .share_weights_from = dec_plan};
     CHECK_OK(velri_plan_prepare(ctx, g_pre, &share_opts, &pre_plan), "prep pre shared weights");
     uint64_t allocs_after_pre_plan = atomic_load(&velri_mock_async_control()->total_allocs);
     CHECK(allocs_after_pre_plan == allocs_after_dec_plan,
@@ -2589,12 +2588,9 @@ static velri_status w3_dummy_ext_validate(const velri_resolved_op *op, void *use
     (void)op; (void)user;
     return VELRI_OK;
 }
-static void w3_dummy_ext_exec_a(const velri_ext_host_exec_ctx *ctx, size_t wid, size_t nw) {
-    (void)ctx; (void)wid; (void)nw;
-}
-static void w3_dummy_ext_exec_b(const velri_ext_host_exec_ctx *ctx, size_t wid, size_t nw) {
-    (void)ctx; (void)wid; (void)nw;
-}
+typedef struct {
+    uint32_t tag;
+} w3_dummy_ext_provider;
 static bool w3_custom_linear_intercept(velri_builder *b, const char *w_name, const char *b_name,
                                        velri_tensor x_f32, velri_tensor out_or_none,
                                        size_t out_dim, bool is_tied, void *user,
@@ -2968,13 +2964,13 @@ static void test_wave3_core_and_slabs(void) {
         velri_ext_op_desc ed = {.name = "w3.test.op", .validate_op = w3_dummy_ext_validate};
         velri_ext_op_id eid = VELRI_EXT_OP_INVALID_ID;
         CHECK_OK(velri_context_register_ext_op(ctx, &ed, &eid), "w3 ext reg");
-        velri_ext_host_provider_v1 pa = {.exec = w3_dummy_ext_exec_a};
-        velri_ext_host_provider_v1 pb = {.exec = w3_dummy_ext_exec_b};
-        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pa, sizeof(pa)),
+        w3_dummy_ext_provider pa = {.tag = 1U};
+        w3_dummy_ext_provider pb = {.tag = 2U};
+        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pa, sizeof(pa)),
                  "w3 ext prov register");
-        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pa, sizeof(pa)),
+        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pa, sizeof(pa)),
                  "w3 ext prov idempotent");
-        CHECK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pb, sizeof(pb)) ==
+        CHECK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pb, sizeof(pb)) ==
                   VELRI_ERR_BUSY,
               "w3 ext prov conflict rejected");
     }
@@ -4152,67 +4148,6 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
 
 /* ---- Wave 5 Regression Tests: Multi-Tenant Pool, Affinity, F16 KV, Split-KV, Par-Softmax ---- */
 
-typedef struct {
-    atomic_uint *counts;
-    atomic_bool *scratch_ok;
-    uint32_t tag;
-} w5_pfor_ctx;
-
-static void w5_pfor_task(void *vctx, size_t task_id, size_t num_tasks) {
-    (void)num_tasks;
-    w5_pfor_ctx *c = (w5_pfor_ctx *)vctx;
-    uint8_t *sc = (uint8_t *)velri_pool_tls_scratch();
-    if (!sc || (((uintptr_t)sc) & 63U) != 0U) {
-        atomic_store_explicit(c->scratch_ok, false, memory_order_relaxed);
-    } else {
-        /* Write/read back a private pattern inside TLS scratch to catch cross-worker aliasing. */
-        uint32_t pat = (c->tag << 16U) ^ (uint32_t)task_id ^ 0xA5A5U;
-        uint32_t *w = (uint32_t *)sc;
-        w[0] = pat;
-        w[63] = ~pat;
-        if (w[0] != pat || w[63] != ~pat) {
-            atomic_store_explicit(c->scratch_ok, false, memory_order_relaxed);
-        }
-    }
-    atomic_fetch_add_explicit(&c->counts[task_id], 1U, memory_order_relaxed);
-}
-
-typedef struct {
-    velri_pool *pool;
-    uint32_t tid;
-    bool ok;
-} w5_mt_pool_arg;
-
-static void w5_mt_pool_thread(void *varg) {
-    w5_mt_pool_arg *a = (w5_mt_pool_arg *)varg;
-    enum { NTASKS = 37U };
-    atomic_uint counts[NTASKS];
-    atomic_bool scratch_ok = true;
-    a->ok = true;
-    velri_os_affinity_guard guard = {0};
-    velri_pool_batch_begin(a->pool, &guard);
-    for (uint32_t iter = 0U; iter < 25U; ++iter) {
-        for (uint32_t i = 0U; i < NTASKS; ++i) {
-            atomic_init(&counts[i], 0U);
-        }
-        w5_pfor_ctx pctx = {
-            .counts = counts,
-            .scratch_ok = &scratch_ok,
-            .tag = (a->tid << 8U) | iter,
-        };
-        velri_pool_parallel_for(a->pool, NTASKS, w5_pfor_task, &pctx);
-        for (uint32_t i = 0U; i < NTASKS; ++i) {
-            if (atomic_load_explicit(&counts[i], memory_order_relaxed) != 1U) {
-                a->ok = false;
-            }
-        }
-    }
-    velri_pool_batch_end(&guard);
-    if (!atomic_load_explicit(&scratch_ok, memory_order_relaxed)) {
-        a->ok = false;
-    }
-}
-
 /* Reference online softmax attention over token-major KV [cache_cap, n_kv_heads, head_dim]. */
 static void w5_ref_sdpa_f32(const float *q, const float *k_cache, const float *v_cache,
                             float *out, uint32_t n_heads, uint32_t n_kv_heads,
@@ -4505,43 +4440,8 @@ static void w5_mt_slot_thread(void *varg) {
 }
 
 static void test_wave5_pool_and_cpu(velri_context *ctx, velri_device_id cpu_dev, bool has_cpu) {
-    /* 1. Multi-tenant velri_pool affinity modes & concurrent work-stealing (runs even on zero-backend). */
-    {
-        velri_pool *p_none = nullptr;
-        CHECK_OK(velri_pool_create_ex(2U, VELRI_POOL_AFFINITY_NONE, &p_none), "w5 pool none");
-        CHECK(!velri_pool_is_pinned(p_none), "w5 affinity=none must not pin workers");
-        velri_pool_destroy(p_none);
-
-        velri_pool *p_bad = nullptr;
-        CHECK(velri_pool_create_ex(256U, VELRI_POOL_AFFINITY_REQUIRED, &p_bad) ==
-                  VELRI_ERR_UNSUPPORTED && !p_bad,
-              "w5 oversubscribed affinity=required rejected");
-
-        if (velri_os_pin_supported() && velri_os_available_physical_cores() >= 2U) {
-            velri_pool *p_req = nullptr;
-            CHECK_OK(velri_pool_create_ex(2U, VELRI_POOL_AFFINITY_REQUIRED, &p_req),
-                     "w5 affinity=required succeeds when physical cores >= 2");
-            CHECK(velri_pool_is_pinned(p_req), "w5 affinity=required pins workers");
-            velri_pool_destroy(p_req);
-        }
-
-        velri_pool *p_mt = nullptr;
-        CHECK_OK(velri_pool_create_ex(4U, VELRI_POOL_AFFINITY_AUTO, &p_mt), "w5 mt pool");
-        velri_os_thread *ths[4] = {0};
-        w5_mt_pool_arg args[4];
-        for (uint32_t i = 0U; i < 4U; ++i) {
-            args[i] = (w5_mt_pool_arg){.pool = p_mt, .tid = i, .ok = false};
-            CHECK(velri_os_thread_spawn(&ths[i], w5_mt_pool_thread, &args[i]), "w5 spawn pool th");
-        }
-        for (uint32_t i = 0U; i < 4U; ++i) {
-            velri_os_thread_join(ths[i]);
-            CHECK(args[i].ok, "w5 multi-tenant pool_parallel_for + TLS scratch exact");
-        }
-        velri_pool_destroy(p_mt);
-    }
-
+    /* Multi-tenant velri_pool contract lives in the CPU brick test (`tests/backend/test_cpu_pool.c`). */
     if (!has_cpu) {
-        printf("  [PASS] Wave 5A (multi-tenant velri_pool & affinity contract, zero-backend).\n");
         return;
     }
 

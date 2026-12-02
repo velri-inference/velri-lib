@@ -232,6 +232,7 @@ endif()
 
 set(_cpu_c_sources
     "${_cpu_dir}/cpu_caps.c"
+    "${_cpu_dir}/pool.c"
     "${_cpu_dir}/device.c"
     "${_cpu_dir}/memory.c"
     "${_cpu_dir}/pipeline.c"
@@ -239,8 +240,10 @@ set(_cpu_c_sources
     "${_cpu_dir}/ortho.c"
     "${_cpu_dir}/dispatch.c"
 )
-set_source_files_properties(${_cpu_c_sources} PROPERTIES INCLUDE_DIRECTORIES "${_cpu_dir}")
+set_source_files_properties(${_cpu_c_sources} PROPERTIES INCLUDE_DIRECTORIES "${_cpu_dir};${_cpu_dir}/include")
 list(APPEND VELRI_BACKEND_SOURCES ${_cpu_c_sources} ${VELRI_SLANG_CPU_OBJS})
+list(APPEND VELRI_BACKEND_PUBLIC_INCLUDES "${_cpu_dir}/include")
+install(DIRECTORY "${_cpu_dir}/include/velri_lib" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 list(APPEND VELRI_BACKEND_DEFS
     VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS}
 )
@@ -274,14 +277,21 @@ if(VELRI_X86_VARIANTS)
 endif()
 
 function(velri_backend_cpu_register_targets)
+    if(VELRI_LIB_BUILD_TESTS)
+        add_executable(test_cpu_pool "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/test_cpu_pool.c")
+        target_include_directories(test_cpu_pool PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu")
+        target_compile_options(test_cpu_pool PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(test_cpu_pool)
+        target_link_libraries(test_cpu_pool PRIVATE velri)
+        add_test(NAME cpu_pool COMMAND test_cpu_pool)
+    endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_slang_cpu "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_slang_cpu.c")
         target_include_directories(bench_slang_cpu PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang")
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu")
         target_compile_definitions(bench_slang_cpu PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
         target_compile_options(bench_slang_cpu PRIVATE ${VELRI_BASE_FLAGS})
         velri_strict_target(bench_slang_cpu)

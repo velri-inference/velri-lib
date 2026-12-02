@@ -1,5 +1,6 @@
 #include "backend.h"
 #include "cpu_constants.h"
+#include "math_constants.h"
 
 #include <math.h>
 #include <string.h>
@@ -302,7 +303,7 @@ static void worker_sdpa_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
     uint32_t causal_flags =
         (reg->raw.attr.sdpa.causal ? 1U : 0U) | (reg->raw.attr.sdpa.ring_kv ? 2U : 0U);
     uint32_t cache_cap = (uint32_t)reg->outputs[1].dims[0];
-    bool wide = velri_op_attn_is_wide(dk, dv);
+    bool wide = cpu_attn_is_wide(dk, dv);
     bool f16_kv = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
 
     const float *q = (const float *)velri_binding_cptr(&c->in_b[0]);
@@ -1545,7 +1546,7 @@ static velri_status dispatch_prepared_item(velri_backend_device *dev, const velr
                         .causal_flags = (reg->raw.attr.sdpa.causal ? 1U : 0U) |
                                         (reg->raw.attr.sdpa.ring_kv ? 2U : 0U),
                         .cache_cap = cache_cap,
-                        .wide = velri_op_attn_is_wide(dk, dv),
+                        .wide = cpu_attn_is_wide(dk, dv),
                         .f16_kv = (reg->outputs[1].dtype == VELRI_DTYPE_F16),
                     };
                     velri_pool_parallel_for(pool, (size_t)total_qh * (size_t)n_splits,

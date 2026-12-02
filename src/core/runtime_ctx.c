@@ -325,6 +325,46 @@ velri_status velri_context_device_caps(const velri_context *ctx, velri_device_id
     return VELRI_OK;
 }
 
+velri_status velri_context_device_caps_with_options(const velri_context *ctx,
+                                                    velri_device_id device_id,
+                                                    const velri_backend_option *opts,
+                                                    uint32_t num_opts,
+                                                    velri_device_caps *out_caps) {
+    if (!ctx || !out_caps || device_id >= ctx->num_devices || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_device_entry *de = &ctx->devices[device_id];
+    velri_device_caps caps = de->caps;
+    if (num_opts > 0U && de->vt && de->vt->apply_program_options) {
+        velri_backend_option stack_opts[32];
+        velri_backend_option *filtered = stack_opts;
+        if (num_opts > 32U) {
+            filtered = (velri_backend_option *)malloc((size_t)num_opts * sizeof(*filtered));
+            if (!filtered) {
+                return VELRI_ERR_NOMEM;
+            }
+        }
+        uint32_t n_filtered = 0U;
+        for (uint32_t i = 0U; i < num_opts; ++i) {
+            if (opts[i].backend_name && strcmp(opts[i].backend_name, de->vt->name) == 0) {
+                filtered[n_filtered++] = opts[i];
+            }
+        }
+        velri_status st = VELRI_OK;
+        if (n_filtered > 0U) {
+            st = de->vt->apply_program_options(de->dev, filtered, n_filtered, &caps);
+        }
+        if (filtered != stack_opts) {
+            free(filtered);
+        }
+        if (st != VELRI_OK) {
+            return st;
+        }
+    }
+    *out_caps = caps;
+    return VELRI_OK;
+}
+
 velri_status velri_context_find_device(const velri_context *ctx, const char *backend_name,
                                        uint32_t local_index, velri_device_id *out_device_id) {
     if (!ctx || !backend_name || !out_device_id) {

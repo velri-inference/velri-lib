@@ -183,6 +183,10 @@ static void release_weight_uva_handles(velri_plan *plan, velri_plan_weight_bindi
             wb->uva_imported[d] = false;
         }
     }
+    if (wb->promoted_host_mem) {
+        velri_os_aligned_free(wb->promoted_host_mem);
+        wb->promoted_host_mem = nullptr;
+    }
 }
 
 velri_status velri_plan_attach_weight_uva(velri_plan *owner, uint32_t storage_id,
@@ -211,6 +215,33 @@ velri_status velri_plan_attach_weight_uva(velri_plan *owner, uint32_t storage_id
                 wb->uva_offsets[d] = base_off;
                 wb->uva_imported[d] = true;
                 continue;
+            }
+            /* Some host-import backends reject read-only file-backed mmaps or unaligned buffers.
+             * Promote once to a page-aligned anonymous RW host buffer and retry zero-copy import. */
+            if (!wb->promoted_host_mem) {
+                size_t align = 4096U;
+                if (de->caps.host_ptr_import_align > align &&
+                    velri_is_pow2(de->caps.host_ptr_import_align)) {
+                    align = de->caps.host_ptr_import_align;
+                }
+                size_t alloc_bytes = 0U;
+                if (!velri_align_up_overflow(ps->byte_size, align, &alloc_bytes)) {
+                    void *promoted = velri_os_aligned_alloc(align, alloc_bytes);
+                    if (promoted) {
+                        memcpy(promoted, wb->host_ptr, ps->byte_size);
+                        ist = de->vt->import_host_ptr(de->dev, promoted, ps->byte_size, true,
+                                                      &handle, &base_off);
+                        if (ist == VELRI_OK && handle) {
+                            wb->promoted_host_mem = promoted;
+                            wb->host_ptr = promoted;
+                            wb->uva_handles[d] = handle;
+                            wb->uva_offsets[d] = base_off;
+                            wb->uva_imported[d] = true;
+                            continue;
+                        }
+                        velri_os_aligned_free(promoted);
+                    }
+                }
             }
         }
         if (!allow_alloc_fallback) {
@@ -253,20 +284,17 @@ bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id 
     return false;
 }
 
-bool velri_plan_weight_wants_dma_uva(const velri_plan *plan, velri_storage_id storage_id) {
+bool velri_plan_weight_is_borrowed(const velri_plan *plan, velri_storage_id storage_id) {
     const velri_plan *owner = nullptr;
     uint32_t widx = 0U;
     if (!plan || !plan->ctx || !resolve_weight_owner(plan, storage_id, &owner, &widx) ||
-        !owner->storages) {
+        !owner->storages || !owner->weight_bindings) {
         return false;
     }
-    uint32_t mask = owner->storages[widx].dma_uva_peer_mask | owner->storages[widx].uva_peer_mask;
-    for (uint32_t d = 0U; d < owner->ctx->num_devices && d < 32U; ++d) {
-        if (((mask >> d) & 1U) != 0U && owner->ctx->devices[d].caps.supports_host_ptr_import) {
-            return true;
-        }
-    }
-    return false;
+    const velri_plan_storage *ps = &owner->storages[widx];
+    const velri_plan_weight_binding *wb = &owner->weight_bindings[widx];
+    return wb->is_bound && owner->ctx->devices[ps->device_id].caps.is_host_memory &&
+           wb->host_ptr != nullptr && !wb->packed_mem && !wb->promoted_host_mem;
 }
 
 static velri_status bind_host_weight_uva_tail(velri_plan *plan, velri_storage_id storage_id,

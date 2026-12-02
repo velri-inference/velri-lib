@@ -65,7 +65,7 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
         return VELRI_ERR_INVALID;
     }
 
-    bool allow_cpu_fallback = opts ? opts->allow_cpu_fallback : false;
+    bool allow_host_fallback = opts ? opts->allow_host_fallback : false;
     bool dry_run = (flags & VELRI_PLAN_DRY_RUN) != 0U;
     velri_plan *share_owner = nullptr;
     if (opts && opts->share_weights_from) {
@@ -97,7 +97,7 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
     velri_status st = init_user_storages(&pb, graph, share_owner == nullptr);
     /* Lower graph BEFORE allocating GPU weight slabs so invalid/unsupported graphs fail with 0 B allocs. */
     if (st == VELRI_OK) {
-        st = velri_plan_lower_graph(&pb, graph, allow_cpu_fallback);
+        st = velri_plan_lower_graph(&pb, graph, allow_host_fallback);
     }
     if (st == VELRI_OK) {
         st = velri_plan_pack_weight_slabs(plan, !dry_run && share_owner == nullptr);
@@ -172,6 +172,8 @@ void velri_plan_release(velri_plan *plan) {
                         plan->weight_bindings[i].uva_handles[d] = nullptr;
                     }
                 }
+                velri_os_aligned_free(plan->weight_bindings[i].promoted_host_mem);
+                plan->weight_bindings[i].promoted_host_mem = nullptr;
             }
             for (uint32_t d = 0U; d < plan->ctx->num_devices; ++d) {
                 velri_device_entry *de = &plan->ctx->devices[d];

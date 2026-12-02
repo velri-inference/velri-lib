@@ -5,7 +5,9 @@
 #define VK_NO_PROTOTYPES
 #endif
 
-#include "core_internal.h"
+#include "os.h"
+#include "velri_lib/backend_util.h"
+#include "velri_lib/backend_vulkan_ext.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -33,6 +35,7 @@ enum {
     VK_MAX_PC_BYTES               = 128U,
     VK_MAX_DISPATCH_STAGES        = 4U,
     VK_MIN_BUF_ALIGN_BYTES        = 16U,
+    VK_ATTN_FAST_HEAD_DIM         = 256U,
     VK_GEMM_F32_SMEM_BYTES        = 2U * 2U * 8U * 33U * 16U, /* 16896 B */
     VK_COOPMAT_128_SMEM_BYTES     = 2U * 128U * 5U * 16U,     /* 20480 B */
     VK_DEFAULT_TARGET_WGS         = 140U,
@@ -55,6 +58,10 @@ enum {
     VK_SUBALLOC_HOST_BLOCK_BYTES  = 8U * 1024U * 1024U,
     VK_SUBALLOC_BAR_BLOCK_BYTES   = 4U * 1024U * 1024U
 };
+
+static inline bool vk_attn_is_wide(uint32_t dk, uint32_t dv) {
+    return dk > VK_ATTN_FAST_HEAD_DIM || dv > VK_ATTN_FAST_HEAD_DIM;
+}
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
 
@@ -350,6 +357,7 @@ typedef struct {
     VkBuffer indirect_buf;
     VkDeviceSize indirect_offset;
     bool is_indirect;
+    bool no_barrier_before; /* Skip intra-item compute barrier before this stage (e.g. mutually exclusive indirect dispatches). */
     uint32_t pc_size;
     alignas(8) uint8_t pc[VK_MAX_PC_BYTES];
 } vk_dispatch_stage;
@@ -363,6 +371,7 @@ static inline void set_dispatch_stage(vk_dispatch_stage *st, VkPipeline pipe, co
     st->indirect_buf = VK_NULL_HANDLE;
     st->indirect_offset = 0U;
     st->is_indirect = false;
+    st->no_barrier_before = false;
     st->pc_size = (uint32_t)pc_size;
     memcpy(st->pc, pc, pc_size);
 }
@@ -378,6 +387,7 @@ static inline void set_indirect_dispatch_stage(vk_dispatch_stage *st, VkPipeline
     st->indirect_buf = indirect_buf;
     st->indirect_offset = indirect_offset;
     st->is_indirect = true;
+    st->no_barrier_before = false;
     st->pc_size = (uint32_t)pc_size;
     memcpy(st->pc, pc, pc_size);
 }
@@ -859,6 +869,43 @@ bool velri_vk_parse_axpby_add_inplace(const velri_submit_item *it, bool allow_co
                                       vk_axpby_info *out);
 bool velri_vk_parse_half_rope_f32(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
                                   bool require_inplace, vk_rope_info *out);
+typedef struct {
+    uint64_t in_norm_w, post_norm_w;
+    uint64_t qw, kw, vw, ow;
+    uint64_t q_scale, k_scale, v_scale, o_scale;
+    uint64_t q_bias, k_bias, v_bias, o_bias;
+    uint64_t gate_w, up_w, down_w;
+    uint64_t gate_scale, up_scale, down_scale;
+    uint64_t gate_bias, up_bias, down_bias;
+    uint64_t q_buf, attn_out, mlp_buf;
+    uint64_t k_cache, v_cache;
+    uint64_t cos_tbl, sin_tbl;
+    uint32_t k_head_stride, k_row_stride;
+    uint32_t v_head_stride, v_row_stride;
+    uint32_t sliding_window, causal_flags, layer_flags, max_ctx;
+    float clamp_limit, in_eps, post_eps, attn_scale;
+} vk_fast_w8_layer_info;
+
+typedef struct {
+    uint64_t token_ids, embed_w, x;
+    uint64_t final_norm_w, lm_head_w, lm_head_scale, lm_head_bias, logits;
+    uint32_t dim, q_dim, kv_dim, ff, vocab_size;
+    uint32_t n_heads, n_kv_heads, head_dim, half_rot_dim;
+    uint32_t embed_dtype, embed_stride, model_flags, lm_head_stride16;
+    float final_eps, embed_scale;
+} vk_fast_w8_model_info;
+
+typedef struct {
+    vk_fast_w8_model_info md;
+    vk_fast_w8_layer_info *layers; /* Caller frees via free() when match returns true. */
+    uint32_t n_layers;
+    bool kv_is_f16;
+    bool use_private_x;
+} vk_fast_w8_match;
+
+bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
+                                     const velri_submit_item *items, uint32_t count,
+                                     vk_fast_w8_match *out);
 void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
                                     const velri_lifetime_step *steps, uint32_t num_steps,
                                     uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
@@ -961,10 +1008,17 @@ void velri_vk_fill_splitkv_reduce_stage(VkPipeline pipe, uint64_t partials, uint
                                         VkDeviceSize ind_off, vk_dispatch_stage *out);
 void velri_vk_record_shared_host_barrier(velri_backend_device *dev, VkCommandBuffer cmd,
                                          const velri_submit_item *items, uint32_t count);
-velri_status velri_vk_encode_item(velri_backend_device *dev, const velri_submit_item *item,
-                                  uint64_t step_params_bda, bool allow_splitk, uint64_t splitk_bda,
-                                  size_t splitk_cap, bool skip_kv_append,
-                                  vk_encoded_dispatch *out);
+typedef velri_status (*vk_encode_item_override_fn)(void *ctx, uint32_t item_idx,
+                                                   const velri_submit_item *item,
+                                                   bool skip_kv_append, bool *out_handled,
+                                                   vk_encoded_dispatch *out_enc);
+velri_status velri_vk_encode_batch_ex(velri_backend_device *dev, const velri_submit_item *items,
+                                      uint32_t count, uint64_t step_params_bda, bool allow_splitk,
+                                      bool reject_wanted_splitk, uint64_t splitk_bda,
+                                      size_t splitk_cap, vk_arg_writer *args_w,
+                                      vk_encode_item_override_fn override_fn, void *override_ctx,
+                                      vk_encoded_dispatch *out_enc, uint32_t *out_num_enc,
+                                      size_t *out_max_splitk);
 velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
                                    uint32_t count, uint64_t step_params_bda, bool allow_splitk,
                                    uint64_t splitk_bda, size_t splitk_cap, vk_arg_writer *args_w,
@@ -972,6 +1026,11 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
                                    size_t *out_max_splitk);
 void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
                            const vk_dispatch_stage *ds);
+void velri_vk_record_encoded_dispatches_ex(velri_backend_device *dev, VkCommandBuffer cmd,
+                                           const velri_submit_item *items, uint32_t num_items,
+                                           const vk_encoded_dispatch *enc, uint32_t num_enc,
+                                           uint64_t splitk_bda, size_t splitk_cap,
+                                           bool skip_initial_barrier);
 void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuffer cmd,
                                         const velri_submit_item *items, uint32_t num_items,
                                         const vk_encoded_dispatch *enc, uint32_t num_enc,

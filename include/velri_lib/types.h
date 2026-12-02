@@ -90,6 +90,11 @@ static inline velri_linear_desc velri_desc_w8a8_f32(void) {
     };
 }
 
+enum {
+    VELRI_OP_MAX_INPUTS = 6,
+    VELRI_OP_MAX_OUTPUTS = 3
+};
+
 /* Query element storage size in bytes (returns 0 for unknown enum values). */
 size_t velri_dtype_bytes(velri_dtype dtype);
 

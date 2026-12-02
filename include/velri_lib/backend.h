@@ -23,8 +23,6 @@
 enum {
     VELRI_MAX_RANK = 4,
     VELRI_INVALID_ID = 0xFFFFFFFFU,
-    VELRI_OP_MAX_INPUTS = 6,
-    VELRI_OP_MAX_OUTPUTS = 3,
     VELRI_ATTN_MAX_HEAD_DIM = 2048
 };
 
@@ -410,6 +408,9 @@ typedef struct velri_backend_vtable {
     velri_status (*open_device)(uint32_t local_index, const velri_backend_option *opts,
                                 uint32_t num_opts, velri_backend_device **out_dev);
     velri_status (*query_caps)(const velri_backend_device *dev, velri_device_caps *out_caps);
+    velri_status (*apply_program_options)(const velri_backend_device *dev,
+                                          const velri_backend_option *opts, uint32_t num_opts,
+                                          velri_device_caps *io_caps); /* opt */
     void (*close_device)(velri_backend_device *dev);
 
     /* 3. Memory & Optional Native Weight Packing */
@@ -509,6 +510,11 @@ bool velri_backend_option_compatible(const char *backend_name, const char *key,
 uint32_t velri_context_device_count(const velri_context *ctx);
 velri_status velri_context_device_caps(const velri_context *ctx, velri_device_id device_id,
                                        velri_device_caps *out_caps);
+velri_status velri_context_device_caps_with_options(const velri_context *ctx,
+                                                    velri_device_id device_id,
+                                                    const velri_backend_option *opts,
+                                                    uint32_t num_opts,
+                                                    velri_device_caps *out_caps);
 velri_status velri_context_find_device(const velri_context *ctx, const char *backend_name,
                                        uint32_t local_index, velri_device_id *out_device_id);
 

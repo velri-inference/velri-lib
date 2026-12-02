@@ -25,7 +25,7 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan);
 
 /* `src/plan/lowering.c` */
 velri_status velri_plan_lower_graph(velri_plan_builder *pb, const velri_graph *graph,
-                                    bool allow_cpu_fallback);
+                                    bool allow_host_fallback);
 
 /* `src/plan/schedule.c` */
 velri_status velri_plan_pack_scratch_arenas(velri_plan *plan);

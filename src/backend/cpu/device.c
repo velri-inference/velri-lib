@@ -314,6 +314,26 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     return VELRI_OK;
 }
 
+static velri_status cpu_apply_program_options(const velri_backend_device *dev,
+                                              const velri_backend_option *opts, uint32_t num_opts,
+                                              velri_device_caps *io_caps) {
+    (void)dev;
+    if (!io_caps || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    cpu_device_opts cfg = {.prefill_chunk = 0U};
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        velri_status st = cpu_parse_option(opts[i].key, opts[i].value, &cfg, nullptr, 0U);
+        if (st != VELRI_OK) {
+            return st;
+        }
+    }
+    if (cfg.prefill_chunk > 0U) {
+        io_caps->preferred_prefill_chunk = cfg.prefill_chunk;
+    }
+    return VELRI_OK;
+}
+
 static void cpu_close_device(velri_backend_device *dev) {
     cpu_free_device_resources(dev);
 }
@@ -359,6 +379,7 @@ static const velri_backend_vtable g_cpu_vtable = {
     .enumerate_devices = cpu_enumerate_devices,
     .open_device = cpu_open_device,
     .query_caps = cpu_query_caps,
+    .apply_program_options = cpu_apply_program_options,
     .close_device = cpu_close_device,
     .alloc = velri_cpu_alloc,
     .free = velri_cpu_free,

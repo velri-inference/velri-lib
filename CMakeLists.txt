@@ -85,6 +85,7 @@ include(cmake/slang_common.cmake)
 # Load each requested Lego backend brick symmetrically from src/backend/<name>/CMakeLists.txt.
 set(VELRI_BACKEND_SOURCES)
 set(VELRI_BACKEND_INCLUDES)
+set(VELRI_BACKEND_PUBLIC_INCLUDES)
 set(VELRI_BACKEND_DEFS)
 set(VELRI_BACKEND_TEST_DEFS)
 set(VELRI_BACKEND_OBJECT_TARGETS)
@@ -129,7 +130,6 @@ endif()
 
 set(VELRI_SOURCES
     ${VELRI_PLATFORM_OS_SRC}
-    src/platform/pool.c
     src/core/tensor.c
     src/core/runtime_ctx.c
     src/ops/registry.c
@@ -159,9 +159,13 @@ set_target_properties(velri PROPERTIES
     EXPORT_NAME velri
     POSITION_INDEPENDENT_CODE ON
 )
+set(_velri_pub_build_incs "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+foreach(_pinc IN LISTS VELRI_BACKEND_PUBLIC_INCLUDES)
+    list(APPEND _velri_pub_build_incs "$<BUILD_INTERFACE:${_pinc}>")
+endforeach()
 target_include_directories(velri
     PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        ${_velri_pub_build_incs}
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"

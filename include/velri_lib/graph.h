@@ -68,7 +68,7 @@ typedef struct {
 } velri_memory_report;
 
 typedef struct {
-    bool allow_cpu_fallback;        /* Default false: unsupported op on chosen device returns UNSUPPORTED */
+    bool allow_host_fallback;       /* Default false: unsupported op on chosen device returns UNSUPPORTED */
     velri_plan *share_weights_from; /* Optional: share immutable WEIGHT slabs & host bindings from
                                      * an existing plan on the same context (0 duplicate weight memory
                                      * across dual prefill/decode plans with matching weight layout). */
@@ -112,7 +112,8 @@ bool velri_plan_weight_is_packed(const velri_plan *plan, velri_storage_id storag
 
 /* True when a host-memory weight was zero-copy imported into an accelerator address space (UVA). */
 bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id storage_id);
-bool velri_plan_weight_wants_dma_uva(const velri_plan *plan, velri_storage_id storage_id);
+/* True when the plan still borrows the caller's bound `host_ptr` (false if off-host, packed, or copied). */
+bool velri_plan_weight_is_borrowed(const velri_plan *plan, velri_storage_id storage_id);
 
 velri_status velri_plan_memory_report(const velri_plan *plan, velri_memory_report *out_report);
 uint32_t velri_plan_launch_step_count(const velri_plan *plan);

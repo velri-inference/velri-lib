@@ -828,7 +828,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     uint32_t dv = velri_region_sdpa_dv(reg);
     const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;
     out_plan->pipe_id = f16 ? PIPE_KV_APPEND_F16KV : PIPE_KV_APPEND_F32;
-    if (!velri_op_attn_is_wide(dk, dv)) {
+    if (!vk_attn_is_wide(dk, dv)) {
         out_plan->stage2_decode_pipe_id =
             f16 ? PIPE_ATTENTION_DECODE_F16KV : PIPE_ATTENTION_DECODE_F32;
         out_plan->stage2_prefill_pipe_id =
@@ -980,7 +980,7 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
     const uint32_t rows = (uint32_t)reg->inputs[0].dims[0];
     const bool may_decode = (rows == 1U);
 
-    if (!velri_op_attn_is_wide(reg->raw.attr.sdpa.head_dim_k, velri_region_sdpa_dv(reg))) {
+    if (!vk_attn_is_wide(reg->raw.attr.sdpa.head_dim_k, velri_region_sdpa_dv(reg))) {
         out_ids[n++] = f16 ? PIPE_ATTENTION_PAGED_F16KV : PIPE_ATTENTION_PAGED_F32;
     }
     if (velri_vk_splitkv_limit(dev, reg) == 64U) {
