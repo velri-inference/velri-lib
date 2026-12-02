@@ -285,16 +285,28 @@ static double bench_linear_sec(velri_context *ctx, velri_device_id dev, velri_li
     check_ok(velri_graph_create(&g), "g");
     velri_storage_id sx = 0U, sy = 0U, sxs = 0U, sws = 0U;
     velri_storage_id *sw = (velri_storage_id *)xcalloc(ring_len, sizeof(*sw));
-    velri_storage_desc dx = {VELRI_STORAGE_INPUT, d.x_dtype, rows * k * xb, 64U, dev};
-    velri_storage_desc dy = {VELRI_STORAGE_OUTPUT, d.y_dtype, rows * m * yb, 64U, dev};
+    velri_storage_desc dx = {
+        .kind = VELRI_STORAGE_INPUT, .dtype = d.x_dtype, .byte_size = rows * k * xb,
+        .align = 64U, .device_id = dev,
+    };
+    velri_storage_desc dy = {
+        .kind = VELRI_STORAGE_OUTPUT, .dtype = d.y_dtype, .byte_size = rows * m * yb,
+        .align = 64U, .device_id = dev,
+    };
     check_ok(velri_graph_add_storage(g, &dx, &sx), "sx");
     check_ok(velri_graph_add_storage(g, &dy, &sy), "sy");
     if (d.has_x_scale) {
-        velri_storage_desc dxs = {VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * sizeof(float), 64U, dev};
+        velri_storage_desc dxs = {
+            .kind = VELRI_STORAGE_INPUT, .dtype = VELRI_DTYPE_F32,
+            .byte_size = rows * sizeof(float), .align = 64U, .device_id = dev,
+        };
         check_ok(velri_graph_add_storage(g, &dxs, &sxs), "sxs");
     }
     if (d.has_w_scale) {
-        velri_storage_desc dws = {VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m * sizeof(float), 64U, dev};
+        velri_storage_desc dws = {
+            .kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_F32,
+            .byte_size = m * sizeof(float), .align = 64U, .device_id = dev,
+        };
         check_ok(velri_graph_add_storage(g, &dws, &sws), "sws");
     }
 
@@ -315,7 +327,10 @@ static double bench_linear_sec(velri_context *ctx, velri_device_id dev, velri_li
     }
 
     for (size_t r = 0; r < ring_len; ++r) {
-        velri_storage_desc dw = {VELRI_STORAGE_WEIGHT, d.w_dtype, m * k * wb, 64U, dev};
+        velri_storage_desc dw = {
+            .kind = VELRI_STORAGE_WEIGHT, .dtype = d.w_dtype, .byte_size = m * k * wb,
+            .align = 64U, .device_id = dev,
+        };
         check_ok(velri_graph_add_storage(g, &dw, &sw[r]), "sw");
         velri_tensor_view vwt;
         velri_view_id vw = 0U;

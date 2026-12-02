@@ -329,17 +329,32 @@ static double bench_vk_linear_ms(velri_context *ctx, velri_device_id dev, velri_
     velri_storage_id sw[3];
     velri_view_id vw[3];
     if (!weights || weights > sizeof(sw) / sizeof(sw[0]) || batch_reps % weights) abort();
-    velri_storage_desc dx = {VELRI_STORAGE_WEIGHT, d.x_dtype, rows * k * xb, 256U, dev};
-    velri_storage_desc dw = {VELRI_STORAGE_WEIGHT, d.w_dtype, m * k * wb, 256U, dev};
-    velri_storage_desc dy = {VELRI_STORAGE_STATE, d.y_dtype, rows * m * yb, 256U, dev};
+    velri_storage_desc dx = {
+        .kind = VELRI_STORAGE_WEIGHT, .dtype = d.x_dtype, .byte_size = rows * k * xb,
+        .align = 256U, .device_id = dev,
+    };
+    velri_storage_desc dw = {
+        .kind = VELRI_STORAGE_WEIGHT, .dtype = d.w_dtype, .byte_size = m * k * wb,
+        .align = 256U, .device_id = dev,
+    };
+    velri_storage_desc dy = {
+        .kind = VELRI_STORAGE_STATE, .dtype = d.y_dtype, .byte_size = rows * m * yb,
+        .align = 256U, .device_id = dev,
+    };
     check_ok(velri_graph_add_storage(g, &dx, &sx), "sx");
     check_ok(velri_graph_add_storage(g, &dy, &sy), "sy");
     if (d.has_x_scale) {
-        velri_storage_desc dxs = {VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, rows * sizeof(float), 256U, dev};
+        velri_storage_desc dxs = {
+            .kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_F32,
+            .byte_size = rows * sizeof(float), .align = 256U, .device_id = dev,
+        };
         check_ok(velri_graph_add_storage(g, &dxs, &sxs), "sxs");
     }
     if (d.has_w_scale) {
-        velri_storage_desc dws = {VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, m * sizeof(float), 256U, dev};
+        velri_storage_desc dws = {
+            .kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_F32,
+            .byte_size = m * sizeof(float), .align = 256U, .device_id = dev,
+        };
         check_ok(velri_graph_add_storage(g, &dws, &sws), "sws");
     }
 

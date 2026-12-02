@@ -4051,7 +4051,7 @@ int main(void) {
         const char *vars[3] = {"base", "avx2", "avx512"};
         const char *vnames[3] = {"cpu:base", "cpu:avx2", "cpu:avx512"};
         size_t nvars = 1U;
-#if VELRI_X86_VARIANTS
+#if defined(VELRI_X86_VARIANTS) && VELRI_X86_VARIANTS
         nvars = 3U;
 #endif
         const char *cpu_only[1] = {"cpu"};

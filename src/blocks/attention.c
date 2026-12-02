@@ -114,7 +114,8 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
      *
      * Backends implementing `prepare_region` (e.g. FlashAttention / Split-KV) collapse
      * [first_node..last_node] BEFORE scratch packing, allocating 0 B for `scores`. Backends
-     * implementing only the 15 pure MatOps execute the graph directly with zero extra code. */
+     * implementing the 15 pure MatOps execute the graph directly with zero extra code
+     * (`VELRI_OP_CUSTOM` is only needed for registered extension ops). */
     const size_t max_t = q.dims[0];
     const float eff_scale = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim_k));
 

@@ -12,10 +12,11 @@ else()
     set(VELRI_LIB_TESTS_DEFAULT OFF)
 endif()
 option(VELRI_LIB_BUILD_TESTS "Build Velri-lib's correctness and contract test suites" ${VELRI_LIB_TESTS_DEFAULT})
-option(VELRI_BUILD_BENCHMARKS "Build CPU and Vulkan roofline benchmark tools" OFF)
-option(VELRI_CPU_MULTIVERSION "Build x86-64 AVX2 and AVX-512 AOT variants from the single Slang source" ON)
-option(VELRI_SANITIZE "Enable address and undefined-behavior sanitizers" OFF)
+option(VELRI_BUILD_BENCHMARKS "Build backend roofline benchmark tools" OFF)
 option(VELRI_ENABLE_VULKAN "Convenience toggle adding 'vulkan' to default VELRI_BACKENDS" OFF)
+
+# Shared strict C23 warning, -Werror, and sanitizer target helper.
+include(cmake/velri_strict.cmake)
 
 # Modular Lego backend list: supports "", "cpu", "vulkan", "cpu;vulkan", or any future brick under src/backend/<name>/
 if(NOT DEFINED VELRI_BACKENDS)
@@ -58,7 +59,6 @@ else()
     endif()
 endif()
 
-set(VELRI_X86_VARIANTS 0)
 set(VELRI_BASE_FLAGS)
 check_c_source_compiles("
 #if !defined(__x86_64__) && !defined(_M_X64)
@@ -77,30 +77,7 @@ if(VELRI_TARGET_X86_64)
     if(NOT VELRI_MSVC_FRONTEND AND NOT ANDROID)
         set(VELRI_BASE_FLAGS -march=x86-64)
     endif()
-    if(VELRI_CPU_MULTIVERSION)
-        set(VELRI_X86_VARIANTS 1)
-    endif()
 endif()
-
-function(velri_strict_target target)
-    if(VELRI_MSVC_FRONTEND)
-        target_compile_options(${target} PRIVATE /W4 /fp:precise /std:clatest)
-        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
-        if(VELRI_SANITIZE)
-            target_compile_options(${target} PRIVATE -fsanitize=address)
-            target_link_options(${target} PUBLIC -fsanitize=address)
-        endif()
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -fno-fast-math)
-        if(VELRI_WINDOWS_MSVC_ABI)
-            target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
-        endif()
-        if(VELRI_SANITIZE)
-            target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(${target} PUBLIC -fsanitize=address,undefined)
-        endif()
-    endif()
-endfunction()
 
 # Shared Slang math discovery (slangc is only required if a selected backend brick requests it).
 include(cmake/slang_common.cmake)
@@ -109,9 +86,9 @@ include(cmake/slang_common.cmake)
 set(VELRI_BACKEND_SOURCES)
 set(VELRI_BACKEND_INCLUDES)
 set(VELRI_BACKEND_DEFS)
+set(VELRI_BACKEND_TEST_DEFS)
 set(VELRI_BACKEND_OBJECT_TARGETS)
-set(VELRI_HAS_BACKEND_CPU FALSE)
-set(VELRI_HAS_BACKEND_VULKAN FALSE)
+set(VELRI_ENABLED_BACKENDS)
 
 set(_be_decls "")
 set(_be_entries "")
@@ -127,6 +104,7 @@ foreach(_be IN LISTS VELRI_BACKENDS)
         message(FATAL_ERROR "Unknown Velri-lib backend brick '${_be}' (missing ${_be_cmake})")
     endif()
     include("${_be_cmake}")
+    list(APPEND VELRI_ENABLED_BACKENDS "${_be}")
     string(APPEND _be_decls "extern const velri_backend_vtable *velri_backend_${_be}_vtable(void);\n")
     string(APPEND _be_entries "    velri_backend_${_be}_vtable,\n")
 endforeach()
@@ -177,7 +155,6 @@ set(VELRI_SOURCES
 
 add_library(velri STATIC ${VELRI_SOURCES})
 add_library(VelriLib::velri ALIAS velri)
-add_library(VelriLib::core ALIAS velri)
 set_target_properties(velri PROPERTIES
     EXPORT_NAME velri
     POSITION_INDEPENDENT_CODE ON
@@ -240,11 +217,12 @@ if(VELRI_LIB_BUILD_TESTS)
     target_link_libraries(test_core_contract PRIVATE velri velri_typed_reference)
     add_test(NAME core_contract COMMAND test_core_contract)
 
-    if(VELRI_HAS_BACKEND_CPU OR VELRI_HAS_BACKEND_VULKAN)
+    if(VELRI_ENABLED_BACKENDS)
         add_executable(test_kernels tests/test_kernels.c tests/guard_buffer.c)
         target_include_directories(test_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-        target_compile_definitions(test_kernels PRIVATE
-            VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
+        if(VELRI_BACKEND_TEST_DEFS)
+            target_compile_definitions(test_kernels PRIVATE ${VELRI_BACKEND_TEST_DEFS})
+        endif()
         target_compile_options(test_kernels PRIVATE ${VELRI_BASE_FLAGS})
         velri_strict_target(test_kernels)
         target_link_libraries(test_kernels PRIVATE velri velri_typed_reference)
@@ -252,35 +230,20 @@ if(VELRI_LIB_BUILD_TESTS)
     endif()
 endif()
 
-# Optional Benchmark Tools (excluded from production library & default test builds)
-if(VELRI_BUILD_BENCHMARKS)
-    if(VELRI_HAS_BACKEND_CPU)
-        add_executable(bench_slang_cpu tools/bench_slang_cpu.c)
-        target_include_directories(bench_slang_cpu PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops")
-        target_compile_definitions(bench_slang_cpu PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
-        target_compile_options(bench_slang_cpu PRIVATE ${VELRI_BASE_FLAGS})
-        velri_strict_target(bench_slang_cpu)
-        target_link_libraries(bench_slang_cpu PRIVATE velri velri_typed_reference)
+# Let each enabled backend brick register its own optional tests/tools symmetrically.
+foreach(_be IN LISTS VELRI_ENABLED_BACKENDS)
+    if(COMMAND "velri_backend_${_be}_register_targets")
+        cmake_language(CALL "velri_backend_${_be}_register_targets")
     endif()
+endforeach()
 
-    if(VELRI_HAS_BACKEND_VULKAN)
-        add_executable(bench_vulkan tools/bench_vulkan.c "${VELRI_VK_CEILING_HEADER}")
-        target_include_directories(bench_vulkan PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
-            "${VELRI_VK_GEN_DIR}"
-            "${VELRI_VULKAN_INCLUDE_DIR}"
-        )
-        target_compile_options(bench_vulkan PRIVATE ${VELRI_BASE_FLAGS})
-        velri_strict_target(bench_vulkan)
-        target_link_libraries(bench_vulkan PRIVATE velri velri_typed_reference)
-    endif()
+if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(VELRI_LIB_BACKENDS "${VELRI_ENABLED_BACKENDS}" PARENT_SCOPE)
+    set(VELRI_EMBED_SPV_SCRIPT "${VELRI_EMBED_SPV_SCRIPT}" PARENT_SCOPE)
+    set(VELRI_SPIRV_SLANGC_FLAGS "${VELRI_SPIRV_SLANGC_FLAGS}" PARENT_SCOPE)
 endif()
 
-# Install CMake package exporting VelriLib::velri (+ VelriLib::core compatibility alias)
+# Install CMake package exporting VelriLib::velri and shared CMake helpers.
 include(CMakePackageConfigHelpers)
 install(TARGETS velri EXPORT VelriLibTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
@@ -294,4 +257,7 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfigVers
     VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfigVersion.cmake"
+              cmake/velri_strict.cmake
+              cmake/slang_common.cmake
+              cmake/embed_spv.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)

@@ -20,7 +20,7 @@ endif()
 if(NOT VELRI_VULKAN_INCLUDE_DIR)
     message(FATAL_ERROR "Vulkan backend brick requires Vulkan-Headers (vulkan/vulkan.h)")
 endif()
-find_program(VELRI_SPIRV_VAL NAMES spirv-val NO_CMAKE_FIND_ROOT_PATH)
+velri_find_spirv_val()
 
 set(_vk_deps
     ${VELRI_SLANG_MATH_DEPS}
@@ -83,7 +83,7 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
             OUTPUT "${_spv}" ${_reflect_output}
             COMMAND "${VELRI_SLANGC}" "${_src_path}"
                 -I "${VELRI_SLANG_MATH_DIR}" -I "${_vk_kernels}" -I "${_vk_kernels}/fused"
-                -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3
+                ${VELRI_SPIRV_SLANGC_FLAGS}
                 ${_extra_caps} ${_reflect_args}
                 -entry "${_slang_entry}" -stage compute -o "${_spv}"
             ${_val_cmd}
@@ -102,8 +102,8 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
             "-DINPUT_DIR=${spv_dir}"
             "-DOUTPUT_HEADER=${header_path}"
             "-DENTRY_LIST=${_entry_list_arg}"
-            -P "${_vk_dir}/cmake/embed_spv.cmake"
-        DEPENDS ${_spvs} "${_vk_dir}/cmake/embed_spv.cmake"
+            -P "${VELRI_EMBED_SPV_SCRIPT}"
+        DEPENDS ${_spvs} "${VELRI_EMBED_SPV_SCRIPT}"
         COMMENT "Embedding SPIR-V shaders -> ${header_path}"
         VERBATIM
     )
@@ -228,4 +228,18 @@ list(APPEND VELRI_BACKEND_SOURCES
     "${VELRI_VK_ABI_HEADER}"
 )
 set(VELRI_VK_GEN_DIR "${_vk_gen}")
-set(VELRI_HAS_BACKEND_VULKAN TRUE)
+
+function(velri_backend_vulkan_register_targets)
+    if(VELRI_BUILD_BENCHMARKS)
+        add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"
+            "${VELRI_VK_CEILING_HEADER}")
+        target_include_directories(bench_vulkan PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${VELRI_VK_GEN_DIR}"
+            "${VELRI_VULKAN_INCLUDE_DIR}"
+        )
+        target_compile_options(bench_vulkan PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(bench_vulkan)
+        target_link_libraries(bench_vulkan PRIVATE velri velri_typed_reference)
+    endif()
+endfunction()
