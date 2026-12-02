@@ -50,6 +50,41 @@ static inline void cpu_touch_lifetime(uint32_t sid, uint32_t step, uint32_t *fir
     if (step > last_use[sid]) last_use[sid] = step;
 }
 
+/* Single shared predicate for fusable gated activation chains (planner + submit-time matcher). */
+static bool cpu_gated_chain_fusable(const velri_resolved_op *op0, const velri_resolved_op *op_clamp,
+                                    const velri_resolved_op *op_mul,
+                                    const velri_resolved_op *op_q) {
+    if (!op0 || !op_mul) {
+        return false;
+    }
+    if (op0->kind != VELRI_OP_ACTIVATION ||
+        (op0->raw.attr.activation.kind != VELRI_ACT_SILU &&
+         op0->raw.attr.activation.kind != VELRI_ACT_GELU_TANH) ||
+        op0->inputs[0].dtype != VELRI_DTYPE_F32) {
+        return false;
+    }
+    const float clamp = op0->raw.attr.activation.clamp_limit;
+    if (op_clamp) {
+        if (!(clamp > 0.0f) || op_clamp->kind != VELRI_OP_ACTIVATION ||
+            op_clamp->raw.attr.activation.kind != VELRI_ACT_IDENTITY ||
+            op_clamp->raw.attr.activation.clamp_limit != clamp ||
+            op_clamp->inputs[0].dtype != VELRI_DTYPE_F32) {
+            return false;
+        }
+    } else if (clamp != 0.0f) {
+        return false;
+    }
+    if (op_mul->kind != VELRI_OP_VEC_MUL || op_mul->inputs[0].dtype != VELRI_DTYPE_F32) {
+        return false;
+    }
+    if (op_q && (op_q->kind != VELRI_OP_QUANTIZE_ROW ||
+                 op_q->inputs[0].dtype != VELRI_DTYPE_F32 ||
+                 op_q->outputs[0].dtype != VELRI_DTYPE_I8)) {
+        return false;
+    }
+    return true;
+}
+
 void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
                                      const velri_lifetime_step *steps, uint32_t num_steps,
                                      uint32_t step_base, uint32_t *first_use, uint32_t *last_use) {
@@ -64,8 +99,7 @@ void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
         const velri_lifetime_step *b = &steps[i + 1U];
         const velri_lifetime_step *q = &steps[i + 2U];
         if (!a->is_region && !b->is_region && !q->is_region &&
-            a->op->kind == VELRI_OP_ACTIVATION && b->op->kind == VELRI_OP_VEC_MUL &&
-            q->op->kind == VELRI_OP_QUANTIZE_ROW &&
+            cpu_gated_chain_fusable(a->op, nullptr, b->op, q->op) &&
             a->out_storage_idx[0] == b->in_storage_idx[0] &&
             b->out_storage_idx[0] == q->in_storage_idx[0] && b->op->input_present[1]) {
             cpu_touch_lifetime(b->in_storage_idx[1], step_base + i + 2U, first_use, last_use);
@@ -76,9 +110,7 @@ void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
             const velri_lifetime_step *m = &steps[i + 2U];
             const velri_lifetime_step *q4 = &steps[i + 3U];
             if (!a->is_region && !c->is_region && !m->is_region && !q4->is_region &&
-                a->op->kind == VELRI_OP_ACTIVATION && c->op->kind == VELRI_OP_ACTIVATION &&
-                c->op->raw.attr.activation.kind == VELRI_ACT_IDENTITY &&
-                m->op->kind == VELRI_OP_VEC_MUL && q4->op->kind == VELRI_OP_QUANTIZE_ROW &&
+                cpu_gated_chain_fusable(a->op, c->op, m->op, q4->op) &&
                 a->out_storage_idx[0] == m->in_storage_idx[0] &&
                 c->out_storage_idx[0] == m->in_storage_idx[1] &&
                 m->out_storage_idx[0] == q4->in_storage_idx[0]) {
@@ -317,40 +349,29 @@ static uint32_t try_fuse_gated_act_chain(const slang_cpu_vtable *vt, const velri
                                          uint32_t rem, cpu_fused_ctx *out) {
     if (!items[0].op || !items[1].op) return 0U;
     const velri_resolved_op *op0 = items[0].op;
-    if (op0->kind != VELRI_OP_ACTIVATION ||
-        (op0->raw.attr.activation.kind != VELRI_ACT_SILU &&
-         op0->raw.attr.activation.kind != VELRI_ACT_GELU_TANH) ||
-        op0->inputs[0].dtype != VELRI_DTYPE_F32) {
+    const float clamp =
+        (op0->kind == VELRI_OP_ACTIVATION) ? op0->raw.attr.activation.clamp_limit : 0.0f;
+    const velri_resolved_op *op_clamp = nullptr;
+    uint32_t mul_idx = 1U;
+    if (clamp > 0.0f) {
+        if (rem < 3U || !items[1].op || !items[2].op) return 0U;
+        op_clamp = items[1].op;
+        mul_idx = 2U;
+    }
+    const velri_resolved_op *op_mul = items[mul_idx].op;
+    if (!cpu_gated_chain_fusable(op0, op_clamp, op_mul, nullptr)) {
         return 0U;
     }
-    const float clamp = op0->raw.attr.activation.clamp_limit;
     const bool is_silu = (op0->raw.attr.activation.kind == VELRI_ACT_SILU);
-    uint32_t mul_idx = 1U;
     const float *up = nullptr;
     float *up_out = nullptr;
     cpu_span up_span = {0U, 0U};
     cpu_span up_out_span = {0U, 0U};
-    if (clamp > 0.0f) {
-        if (rem < 3U || !items[1].op || !items[2].op) return 0U;
-        const velri_resolved_op *opc = items[1].op;
-        if (opc->kind != VELRI_OP_ACTIVATION ||
-            opc->raw.attr.activation.kind != VELRI_ACT_IDENTITY ||
-            opc->raw.attr.activation.clamp_limit != clamp ||
-            opc->inputs[0].dtype != VELRI_DTYPE_F32) {
-            return 0U;
-        }
+    if (op_clamp) {
         up = (const float *)velri_binding_cptr(&items[1].inputs[0]);
         up_out = (float *)velri_binding_ptr(&items[1].outputs[0]);
         up_span = cpu_input_span(&items[1], 0U);
         up_out_span = cpu_output_span(&items[1], 0U);
-        mul_idx = 2U;
-    } else if (clamp != 0.0f) {
-        return 0U;
-    }
-
-    const velri_resolved_op *op_mul = items[mul_idx].op;
-    if (op_mul->kind != VELRI_OP_VEC_MUL || op_mul->inputs[0].dtype != VELRI_DTYPE_F32) {
-        return 0U;
     }
     const float *gate = (const float *)velri_binding_cptr(&items[0].inputs[0]);
     float *y = (float *)velri_binding_ptr(&items[0].outputs[0]);

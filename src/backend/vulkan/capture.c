@@ -87,44 +87,22 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
         return false;
     }
 
-    const uint32_t nh = reg->raw.attr.sdpa.n_heads;
-    const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
     const uint32_t sw = reg->raw.attr.sdpa.sliding_window;
     const uint32_t eff_max_kv = (sw > 0U && sw < aa.max_ctx) ? sw : aa.max_ctx;
-    const uint32_t min_len = velri_vk_splitkv_min_len(dev, reg);
-    uint32_t split_lim = velri_vk_splitkv_limit(dev, reg);
-    const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
-
-    uint32_t group_heads = velri_vk_resolve_splitkv_group(dev, nh, nkvh, aa.d_k, f16, split_lim,
-                                                          ib[0] | ob[1] | ob[2]);
-    if (split_lim == 64U && group_heads == 1U) {
-        split_lim = 32U;
-    }
-
-    uint32_t max_sp = velri_vk_choose_split_kv(nh, aa.d_v, eff_max_kv, min_len, split_lim,
-                                               dev->target_wgs);
+    vk_splitkv_policy pol;
+    velri_vk_init_splitkv_policy(dev, reg, ib[0] | ob[1] | ob[2], (size_t)VK_SPLITK_MAX_BYTES, true,
+                                 &pol);
+    uint32_t max_sp = velri_vk_choose_split_kv(&pol, eff_max_kv);
     if (max_sp < 2U) {
         return false;
     }
     uint32_t part_stride = 0U;
     size_t max_bytes = 0U;
-    while (max_sp >= 2U) {
-        if (velri_vk_splitkv_layout(max_sp, nh, aa.d_v, &part_stride, &max_bytes) &&
-            (uint64_t)max_bytes <= VK_SPLITK_MAX_BYTES) {
-            break;
-        }
-        max_sp >>= 1U;
-    }
-    if (max_sp < 2U) {
+    if (!velri_vk_splitkv_layout(max_sp, pol.n_heads, pol.d_v, &part_stride, &max_bytes)) {
         return false;
     }
 
-    const uint32_t keys_per_split =
-        ((min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && aa.d_v != 32U) ||
-         min_len == VK_SPLITKV_TILE_MIN_KV_LEN)
-            ? 16U
-            : 64U;
-    const bool can_slice = (min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && ib[0] != ob[0] &&
+    const bool can_slice = (pol.min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && ib[0] != ob[0] &&
                             ((ib[0] | ib[1] | ib[2] | ob[1] | ob[2]) & 15ULL) == 0ULL);
     const bool allow_red_slice = (dev->subgroup_size == 32U && (aa.d_v % 8U) == 0U);
     const uint32_t causal_flags =
@@ -133,17 +111,17 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
     *out = (vk_capture_sdpa_layer){
         .item_idx = item_idx,
         .desc = {
-            .n_heads = nh,
-            .n_kv_heads = nkvh,
+            .n_heads = pol.n_heads,
+            .n_kv_heads = pol.n_kv_heads,
             .d_k = aa.d_k,
-            .d_v = aa.d_v,
+            .d_v = pol.d_v,
             .max_ctx = aa.max_ctx,
             .sliding_window = sw,
-            .min_len = min_len,
-            .split_limit = split_lim,
-            .group_heads = group_heads,
-            .target_wgs = dev->target_wgs,
-            .keys_per_split = keys_per_split,
+            .min_len = pol.min_len,
+            .split_limit = pol.split_limit,
+            .group_heads = pol.group_heads,
+            .target_wgs = pol.target_wgs,
+            .keys_per_split = pol.keys_per_split,
             .max_splits_cap = max_sp,
             .can_slice_decode = can_slice ? 1U : 0U,
             .allow_reduce_slice = allow_red_slice ? 1U : 0U,
@@ -155,7 +133,7 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
         .kv_append_pipe = plan.pipe_id,
         .single_decode_pipe = plan.stage2_decode_pipe_id,
         .splitkv_pipe =
-            (group_heads > 1U) ? PIPE_ATTENTION_GROUPED_F16KV : plan.stage2_splitkv_pipe_id,
+            (pol.group_heads > 1U) ? PIPE_ATTENTION_GROUPED_F16KV : plan.stage2_splitkv_pipe_id,
         .reduce_pipe = plan.stage3_splitkv_reduce_pipe_id,
     };
     return true;
@@ -179,10 +157,10 @@ static velri_status record_indirect_sdpa_layer(velri_backend_device *dev, VkComm
         }
     }
 
-    VkPipeline pipe_append = velri_vk_get_pipe(dev, layer->kv_append_pipe);
-    VkPipeline pipe_single = velri_vk_get_pipe(dev, layer->single_decode_pipe);
-    VkPipeline pipe_skv = velri_vk_get_pipe(dev, layer->splitkv_pipe);
-    VkPipeline pipe_red = velri_vk_get_pipe(dev, layer->reduce_pipe);
+    VkPipeline pipe_append = velri_vk_load_pipe(dev, layer->kv_append_pipe);
+    VkPipeline pipe_single = velri_vk_load_pipe(dev, layer->single_decode_pipe);
+    VkPipeline pipe_skv = velri_vk_load_pipe(dev, layer->splitkv_pipe);
+    VkPipeline pipe_red = velri_vk_load_pipe(dev, layer->reduce_pipe);
     if (!pipe_append || !pipe_single || !pipe_skv || !pipe_red) {
         return VELRI_ERR_UNSUPPORTED;
     }
@@ -802,23 +780,23 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     }
     const bool use_private_x = elided_slice || x_aliases;
 
-    VkPipeline pipe_setup = velri_vk_get_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
-    VkPipeline pipe_embed = velri_vk_get_pipe(dev, PIPE_W8_FAST_EMBED);
-    VkPipeline pipe_prmsq = velri_vk_get_pipe(dev, PIPE_W8_FAST_PREMETA_RMS_QUANT);
+    VkPipeline pipe_setup = velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
+    VkPipeline pipe_embed = velri_vk_load_pipe(dev, PIPE_W8_FAST_EMBED);
+    VkPipeline pipe_prmsq = velri_vk_load_pipe(dev, PIPE_W8_FAST_PREMETA_RMS_QUANT);
     VkPipeline pipe_qkv =
-        velri_vk_get_pipe(dev, kv_is_f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32);
-    VkPipeline pipe_sdpa_gqa2 = velri_vk_get_pipe(
+        velri_vk_load_pipe(dev, kv_is_f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32);
+    VkPipeline pipe_sdpa_gqa2 = velri_vk_load_pipe(
         dev, kv_is_f16 ? PIPE_W8_FAST_SDPA_GQA2_F16KV : PIPE_W8_FAST_SDPA_GQA2_F32);
-    VkPipeline pipe_sdpa_s = velri_vk_get_pipe(
+    VkPipeline pipe_sdpa_s = velri_vk_load_pipe(
         dev, kv_is_f16 ? PIPE_W8_FAST_SDPA_SHORT_F16KV : PIPE_W8_FAST_SDPA_SHORT_F32);
     VkPipeline pipe_sdpa =
-        velri_vk_get_pipe(dev, kv_is_f16 ? PIPE_W8_FAST_SDPA_F16KV : PIPE_W8_FAST_SDPA_F32);
-    VkPipeline pipe_sred = velri_vk_get_pipe(dev, PIPE_W8_FAST_SDPA_REDUCE_F32);
-    VkPipeline pipe_gemv_s = velri_vk_get_pipe(dev, PIPE_W8_FAST_GEMV_RES_S);
-    VkPipeline pipe_gemv = velri_vk_get_pipe(dev, PIPE_W8_FAST_GEMV_RES);
-    VkPipeline pipe_gated = velri_vk_get_pipe(dev, PIPE_W8_FAST_GATED);
+        velri_vk_load_pipe(dev, kv_is_f16 ? PIPE_W8_FAST_SDPA_F16KV : PIPE_W8_FAST_SDPA_F32);
+    VkPipeline pipe_sred = velri_vk_load_pipe(dev, PIPE_W8_FAST_SDPA_REDUCE_F32);
+    VkPipeline pipe_gemv_s = velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES_S);
+    VkPipeline pipe_gemv = velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES);
+    VkPipeline pipe_gated = velri_vk_load_pipe(dev, PIPE_W8_FAST_GATED);
     VkPipeline pipe_lm =
-        (md.model_flags & 1U) ? velri_vk_get_pipe(dev, PIPE_GEMV_W8A8) : VK_NULL_HANDLE;
+        (md.model_flags & 1U) ? velri_vk_load_pipe(dev, PIPE_GEMV_W8A8) : VK_NULL_HANDLE;
     if (!pipe_setup || !pipe_embed || !pipe_prmsq || !pipe_qkv || !pipe_sdpa_gqa2 ||
         !pipe_sdpa_s || !pipe_sdpa || !pipe_sred || !pipe_gemv_s || !pipe_gemv || !pipe_gated ||
         ((md.model_flags & 1U) && !pipe_lm)) {
@@ -855,34 +833,25 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     const uint32_t gqa_group = md.n_heads / md.n_kv_heads;
     const bool use_gqa2_4slice =
         (gqa_group >= 2U && (gqa_group & 1U) == 0U && (md.head_dim == 64U || md.head_dim == 128U));
-    /* 2-key unrolled GQA-2 4-slice (1 direct dispatch) <= 1024; 2-key GQA-2 Split-KV > 1024. */
-    const uint32_t fast_sdpa_min_len = use_gqa2_4slice ? 1025U : 257U;
-    uint32_t part_stride = 0U;
+    vk_splitkv_policy fast_pol;
+    velri_vk_init_fast_w8_splitkv_policy(dev, md.n_heads, md.n_kv_heads, md.head_dim,
+                                         use_gqa2_4slice, &fast_pol);
+    const uint32_t part_stride = fast_pol.part_stride;
     size_t max_skv_bytes = 0U;
-    uint32_t max_sp_cap = 32U;
-    while (max_sp_cap >= 2U) {
-        if (velri_vk_splitkv_layout(max_sp_cap, md.n_heads, md.head_dim, &part_stride,
-                                    &max_skv_bytes) &&
-            (uint64_t)max_skv_bytes <= VK_SPLITK_MAX_BYTES) {
-            break;
-        }
-        max_sp_cap >>= 1U;
-    }
-    if (max_sp_cap < 2U) {
-        max_sp_cap = 1U;
-        part_stride = ((md.head_dim + 4U) + 3U) & ~3U;
-        max_skv_bytes = (size_t)md.n_heads * (size_t)part_stride * sizeof(float);
-    }
-
+    uint32_t max_sp_needed = 1U;
     bool any_split_sdpa = false;
     for (uint32_t L = 0U; L < n_layers; ++L) {
         uint32_t sw = ld_arr[L].sliding_window;
         uint32_t eff_max_kv =
             (sw > 0U && sw < ld_arr[L].max_ctx) ? sw : ld_arr[L].max_ctx;
-        if (eff_max_kv >= fast_sdpa_min_len && max_sp_cap >= 2U) {
-            any_split_sdpa = true;
-            break;
+        uint32_t lsp = velri_vk_choose_split_kv(&fast_pol, eff_max_kv);
+        if (lsp > max_sp_needed) {
+            max_sp_needed = lsp;
         }
+    }
+    if (max_sp_needed >= 2U &&
+        velri_vk_splitkv_layout(max_sp_needed, md.n_heads, md.head_dim, nullptr, &max_skv_bytes)) {
+        any_split_sdpa = true;
     }
 
     size_t arg_need = (size_t)n_layers * 1024U + 512U;
@@ -902,18 +871,18 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         vk_sdpa_layer_desc *desc_map = (vk_sdpa_layer_desc *)cg->layer_desc_buf->host_map;
         for (uint32_t L = 0U; L < n_layers; ++L) {
             desc_map[L] = (vk_sdpa_layer_desc){
-                .n_heads = md.n_heads,
-                .n_kv_heads = md.n_kv_heads,
+                .n_heads = fast_pol.n_heads,
+                .n_kv_heads = fast_pol.n_kv_heads,
                 .d_k = md.head_dim,
-                .d_v = md.head_dim,
+                .d_v = fast_pol.d_v,
                 .max_ctx = ld_arr[L].max_ctx,
                 .sliding_window = ld_arr[L].sliding_window,
-                .min_len = fast_sdpa_min_len,
-                .split_limit = use_gqa2_4slice ? 16U : 32U,
-                .group_heads = use_gqa2_4slice ? 2U : 1U,
-                .target_wgs = dev->target_wgs,
-                .keys_per_split = 64U,
-                .max_splits_cap = max_sp_cap,
+                .min_len = fast_pol.min_len,
+                .split_limit = fast_pol.split_limit,
+                .group_heads = fast_pol.group_heads,
+                .target_wgs = fast_pol.target_wgs,
+                .keys_per_split = fast_pol.keys_per_split,
+                .max_splits_cap = max_sp_needed,
                 .can_slice_decode = use_gqa2_4slice ? 2U : 1U,
                 .allow_reduce_slice = 0U,
                 .causal = ld_arr[L].causal_flags,
@@ -921,7 +890,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
             };
         }
         cg->num_sdpa_layers = n_layers;
-        cg->long_kv_min = fast_sdpa_min_len;
+        cg->long_kv_min = fast_pol.min_len;
     } else {
         cg->num_sdpa_layers = 0U;
         cg->long_kv_min = 0U;
@@ -964,11 +933,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     uint64_t skv_bda = cg->splitkv_buf ? (uint64_t)cg->splitkv_buf->bda : 0ULL;
     uint64_t ind_base_bda = cg->indirect_buf ? (uint64_t)cg->indirect_buf->bda : 0ULL;
 
-    const uint32_t sp_groups = use_gqa2_4slice ? (md.n_heads / 2U) : md.n_heads;
-    const uint32_t sp_eff_target =
-        (fast_sdpa_min_len >= 1024U) ? (dev->target_wgs * 2U) : dev->target_wgs;
-    const bool split_guaranteed = (sp_groups > 0U && sp_eff_target >= 2U * sp_groups &&
-                                   (fast_sdpa_min_len / 64U) >= 2U);
+    const bool split_guaranteed =
+        (max_sp_needed >= 2U && velri_vk_choose_split_kv(&fast_pol, fast_pol.min_len) >= 2U);
 
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1023,7 +989,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 (ld->sliding_window > 0U && ld->sliding_window < ld->max_ctx) ? ld->sliding_window
                                                                               : ld->max_ctx;
             const bool layer_split =
-                is_long && eff_max_kv >= fast_sdpa_min_len && max_sp_cap >= 2U;
+                is_long && velri_vk_choose_split_kv(&fast_pol, eff_max_kv) >= 2U;
 
             /* 2a. Direct-PC 256-thread 2 KiB SMEM Pre-Meta QKV + RoPE + Direct KV-Cache Write. */
             vk_fast_qkv_direct_args qa = {
@@ -1220,6 +1186,83 @@ static velri_status alloc_tail_cmd_locked(velri_backend_device *dev, VkCommandPo
                : VELRI_ERR_NOMEM;
 }
 
+static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
+                                              const velri_submit_item *items, uint32_t count,
+                                              uint32_t argmax_count) {
+    int ids[64];
+    size_t n = 0U;
+    bool has_sdpa = false;
+    bool has_f16_kv = false;
+    bool has_f32_kv = false;
+    bool has_w8 = false;
+    if (argmax_count > 0U) {
+        ids[n++] = PIPE_ARGMAX_F32;
+    }
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (items[i].region && items[i].region->kind == VELRI_REGION_SDPA) {
+            has_sdpa = true;
+            if (items[i].region->outputs[1].dtype == VELRI_DTYPE_F16) has_f16_kv = true;
+            else has_f32_kv = true;
+            if (!items[i].prepared) {
+                struct velri_prepared_op plan;
+                if (velri_region_validate(items[i].region) == VELRI_OK &&
+                    velri_vk_resolve_region_pipes(dev, items[i].region, &plan) == VELRI_OK) {
+                    const int rp[5] = {plan.pipe_id, plan.stage2_decode_pipe_id,
+                                       plan.stage2_prefill_pipe_id, plan.stage2_splitkv_pipe_id,
+                                       plan.stage3_splitkv_reduce_pipe_id};
+                    for (size_t k = 0U; k < 5U && n < 64U; ++k) {
+                        if (rp[k] >= 0) ids[n++] = rp[k];
+                    }
+                }
+            }
+        } else if (items[i].op) {
+            if (items[i].op->kind == VELRI_OP_LINEAR &&
+                velri_linear_classify(&items[i].op->raw.attr.linear.desc) == VELRI_LIN_W8A8_F32) {
+                has_w8 = true;
+            }
+            if (!items[i].prepared) {
+                struct velri_prepared_op plan;
+                if (velri_op_validate(items[i].op) == VELRI_OK &&
+                    velri_vk_resolve_op_pipes(dev, items[i].op, &plan) == VELRI_OK &&
+                    !plan.is_custom) {
+                    const int op_p[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
+                    for (size_t k = 0U; k < 3U && n < 64U; ++k) {
+                        if (op_p[k] >= 0) ids[n++] = op_p[k];
+                    }
+                }
+            }
+        }
+    }
+    if (has_sdpa && n + 2U <= 64U) {
+        ids[n++] = PIPE_SDPA_INDIRECT_SETUP;
+        if (has_f16_kv) ids[n++] = PIPE_ATTENTION_GROUPED_F16KV;
+    }
+    if (has_w8 && has_sdpa) {
+        const int common_w8[] = {
+            PIPE_W8_FAST_EMBED, PIPE_W8_FAST_PREMETA_RMS_QUANT, PIPE_W8_FAST_SDPA_REDUCE_F32,
+            PIPE_W8_FAST_GEMV_RES_S, PIPE_W8_FAST_GEMV_RES, PIPE_W8_FAST_GATED, PIPE_GEMV_W8A8,
+        };
+        for (size_t k = 0U; k < sizeof(common_w8) / sizeof(common_w8[0]) && n < 64U; ++k) {
+            ids[n++] = common_w8[k];
+        }
+        if (has_f16_kv && n + 4U <= 64U) {
+            ids[n++] = PIPE_W8_FAST_QKV_F16KV;
+            ids[n++] = PIPE_W8_FAST_SDPA_GQA2_F16KV;
+            ids[n++] = PIPE_W8_FAST_SDPA_SHORT_F16KV;
+            ids[n++] = PIPE_W8_FAST_SDPA_F16KV;
+        }
+        if (has_f32_kv && n + 4U <= 64U) {
+            ids[n++] = PIPE_W8_FAST_QKV_F32;
+            ids[n++] = PIPE_W8_FAST_SDPA_GQA2_F32;
+            ids[n++] = PIPE_W8_FAST_SDPA_SHORT_F32;
+            ids[n++] = PIPE_W8_FAST_SDPA_F32;
+        }
+    }
+    if (n > 0U) {
+        velri_vk_precompile_pipes(dev, ids, n);
+    }
+}
+
 velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submit_item *items,
                                     uint32_t count, const velri_capture_readback *readback,
                                     const void **out_readback, velri_captured_graph **out_graph) {
@@ -1234,6 +1277,15 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
         *out_readback = nullptr;
     }
 
+    /* Activate device and precompile any required capture pipelines OFF `dev->mtx`. */
+    velri_os_mutex_lock(dev->mtx);
+    velri_status st = velri_vk_activate_locked(dev);
+    velri_os_mutex_unlock(dev->mtx);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    precompile_capture_pipes_unlocked(dev, items, count, argmax_count);
+
     velri_captured_graph *cg = (velri_captured_graph *)calloc(1U, sizeof(*cg));
     if (!cg) {
         return VELRI_ERR_NOMEM;
@@ -1244,10 +1296,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     size_t max_skv_bytes = 0U;
 
     velri_os_mutex_lock(dev->mtx);
-    velri_status st = velri_vk_activate_locked(dev);
-    if (st == VELRI_OK) {
-        st = velri_vk_init_cmd_slot(dev, &cg->pool, &cg->cmd, &cg->fence);
-    }
+    st = velri_vk_init_cmd_slot(dev, &cg->pool, &cg->cmd, &cg->fence);
     if (st == VELRI_OK) {
         st = velri_vk_alloc_step_slot_locked(dev, &cg->step_slab, &cg->step_slot, &cg->step_bda,
                                              &cg->step_map);
@@ -1368,7 +1417,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     /* Allocate private per-graph indirect SDPA resources if any SDPA layer uses Split-KV. */
     VkPipeline setup_pipe = VK_NULL_HANDLE;
     if (num_sdpa > 0U && max_skv_bytes > 0U) {
-        setup_pipe = velri_vk_get_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
+        setup_pipe = velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
         if (!setup_pipe) {
             st = VELRI_ERR_UNSUPPORTED;
             goto fail;
@@ -1443,12 +1492,10 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             continue;
         }
 
-        /* Non-fused op or wide/short SDPA: pass allow_splitk=true with splitk_bda=0 so static
-         * Split-K GEMMs / custom-scratch ops cleanly reject capture if they require scratch. */
-        uint64_t probe_sk = dev->splitk_pool[0].buf ? (uint64_t)dev->splitk_pool[0].buf->bda : 0ULL;
-        size_t probe_cap = dev->splitk_pool[0].buf ? dev->splitk_pool[0].buf->size : 0U;
-        st = velri_vk_encode_item(dev, &items[i], (uint64_t)cg->step_bda, true, probe_sk,
-                                  probe_cap, skip_next_append, &enc);
+        /* Non-fused op or wide/short SDPA: pass allow_splitk=false and splitk_bda=0 so ops
+         * select their scratch-free path deterministically (or reject if scratch is required). */
+        st = velri_vk_encode_item(dev, &items[i], (uint64_t)cg->step_bda, false, 0ULL, 0U,
+                                  skip_next_append, &enc);
         if (st != VELRI_OK) {
             goto fail_end_cmd;
         }
@@ -1506,7 +1553,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
 
     if (source && argmax_count > 0U && range.offset <= source->size &&
         (size_t)argmax_count * sizeof(float) <= source->size - range.offset &&
-        velri_vk_get_pipe(dev, PIPE_ARGMAX_F32) != VK_NULL_HANDLE) {
+        velri_vk_load_pipe(dev, PIPE_ARGMAX_F32) != VK_NULL_HANDLE) {
         if (velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
                                       &cg->argmax_part) == VELRI_OK &&
             velri_vk_alloc_readback_locked(dev, 16U, &cg->argmax_out) == VELRI_OK &&

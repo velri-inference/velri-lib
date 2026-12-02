@@ -230,6 +230,23 @@ list(APPEND VELRI_BACKEND_SOURCES
 set(VELRI_VK_GEN_DIR "${_vk_gen}")
 
 function(velri_backend_vulkan_register_targets)
+    if(VELRI_LIB_BUILD_TESTS)
+        add_executable(test_vulkan_splitkv
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/test_vulkan_splitkv.c"
+            "${VELRI_VK_ABI_HEADER}")
+        target_include_directories(test_vulkan_splitkv PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
+            "${VELRI_VK_GEN_DIR}"
+            "${VELRI_VULKAN_INCLUDE_DIR}")
+        target_compile_options(test_vulkan_splitkv PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(test_vulkan_splitkv)
+        target_link_libraries(test_vulkan_splitkv PRIVATE velri)
+        add_test(NAME vulkan_splitkv COMMAND test_vulkan_splitkv)
+    endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"
             "${VELRI_VK_CEILING_HEADER}")

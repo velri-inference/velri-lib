@@ -513,6 +513,35 @@ static void verify_cpu_batch_preaccept_and_options(void) {
     velri_backend_device *dev = nullptr;
     CHECK_OK(cpu_vt->open_device(0U, nullptr, 0U, &dev), "cpu open_device");
 
+    /* CPU#9: use-physical-cores=false must use all logical threads minus reserve-cores
+     * (never halving >16-thread hosts or ignoring reserve-cores). */
+    {
+        velri_backend_option opt_log0[2] = {
+            {.backend_name = "cpu", .key = "use-physical-cores", .value = "false"},
+            {.backend_name = "cpu", .key = "reserve-cores", .value = "0"},
+        };
+        velri_backend_option opt_log2[2] = {
+            {.backend_name = "cpu", .key = "use-physical-cores", .value = "false"},
+            {.backend_name = "cpu", .key = "reserve-cores", .value = "2"},
+        };
+        velri_backend_device *d0 = nullptr, *d2 = nullptr;
+        velri_device_caps c0, c2;
+        CHECK_OK(cpu_vt->open_device(0U, opt_log0, 2U, &d0), "open logical reserve=0");
+        CHECK_OK(cpu_vt->open_device(0U, opt_log2, 2U, &d2), "open logical reserve=2");
+        CHECK_OK(cpu_vt->query_caps(d0, &c0), "caps logical reserve=0");
+        CHECK_OK(cpu_vt->query_caps(d2, &c2), "caps logical reserve=2");
+        if (c0.worker_count > 2U) {
+            CHECK(c2.worker_count == c0.worker_count - 2U,
+                  "use-physical-cores=false honors reserve-cores");
+        }
+        velri_device_caps c_phys;
+        CHECK_OK(cpu_vt->query_caps(dev, &c_phys), "caps default physical");
+        CHECK(c0.worker_count >= c_phys.worker_count,
+              "use-physical-cores=false reserve=0 yields >= physical worker count");
+        cpu_vt->close_device(d2);
+        cpu_vt->close_device(d0);
+    }
+
     /* Partial-batch pre-accept contract: invalid or unsupported item 1 must fail BEFORE item 0
      * mutates outputs or persistent state. */
     float in0[4] = {21.0f, 21.0f, 21.0f, 21.0f};

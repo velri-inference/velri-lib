@@ -1,6 +1,7 @@
 #ifndef VELRI_OPS_INTERNAL_H
 #define VELRI_OPS_INTERNAL_H
 
+#include "math_constants.h"
 #include "util_internal.h"
 #include "velri_lib/backend.h"
 
@@ -17,15 +18,15 @@ enum {
     VELRI_ATTN_FAST_HEAD_DIM = 256,
 
     /* Cross-language (C <-> Slang) epilogue bitflags for Linear & BatchedMatmul. */
-    VELRI_EP_FLAG_BIAS    = 1U << 0,
-    VELRI_EP_FLAG_X_SCALE = 1U << 1,
-    VELRI_EP_FLAG_W_SCALE = 1U << 2,
+    VELRI_EP_FLAG_BIAS    = VELRI_MATH_EP_FLAG_BIAS,
+    VELRI_EP_FLAG_X_SCALE = VELRI_MATH_EP_FLAG_X_SCALE,
+    VELRI_EP_FLAG_W_SCALE = VELRI_MATH_EP_FLAG_W_SCALE,
 
     /* Cross-language (C <-> Slang) FWHT sign-vector modes. */
-    VELRI_FWHT_SUH_NONE = 0U,
-    VELRI_FWHT_SUH_F32  = 1U,
-    VELRI_FWHT_SUH_F16  = 2U,
-    VELRI_FWHT_MAX_ODD_Q = 512U
+    VELRI_FWHT_SUH_NONE  = VELRI_MATH_FWHT_SUH_NONE,
+    VELRI_FWHT_SUH_F32   = VELRI_MATH_FWHT_SUH_F32,
+    VELRI_FWHT_SUH_F16   = VELRI_MATH_FWHT_SUH_F16,
+    VELRI_FWHT_MAX_ODD_Q = VELRI_MATH_FWHT_MAX_ODD_Q
 };
 
 typedef enum {

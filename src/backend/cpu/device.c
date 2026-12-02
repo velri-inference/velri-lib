@@ -10,7 +10,7 @@
  *
  * Supported `backends.cpu` options:
  *   - `threads`:            "0" (auto) .. "256"
- *   - `reserve-cores`:      "0" .. "UINT32_MAX" (default 1 when use-physical-cores=true)
+ *   - `reserve-cores`:      "0" .. "UINT32_MAX" (default 1)
  *   - `use-physical-cores`: "true" / "false" (default true)
  *   - `affinity`:           "auto" | "none" | "required"
  *   - `variant`:            "auto" | "base" | "avx2" | "avx512"
@@ -226,17 +226,18 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         if (cfg.use_physical_cores) {
             uint32_t cores = velri_os_available_physical_cores();
             if (cores > 0U) {
-                nw = cores > cfg.reserve_cores ? cores - cfg.reserve_cores : 1U;
+                nw = cores;
+            } else {
+                const cpu_isa_info *ci = velri_cpu_caps_info();
+                int hw = ci->hardware_threads > 0 ? ci->hardware_threads : 1;
+                nw = (size_t)(hw > 16 ? hw / 2 : hw);
             }
-        }
-        if (nw == 0U) {
+        } else {
             const cpu_isa_info *ci = velri_cpu_caps_info();
             int hw = ci->hardware_threads > 0 ? ci->hardware_threads : 1;
-            nw = (size_t)(hw > 16 ? hw / 2 : hw);
-            if (cfg.use_physical_cores && cfg.reserve_cores > 0U) {
-                nw = nw > cfg.reserve_cores ? nw - cfg.reserve_cores : 1U;
-            }
+            nw = (size_t)hw;
         }
+        nw = (nw > cfg.reserve_cores) ? (nw - cfg.reserve_cores) : 1U;
         if (nw > (size_t)VELRI_POOL_MAX_WORKERS) {
             nw = (size_t)VELRI_POOL_MAX_WORKERS;
         }

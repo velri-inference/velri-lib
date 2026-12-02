@@ -168,6 +168,7 @@ target_include_directories(velri
         "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/blocks"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang"
         ${VELRI_BACKEND_INCLUDES}
 )
 if(VELRI_BACKEND_DEFS)

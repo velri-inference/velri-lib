@@ -414,33 +414,45 @@ static velri_status validate_softmax(const velri_resolved_op *op) {
 static velri_status validate_fwht(const velri_resolved_op *op) {
     const velri_tensor_view *x = &op->inputs[0];
     const velri_tensor_view *y = &op->outputs[0];
-    size_t bs = op->raw.attr.fwht.block_size;
+    const size_t bs = op->raw.attr.fwht.block_size;
     if (!is_unit_inner_2d(x) || !is_unit_inner_2d(y) || x->dtype != VELRI_DTYPE_F32 ||
-        y->dtype != VELRI_DTYPE_F32 || x->dims[0] != y->dims[0] ||
-        (bs != 1U && y->dims[1] < x->dims[1])) {
-        return VELRI_ERR_INVALID;
-    }
-    if (x->dims[1] == y->dims[1] && bs != 0U) {
-        if (!velri_tensor_view_no_partial_overlap(x, y)) {
-            return VELRI_ERR_INVALID;
-        }
-    } else if (velri_tensor_view_overlaps(x, y)) {
+        y->dtype != VELRI_DTYPE_F32 || x->dims[0] != y->dims[0]) {
         return VELRI_ERR_INVALID;
     }
     if (bs == 0U) {
+        /* Full Kronecker Inner-DCT: out-of-place, y_cols >= x_cols, p2 >= 32, odd q <= 512. */
+        if (y->dims[1] < x->dims[1] || velri_tensor_view_overlaps(x, y)) {
+            return VELRI_ERR_INVALID;
+        }
         size_t k = y->dims[1];
         size_t p2 = k & (~k + 1U);
         size_t q = k / p2;
         if (p2 < 32U || q > (size_t)VELRI_FWHT_MAX_ODD_Q) {
             return VELRI_ERR_INVALID;
         }
-    } else {
-        if (bs != 1U && bs != 16U && bs != 32U && bs != 64U && bs != 128U && bs != 256U) {
-            return VELRI_ERR_UNSUPPORTED;
-        }
-        if ((y->dims[1] % bs) != 0U) {
+    } else if (bs == 1U) {
+        /* Elementwise sign-vector scaling + zero-pad/truncate: y_cols may be <, ==, or > x_cols. */
+        if (x->dims[1] == y->dims[1]) {
+            if (!velri_tensor_view_no_partial_overlap(x, y)) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (velri_tensor_view_overlaps(x, y)) {
             return VELRI_ERR_INVALID;
         }
+    } else if (bs == 16U || bs == 32U || bs == 64U || bs == 128U || bs == 256U) {
+        /* Block-wise FWHT: y_cols >= x_cols and y_cols divisible by block_size. */
+        if (y->dims[1] < x->dims[1] || (y->dims[1] % bs) != 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        if (x->dims[1] == y->dims[1]) {
+            if (!velri_tensor_view_no_partial_overlap(x, y)) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (velri_tensor_view_overlaps(x, y)) {
+            return VELRI_ERR_INVALID;
+        }
+    } else {
+        return VELRI_ERR_UNSUPPORTED;
     }
     if (op->num_inputs > 1U && op->input_present[1]) {
         velri_dtype sdt = op->raw.attr.fwht.suh_dtype;

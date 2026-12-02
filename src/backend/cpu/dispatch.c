@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "cpu_constants.h"
 
 #include <math.h>
 #include <string.h>
@@ -15,10 +16,10 @@
  */
 
 enum {
-    CPU_GEMV_ROW_THRESHOLD         = 4U,
-    CPU_W8A8_DIRECT_ORDER          = 1U << 3, /* kLinearFlagDirectOrder in cpu_flags.slang */
-    CPU_LINEAR_STREAM_WEIGHTS      = 1U << 4, /* kLinearFlagStreamWeights in cpu_flags.slang */
-    CPU_LINEAR_ALIGNED_WEIGHTS     = 1U << 5, /* kLinearFlagAlignedWeights in cpu_flags.slang */
+    CPU_GEMV_ROW_THRESHOLD         = VELRI_CPU_GEMV_ROW_THRESHOLD,
+    CPU_W8A8_DIRECT_ORDER          = 1U << 3, /* CPU W8A8 direct-order C flag (w8a8.c only) */
+    CPU_LINEAR_STREAM_WEIGHTS      = VELRI_CPU_LINEAR_FLAG_STREAM_WEIGHTS,
+    CPU_LINEAR_ALIGNED_WEIGHTS     = VELRI_CPU_LINEAR_FLAG_ALIGNED_WEIGHTS,
     CPU_GEMV_STREAM_MIN_K          = 256U,
     CPU_GEMM_ROW_BLOCK             = 6U,
     CPU_GEMM_COL_ALIGN_SMALL       = 4U,
@@ -37,8 +38,8 @@ enum {
     CPU_BATCH_CACHE_CAP            = 32U
 };
 
-static const float kCpuNegInfSentinel = -3.4028234e38f;
-static const float kCpuNegInfCutoff = -3.4e38f;
+static const float kCpuNegInfSentinel = VELRI_MATH_NEG_INF_SENTINEL;
+static const float kCpuNegInfCutoff = VELRI_MATH_NEG_INF_CUTOFF;
 
 typedef struct {
     velri_backend_device *dev;

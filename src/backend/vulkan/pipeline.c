@@ -43,7 +43,8 @@ static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids,
         uint32_t batch = 0U;
         while (pos < count && batch < 32U) {
             int id = ids[pos++];
-            if (!has_pipe_caps(dev, id) || dev->pipes[id] != VK_NULL_HANDLE) {
+            if (!has_pipe_caps(dev, id) ||
+                atomic_load_explicit(&dev->pipes[id], memory_order_relaxed) != VK_NULL_HANDLE) {
                 continue;
             }
             bool dup = false;
@@ -98,12 +99,8 @@ static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids,
         for (uint32_t j = 0U; j < batch; ++j) {
             dev->vkDestroyShaderModule(dev->device, mods[j], nullptr);
             if (out_pipes[j] != VK_NULL_HANDLE) {
-                if (res == VK_SUCCESS || dev->pipes[todo[j]] == VK_NULL_HANDLE) {
-                    dev->pipes[todo[j]] = out_pipes[j];
-                    dev->pipe_cache_dirty = true;
-                } else {
-                    dev->vkDestroyPipeline(dev->device, out_pipes[j], nullptr);
-                }
+                atomic_store_explicit(&dev->pipes[todo[j]], out_pipes[j], memory_order_release);
+                dev->pipe_cache_dirty = true;
             } else {
                 fprintf(stderr, "velri: vulkan pipeline id=%d failed to compile (res=%d)\n",
                         todo[j], (int)res);
@@ -116,6 +113,16 @@ void velri_vk_precompile_pipes(velri_backend_device *dev, const int *ids, size_t
     if (!dev || !dev->device || !ids || count == 0U) {
         return;
     }
+    bool any_missing = false;
+    for (size_t i = 0U; i < count; ++i) {
+        if (has_pipe_caps(dev, ids[i]) && velri_vk_load_pipe(dev, ids[i]) == VK_NULL_HANDLE) {
+            any_missing = true;
+            break;
+        }
+    }
+    if (!any_missing) {
+        return;
+    }
     velri_os_mutex_lock(dev->pipe_mtx);
     compile_pipe_batch_locked(dev, ids, count);
     velri_os_mutex_unlock(dev->pipe_mtx);
@@ -125,11 +132,16 @@ VkPipeline velri_vk_get_pipe(velri_backend_device *dev, int id) {
     if (!dev || !dev->device || !has_pipe_caps(dev, id)) {
         return VK_NULL_HANDLE;
     }
-    velri_os_mutex_lock(dev->pipe_mtx);
-    if (dev->pipes[id] == VK_NULL_HANDLE) {
-        compile_pipe_batch_locked(dev, &id, 1U);
+    VkPipeline p = velri_vk_load_pipe(dev, id);
+    if (p != VK_NULL_HANDLE) {
+        return p;
     }
-    VkPipeline p = dev->pipes[id];
+    velri_os_mutex_lock(dev->pipe_mtx);
+    p = atomic_load_explicit(&dev->pipes[id], memory_order_relaxed);
+    if (p == VK_NULL_HANDLE) {
+        compile_pipe_batch_locked(dev, &id, 1U);
+        p = atomic_load_explicit(&dev->pipes[id], memory_order_relaxed);
+    }
     velri_os_mutex_unlock(dev->pipe_mtx);
     return p;
 }
@@ -373,44 +385,128 @@ uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_res
     return (grouped > 1U && !(strides & 7U) && dev->max_wg_count[1] >= 64U) ? 64U : 32U;
 }
 
-uint32_t velri_vk_choose_split_kv(uint32_t n_heads, uint32_t d_v, uint32_t kv_len,
-                                  uint32_t min_len, uint32_t split_limit,
-                                  uint32_t base_target_wgs) {
-    if (n_heads == 0U || d_v == 0U || kv_len < min_len) {
-        return 1U;
-    }
-    uint32_t target_wgs = (kv_len >= 1024U) ? (base_target_wgs * 2U) : base_target_wgs;
-    if (split_limit > 16U && kv_len >= 1024U) target_wgs *= 2U;
-    else split_limit = 16U;
-    if (split_limit == 64U) {
-        if (kv_len >= 4096U) target_wgs *= 2U;
-        else split_limit = 32U;
-    }
-    uint32_t sp = velri_div_ceil_u32(target_wgs, n_heads);
-    if (sp < 2U) {
-        return 1U;
-    }
-    uint32_t keys_per_split = ((min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && d_v != 32U) ||
-                               min_len == VK_SPLITKV_TILE_MIN_KV_LEN)
-                                  ? 16U
-                                  : 64U;
-    uint32_t by_len = kv_len / keys_per_split;
-    if (sp > by_len) sp = by_len;
-    if (sp > split_limit) sp = split_limit;
+static void splitkv_cap_for_budget(uint32_t n_heads, uint32_t d_v, uint32_t split_limit,
+                                   size_t budget_bytes, uint32_t *out_cap, uint32_t *out_stride,
+                                   size_t *out_bytes) {
+    size_t cap_bytes = (budget_bytes < (size_t)VK_SPLITK_MAX_BYTES) ? budget_bytes
+                                                                    : (size_t)VK_SPLITK_MAX_BYTES;
     uint32_t p2 = VK_SPLITKV_MAX_SPLITS;
-    while (p2 > sp && p2 > 1U) {
+    while (p2 > split_limit && p2 > 1U) {
         p2 >>= 1U;
     }
-    sp = p2;
-    while (sp >= 2U) {
+    while (p2 >= 2U) {
+        uint32_t stride = 0U;
         size_t bytes = 0U;
-        if (velri_vk_splitkv_layout(sp, n_heads, d_v, nullptr, &bytes) &&
-            (uint64_t)bytes <= VK_SPLITK_MAX_BYTES) {
-            return sp;
+        if (velri_vk_splitkv_layout(p2, n_heads, d_v, &stride, &bytes) && bytes <= cap_bytes) {
+            *out_cap = p2;
+            *out_stride = stride;
+            *out_bytes = bytes;
+            return;
         }
-        sp >>= 1U;
+        p2 >>= 1U;
     }
-    return 1U;
+    *out_cap = 1U;
+    *out_stride = ((d_v + 4U) + 3U) & ~3U;
+    *out_bytes = 0U;
+}
+
+void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_resolved_region *reg,
+                                  uint64_t bda_or, size_t budget_bytes, bool check_grouped_pipe,
+                                  vk_splitkv_policy *out) {
+    const uint32_t nh = reg->raw.attr.sdpa.n_heads;
+    const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
+    const uint32_t d_k = reg->raw.attr.sdpa.head_dim_k;
+    const uint32_t d_v = velri_region_sdpa_dv(reg);
+    const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
+    const uint32_t min_len = velri_vk_splitkv_min_len(dev, reg);
+    uint32_t split_lim = velri_vk_splitkv_limit(dev, reg);
+    uint32_t group_heads = 1U;
+    if (split_lim == 64U && f16 && (bda_or & 15ULL) == 0ULL &&
+        (!check_grouped_pipe ||
+         velri_vk_load_pipe(dev, PIPE_ATTENTION_GROUPED_F16KV) != VK_NULL_HANDLE)) {
+        group_heads = velri_vk_decode_group_size(nh / nkvh, d_k);
+    }
+    if (split_lim == 64U && group_heads == 1U) {
+        split_lim = 32U;
+    }
+    const uint32_t keys_per_split =
+        ((min_len == VK_SPLITKV_SLICED_MIN_KV_LEN && d_v != 32U) ||
+         min_len == VK_SPLITKV_TILE_MIN_KV_LEN)
+            ? 16U
+            : 64U;
+    uint32_t max_cap = 1U, part_stride = 0U;
+    size_t max_bytes = 0U;
+    splitkv_cap_for_budget(nh, d_v, split_lim, budget_bytes, &max_cap, &part_stride, &max_bytes);
+    *out = (vk_splitkv_policy){
+        .n_heads = nh,
+        .n_kv_heads = nkvh,
+        .d_v = d_v,
+        .min_len = min_len,
+        .split_limit = split_lim,
+        .group_heads = group_heads,
+        .target_wgs = dev->target_wgs,
+        .keys_per_split = keys_per_split,
+        .max_splits_cap = max_cap,
+        .part_stride = part_stride,
+        .max_bytes = max_bytes,
+    };
+}
+
+void velri_vk_init_fast_w8_splitkv_policy(const velri_backend_device *dev, uint32_t n_heads,
+                                          uint32_t n_kv_heads, uint32_t head_dim,
+                                          bool use_gqa2_4slice, vk_splitkv_policy *out) {
+    /* 2-key unrolled GQA-2 4-slice (1 direct dispatch) <= 1024; 2-key GQA-2 Split-KV > 1024. */
+    const uint32_t min_len = use_gqa2_4slice ? 1025U : 257U;
+    const uint32_t split_lim = use_gqa2_4slice ? 16U : 32U;
+    const uint32_t group_heads = use_gqa2_4slice ? 2U : 1U;
+    uint32_t max_cap = 1U, part_stride = 0U;
+    size_t max_bytes = 0U;
+    splitkv_cap_for_budget(n_heads, head_dim, split_lim, (size_t)VK_SPLITK_MAX_BYTES, &max_cap,
+                           &part_stride, &max_bytes);
+    *out = (vk_splitkv_policy){
+        .n_heads = n_heads,
+        .n_kv_heads = n_kv_heads,
+        .d_v = head_dim,
+        .min_len = min_len,
+        .split_limit = split_lim,
+        .group_heads = group_heads,
+        .target_wgs = dev->target_wgs,
+        .keys_per_split = 64U,
+        .max_splits_cap = max_cap,
+        .part_stride = part_stride,
+        .max_bytes = max_bytes,
+    };
+}
+
+/* Canonical Split-KV split-count selector — must stay identical to `vk_sdpa_indirect_setup`. */
+uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
+    if (!p || p->n_heads == 0U || p->d_v == 0U || p->max_splits_cap < 2U || eff_kv < p->min_len) {
+        return 1U;
+    }
+    uint32_t target_wgs = (eff_kv >= 1024U) ? (p->target_wgs * 2U) : p->target_wgs;
+    uint32_t lim = p->split_limit;
+    if (lim > 16U && eff_kv >= 1024U) target_wgs *= 2U;
+    else if (lim > 16U) lim = 16U;
+    if (lim == 64U) {
+        if (eff_kv >= 4096U) target_wgs *= 2U;
+        else lim = 32U;
+    }
+    uint32_t g_est = p->group_heads > 0U ? p->group_heads : 1U;
+    uint32_t n_groups = (p->n_heads >= g_est) ? (p->n_heads / g_est) : 1U;
+    uint32_t cand = velri_div_ceil_u32(target_wgs, n_groups);
+    uint32_t kps = p->keys_per_split > 0U ? p->keys_per_split : 1U;
+    uint32_t by_len = eff_kv / kps;
+    if (cand > by_len) cand = by_len;
+    if (cand > lim) cand = lim;
+    if (cand > p->max_splits_cap) cand = p->max_splits_cap;
+    if (cand < 2U) {
+        return 1U;
+    }
+    uint32_t p2 = VK_SPLITKV_MAX_SPLITS;
+    while (p2 > cand && p2 > 1U) {
+        p2 >>= 1U;
+    }
+    return p2;
 }
 
 /* ---- 3. Op & Region Pipe Resolution ---- */
@@ -750,10 +846,9 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         uint32_t max_ctx = (uint32_t)reg->outputs[1].dims[0];
         uint32_t sw = reg->raw.attr.sdpa.sliding_window;
         uint32_t eff_max_kv = (sw > 0U && sw < max_ctx) ? sw : max_ctx;
-        uint32_t min_len = velri_vk_splitkv_min_len(dev, reg);
-        uint32_t max_splits = velri_vk_choose_split_kv(
-            reg->raw.attr.sdpa.n_heads, dv, eff_max_kv, min_len,
-            velri_vk_splitkv_limit(dev, reg), dev->target_wgs);
+        vk_splitkv_policy pol;
+        velri_vk_init_splitkv_policy(dev, reg, 0ULL, (size_t)VK_SPLITK_MAX_BYTES, false, &pol);
+        uint32_t max_splits = velri_vk_choose_split_kv(&pol, eff_max_kv);
         size_t skv_bytes = 0U;
         if (max_splits > 1U &&
             velri_vk_splitkv_layout(max_splits, reg->raw.attr.sdpa.n_heads, dv, nullptr,
@@ -787,6 +882,17 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
     const size_t rows = (op->num_inputs > 0U) ? op->inputs[0].dims[0] : 1U;
     const bool may_decode = (rows == 1U || velri_op_is_dynamic_seq(op));
 
+    if (op->kind == VELRI_OP_LINEAR && op->outputs[0].dtype == VELRI_DTYPE_F32) {
+        out_ids[n++] = PIPE_ARGMAX_F32;
+    }
+    if ((plan->pipe_id == PIPE_GEMV_W8A8 || plan->alt_pipe_id == PIPE_GEMV_W8A8) && may_decode) {
+        out_ids[n++] = PIPE_W8_FAST_EMBED;
+        out_ids[n++] = PIPE_W8_FAST_PREMETA_RMS_QUANT;
+        out_ids[n++] = PIPE_W8_FAST_SDPA_REDUCE_F32;
+        out_ids[n++] = PIPE_W8_FAST_GEMV_RES_S;
+        out_ids[n++] = PIPE_W8_FAST_GEMV_RES;
+        out_ids[n++] = PIPE_W8_FAST_GATED;
+    }
     if (plan->short_w8a8) {
         out_ids[n++] = PIPE_GEMM_SHORT_W8A8;
     }
@@ -882,6 +988,11 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
     }
     if (may_decode) {
         out_ids[n++] = PIPE_SDPA_INDIRECT_SETUP;
+        out_ids[n++] = f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32;
+        out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_GQA2_F16KV : PIPE_W8_FAST_SDPA_GQA2_F32;
+        out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_SHORT_F16KV : PIPE_W8_FAST_SDPA_SHORT_F32;
+        out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_F16KV : PIPE_W8_FAST_SDPA_F32;
+        out_ids[n++] = PIPE_W8_FAST_SDPA_REDUCE_F32;
         if (dev->subgroup_size == 32U) {
             out_ids[n++] = f16 ? PIPE_RMS_QKV_F16KV : PIPE_RMS_QKV_F32;
         }
@@ -993,7 +1104,7 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
             return VELRI_ERR_UNSUPPORTED;
         }
     } else {
-        int batch_ids[32];
+        int batch_ids[48];
         size_t n_batch = 0U;
         const int req[3] = {plan.pipe_id, plan.alt_pipe_id, plan.reduce_pipe_id};
         for (size_t i = 0U; i < 3U; ++i) {
@@ -1027,7 +1138,7 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
     if (st == VELRI_OK) st = velri_vk_resolve_region_pipes(dev, reg, &plan);
     if (st != VELRI_OK) return st;
 
-    int batch_ids[24];
+    int batch_ids[32];
     size_t n_batch = 0U;
     const int req[5] = {
         plan.pipe_id,

@@ -151,10 +151,17 @@ public struct ElemI8 : IElement {
 // ============================================================================
 // Shared Numeric Constants & Target-Agnostic Math Helpers (CPU + Vulkan)
 // ============================================================================
+#include "math_constants.h"
 
 // Finite -ffast-math safe negative-infinity sentinel and cutoff for softmax/attention.
-public static const float kNegInfSentinel = -3.4028234e38f;
-public static const float kNegInfCutoff = -3.4e38f;
+public static const float kNegInfSentinel = VELRI_MATH_NEG_INF_SENTINEL;
+public static const float kNegInfCutoff = VELRI_MATH_NEG_INF_CUTOFF;
+
+// FWHT sign-vector modes and maximum Kronecker odd factor (mirrored from math_constants.h).
+public static const uint kFwhtSuhNone = VELRI_MATH_FWHT_SUH_NONE;
+public static const uint kFwhtSuhF32 = VELRI_MATH_FWHT_SUH_F32;
+public static const uint kFwhtSuhF16 = VELRI_MATH_FWHT_SUH_F16;
+public static const uint kFwhtMaxOddQ = VELRI_MATH_FWHT_MAX_ODD_Q;
 
 // Supported attention head-dimension tiers (fast partition-parallel vs. wide path).
 public static const uint kAttnFastHeadDim = 256u;

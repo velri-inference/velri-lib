@@ -16,6 +16,7 @@ velri_require_slangc()
 
 set(_cpu_deps
     ${VELRI_SLANG_MATH_DEPS}
+    "${_cpu_dir}/cpu_constants.h"
     "${_cpu_kernels}/cpu_flags.slang"
     "${_cpu_kernels}/norm.slang"
     "${_cpu_kernels}/rope.slang"
@@ -279,7 +280,8 @@ function(velri_backend_cpu_register_targets)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops")
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang")
         target_compile_definitions(bench_slang_cpu PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
         target_compile_options(bench_slang_cpu PRIVATE ${VELRI_BASE_FLAGS})
         velri_strict_target(bench_slang_cpu)

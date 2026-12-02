@@ -174,7 +174,10 @@ typedef struct {
             float beta;
         } axpby;
         struct {
-            size_t block_size; /* >0 => block-wise FWHT (16..256); 0 => full Kronecker Inner-DCT */
+            /* 0                => full Kronecker Inner-DCT orthogonal transform (y_cols >= x_cols, p2 >= 32, q <= 512)
+             * 1                => elementwise sign-vector scaling + zero-pad/truncate (y_cols >= 1, y_cols may be < x_cols)
+             * 16|32|64|128|256 => block-wise FWHT (y_cols >= x_cols, y_cols % block_size == 0) */
+            size_t block_size;
             velri_dtype suh_dtype;
             bool inverse; /* false => forward R_K (activations); true => R_K^T (weights) */
         } fwht;

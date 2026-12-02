@@ -19,7 +19,6 @@ static const uint kKC = uint(VELRI_KC);
 static const uint kMC = uint(VELRI_MC);
 static const uint kApStrideF32 = uint(VELRI_KC + VELRI_AP_PAD_F32);
 static const uint kApStrideF64 = uint(VELRI_KC + VELRI_AP_PAD_F64);
-static const uint kGemvRowThreshold = 4u;
 
 // ============================================================================
 // 0. CPU-Local Precision & Epilogue Traits (Unifies F32/F16/BF16 and FP64)

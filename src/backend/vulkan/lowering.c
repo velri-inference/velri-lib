@@ -359,7 +359,7 @@ bool velri_vk_parse_half_rope_f32(const velri_submit_item *it, uint32_t min_rows
 
 static bool try_add_rms_quant(velri_backend_device *dev, const velri_submit_item *items,
                               vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_ADD_RMS_QUANT];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_ADD_RMS_QUANT);
     if (!pipe) return false;
     vk_axpby_info add;
     vk_rms_info norm;
@@ -395,7 +395,7 @@ static bool try_add_rms_quant(velri_backend_device *dev, const velri_submit_item
 
 static bool try_add_rms_f32(velri_backend_device *dev, const velri_submit_item *items,
                             vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_FUSED_ADD_RMSNORM_F32];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_FUSED_ADD_RMSNORM_F32);
     if (!pipe) return false;
     vk_axpby_info add;
     vk_rms_info norm;
@@ -427,7 +427,7 @@ static bool try_add_rms_f32(velri_backend_device *dev, const velri_submit_item *
 
 static bool try_gated_act_quant(velri_backend_device *dev, const velri_submit_item *items,
                                 vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_GATED_SILU_QUANT];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_GATED_SILU_QUANT);
     if (!pipe) return false;
     gated_act_info ga;
     vk_quant_info q;
@@ -460,8 +460,8 @@ static bool try_gated_act_f32(velri_backend_device *dev, const velri_submit_item
                               vk_encoded_dispatch *out) {
     gated_act_info ga;
     if (!parse_gated_act_pair(items, true, &ga)) return false;
-    VkPipeline pipe = dev->pipes[(ga.act_kind == VELRI_ACT_GELU_TANH) ? PIPE_GATED_GELU_F32
-                                                                      : PIPE_GATED_SILU_F32];
+    VkPipeline pipe = velri_vk_load_pipe(
+        dev, (ga.act_kind == VELRI_ACT_GELU_TANH) ? PIPE_GATED_GELU_F32 : PIPE_GATED_SILU_F32);
     if (!pipe) return false;
     const bool inplace_gate = (ga.y == ga.gate);
     const vk_device_span reads[] = {ga.sp_up, ga.sp_gate};
@@ -508,7 +508,7 @@ static bool finish_residual_gemv(const velri_backend_device *dev, VkPipeline pip
 
 static bool try_w8_gemv_residual(velri_backend_device *dev, const velri_submit_item *items,
                                  vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_GEMV_W8A8];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_GEMV_W8A8);
     if (!pipe) return false;
     vk_w8_lin_info lin;
     vk_axpby_info add;
@@ -524,7 +524,7 @@ static bool try_w8_gemv_residual(velri_backend_device *dev, const velri_submit_i
 
 static bool try_rms_quant(velri_backend_device *dev, const velri_submit_item *quant_it,
                           const vk_rms_info *norm, vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_RMS_QUANT];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_RMS_QUANT);
     if (!pipe || !norm->has_weight) return false;
     vk_quant_info q;
     if (!velri_vk_parse_quant_row(quant_it, false, &q) || q.rows != norm->rows ||
@@ -594,7 +594,7 @@ static bool try_dense_qkv_rope_cache(velri_backend_device *dev, const velri_subm
     }
 
     const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
-    VkPipeline pipe = dev->pipes[f16 ? PIPE_RMS_QKV_F16KV : PIPE_RMS_QKV_F32];
+    VkPipeline pipe = velri_vk_load_pipe(dev, f16 ? PIPE_RMS_QKV_F16KV : PIPE_RMS_QKV_F32);
     if (!pipe) return false;
 
     vk_device_span reads[10];
@@ -645,7 +645,7 @@ static bool try_dense_qkv_rope_cache(velri_backend_device *dev, const velri_subm
 static bool try_dense_gated_gemv(velri_backend_device *dev, const velri_submit_item *items,
                                  const dense_lin_info *gate, const vk_rms_info *norm,
                                  vk_arg_writer *args_w, vk_encoded_dispatch *out) {
-    VkPipeline pipe = dev->pipes[PIPE_RMS_GATED_GEMV_F32];
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_RMS_GATED_GEMV_F32);
     if (!pipe || !args_w) return false;
     dense_lin_info up;
     gated_act_info act;
@@ -700,7 +700,7 @@ static bool try_dense_gated_gemv(velri_backend_device *dev, const velri_submit_i
 static bool try_dense_gemv_residual(velri_backend_device *dev, const velri_submit_item *items,
                                     const dense_lin_info *lin, vk_encoded_dispatch *out) {
     static const int k_pipes[3] = {PIPE_GEMV_F32, PIPE_GEMV_F32X_F16W, PIPE_GEMV_F32X_BF16W};
-    VkPipeline pipe = dev->pipes[k_pipes[lin->w_fmt]];
+    VkPipeline pipe = velri_vk_load_pipe(dev, k_pipes[lin->w_fmt]);
     if (!pipe) return false;
     vk_axpby_info add;
     if (!velri_vk_parse_axpby_add_inplace(&items[1], false, &add) || add.b != lin->y ||
@@ -765,14 +765,15 @@ static bool try_w8_prefill_multi(velri_backend_device *dev, const velri_submit_i
 
     int pipe_id = -1;
     uint32_t gx = 0U, gy = 0U, off1 = 0U, off2 = 0U;
-    if (rows0 >= 128U && tiles128 >= k128_ceil && dev->pipes[PIPE_GEMM_COOPMAT_W8A8_MULTI]) {
+    if (rows0 >= 128U && tiles128 >= k128_ceil &&
+        velri_vk_load_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI) != VK_NULL_HANDLE) {
         pipe_id = PIPE_GEMM_COOPMAT_W8A8_MULTI;
         gx = total_gx128; gy = gy128; off1 = gx128[0]; off2 = gx128[0] + gx128[1];
     } else if (rows0 >= 128U && tiles128 >= 48ULL &&
-               dev->pipes[PIPE_GEMM_COOPMAT_W8A8_MULTI_K128]) {
+               velri_vk_load_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI_K128) != VK_NULL_HANDLE) {
         pipe_id = PIPE_GEMM_COOPMAT_W8A8_MULTI_K128;
         gx = total_gx128; gy = gy128; off1 = gx128[0]; off2 = gx128[0] + gx128[1];
-    } else if (dev->pipes[PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128]) {
+    } else if (velri_vk_load_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128) != VK_NULL_HANDLE) {
         uint32_t gx64[3] = {0U, 0U, 0U}, total_gx64 = 0U;
         for (uint32_t p = 0U; p < n_proj; ++p) {
             gx64[p] = velri_div_ceil_u32(lin[p].m, 64U);
@@ -815,7 +816,8 @@ static bool try_w8_prefill_multi(velri_backend_device *dev, const velri_submit_i
     sa->total_grid_x = gx;
 
     vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
-    return finish_fused_stage(out, dev->pipes[pipe_id], &push, sizeof(push), gx, gy, n_proj, false);
+    return finish_fused_stage(out, velri_vk_load_pipe(dev, pipe_id), &push, sizeof(push), gx, gy,
+                              n_proj, false);
 }
 
 static bool try_prefill_rope_kv(velri_backend_device *dev, const velri_submit_item *items,
@@ -862,7 +864,7 @@ static bool try_prefill_rope_kv(velri_backend_device *dev, const velri_submit_it
         ((k_cache | v_cache) & (f16 ? 7ULL : 3ULL)) != 0ULL) {
         return false;
     }
-    VkPipeline pipe = dev->pipes[f16 ? PIPE_PREFILL_ROPE_KV_F16KV : PIPE_PREFILL_ROPE_KV_F32];
+    VkPipeline pipe = velri_vk_load_pipe(dev, f16 ? PIPE_PREFILL_ROPE_KV_F16KV : PIPE_PREFILL_ROPE_KV_F32);
     if (!pipe) return false;
 
     const vk_device_span reads[] = {qr.sp_cos, qr.sp_sin, input_span(&items[2], 2U)};

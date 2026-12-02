@@ -1000,7 +1000,13 @@ static void release_logical_device(velri_backend_device *dev) {
 
         velri_vk_free_all_mem_blocks_locked(dev);
 
-        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) VK_DESTROY(vkDestroyPipeline, dev->pipes[i]);
+        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) {
+            VkPipeline p = atomic_load_explicit(&dev->pipes[i], memory_order_relaxed);
+            if (p != VK_NULL_HANDLE) {
+                dev->vkDestroyPipeline(dev->device, p, nullptr);
+                atomic_store_explicit(&dev->pipes[i], VK_NULL_HANDLE, memory_order_relaxed);
+            }
+        }
         for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
             VK_DESTROY(vkDestroyPipeline, dev->ext_pipes[i].pipe);
         }

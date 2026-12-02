@@ -7,6 +7,7 @@
 
 #include "core_internal.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -530,7 +531,7 @@ struct velri_backend_device {
     size_t pipe_cache_saved_bytes;
     uint64_t pipe_cache_saved_hash;
     bool pipe_cache_dirty;
-    VkPipeline pipes[PIPE_COUNT];
+    _Atomic(VkPipeline) pipes[PIPE_COUNT];
     vk_ext_pipe_entry *ext_pipes;
     uint32_t num_ext_pipes;
     uint32_t cap_ext_pipes;
@@ -866,6 +867,12 @@ uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_i
                                  vk_encoded_dispatch *out);
 
 /* pipeline.c */
+static inline VkPipeline velri_vk_load_pipe(const velri_backend_device *dev, int id) {
+    if (!dev || id < 0 || id >= PIPE_COUNT) {
+        return VK_NULL_HANDLE;
+    }
+    return atomic_load_explicit(&dev->pipes[id], memory_order_acquire);
+}
 VkPipeline velri_vk_get_pipe(velri_backend_device *dev, int id);
 void velri_vk_precompile_pipes(velri_backend_device *dev, const int *ids, size_t count);
 VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spirv_shader *sh);
@@ -891,9 +898,28 @@ static inline uint32_t velri_vk_decode_group_size(uint32_t queries_per_kv, uint3
     }
     return 1U;
 }
+typedef struct {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t d_v;
+    uint32_t min_len;
+    uint32_t split_limit;
+    uint32_t group_heads;
+    uint32_t target_wgs;
+    uint32_t keys_per_split;
+    uint32_t max_splits_cap;
+    uint32_t part_stride;
+    size_t max_bytes;
+} vk_splitkv_policy;
+
 uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_resolved_region *reg);
-uint32_t velri_vk_choose_split_kv(uint32_t n_heads, uint32_t d_v, uint32_t kv_len,
-                                  uint32_t min_len, uint32_t split_limit, uint32_t base_target_wgs);
+void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_resolved_region *reg,
+                                  uint64_t bda_or, size_t budget_bytes, bool check_grouped_pipe,
+                                  vk_splitkv_policy *out);
+void velri_vk_init_fast_w8_splitkv_policy(const velri_backend_device *dev, uint32_t n_heads,
+                                          uint32_t n_kv_heads, uint32_t head_dim,
+                                          bool use_gqa2_4slice, vk_splitkv_policy *out);
+uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *pol, uint32_t eff_kv);
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan);
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
@@ -911,9 +937,6 @@ void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *
 /* dispatch.c */
 bool velri_vk_binding_bda(const velri_buffer_binding *b, uint64_t *out_bda);
 velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *cap, uint32_t count);
-uint32_t velri_vk_resolve_splitkv_group(velri_backend_device *dev, uint32_t n_heads,
-                                        uint32_t n_kv_heads, uint32_t d_k, bool f16,
-                                        uint32_t split_lim, uint64_t bda_or);
 void velri_vk_fill_sdpa_kv_append_stage(const velri_backend_device *dev, VkPipeline pipe,
                                         const velri_resolved_region *reg,
                                         const velri_sdpa_step_args *aa, const uint64_t ib[3],
