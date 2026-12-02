@@ -359,7 +359,8 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
             ? velri_vk_nv_fa2_qh_per_wg(dev, reg, aa.active_t)
             : 0U;
     VkPipeline nv_fa2_pipe =
-        (nv_qh > 0U) ? velri_vk_get_pipe(dev, velri_vk_nv_fa2_pipe_id(dev, f16)) : VK_NULL_HANDLE;
+        (nv_qh > 0U) ? velri_vk_get_pipe(dev, velri_vk_nv_fa2_pipe_id(dev, aa.d_k, f16))
+                     : VK_NULL_HANDLE;
     const bool fa2_ok = !decode && !nv_fa2_pipe && velri_vk_fa2_fits(dev, reg, aa.active_t) &&
                         ib[0] != ob[0] && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL;
     VkPipeline fa2_pipe = fa2_ok ? velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, aa.d_k, f16))
@@ -607,14 +608,10 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         gx = velri_div_ceil_u32(m, warps_per_wg);
         gy = velri_div_ceil_u32(rows, 4U);
         supports_grid_stride = true;
-    } else if (active_pipe_id == PIPE_GEMV_W8A8) {
+    } else if (active_pipe_id == PIPE_GEMV_W8A8 || active_pipe_id == PIPE_GEMV_F32 ||
+               active_pipe_id == PIPE_GEMV_F16 || active_pipe_id == PIPE_GEMV_BF16 ||
+               active_pipe_id == PIPE_GEMV_F32X_F16W || active_pipe_id == PIPE_GEMV_F32X_BF16W) {
         gx = velri_div_ceil_u32(m, 2U * warps_per_wg);
-        gy = rows;
-        supports_grid_stride = true;
-    } else if (active_pipe_id == PIPE_GEMV_F32 || active_pipe_id == PIPE_GEMV_F16 ||
-               active_pipe_id == PIPE_GEMV_BF16 || active_pipe_id == PIPE_GEMV_F32X_F16W ||
-               active_pipe_id == PIPE_GEMV_F32X_BF16W) {
-        gx = velri_div_ceil_u32(m, warps_per_wg);
         gy = rows;
         supports_grid_stride = true;
     } else if (active_pipe_id == PIPE_GEMM_SHORT_W8A8) {
@@ -716,9 +713,28 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
     velri_status st = VELRI_OK;
     switch (op->kind) {
     case VELRI_OP_RMSNORM: {
-        uint32_t rows = 0U;
-        st = velri_op_active_rows(op, item->params, &rows);
+        uint32_t t_rows = 0U;
+        st = velri_op_active_rows(op, item->params, &t_rows);
         if (st != VELRI_OK) return st;
+        bool is_3d = (op->inputs[0].rank == 3U);
+        uint32_t rows = t_rows;
+        uint32_t dim = (uint32_t)op->inputs[0].dims[is_3d ? 2U : 1U];
+        uint32_t xs = (uint32_t)op->inputs[0].strides[is_3d ? 1U : 0U];
+        uint32_t ys = (uint32_t)op->outputs[0].strides[is_3d ? 1U : 0U];
+        uint32_t nh = 0U, x_ts = 0U, y_ts = 0U;
+        if (is_3d) {
+            uint32_t heads = (uint32_t)op->inputs[0].dims[1];
+            uint64_t total = (uint64_t)t_rows * (uint64_t)heads;
+            if (total > UINT32_MAX) return VELRI_ERR_OVERFLOW;
+            rows = (uint32_t)total;
+            size_t xs0 = op->inputs[0].strides[0];
+            size_t ys0 = op->outputs[0].strides[0];
+            if (xs0 != (size_t)heads * (size_t)xs || ys0 != (size_t)heads * (size_t)ys) {
+                nh = heads;
+                x_ts = (uint32_t)xs0;
+                y_ts = (uint32_t)ys0;
+            }
+        }
         bool has_w = (op->num_inputs > 1U && op->input_present[1]);
         uint32_t gx = velri_vk_clamp_gx(dev, rows);
         vk_rms_norm_args args = {
@@ -726,13 +742,16 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
             .w = has_w ? ib[1] : 0ULL,
             .y = ob[0],
             .rows = rows,
-            .dim = (uint32_t)op->inputs[0].dims[1],
-            .x_stride = (uint32_t)op->inputs[0].strides[0],
-            .y_stride = (uint32_t)op->outputs[0].strides[0],
+            .dim = dim,
+            .x_stride = xs,
+            .y_stride = ys,
             .eps = op->raw.attr.rmsnorm.eps,
             .has_weight = has_w ? 1U : 0U,
             .unit_offset = op->raw.attr.rmsnorm.unit_offset ? 1U : 0U,
             .grid_x = gx,
+            .n_heads = nh,
+            .x_tok_stride = x_ts,
+            .y_tok_stride = y_ts,
         };
         set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
         break;

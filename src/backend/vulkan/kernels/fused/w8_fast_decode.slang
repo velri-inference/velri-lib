@@ -34,22 +34,22 @@ static const uint kFastWg256 = 256u;
 static const uint kFastWarps8 = 8u;
 static const uint kFastWg512 = 512u;
 static const uint kFastWarps16 = 16u;
-static const uint kFastSmall16 = 128u; // 2 KiB SMEM = K <= 2048
-static const uint kFastLarge16 = 384u; // 6 KiB SMEM = K <= 6144
+static const uint kFastSmall16 = 256u; // 4 KiB SMEM = K <= 4096 (covers 7B/8B/9B d<=4096 in 1 tile)
+static const uint kFastLarge16 = 960u; // 15 KiB SMEM = K <= 15360 (covers 7B/8B/9B ff<=14336 in 1 tile)
 static const float kFastNegInf = asfloat(0xFF800000u);
 static const float kFastLog2E = 1.4426950408889634f;
 
 // Separate groupshared arrays per entry family so Slang strips unused arrays per .spv!
 groupshared float s_m8_a[16];
 groupshared float s_m8_b[16];
-groupshared uint4 s_xi8_s[kFastSmall16]; // 2 KiB: QKV, O-proj (K<=2048), Gated
-groupshared uint4 s_xi8_l[kFastLarge16]; // 6 KiB: Down-proj / wide K
+groupshared uint4 s_xi8_s[kFastSmall16]; // 4 KiB: QKV, O-proj (K<=4096), Gated
+groupshared uint4 s_xi8_l[kFastLarge16]; // 15 KiB: Down-proj / wide K (K<=15360)
 groupshared float s_sdpa_m[8];
 groupshared float s_sdpa_l[8];
 groupshared float s_sdpa_m2[8];
 groupshared float s_sdpa_l2[8];
 groupshared float4 s_sdpa_gval[128];     // 2 KiB: GQA-2 4-slice
-groupshared float4 s_sdpa_lval[256];     // 4 KiB: 2-slice & online SDPA (h0)
+groupshared float4 s_sdpa_lval[512];     // 8 KiB: 2-slice, online SDPA & reduce (8 warps up to D=256)
 groupshared float4 s_sdpa_lval2[256];    // 4 KiB: GQA-2 Split-KV SDPA (h1)
 
 // ---- 256-thread (8-warp) & 512-thread (16-warp) meta loaders ----
@@ -206,6 +206,24 @@ void dot_pair_s_pref2(Ptr<uint4, Access.Read> fa, Ptr<uint4, Access.Read> fb,
         uint4 x3 = s_xi8_s[i + 32u];
         sum.x = dot_i8x16(x3, na1, sum.x); sum.y = dot_i8x16(x3, nb1, sum.y);
     }
+    if (k16 > 128u) {
+        uint j = lane + 128u;
+        for (; j + 32u < k16; j += 64u) {
+            uint4 a0 = load_a16(fa + j);
+            uint4 b0 = load_a16(fb + j);
+            uint4 a1 = load_a16(fa + j + 32u);
+            uint4 b1 = load_a16(fb + j + 32u);
+            uint4 x0 = s_xi8_s[j];
+            uint4 x1 = s_xi8_s[j + 32u];
+            sum.x = dot_i8x16(x0, a0, sum.x); sum.y = dot_i8x16(x0, b0, sum.y);
+            sum.x = dot_i8x16(x1, a1, sum.x); sum.y = dot_i8x16(x1, b1, sum.y);
+        }
+        for (; j < k16; j += 32u) {
+            uint4 xv = s_xi8_s[j];
+            sum.x = dot_i8x16(xv, load_a16(fa + j), sum.x);
+            sum.y = dot_i8x16(xv, load_a16(fb + j), sum.y);
+        }
+    }
 }
 
 void dot_pair_s_full(Ptr<uint4, Access.Read> fa, Ptr<uint4, Access.Read> fb,
@@ -298,7 +316,7 @@ struct FastEmbedArgs {
     uint embed_stride;
     uint embed_dtype;
     uint norm_flags;
-    uint pad;
+    float embed_scale;
 };
 
 [shader("compute")] [numthreads(256, 1, 1)]
@@ -308,6 +326,7 @@ void vk_w8_fast_embed(uniform FastEmbedArgs a, uint3 gtid : SV_GroupThreadID) {
     uint wave = WaveGetWaveIndex();
     bool has_w = (a.norm_flags & 2u) != 0u;
     float uoff = ((a.norm_flags & 1u) != 0u) ? 1.0f : 0.0f;
+    float escale = (a.embed_scale != 0.0f) ? a.embed_scale : 1.0f;
 
     uint tok = 0u;
     if (a.embed_dtype != 0u) {
@@ -319,11 +338,15 @@ void vk_w8_fast_embed(uniform FastEmbedArgs a, uint3 gtid : SV_GroupThreadID) {
     for (uint i = tid; i < a.dim4; i += kFastWg256) {
         float4 v;
         if (a.embed_dtype == 0u) {
-            v = load_a16(Ptr<float4, Access.Read>(a.x_out) + i);
+            Ptr<float4, Access.Read> src = (a.embed_w != nullptr)
+                ? Ptr<float4, Access.Read>(a.embed_w)
+                : Ptr<float4, Access.Read>(a.x_out);
+            v = load_a16(src + i);
+            if (a.embed_w != nullptr) store_a16(a.x_out + i, v);
         } else if (a.embed_dtype == 1u) {
             Ptr<float4, Access.Read> er = Ptr<float4, Access.Read>(
                 a.embed_w + uint64_t(tok) * uint64_t(a.embed_stride) * 4ULL);
-            v = load_a16(er + i);
+            v = load_a16(er + i) * escale;
             store_a16(a.x_out + i, v);
         } else {
             Ptr<uint2, Access.Read> er = Ptr<uint2, Access.Read>(
@@ -334,6 +357,7 @@ void vk_w8_fast_embed(uniform FastEmbedArgs a, uint3 gtid : SV_GroupThreadID) {
                          f16tof32(r.y & 0xFFFFu), f16tof32(r.y >> 16u))
                 : float4(asfloat((r.x & 0xFFFFu) << 16u), asfloat(r.x & 0xFFFF0000u),
                          asfloat((r.y & 0xFFFFu) << 16u), asfloat(r.y & 0xFFFF0000u));
+            v *= escale;
             store_a16(a.x_out + i, v);
         }
         ls += dot(v, v);
@@ -929,76 +953,104 @@ void vk_w8_fast_sdpa_short_f32(uniform FastSdpaArgs a, uint3 gid : SV_GroupID, u
 
 void fast_sdpa_online<let D : uint>(FastSdpaArgs a, uint h, uint sp,
                                     uint n_splits, DenseRangeIter keys, uint lane, uint wave) {
-    static const uint active_warps = (D <= 128u) ? 8u : 4u;
+    static const uint active_warps = kFastWarps8; // All 8 warps active up to D=256 (8 KiB SMEM)
     static const uint lanes_per_key = (D >= 128u) ? 16u : 8u;
     static const uint keys_per_wave = 32u / lanes_per_key;
     static const uint vecs_per_lane = D / (4u * lanes_per_key);
     static const uint tile_keys = active_warps * keys_per_wave;
 
-    if (wave < active_warps) {
-        uint kvh = h / a.gqa_group;
-        Ptr<float4, Access.Read> q4 = Ptr<float4, Access.Read>(a.q + uint64_t(h) * D);
-        Ptr<FastKvScalar, Access.Read> k_head = a.k_cache + uint64_t(kvh) * a.k_head_stride;
-        Ptr<FastKvScalar, Access.Read> v_head = a.v_cache + uint64_t(kvh) * a.v_head_stride;
+    uint kvh = h / a.gqa_group;
+    Ptr<float4, Access.Read> q4 = Ptr<float4, Access.Read>(a.q + uint64_t(h) * D);
+    Ptr<FastKvScalar, Access.Read> k_head = a.k_cache + uint64_t(kvh) * a.k_head_stride;
+    Ptr<FastKvScalar, Access.Read> v_head = a.v_cache + uint64_t(kvh) * a.v_head_stride;
 
-        uint channel = lane % lanes_per_key;
-        uint key = lane / lanes_per_key;
-        float4 qv[vecs_per_lane], acc[vecs_per_lane];
+    uint channel = lane % lanes_per_key;
+    uint key = lane / lanes_per_key;
+    uint key_in_wg = wave * keys_per_wave + key;
+    float4 qv[vecs_per_lane], acc[vecs_per_lane];
+    [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+        qv[j] = load_a16(q4 + channel + j * lanes_per_key);
+        acc[j] = float4(0.0f);
+    }
+    float scale_log2 = a.scale * kFastLog2E;
+    float high = kFastNegInf;
+    float mass = 0.0f;
+    uint total = keys.count();
+
+    // 2-key unrolled per-lane online softmax: doubles KV LDG overlap & halves exp2 rescaling!
+    uint t = key_in_wg;
+    for (; t + tile_keys < total; t += 2u * tile_keys) {
+        uint ki0 = keys.key_index(t);
+        uint ki1 = keys.key_index(t + tile_keys);
+        Ptr<FastKvVec4, Access.Read> kr0 = Ptr<FastKvVec4, Access.Read>(k_head + uint64_t(ki0) * a.k_row_stride);
+        Ptr<FastKvVec4, Access.Read> kr1 = Ptr<FastKvVec4, Access.Read>(k_head + uint64_t(ki1) * a.k_row_stride);
+        Ptr<FastKvVec4, Access.Read> vr0 = Ptr<FastKvVec4, Access.Read>(v_head + uint64_t(ki0) * a.v_row_stride);
+        Ptr<FastKvVec4, Access.Read> vr1 = Ptr<FastKvVec4, Access.Read>(v_head + uint64_t(ki1) * a.v_row_stride);
+        float4 k0[vecs_per_lane], k1[vecs_per_lane], v0[vecs_per_lane], v1[vecs_per_lane];
         [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-            qv[j] = load_a16(q4 + channel + j * lanes_per_key);
-            acc[j] = float4(0.0f);
+            uint off = channel + j * lanes_per_key;
+            k0[j] = load_fkv4(kr0 + off);
+            k1[j] = load_fkv4(kr1 + off);
+            v0[j] = load_fkv4(vr0 + off);
+            v1[j] = load_fkv4(vr1 + off);
         }
-        float scale_log2 = a.scale * kFastLog2E;
-        float high = kFastNegInf;
-        float mass = 0.0f;
-        uint total = keys.count();
-        for (uint base = 0u; base < total; base += tile_keys) {
-            uint left = total - base;
-            uint t = wave * keys_per_wave + key;
-            float score = 0.0f;
-            uint ki = 0u;
-            if (t < left) {
-                ki = keys.key_index(base + t);
-                Ptr<FastKvVec4, Access.Read> row = Ptr<FastKvVec4, Access.Read>(
-                    k_head + uint64_t(ki) * a.k_row_stride);
-                [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                    score += dot(qv[j], load_fkv4(row + channel + j * lanes_per_key));
-                }
-            }
-            [ForceUnroll] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {
-                score += WaveReadLaneAt(score, lane ^ sh);
-            }
-            float sc = (t < left) ? (score * scale_log2) : kFastNegInf;
-            float tile_high = WaveActiveMax(sc);
-            if (base != 0u) {
-                tile_high = max(high, tile_high);
-                float factor = (asuint(high) != 0xFF800000u) ? exp2(high - tile_high) : 0.0f;
-                mass *= factor;
-                [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) acc[j] *= factor;
-            }
-            high = tile_high;
-            bool h_neginf = (asuint(high) == 0xFF800000u);
-            if (t < left) {
-                float w = !h_neginf ? exp2(sc - high) : 0.0f;
-                mass += w;
-                Ptr<FastKvVec4, Access.Read> row = Ptr<FastKvVec4, Access.Read>(
-                    v_head + uint64_t(ki) * a.v_row_stride);
-                [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                    acc[j] = fma(float4(w), load_fkv4(row + channel + j * lanes_per_key), acc[j]);
-                }
-            }
+        float d0 = 0.0f, d1 = 0.0f;
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            d0 += dot(qv[j], k0[j]);
+            d1 += dot(qv[j], k1[j]);
         }
-        [ForceUnroll] for (uint sh = lanes_per_key; sh < 32u; sh <<= 1u) {
-            mass += WaveReadLaneAt(mass, lane ^ sh);
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                acc[j] += WaveReadLaneAt(acc[j], lane ^ sh);
-            }
+        [ForceUnroll] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {
+            d0 += WaveReadLaneAt(d0, lane ^ sh);
+            d1 += WaveReadLaneAt(d1, lane ^ sh);
         }
-        if (lane == 0u) { s_sdpa_m[wave] = high; s_sdpa_l[wave] = mass; }
-        if (key == 0u) {
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                s_sdpa_lval[wave * (D / 4u) + channel + j * lanes_per_key] = acc[j];
-            }
+        float s0 = d0 * scale_log2, s1 = d1 * scale_log2;
+        float nh = max(high, max(s0, s1));
+        float alpha = (mass > 0.0f) ? exp2(high - nh) : 0.0f;
+        float p0 = exp2(s0 - nh), p1 = exp2(s1 - nh);
+        mass = mass * alpha + (p0 + p1);
+        high = nh;
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            acc[j] = fma(float4(p1), v1[j], fma(float4(p0), v0[j], acc[j] * alpha));
+        }
+    }
+    if (t < total) {
+        uint ki = keys.key_index(t);
+        Ptr<FastKvVec4, Access.Read> kr = Ptr<FastKvVec4, Access.Read>(k_head + uint64_t(ki) * a.k_row_stride);
+        Ptr<FastKvVec4, Access.Read> vr = Ptr<FastKvVec4, Access.Read>(v_head + uint64_t(ki) * a.v_row_stride);
+        float d0 = 0.0f;
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            d0 += dot(qv[j], load_fkv4(kr + channel + j * lanes_per_key));
+        }
+        [ForceUnroll] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {
+            d0 += WaveReadLaneAt(d0, lane ^ sh);
+        }
+        float sc = d0 * scale_log2;
+        float nh = max(high, sc);
+        float alpha = (mass > 0.0f) ? exp2(high - nh) : 0.0f;
+        float p0 = exp2(sc - nh);
+        mass = mass * alpha + p0;
+        high = nh;
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            acc[j] = fma(float4(p0), load_fkv4(vr + channel + j * lanes_per_key), acc[j] * alpha);
+        }
+    }
+    // Exact online log-sum-exp merge across the keys_per_wave groups in each warp.
+    [ForceUnroll] for (uint sh = lanes_per_key; sh < 32u; sh <<= 1u) {
+        float om = WaveReadLaneAt(high, lane ^ sh);
+        float ol = WaveReadLaneAt(mass, lane ^ sh);
+        float hi = max(high, om);
+        float fa = (mass > 0.0f) ? exp2(high - hi) : 0.0f;
+        float fb = (ol > 0.0f) ? exp2(om - hi) : 0.0f;
+        high = hi;
+        mass = mass * fa + ol * fb;
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            acc[j] = acc[j] * fa + WaveReadLaneAt(acc[j], lane ^ sh) * fb;
+        }
+    }
+    if (lane == 0u) { s_sdpa_m[wave] = high; s_sdpa_l[wave] = mass; }
+    if (key == 0u) {
+        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
+            s_sdpa_lval[wave * (D / 4u) + channel + j * lanes_per_key] = acc[j];
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1291,7 +1343,7 @@ void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_Gro
     float my_w = (lane < n_splits) ? (w_sp * inv_l) : 0.0f;
 
     uint d4 = a.head_dim >> 2u;
-    uint r_warps = (d4 <= 32u) ? kFastWarps8 : 4u;
+    uint r_warps = (d4 <= 64u) ? kFastWarps8 : 4u;
     if (wave < r_warps) {
         for (uint vi = lane; vi < d4; vi += 32u) {
             float4 acc = float4(0.0f);

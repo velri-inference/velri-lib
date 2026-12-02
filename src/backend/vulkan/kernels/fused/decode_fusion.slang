@@ -1,4 +1,4 @@
-// Optional fused Vulkan T=1 decode projection shaders (QKV+RoPE+KV, RMS+QKV, GatedGEMV, GEMV+Residual).
+// Optional fused Vulkan T=1 dense decode projection shaders (unified [RMS+]QKV+RoPE+KV & [RMS+]GatedGEMV).
 // Supports arbitrary dim/K via tiled groupshared caching, F32/F16/BF16 weights, bias, unit_offset,
 // SiLU/GeGLU, clamp_limit, ring KV, and full 64-bit BDA via persistent host-BDA argument slabs.
 import vk_common;
@@ -10,7 +10,7 @@ import reductions;
 static const uint kNormTile4 = 1024u; // 16 KiB SMEM = 4096 F32 elements per tile
 groupshared float4 normalized_input[kNormTile4];
 
-// Full 64-bit BDA slab layout for QKV+RoPE+KV and RMS+QKV+RoPE+KV (176 bytes, 8-byte aligned).
+// Full 64-bit BDA slab layout for [RMS+]QKV+RoPE+KV (184 bytes, 8-byte aligned).
 struct QkvSlabArgs {
     Ptr<float4, Access.Read> x;
     Ptr<uint8_t, Access.Read> qw;
@@ -37,12 +37,12 @@ struct QkvSlabArgs {
     uint pos;
     uint kv_pos;
     uint w_fmt;    // 0 = F32, 1 = F16, 2 = BF16
-    uint flags;    // bit 0: unit_offset, bit 1: ring_kv, bit 2: has_norm_weight
+    uint flags;    // bit 0: unit_offset, bit 1: ring_kv, bit 2: has_norm_weight, bit 3: do_rms
     float eps;
     uint pad;
 };
 
-// Full 64-bit BDA slab layout for GatedGEMV and RMS+GatedGEMV (112 bytes, 8-byte aligned).
+// Full 64-bit BDA slab layout for [RMS+]GatedGEMV (104 bytes, 8-byte aligned).
 struct GatedGemvSlabArgs {
     Ptr<float4, Access.Read> x;
     Ptr<uint8_t, Access.Read> gate_w;
@@ -57,23 +57,9 @@ struct GatedGemvSlabArgs {
     uint k4;
     uint w_stride_bytes;
     uint w_fmt;       // 0 = F32, 1 = F16, 2 = BF16
-    uint flags;       // bit 0: unit_offset, bit 1: GeGLU (1) vs SiLU (0), bit 2: has_norm_weight
+    uint flags;       // bit 0: unit_offset, bit 1: GeGLU (1) vs SiLU (0), bit 2: has_norm_weight, bit 3: do_rms
     float clamp_limit;
     float eps;
-    uint pad;
-};
-
-struct GemvResidualArgs {
-    Ptr<float4, Access.Read> x;
-    Ptr<uint8_t, Access.Read> w;
-    Ptr<float, Access.Read> bias;
-    Ptr<float> y;
-    Ptr<float> residual;
-    uint k4;
-    uint m;
-    uint w_stride_bytes;
-    uint w_fmt;       // 0 = F32, 1 = F16, 2 = BF16
-    uint grid_x;
     uint pad;
 };
 
@@ -108,7 +94,16 @@ float2 dot_pair_unnorm(Ptr<float4, Access.Read> x, Ptr<uint8_t, Access.Read> fir
     if (w_fmt == 0u) {
         Ptr<float4, Access.Read> f4 = Ptr<float4, Access.Read>(first);
         Ptr<float4, Access.Read> s4 = Ptr<float4, Access.Read>(second);
-        for (uint i = lane; i < k4; i += lanes) {
+        uint i = lane;
+        for (; i + lanes < k4; i += 2u * lanes) {
+            float4 x0 = load_a16(x + i);
+            float4 x1 = load_a16(x + i + lanes);
+            float4 fa0 = load_a16(f4 + i), fa1 = load_a16(f4 + i + lanes);
+            float4 sa0 = load_a16(s4 + i), sa1 = load_a16(s4 + i + lanes);
+            sums.x += dot(x0, fa0) + dot(x1, fa1);
+            sums.y += dot(x0, sa0) + dot(x1, sa1);
+        }
+        for (; i < k4; i += lanes) {
             float4 inp = load_a16(x + i);
             sums.x += dot(inp, load_a16(f4 + i));
             sums.y += dot(inp, load_a16(s4 + i));
@@ -117,7 +112,25 @@ float2 dot_pair_unnorm(Ptr<float4, Access.Read> x, Ptr<uint8_t, Access.Read> fir
         uint k8 = k4 >> 1u;
         Ptr<uint4, Access.Read> f8 = Ptr<uint4, Access.Read>(first);
         Ptr<uint4, Access.Read> s8 = Ptr<uint4, Access.Read>(second);
-        for (uint i = lane; i < k8; i += lanes) {
+        uint i = lane;
+        for (; i + lanes < k8; i += 2u * lanes) {
+            uint i1 = i + lanes;
+            float4 x0lo = load_a16(x + (i << 1u)), x0hi = load_a16(x + (i << 1u) + 1u);
+            float4 x1lo = load_a16(x + (i1 << 1u)), x1hi = load_a16(x + (i1 << 1u) + 1u);
+            uint4 f0r = load_a16(f8 + i), f1r = load_a16(f8 + i1);
+            uint4 s0r = load_a16(s8 + i), s1r = load_a16(s8 + i1);
+            float4 f0lo, f0hi, f1lo, f1hi, s0lo, s0hi, s1lo, s1hi;
+            if (w_fmt == 1u) {
+                unpack_f16x8_u4(f0r, f0lo, f0hi); unpack_f16x8_u4(f1r, f1lo, f1hi);
+                unpack_f16x8_u4(s0r, s0lo, s0hi); unpack_f16x8_u4(s1r, s1lo, s1hi);
+            } else {
+                unpack_bf16x8_u4(f0r, f0lo, f0hi); unpack_bf16x8_u4(f1r, f1lo, f1hi);
+                unpack_bf16x8_u4(s0r, s0lo, s0hi); unpack_bf16x8_u4(s1r, s1lo, s1hi);
+            }
+            sums.x += dot(x0lo, f0lo) + dot(x0hi, f0hi) + dot(x1lo, f1lo) + dot(x1hi, f1hi);
+            sums.y += dot(x0lo, s0lo) + dot(x0hi, s0hi) + dot(x1lo, s1lo) + dot(x1hi, s1hi);
+        }
+        for (; i < k8; i += lanes) {
             float4 xlo = load_a16(x + (i << 1u));
             float4 xhi = load_a16(x + (i << 1u) + 1u);
             float4 flo, fhi, slo, shi;
@@ -147,7 +160,16 @@ void dot_pair_smem_tile(Ptr<uint8_t, Access.Read> first, Ptr<uint8_t, Access.Rea
     if (w_fmt == 0u) {
         Ptr<float4, Access.Read> f4 = Ptr<float4, Access.Read>(first) + tile_start;
         Ptr<float4, Access.Read> s4 = Ptr<float4, Access.Read>(second) + tile_start;
-        for (uint i = lane; i < tile_len; i += lanes) {
+        uint i = lane;
+        for (; i + lanes < tile_len; i += 2u * lanes) {
+            float4 x0 = normalized_input[i];
+            float4 x1 = normalized_input[i + lanes];
+            float4 fa0 = load_a16(f4 + i), fa1 = load_a16(f4 + i + lanes);
+            float4 sa0 = load_a16(s4 + i), sa1 = load_a16(s4 + i + lanes);
+            sums.x += dot(x0, fa0) + dot(x1, fa1);
+            sums.y += dot(x0, sa0) + dot(x1, sa1);
+        }
+        for (; i < tile_len; i += lanes) {
             float4 inp = normalized_input[i];
             sums.x += dot(inp, load_a16(f4 + i));
             sums.y += dot(inp, load_a16(s4 + i));
@@ -157,7 +179,25 @@ void dot_pair_smem_tile(Ptr<uint8_t, Access.Read> first, Ptr<uint8_t, Access.Rea
         uint tile_len8 = tile_len >> 1u;
         Ptr<uint4, Access.Read> f8 = Ptr<uint4, Access.Read>(first) + tile_start8;
         Ptr<uint4, Access.Read> s8 = Ptr<uint4, Access.Read>(second) + tile_start8;
-        for (uint i = lane; i < tile_len8; i += lanes) {
+        uint i = lane;
+        for (; i + lanes < tile_len8; i += 2u * lanes) {
+            uint i1 = i + lanes;
+            float4 x0lo = normalized_input[i << 1u], x0hi = normalized_input[(i << 1u) + 1u];
+            float4 x1lo = normalized_input[i1 << 1u], x1hi = normalized_input[(i1 << 1u) + 1u];
+            uint4 f0r = load_a16(f8 + i), f1r = load_a16(f8 + i1);
+            uint4 s0r = load_a16(s8 + i), s1r = load_a16(s8 + i1);
+            float4 f0lo, f0hi, f1lo, f1hi, s0lo, s0hi, s1lo, s1hi;
+            if (w_fmt == 1u) {
+                unpack_f16x8_u4(f0r, f0lo, f0hi); unpack_f16x8_u4(f1r, f1lo, f1hi);
+                unpack_f16x8_u4(s0r, s0lo, s0hi); unpack_f16x8_u4(s1r, s1lo, s1hi);
+            } else {
+                unpack_bf16x8_u4(f0r, f0lo, f0hi); unpack_bf16x8_u4(f1r, f1lo, f1hi);
+                unpack_bf16x8_u4(s0r, s0lo, s0hi); unpack_bf16x8_u4(s1r, s1lo, s1hi);
+            }
+            sums.x += dot(x0lo, f0lo) + dot(x0hi, f0hi) + dot(x1lo, f1lo) + dot(x1hi, f1hi);
+            sums.y += dot(x0lo, s0lo) + dot(x0hi, s0hi) + dot(x1lo, s1lo) + dot(x1hi, s1hi);
+        }
+        for (; i < tile_len8; i += lanes) {
             float4 xlo = normalized_input[i << 1u];
             float4 xhi = normalized_input[(i << 1u) + 1u];
             float4 flo, fhi, slo, shi;
@@ -210,36 +250,6 @@ void write_qkv_pair(QkvSlabArgs a, bool cache, bool value, uint head, uint dim, 
     }
 }
 
-[shader("compute")] [numthreads(128, 1, 1)]
-void vk_qkv_rope_cache_f32(uniform SlabDispatchArgs push, uint3 gid : SV_GroupID) {
-    QkvSlabArgs a = Ptr<QkvSlabArgs, Access.Read>(push.slab)[0];
-    uint lane = WaveGetLaneIndex();
-    uint lanes = WaveGetLaneCount();
-    uint warps_per_wg = kGemvWgSize / lanes;
-    uint half_dim = a.head_dim / 2u;
-    uint q_pairs = a.q_heads * half_dim;
-    uint kv_pairs = a.kv_heads * half_dim;
-    uint total_pairs = q_pairs + 2u * kv_pairs;
-    uint stride_jobs = (push.grid_x > 0u ? push.grid_x : 1u) * warps_per_wg;
-    uint64_t row_bytes = uint64_t(a.k4) * (a.w_fmt == 0u ? 16ull : 8ull);
-
-    for (uint job = gid.x * warps_per_wg + WaveGetWaveIndex(); job < total_pairs; job += stride_jobs) {
-        bool cache = job >= q_pairs;
-        bool value = job >= q_pairs + kv_pairs;
-        uint pair = value ? (job - q_pairs - kv_pairs) : (cache ? (job - q_pairs) : job);
-        uint head = pair / half_dim;
-        uint dim = pair % half_dim;
-        uint col = head * a.head_dim + dim;
-        Ptr<uint8_t, Access.Read> weights = value ? a.vw : (cache ? a.kw : a.qw);
-        Ptr<uint8_t, Access.Read> first = weights + uint64_t(col) * row_bytes;
-        Ptr<uint8_t, Access.Read> second = first + uint64_t(half_dim) * row_bytes;
-        float2 projected = dot_pair_unnorm(a.x, first, second, a.k4, a.w_fmt, lane, lanes);
-        if (lane == 0u) {
-            write_qkv_pair(a, cache, value, head, dim, col, half_dim, projected);
-        }
-    }
-}
-
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_rms_qkv_f32(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     QkvSlabArgs a = Ptr<QkvSlabArgs, Access.Read>(push.slab)[0];
@@ -254,6 +264,26 @@ void vk_rms_qkv_f32(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID
     uint total_wgs = (total_pairs + warps_per_wg - 1u) / warps_per_wg;
     uint gx = push.grid_x > 0u ? push.grid_x : total_wgs;
     uint64_t row_bytes = uint64_t(a.k4) * (a.w_fmt == 0u ? 16ull : 8ull);
+
+    if ((a.flags & 8u) == 0u) {
+        uint stride_jobs = gx * warps_per_wg;
+        for (uint job = gid.x * warps_per_wg + WaveGetWaveIndex(); job < total_pairs; job += stride_jobs) {
+            bool cache = job >= q_pairs;
+            bool value = job >= q_pairs + kv_pairs;
+            uint pair = value ? (job - q_pairs - kv_pairs) : (cache ? (job - q_pairs) : job);
+            uint head = pair / half_dim;
+            uint dim = pair % half_dim;
+            uint col = head * a.head_dim + dim;
+            Ptr<uint8_t, Access.Read> weights = value ? a.vw : (cache ? a.kw : a.qw);
+            Ptr<uint8_t, Access.Read> first = weights + uint64_t(col) * row_bytes;
+            Ptr<uint8_t, Access.Read> second = first + uint64_t(half_dim) * row_bytes;
+            float2 projected = dot_pair_unnorm(a.x, first, second, a.k4, a.w_fmt, lane, lanes);
+            if (lane == 0u) {
+                write_qkv_pair(a, cache, value, head, dim, col, half_dim, projected);
+            }
+        }
+        return;
+    }
 
     bool has_weight = (a.flags & 4u) != 0u;
     float uoff = ((a.flags & 1u) != 0u) ? 1.0f : 0.0f;
@@ -326,24 +356,6 @@ void write_gated_pair(GatedGemvSlabArgs a, uint col, float2 projected) {
     a.y[col] = ag * u;
 }
 
-[shader("compute")] [numthreads(128, 1, 1)]
-void vk_gated_gemv_f32(uniform SlabDispatchArgs push, uint3 gid : SV_GroupID) {
-    GatedGemvSlabArgs a = Ptr<GatedGemvSlabArgs, Access.Read>(push.slab)[0];
-    uint lane = WaveGetLaneIndex();
-    uint lanes = WaveGetLaneCount();
-    uint warps_per_wg = kGemvWgSize / lanes;
-    uint stride_cols = (push.grid_x > 0u ? push.grid_x : 1u) * warps_per_wg;
-
-    for (uint col = gid.x * warps_per_wg + WaveGetWaveIndex(); col < a.m; col += stride_cols) {
-        uint64_t offset = uint64_t(col) * uint64_t(a.w_stride_bytes);
-        float2 projected = dot_pair_unnorm(a.x, a.gate_w + offset, a.up_w + offset, a.k4, a.w_fmt,
-                                           lane, lanes);
-        if (lane == 0u) {
-            write_gated_pair(a, col, projected);
-        }
-    }
-}
-
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_rms_gated_gemv_f32(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     GatedGemvSlabArgs a = Ptr<GatedGemvSlabArgs, Access.Read>(push.slab)[0];
@@ -353,6 +365,19 @@ void vk_rms_gated_gemv_f32(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupT
     uint warps_per_wg = kRowWgSize / lanes;
     uint total_wgs = (a.m + warps_per_wg - 1u) / warps_per_wg;
     uint gx = push.grid_x > 0u ? push.grid_x : total_wgs;
+
+    if ((a.flags & 8u) == 0u) {
+        uint stride_cols = gx * warps_per_wg;
+        for (uint col = gid.x * warps_per_wg + WaveGetWaveIndex(); col < a.m; col += stride_cols) {
+            uint64_t offset = uint64_t(col) * uint64_t(a.w_stride_bytes);
+            float2 projected = dot_pair_unnorm(a.x, a.gate_w + offset, a.up_w + offset, a.k4, a.w_fmt,
+                                               lane, lanes);
+            if (lane == 0u) {
+                write_gated_pair(a, col, projected);
+            }
+        }
+        return;
+    }
 
     bool has_weight = (a.flags & 4u) != 0u;
     float uoff = ((a.flags & 1u) != 0u) ? 1.0f : 0.0f;
@@ -394,53 +419,6 @@ void vk_rms_gated_gemv_f32(uniform SlabDispatchArgs push, uint3 gtid : SV_GroupT
             if (lane == 0u) {
                 write_gated_pair(a, col, sums);
             }
-        }
-    }
-}
-
-[shader("compute")] [numthreads(128, 1, 1)]
-void vk_gemv_residual_f32(uniform GemvResidualArgs a, uint3 gid : SV_GroupID) {
-    uint lane = WaveGetLaneIndex();
-    uint lanes = WaveGetLaneCount();
-    uint warps_per_wg = kGemvWgSize / lanes;
-    uint stride_cols = (a.grid_x > 0u ? a.grid_x : 1u) * warps_per_wg;
-
-    for (uint col = gid.x * warps_per_wg + WaveGetWaveIndex(); col < a.m; col += stride_cols) {
-        Ptr<uint8_t, Access.Read> wrow = a.w + uint64_t(col) * uint64_t(a.w_stride_bytes);
-        float sum = 0.0f;
-        if (a.w_fmt == 0u) {
-            Ptr<float4, Access.Read> weights = Ptr<float4, Access.Read>(wrow);
-            uint i = lane;
-            for (; i + 2u * lanes < a.k4; i += 3u * lanes) {
-                [ForceUnroll] for (uint j = 0u; j < 3u; ++j) {
-                    uint idx = i + j * lanes;
-                    sum += dot(load_a16(a.x + idx), load_a16(weights + idx));
-                }
-            }
-            for (; i < a.k4; i += lanes) {
-                sum += dot(load_a16(a.x + i), load_a16(weights + i));
-            }
-        } else {
-            uint k8 = a.k4 >> 1u;
-            Ptr<uint4, Access.Read> w8 = Ptr<uint4, Access.Read>(wrow);
-            for (uint i = lane; i < k8; i += lanes) {
-                float4 xlo = load_a16(a.x + (i << 1u));
-                float4 xhi = load_a16(a.x + (i << 1u) + 1u);
-                float4 wlo, whi;
-                if (a.w_fmt == 1u) unpack_f16x8_u4(load_a16(w8 + i), wlo, whi);
-                else unpack_bf16x8_u4(load_a16(w8 + i), wlo, whi);
-                sum += dot(xlo, wlo) + dot(xhi, whi);
-            }
-            if ((a.k4 & 1u) != 0u && lane == 0u) {
-                uint last = a.k4 - 1u;
-                sum += dot(load_a16(a.x + last), load_w4_typed(wrow, last, a.w_fmt));
-            }
-        }
-        sum = WaveActiveSum(sum);
-        if (lane == 0u) {
-            if (a.bias != nullptr) sum += a.bias[col];
-            a.y[col] = sum;
-            a.residual[col] += sum;
         }
     }
 }

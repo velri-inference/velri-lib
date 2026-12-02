@@ -149,6 +149,16 @@ import flash_sdpa;
     layernorm_rows_cpu(x, xs, w, has_w, b, has_b, y, ys, r0, r1, dim, eps);
 }
 
+[DllExport] export __extern_cpp void VSYM(layernorm_quant_f32)(
+    Ptr<float, Access.Read> x, uint xs, Ptr<float, Access.Read> w, uint has_w,
+    Ptr<float, Access.Read> b, uint has_b, Ptr<float> y, uint ys,
+    Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps)
+{
+    layernorm_quant_rows_cpu(x, xs, w, has_w, b, has_b, y, ys, xi8, xi8s, scale_out,
+                             r0, r1, dim, eps);
+}
+
 // ---- RoPE ----
 
 [DllExport] export __extern_cpp void VSYM(rope_f32)(
@@ -187,6 +197,18 @@ import flash_sdpa;
     activation_cpu<ActGeluTanh>(x, y, i0, i1, clamp_limit);
 }
 
+[DllExport] export __extern_cpp void VSYM(activation_gelu_exact_f32)(
+    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
+{
+    activation_cpu<ActGeluExact>(x, y, i0, i1, clamp_limit);
+}
+
+[DllExport] export __extern_cpp void VSYM(activation_relu_f32)(
+    Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
+{
+    activation_cpu<ActReLU>(x, y, i0, i1, clamp_limit);
+}
+
 [DllExport] export __extern_cpp void VSYM(activation_relu2_f32)(
     Ptr<float, Access.Read> x, Ptr<float> y, uint i0, uint i1, float clamp_limit)
 {
@@ -211,16 +233,16 @@ import flash_sdpa;
 
 [DllExport] export __extern_cpp void VSYM(gated_silu_f32)(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    uint i0, uint i1, float clamp_limit)
+    Ptr<float> up_out, uint i0, uint i1, float clamp_limit)
 {
-    gated_mlp_cpu<ActSiLU>(gate, up, y, i0, i1, clamp_limit);
+    gated_mlp_cpu<ActSiLU>(gate, up, y, up_out, i0, i1, clamp_limit);
 }
 
 [DllExport] export __extern_cpp void VSYM(gated_gelu_f32)(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    uint i0, uint i1, float clamp_limit)
+    Ptr<float> up_out, uint i0, uint i1, float clamp_limit)
 {
-    gated_mlp_cpu<ActGeluTanh>(gate, up, y, i0, i1, clamp_limit);
+    gated_mlp_cpu<ActGeluTanh>(gate, up, y, up_out, i0, i1, clamp_limit);
 }
 
 [DllExport] export __extern_cpp void VSYM(softmax_f32)(
@@ -280,10 +302,20 @@ import flash_sdpa;
 
 [DllExport] export __extern_cpp void VSYM(gated_silu_quant_f32)(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
-    Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
     uint r0, uint r1, uint cols, float clamp_limit)
 {
-    gated_silu_quant_rows_cpu(gate, up, y, xi8, xi8s, scale_out, r0, r1, cols, clamp_limit);
+    gated_act_quant_rows_cpu<ActSiLU>(gate, up, y, up_out, xi8, xi8s, scale_out,
+                                      r0, r1, cols, clamp_limit);
+}
+
+[DllExport] export __extern_cpp void VSYM(gated_gelu_quant_f32)(
+    Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,
+    Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,
+    uint r0, uint r1, uint cols, float clamp_limit)
+{
+    gated_act_quant_rows_cpu<ActGeluTanh>(gate, up, y, up_out, xi8, xi8s, scale_out,
+                                          r0, r1, cols, clamp_limit);
 }
 
 // ---- Embedding, CopyLastRow, KV Append, Attention, and Batched Linear ----

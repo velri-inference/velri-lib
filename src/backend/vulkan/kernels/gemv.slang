@@ -14,7 +14,7 @@ void gemv_float_gpu_impl<T : IElement, VIO : IVecIO128<T>, Ep : IEpilogue>(
     uint row = gid.y;
     if (row >= a.rows) return;
 
-    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * warps_per_wg;
+    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * (2u * warps_per_wg);
     Ptr<T.Storage, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
     uint mask = VIO.kElems - 1u;
     bool xr_a16 = is_ptr_aligned16(xr);
@@ -22,30 +22,73 @@ void gemv_float_gpu_impl<T : IElement, VIO : IVecIO128<T>, Ep : IEpilogue>(
     uint n_vec = k_vec / VIO.kElems;
     Ptr<uint4, Access.Read> xr4 = Ptr<uint4, Access.Read>(xr);
 
-    for (uint col = gid.x * warps_per_wg + warp_in_wg; col < a.m; col += col_stride) {
-        Ptr<T.Storage, Access.Read> wc = a.w + uint64_t(col) * uint64_t(a.w_stride);
-        float acc = 0.0f;
-        if (xr_a16 && is_ptr_aligned16(wc)) {
-            Ptr<uint4, Access.Read> wc4 = Ptr<uint4, Access.Read>(wc);
-            for (uint i = lane; i < n_vec; i += lane_cnt) {
-                float4 xlo, xhi, wlo, whi;
-                VIO::unpack(load_a16(xr4 + i), xlo, xhi);
-                VIO::unpack(load_a16(wc4 + i), wlo, whi);
-                acc += dot(xlo, wlo);
-                if (VIO.kElems == 8u) acc += dot(xhi, whi);
+    for (uint col0 = gid.x * (2u * warps_per_wg) + warp_in_wg * 2u; col0 < a.m; col0 += col_stride) {
+        uint col1 = col0 + 1u;
+        bool has1 = col1 < a.m;
+        Ptr<T.Storage, Access.Read> wc0 = a.w + uint64_t(col0) * uint64_t(a.w_stride);
+        Ptr<T.Storage, Access.Read> wc1 = has1 ? (a.w + uint64_t(col1) * uint64_t(a.w_stride)) : wc0;
+        float2 acc = float2(0.0f);
+        if (xr_a16 && is_ptr_aligned16(wc0) && (!has1 || is_ptr_aligned16(wc1))) {
+            Ptr<uint4, Access.Read> w0_4 = Ptr<uint4, Access.Read>(wc0);
+            Ptr<uint4, Access.Read> w1_4 = Ptr<uint4, Access.Read>(wc1);
+            uint i = lane;
+            for (; i + lane_cnt < n_vec; i += 2u * lane_cnt) {
+                uint4 x0_r = load_a16(xr4 + i);
+                uint4 x1_r = load_a16(xr4 + i + lane_cnt);
+                uint4 w0a_r = load_a16(w0_4 + i);
+                uint4 w0b_r = load_a16(w0_4 + i + lane_cnt);
+                uint4 w1a_r = load_a16(w1_4 + i);
+                uint4 w1b_r = load_a16(w1_4 + i + lane_cnt);
+                float4 x0lo, x0hi, x1lo, x1hi, w0alo, w0ahi, w0blo, w0bhi, w1alo, w1ahi, w1blo, w1bhi;
+                VIO::unpack(x0_r, x0lo, x0hi);
+                VIO::unpack(x1_r, x1lo, x1hi);
+                VIO::unpack(w0a_r, w0alo, w0ahi);
+                VIO::unpack(w0b_r, w0blo, w0bhi);
+                VIO::unpack(w1a_r, w1alo, w1ahi);
+                VIO::unpack(w1b_r, w1blo, w1bhi);
+                acc.x += dot(x0lo, w0alo) + dot(x1lo, w0blo);
+                acc.y += dot(x0lo, w1alo) + dot(x1lo, w1blo);
+                if (VIO.kElems == 8u) {
+                    acc.x += dot(x0hi, w0ahi) + dot(x1hi, w0bhi);
+                    acc.y += dot(x0hi, w1ahi) + dot(x1hi, w1bhi);
+                }
             }
-            for (uint i = k_vec + lane; i < a.k; i += lane_cnt) {
-                acc = fma(T::toF32(xr[i]), T::toF32(wc[i]), acc);
+            for (; i < n_vec; i += lane_cnt) {
+                float4 xlo, xhi, w0lo, w0hi, w1lo, w1hi;
+                VIO::unpack(load_a16(xr4 + i), xlo, xhi);
+                VIO::unpack(load_a16(w0_4 + i), w0lo, w0hi);
+                VIO::unpack(load_a16(w1_4 + i), w1lo, w1hi);
+                acc.x += dot(xlo, w0lo);
+                acc.y += dot(xlo, w1lo);
+                if (VIO.kElems == 8u) {
+                    acc.x += dot(xhi, w0hi);
+                    acc.y += dot(xhi, w1hi);
+                }
+            }
+            for (uint j = k_vec + lane; j < a.k; j += lane_cnt) {
+                float xv = T::toF32(xr[j]);
+                acc.x = fma(xv, T::toF32(wc0[j]), acc.x);
+                acc.y = fma(xv, T::toF32(wc1[j]), acc.y);
             }
         } else {
             for (uint i = lane; i < a.k; i += lane_cnt) {
-                acc = fma(T::toF32(xr[i]), T::toF32(wc[i]), acc);
+                float xv = T::toF32(xr[i]);
+                acc.x = fma(xv, T::toF32(wc0[i]), acc.x);
+                acc.y = fma(xv, T::toF32(wc1[i]), acc.y);
             }
         }
-        float total = WaveActiveSum(acc);
+        float2 total = WaveActiveSum(acc);
         if (lane == 0u) {
-            a.y[uint64_t(row) * uint64_t(a.y_stride) + uint64_t(col)] =
-                Ep::apply(total, row, col, make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags));
+            EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
+            uint64_t y_row = uint64_t(row) * uint64_t(a.y_stride);
+            float y0 = Ep::apply(total.x, row, col0, ep);
+            a.y[y_row + col0] = y0;
+            if (a.residual != nullptr) a.residual[col0] += y0;
+            if (has1) {
+                float y1 = Ep::apply(total.y, row, col1, ep);
+                a.y[y_row + col1] = y1;
+                if (a.residual != nullptr) a.residual[col1] += y1;
+            }
         }
     }
 }
@@ -75,37 +118,74 @@ void gemv_mixed_f32x16_gpu_impl<TW : IElement, VIOW : IVecIO128<TW>, Ep : IEpilo
     uint row = gid.y;
     if (row >= a.rows) return;
 
-    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * warps_per_wg;
+    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * (2u * warps_per_wg);
     Ptr<float, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
     bool xr_a16 = is_ptr_aligned16(xr);
     uint k_vec = a.k & ~7u;
     uint n_vec = k_vec >> 3u;
     Ptr<float4, Access.Read> xr4 = Ptr<float4, Access.Read>(xr);
 
-    for (uint col = gid.x * warps_per_wg + warp_in_wg; col < a.m; col += col_stride) {
-        Ptr<TW.Storage, Access.Read> wc = a.w + uint64_t(col) * uint64_t(a.w_stride);
-        float acc = 0.0f;
-        if (xr_a16 && is_ptr_aligned16(wc)) {
-            Ptr<uint4, Access.Read> wc4 = Ptr<uint4, Access.Read>(wc);
-            for (uint i = lane; i < n_vec; i += lane_cnt) {
-                float4 wlo, whi;
-                VIOW::unpack(load_a16(wc4 + i), wlo, whi);
+    for (uint col0 = gid.x * (2u * warps_per_wg) + warp_in_wg * 2u; col0 < a.m; col0 += col_stride) {
+        uint col1 = col0 + 1u;
+        bool has1 = col1 < a.m;
+        Ptr<TW.Storage, Access.Read> wc0 = a.w + uint64_t(col0) * uint64_t(a.w_stride);
+        Ptr<TW.Storage, Access.Read> wc1 = has1 ? (a.w + uint64_t(col1) * uint64_t(a.w_stride)) : wc0;
+        float2 acc = float2(0.0f);
+        if (xr_a16 && is_ptr_aligned16(wc0) && (!has1 || is_ptr_aligned16(wc1))) {
+            Ptr<uint4, Access.Read> w0_4 = Ptr<uint4, Access.Read>(wc0);
+            Ptr<uint4, Access.Read> w1_4 = Ptr<uint4, Access.Read>(wc1);
+            uint i = lane;
+            for (; i + lane_cnt < n_vec; i += 2u * lane_cnt) {
+                uint i1 = i + lane_cnt;
+                uint4 w0a_r = load_a16(w0_4 + i);
+                uint4 w0b_r = load_a16(w0_4 + i1);
+                uint4 w1a_r = load_a16(w1_4 + i);
+                uint4 w1b_r = load_a16(w1_4 + i1);
+                float4 x0lo = load_a16(xr4 + (i << 1u));
+                float4 x0hi = load_a16(xr4 + (i << 1u) + 1u);
+                float4 x1lo = load_a16(xr4 + (i1 << 1u));
+                float4 x1hi = load_a16(xr4 + (i1 << 1u) + 1u);
+                float4 w0alo, w0ahi, w0blo, w0bhi, w1alo, w1ahi, w1blo, w1bhi;
+                VIOW::unpack(w0a_r, w0alo, w0ahi);
+                VIOW::unpack(w0b_r, w0blo, w0bhi);
+                VIOW::unpack(w1a_r, w1alo, w1ahi);
+                VIOW::unpack(w1b_r, w1blo, w1bhi);
+                acc.x += dot(x0lo, w0alo) + dot(x0hi, w0ahi) + dot(x1lo, w0blo) + dot(x1hi, w0bhi);
+                acc.y += dot(x0lo, w1alo) + dot(x0hi, w1ahi) + dot(x1lo, w1blo) + dot(x1hi, w1bhi);
+            }
+            for (; i < n_vec; i += lane_cnt) {
+                float4 w0lo, w0hi, w1lo, w1hi;
+                VIOW::unpack(load_a16(w0_4 + i), w0lo, w0hi);
+                VIOW::unpack(load_a16(w1_4 + i), w1lo, w1hi);
                 float4 xlo = load_a16(xr4 + (i << 1u));
                 float4 xhi = load_a16(xr4 + (i << 1u) + 1u);
-                acc += dot(xlo, wlo) + dot(xhi, whi);
+                acc.x += dot(xlo, w0lo) + dot(xhi, w0hi);
+                acc.y += dot(xlo, w1lo) + dot(xhi, w1hi);
             }
-            for (uint i = k_vec + lane; i < a.k; i += lane_cnt) {
-                acc = fma(xr[i], TW::toF32(wc[i]), acc);
+            for (uint j = k_vec + lane; j < a.k; j += lane_cnt) {
+                float xv = xr[j];
+                acc.x = fma(xv, TW::toF32(wc0[j]), acc.x);
+                acc.y = fma(xv, TW::toF32(wc1[j]), acc.y);
             }
         } else {
             for (uint i = lane; i < a.k; i += lane_cnt) {
-                acc = fma(xr[i], TW::toF32(wc[i]), acc);
+                float xv = xr[i];
+                acc.x = fma(xv, TW::toF32(wc0[i]), acc.x);
+                acc.y = fma(xv, TW::toF32(wc1[i]), acc.y);
             }
         }
-        float total = WaveActiveSum(acc);
+        float2 total = WaveActiveSum(acc);
         if (lane == 0u) {
-            a.y[uint64_t(row) * uint64_t(a.y_stride) + uint64_t(col)] =
-                Ep::apply(total, row, col, make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags));
+            EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
+            uint64_t y_row = uint64_t(row) * uint64_t(a.y_stride);
+            float y0 = Ep::apply(total.x, row, col0, ep);
+            a.y[y_row + col0] = y0;
+            if (a.residual != nullptr) a.residual[col0] += y0;
+            if (has1) {
+                float y1 = Ep::apply(total.y, row, col1, ep);
+                a.y[y_row + col1] = y1;
+                if (a.residual != nullptr) a.residual[col1] += y1;
+            }
         }
     }
 }

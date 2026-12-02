@@ -60,6 +60,28 @@ public struct ActIdentity : IActivation {
     }
 }
 
+public struct ActGeluExact : IActivation {
+    public static float apply(float x) {
+        // Exact GELU via Abramowitz-Stegun 7.1.26 erf(|x|/sqrt(2)), max err < 2e-6, 100% SIMD/SIMT.
+        float z = abs(x) * 0.7071067811865475f;
+        float t = 1.0f / (1.0f + 0.3275911f * z);
+        float p = fma(t, 1.061405429f, -1.453152027f);
+        p = fma(p, t, 1.421413741f);
+        p = fma(p, t, -0.284496736f);
+        p = fma(p, t, 0.254829592f);
+        float erfc_z = p * t * fast_expf(-(z * z));
+        float cdf = select(x >= 0.0f, 1.0f - 0.5f * erfc_z, 0.5f * erfc_z);
+        float y = x * cdf;
+        return select(x < -10.5f, 0.0f, select(x > 10.5f, x, y));
+    }
+}
+
+public struct ActReLU : IActivation {
+    public static float apply(float x) {
+        return max(x, 0.0f);
+    }
+}
+
 public float apply_symmetric_clamp(float x, float limit) {
     if (limit > 0.0f) {
         return fast_clampf(x, -limit, limit);

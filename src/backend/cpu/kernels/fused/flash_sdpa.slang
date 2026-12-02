@@ -752,6 +752,28 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint,
                     out + uint64_t(t + 1u) * os64 + o_h_off,
                     scale, r0, r1);
             }
+        } else if (!ring_wrapped && MAX_DK == 256u && d_k == 256u && d_v == 256u) {
+            if (BK >= 32u) {
+                static const uint kBk256 = (BK >= 32u) ? 32u : BK;
+                for (; t_hi - t >= 8u; t += 8u) {
+                    attention_online_gemm_fixed<256u, 256u, kBk256, 8u, TKV>(
+                        q + uint64_t(t) * qs64 + q_h_off, qs64,
+                        k_head, krs64, v_head, vrs64,
+                        out + uint64_t(t) * os64 + o_h_off, os64,
+                        scale, kv_pos, t, active_t, sliding_window, causal_bit);
+                }
+            }
+            for (; t_hi - t >= 2u; t += 2u) {
+                DenseRangeIter r0 = make_dense_range_iter(kv_pos, t + 0u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
+                DenseRangeIter r1 = make_dense_range_iter(kv_pos, t + 1u, active_t, 0xFFFFFFFFu, sliding_window, causal_bit);
+                attention_online_q2_fixed<256u, 256u, TKV>(
+                    q + uint64_t(t + 0u) * qs64 + q_h_off,
+                    q + uint64_t(t + 1u) * qs64 + q_h_off,
+                    k_head, krs64, v_head, vrs64,
+                    out + uint64_t(t + 0u) * os64 + o_h_off,
+                    out + uint64_t(t + 1u) * os64 + o_h_off,
+                    scale, r0, r1);
+            }
         }
         for (; t < t_hi; ++t) {
             DenseRangeIter iter =

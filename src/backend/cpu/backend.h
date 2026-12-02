@@ -74,10 +74,15 @@ typedef struct {
     X(add_rms_quant_f32, (float *, uint32_t, const float *, uint32_t, const float *, uint32_t,     \
                           float *, uint32_t, int8_t *, uint32_t, float *, uint32_t, uint32_t,      \
                           uint32_t, float, uint32_t))                                              \
-    X(gated_silu_quant_f32, (const float *, const float *, float *, int8_t *, uint32_t, float *,   \
-                             uint32_t, uint32_t, uint32_t, float))                                 \
+    X(gated_silu_quant_f32, (const float *, const float *, float *, float *, int8_t *, uint32_t,   \
+                             float *, uint32_t, uint32_t, uint32_t, float))                        \
+    X(gated_gelu_quant_f32, (const float *, const float *, float *, float *, int8_t *, uint32_t,   \
+                             float *, uint32_t, uint32_t, uint32_t, float))                        \
     X(layernorm_f32, (const float *, uint32_t, const float *, uint32_t, const float *, uint32_t,   \
                       float *, uint32_t, uint32_t, uint32_t, uint32_t, float))                     \
+    X(layernorm_quant_f32, (const float *, uint32_t, const float *, uint32_t, const float *,       \
+                            uint32_t, float *, uint32_t, int8_t *, uint32_t, float *, uint32_t,    \
+                            uint32_t, uint32_t, float))                                            \
     X(rope_f32, (const float *, uint32_t, uint32_t, const float *, const float *, float *,         \
                  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,   \
                  uint32_t))                                                                        \
@@ -86,12 +91,14 @@ typedef struct {
                   uint32_t))                                                                       \
     X(activation_silu_f32, (const float *, float *, uint32_t, uint32_t, float))                    \
     X(activation_gelu_f32, (const float *, float *, uint32_t, uint32_t, float))                    \
+    X(activation_gelu_exact_f32, (const float *, float *, uint32_t, uint32_t, float))              \
+    X(activation_relu_f32, (const float *, float *, uint32_t, uint32_t, float))                    \
     X(activation_relu2_f32, (const float *, float *, uint32_t, uint32_t, float))                   \
     X(activation_identity_f32, (const float *, float *, uint32_t, uint32_t, float))                \
     X(mask_scores_f32, (const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t, uint32_t,  \
                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))     \
-    X(gated_silu_f32, (const float *, const float *, float *, uint32_t, uint32_t, float))          \
-    X(gated_gelu_f32, (const float *, const float *, float *, uint32_t, uint32_t, float))          \
+    X(gated_silu_f32, (const float *, const float *, float *, float *, uint32_t, uint32_t, float)) \
+    X(gated_gelu_f32, (const float *, const float *, float *, float *, uint32_t, uint32_t, float)) \
     X(softmax_f32, (const float *, uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t))     \
     X(softmax_chunk_stats_f32, (const float *, uint32_t, uint32_t, float *, float *))              \
     X(softmax_chunk_norm_f32, (const float *, float *, uint32_t, uint32_t, float, float))          \
@@ -263,9 +270,11 @@ typedef enum {
     CPU_FUSED_ADD_RMS = 0,
     CPU_FUSED_RMS_QUANT,
     CPU_FUSED_ADD_RMS_QUANT,
+    CPU_FUSED_LAYERNORM_QUANT,
     CPU_FUSED_GATED_SILU,
     CPU_FUSED_GATED_GELU,
     CPU_FUSED_GATED_SILU_QUANT,
+    CPU_FUSED_GATED_GELU_QUANT,
 } cpu_fused_kind;
 
 typedef struct {
@@ -278,12 +287,15 @@ typedef struct {
     uint32_t y_stride;
     uint32_t xi8_stride;
     uint32_t has_weight;
+    uint32_t has_bias;
     uint32_t unit_offset;
     float eps_or_clamp;
     float *res;
     const float *x;
     const float *w;
+    const float *b;
     float *y;
+    float *up_out;
     int8_t *x_i8;
     float *scale_out;
 } cpu_fused_ctx;

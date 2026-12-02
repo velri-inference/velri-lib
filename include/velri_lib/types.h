@@ -45,7 +45,9 @@ typedef enum {
     VELRI_ACT_SILU = 0,
     VELRI_ACT_GELU_TANH = 1,
     VELRI_ACT_RELU2 = 2,
-    VELRI_ACT_IDENTITY = 3
+    VELRI_ACT_IDENTITY = 3,
+    VELRI_ACT_GELU_EXACT = 4,
+    VELRI_ACT_RELU = 5
 } velri_act_kind;
 
 /*

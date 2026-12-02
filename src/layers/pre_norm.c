@@ -52,6 +52,9 @@ velri_tensor velri_layer_pre_norm(velri_builder *b, velri_tensor x, const char *
     }
     velri_tensor h = velri_block_norm(b, x, layer_pfx, spec->norm1_name, &spec->norm);
     h = velri_block_attention(b, h, layer_pfx, &spec->attn);
+    if (b->err == VELRI_OK && spec->post_attn_norm_name && spec->post_attn_norm_name[0] != '\0') {
+        h = velri_block_norm(b, h, layer_pfx, spec->post_attn_norm_name, &spec->norm);
+    }
     x = velri_b_add_inplace(b, x, h);
     if (b->err != VELRI_OK) {
         goto cleanup;
@@ -77,6 +80,9 @@ velri_tensor velri_layer_pre_norm(velri_builder *b, velri_tensor x, const char *
     }
     h = velri_block_norm(b, x, layer_pfx, spec->norm2_name, &spec->norm);
     h = velri_block_mlp(b, h, layer_pfx, &spec->mlp);
+    if (b->err == VELRI_OK && spec->post_mlp_norm_name && spec->post_mlp_norm_name[0] != '\0') {
+        h = velri_block_norm(b, h, layer_pfx, spec->post_mlp_norm_name, &spec->norm);
+    }
     x = velri_b_add_inplace(b, x, h);
     if (b->err != VELRI_OK) {
         goto cleanup;

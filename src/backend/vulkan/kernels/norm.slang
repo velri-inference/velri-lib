@@ -23,6 +23,9 @@ struct RmsNormArgs<TIO : IElement, TW : IElement> {
     uint has_weight;
     uint unit_offset;
     uint grid_x;
+    uint n_heads;
+    uint x_tok_stride;
+    uint y_tok_stride;
 };
 
 public void rmsnorm_gpu_impl<TIO : IElement, TW : IElement,
@@ -158,8 +161,18 @@ void rmsnorm_dispatch<TIO : IElement, TW : IElement, VIO : IVecIO128<TIO>, VW : 
 {
     uint step = a.grid_x > 0u ? a.grid_x : a.rows;
     for (uint row = gid_x; row < a.rows; row += step) {
-        Ptr<TIO.Storage, Access.Read> xr = a.x + uint64_t(row) * uint64_t(a.x_stride);
-        Ptr<TIO.Storage> yr = a.y + uint64_t(row) * uint64_t(a.y_stride);
+        uint64_t xoff, yoff;
+        if (a.n_heads > 0u) {
+            uint t = row / a.n_heads;
+            uint h = row - t * a.n_heads;
+            xoff = uint64_t(t) * uint64_t(a.x_tok_stride) + uint64_t(h) * uint64_t(a.x_stride);
+            yoff = uint64_t(t) * uint64_t(a.y_tok_stride) + uint64_t(h) * uint64_t(a.y_stride);
+        } else {
+            xoff = uint64_t(row) * uint64_t(a.x_stride);
+            yoff = uint64_t(row) * uint64_t(a.y_stride);
+        }
+        Ptr<TIO.Storage, Access.Read> xr = a.x + xoff;
+        Ptr<TIO.Storage> yr = a.y + yoff;
         rmsnorm_gpu_impl<TIO, TW, VIO, VW, false>(
             yr, xr, a.w, yr, a.dim, a.eps, a.has_weight, a.unit_offset, tid);
     }

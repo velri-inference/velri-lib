@@ -69,6 +69,9 @@ velri_tensor velri_block_embedding(velri_builder *b, const velri_embedding_spec 
         velri_tensor pos = velri_b_embedding(b, pos_w, VELRI_TENSOR_NONE, 0U, spec->max_seq_len);
         x = velri_b_add_inplace(b, x, pos);
     }
+    if (b->err == VELRI_OK && spec->embed_scale != 0.0f && spec->embed_scale != 1.0f) {
+        x = velri_b_scale_inplace(b, x, spec->embed_scale);
+    }
 
 cleanup:
     if (pushed_scope) {

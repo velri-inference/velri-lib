@@ -201,7 +201,16 @@ static velri_status validate_norm_op(const velri_resolved_op *op, float eps, boo
     const velri_tensor_view *x = &op->inputs[0];
     const velri_tensor_view *out0 = &op->outputs[0];
 
-    if (!check_same_2d(x, out0) || !velri_tensor_view_no_partial_overlap(x, out0)) {
+    bool shape_ok = false;
+    size_t norm_dim = 0U;
+    if (x->rank == 2U) {
+        shape_ok = check_same_2d(x, out0);
+        norm_dim = x->dims[1];
+    } else if (allow_f16_bf16 && x->rank == 3U) {
+        shape_ok = check_same_3d(x, out0);
+        norm_dim = x->dims[2];
+    }
+    if (!shape_ok || !velri_tensor_view_no_partial_overlap(x, out0)) {
         return VELRI_ERR_INVALID;
     }
     if (allow_f16_bf16) {
@@ -213,7 +222,7 @@ static velri_status validate_norm_op(const velri_resolved_op *op, float eps, boo
         return VELRI_ERR_INVALID;
     }
     for (uint32_t idx = 1U; idx <= max_opt_param_idx; ++idx) {
-        if (!check_opt_1d_param(op, idx, x->dtype, x->dims[1], out0)) {
+        if (!check_opt_1d_param(op, idx, x->dtype, norm_dim, out0)) {
             return VELRI_ERR_INVALID;
         }
     }
@@ -539,7 +548,7 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     case VELRI_OP_ACTIVATION: {
         velri_act_kind k = op->raw.attr.activation.kind;
         if (k != VELRI_ACT_SILU && k != VELRI_ACT_GELU_TANH && k != VELRI_ACT_RELU2 &&
-            k != VELRI_ACT_IDENTITY) {
+            k != VELRI_ACT_IDENTITY && k != VELRI_ACT_GELU_EXACT && k != VELRI_ACT_RELU) {
             return VELRI_ERR_UNSUPPORTED;
         }
         float lim = op->raw.attr.activation.clamp_limit;

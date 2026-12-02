@@ -145,10 +145,116 @@ public void add_rms_quant_rows_cpu(
     }
 }
 
+public void layernorm_quant_rows_cpu(
+    Ptr<float, Access.Read> x, uint x_stride,
+    Ptr<float, Access.Read> weight, uint has_weight,
+    Ptr<float, Access.Read> bias, uint has_bias,
+    Ptr<float> y, uint y_stride,
+    Ptr<int8_t> x_i8, uint xi8_stride,
+    Ptr<float> scale_out,
+    uint r0, uint r1, uint dim, float eps)
+{
+    float inv_dim = 1.0f / float(dim);
+    bool inplace = (Ptr<float, Access.Read>(y) == x && x_stride == y_stride);
+    for (uint r = r0; r < r1; ++r) {
+        Ptr<float, Access.Read> xr = x + uint64_t(r) * uint64_t(x_stride);
+        Ptr<float> yr = y + uint64_t(r) * uint64_t(y_stride);
+        Ptr<int8_t> qr = x_i8 + uint64_t(r) * uint64_t(xi8_stride);
+        float sum = 0.0f;
+        if (inplace) {
+            for (uint d = 0u; d < dim; ++d) sum += yr[d];
+        } else {
+            for (uint d = 0u; d < dim; ++d) sum += xr[d];
+        }
+        float mean = sum * inv_dim;
+        float var_sum = 0.0f;
+        if (inplace) {
+            for (uint d = 0u; d < dim; ++d) {
+                float df = yr[d] - mean;
+                var_sum += df * df;
+            }
+        } else {
+            for (uint d = 0u; d < dim; ++d) {
+                float df = xr[d] - mean;
+                var_sum += df * df;
+            }
+        }
+        float inv_std = 1.0f / sqrt(var_sum * inv_dim + eps);
+        float amax = 0.0f;
+        if (has_weight != 0u && has_bias != 0u) {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = fma((yr[d] - mean) * inv_std, weight[d], bias[d]);
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = fma((xr[d] - mean) * inv_std, weight[d], bias[d]);
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        } else if (has_weight != 0u) {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = (yr[d] - mean) * inv_std * weight[d];
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = (xr[d] - mean) * inv_std * weight[d];
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        } else if (has_bias != 0u) {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = fma(yr[d] - mean, inv_std, bias[d]);
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = fma(xr[d] - mean, inv_std, bias[d]);
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        } else {
+            if (inplace) {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = (yr[d] - mean) * inv_std;
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            } else {
+                for (uint d = 0u; d < dim; ++d) {
+                    float v = (xr[d] - mean) * inv_std;
+                    yr[d] = v;
+                    float a = abs(v);
+                    amax = select(a > amax, a, amax);
+                }
+            }
+        }
+        quantize_hot_row_f32_i8_cpu(Ptr<float, Access.Read>(yr), qr, scale_out, r, dim, amax);
+    }
+}
+
 public void gated_mlp_cpu<A : IActivation>(
     Ptr<float, Access.Read> gate,
     Ptr<float, Access.Read> up,
     Ptr<float> y,
+    Ptr<float> up_clamped_out,
     uint i0, uint i1, float clamp_limit)
 {
     bool inplace_gate = (Ptr<float, Access.Read>(y) == gate);
@@ -157,12 +263,14 @@ public void gated_mlp_cpu<A : IActivation>(
             for (uint i = i0; i < i1; ++i) {
                 float g = apply_symmetric_clamp(y[i], clamp_limit);
                 float u = apply_symmetric_clamp(up[i], clamp_limit);
+                up_clamped_out[i] = u;
                 y[i] = A::apply(g) * u;
             }
         } else {
             for (uint i = i0; i < i1; ++i) {
                 float g = apply_symmetric_clamp(gate[i], clamp_limit);
                 float u = apply_symmetric_clamp(up[i], clamp_limit);
+                up_clamped_out[i] = u;
                 y[i] = A::apply(g) * u;
             }
         }
@@ -179,10 +287,11 @@ public void gated_mlp_cpu<A : IActivation>(
     }
 }
 
-public void gated_silu_quant_rows_cpu(
+public void gated_act_quant_rows_cpu<A : IActivation>(
     Ptr<float, Access.Read> gate,
     Ptr<float, Access.Read> up,
     Ptr<float> y,
+    Ptr<float> up_clamped_out,
     Ptr<int8_t> x_i8, uint xi8_stride,
     Ptr<float> scale_out,
     uint r0, uint r1, uint cols, float clamp_limit)
@@ -196,11 +305,13 @@ public void gated_silu_quant_rows_cpu(
         Ptr<int8_t> qr = x_i8 + uint64_t(r) * uint64_t(xi8_stride);
         float amax = 0.0f;
         if (clamp_limit > 0.0f) {
+            Ptr<float> uor = up_clamped_out + row_off;
             if (inplace_gate) {
                 for (uint c = 0u; c < cols; ++c) {
                     float g = apply_symmetric_clamp(yr[c], clamp_limit);
                     float u = apply_symmetric_clamp(ur[c], clamp_limit);
-                    float v = ActSiLU::apply(g) * u;
+                    uor[c] = u;
+                    float v = A::apply(g) * u;
                     yr[c] = v;
                     float a = abs(v);
                     amax = select(a > amax, a, amax);
@@ -209,7 +320,8 @@ public void gated_silu_quant_rows_cpu(
                 for (uint c = 0u; c < cols; ++c) {
                     float g = apply_symmetric_clamp(gr[c], clamp_limit);
                     float u = apply_symmetric_clamp(ur[c], clamp_limit);
-                    float v = ActSiLU::apply(g) * u;
+                    uor[c] = u;
+                    float v = A::apply(g) * u;
                     yr[c] = v;
                     float a = abs(v);
                     amax = select(a > amax, a, amax);
@@ -218,14 +330,14 @@ public void gated_silu_quant_rows_cpu(
         } else {
             if (inplace_gate) {
                 for (uint c = 0u; c < cols; ++c) {
-                    float v = ActSiLU::apply(yr[c]) * ur[c];
+                    float v = A::apply(yr[c]) * ur[c];
                     yr[c] = v;
                     float a = abs(v);
                     amax = select(a > amax, a, amax);
                 }
             } else {
                 for (uint c = 0u; c < cols; ++c) {
-                    float v = ActSiLU::apply(gr[c]) * ur[c];
+                    float v = A::apply(gr[c]) * ur[c];
                     yr[c] = v;
                     float a = abs(v);
                     amax = select(a > amax, a, amax);

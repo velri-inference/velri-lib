@@ -40,6 +40,16 @@ void vk_activation_gelu_f32(uniform ActivationArgs a, uint3 tid : SV_DispatchThr
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
+void vk_activation_gelu_exact_f32(uniform ActivationArgs a, uint3 tid : SV_DispatchThreadID) {
+    activation_gpu_impl<ActGeluExact>(a, tid.x);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void vk_activation_relu_f32(uniform ActivationArgs a, uint3 tid : SV_DispatchThreadID) {
+    activation_gpu_impl<ActReLU>(a, tid.x);
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
 void vk_activation_relu2_f32(uniform ActivationArgs a, uint3 tid : SV_DispatchThreadID) {
     activation_gpu_impl<ActReLU2>(a, tid.x);
 }

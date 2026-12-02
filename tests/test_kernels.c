@@ -3453,6 +3453,198 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         velri_graph_destroy(g_ref);
     }
 
+    /* 22. Wave 3 Step 6: D=256 Flash SDPA (GEMM+q2 on CPU / NV FA2 on GPU),
+     * LayerNorm+QuantizeRow, GeLU-Tanh+QuantizeRow, and clamped (3-op+quant) Gated MLP. */
+    verify_attention_case(ctx, dev, tag, "w3_s6_hd256_f32", 4U, 2U, 256U,
+                          24U, 36U, 18U, 3U, 0U, true, false, 0U, false,
+                          0x35600001ULL, VELRI_DTYPE_F32, false);
+    verify_attention_case(ctx, dev, tag, "w3_s6_hd256_f16", 4U, 2U, 256U,
+                          24U, 36U, 18U, 3U, 0U, true, false, 0U, false,
+                          0x35600002ULL, VELRI_DTYPE_F16, false);
+    {
+        /* LayerNorm + QuantizeRow (both out-of-place and in-place). */
+        const size_t rows = 4U, dim = 128U;
+        uint64_t rng = 0x35600010ULL;
+        for (int inplace = 0; inplace < 2; ++inplace) {
+            float *hx = (float *)xcalloc(rows * dim, sizeof(float));
+            float *hw = (float *)xcalloc(dim, sizeof(float));
+            float *hb = (float *)xcalloc(dim, sizeof(float));
+            float *hy = (float *)xcalloc(rows * dim, sizeof(float));
+            int8_t *hq = (int8_t *)xcalloc(rows * dim, sizeof(int8_t));
+            float *hs = (float *)xcalloc(rows, sizeof(float));
+            float *hy_ref = (float *)xcalloc(rows * dim, sizeof(float));
+            int8_t *hq_ref = (int8_t *)xcalloc(rows * dim, sizeof(int8_t));
+            float *hs_ref = (float *)xcalloc(rows, sizeof(float));
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hx, rows * dim, &rng, 2.0f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hw, dim, &rng, 1.0f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hb, dim, &rng, 0.5f);
+            ref_layernorm_f32(rows, dim, 1e-5f, hx, dim, hw, hb, hy_ref, dim);
+            ref_quantize_row_f32_i8(rows, dim, hy_ref, dim, hq_ref, dim, hs_ref);
+
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "s6 lnq g");
+            velri_storage_id sx = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * dim, dev);
+            velri_storage_id sw = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, dim, dev);
+            velri_storage_id sb = add_store(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, dim, dev);
+            velri_storage_id sy = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows * dim, dev);
+            velri_storage_id sq = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_I8, rows * dim, dev);
+            velri_storage_id ss = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows, dev);
+            velri_view_id vx = add_view_2d_strided(g, sx, VELRI_DTYPE_F32, rows, dim, dim);
+            velri_view_id vw = add_view_1d(g, sw, VELRI_DTYPE_F32, dim, 0U);
+            velri_view_id vb = add_view_1d(g, sb, VELRI_DTYPE_F32, dim, 0U);
+            velri_view_id vy = add_view_2d_strided(g, sy, VELRI_DTYPE_F32, rows, dim, dim);
+            velri_view_id vq = add_view_2d_strided(g, sq, VELRI_DTYPE_I8, rows, dim, dim);
+            velri_view_id vs = add_view_1d(g, ss, VELRI_DTYPE_F32, rows, 0U);
+
+            velri_view_id ln_in = vx;
+            if (inplace) {
+                velri_op_desc cp = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                                    .inputs = {vx}, .outputs = {vy},
+                                    .attr.axpby = {.alpha = 1.0f, .beta = 0.0f}};
+                CHECK_OK(velri_graph_add_op(g, &cp, dev, nullptr), "s6 ln cp");
+                ln_in = vy;
+            }
+            velri_op_desc ln = {.kind = VELRI_OP_LAYERNORM, .num_inputs = 3U, .num_outputs = 1U,
+                                .inputs = {ln_in, vw, vb}, .outputs = {vy},
+                                .attr.layernorm = {.eps = 1e-5f}};
+            velri_op_desc qr = {.kind = VELRI_OP_QUANTIZE_ROW, .num_inputs = 1U, .num_outputs = 2U,
+                                .inputs = {vy}, .outputs = {vq, vs}};
+            CHECK_OK(velri_graph_add_op(g, &ln, dev, nullptr), "s6 ln");
+            CHECK_OK(velri_graph_add_op(g, &qr, dev, nullptr), "s6 lnq");
+            velri_plan *plan = nullptr;
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "s6 lnq prep");
+            CHECK_OK(velri_plan_bind_weight_host(plan, sw, hw, dim * sizeof(float)), "s6 lnq bw");
+            CHECK_OK(velri_plan_bind_weight_host(plan, sb, hb, dim * sizeof(float)), "s6 lnq bb");
+            CHECK_OK(velri_slot_create(plan, &slot), "s6 lnq slot");
+            CHECK_OK(velri_slot_bind_host(slot, sx, hx, rows * dim * sizeof(float)), "s6 lnq bx");
+            CHECK_OK(velri_slot_bind_host(slot, sy, hy, rows * dim * sizeof(float)), "s6 lnq by");
+            CHECK_OK(velri_slot_bind_host(slot, sq, hq, rows * dim), "s6 lnq bq");
+            CHECK_OK(velri_slot_bind_host(slot, ss, hs, rows * sizeof(float)), "s6 lnq bs");
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "s6 lnq run");
+            CHECK(velri_slot_last_run_allocs(slot) == 0U, "s6 lnq 0 allocs");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hy_ref, hy, rows, dim, dim) <= 1e-4,
+                  "s6 layernorm_quant y accuracy");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hs_ref, hs, 1U, rows, rows) <= 1e-5,
+                  "s6 layernorm_quant scale accuracy");
+            for (size_t i = 0U; i < rows * dim; ++i) {
+                int diff = abs((int)hq[i] - (int)hq_ref[i]);
+                CHECK(diff <= 1, "s6 layernorm_quant i8 accuracy");
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+            free(hx); free(hw); free(hb); free(hy); free(hq); free(hs);
+            free(hy_ref); free(hq_ref); free(hs_ref);
+        }
+
+        /* Gated GeLU-Tanh + QuantizeRow AND clamped (3-op + quant) Gated SiLU + QuantizeRow. */
+        const struct {
+            velri_act_kind kind;
+            float clamp;
+        } gcases[2] = {
+            {VELRI_ACT_GELU_TANH, 0.0f},
+            {VELRI_ACT_SILU, 2.5f},
+        };
+        for (int ci = 0; ci < 2; ++ci) {
+            const float clamp = gcases[ci].clamp;
+            float *hg = (float *)xcalloc(rows * dim, sizeof(float));
+            float *hu = (float *)xcalloc(rows * dim, sizeof(float));
+            float *hy = (float *)xcalloc(rows * dim, sizeof(float));
+            float *hu_out = (float *)xcalloc(rows * dim, sizeof(float));
+            int8_t *hq = (int8_t *)xcalloc(rows * dim, sizeof(int8_t));
+            float *hs = (float *)xcalloc(rows, sizeof(float));
+            float *hy_ref = (float *)xcalloc(rows * dim, sizeof(float));
+            float *hu_ref = (float *)xcalloc(rows * dim, sizeof(float));
+            int8_t *hq_ref = (int8_t *)xcalloc(rows * dim, sizeof(int8_t));
+            float *hs_ref = (float *)xcalloc(rows, sizeof(float));
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hg, rows * dim, &rng, 4.0f);
+            velri_test_fill_dtype(VELRI_DTYPE_F32, hu, rows * dim, &rng, 4.0f);
+            for (size_t i = 0U; i < rows * dim; ++i) {
+                float gv = hg[i], uv = hu[i];
+                if (clamp > 0.0f) {
+                    if (gv > clamp) gv = clamp;
+                    else if (gv < -clamp) gv = -clamp;
+                    if (uv > clamp) uv = clamp;
+                    else if (uv < -clamp) uv = -clamp;
+                }
+                hu_ref[i] = uv;
+                hy_ref[i] = gv;
+            }
+            ref_activation_f32(gcases[ci].kind, rows * dim, hy_ref, hy_ref);
+            for (size_t i = 0U; i < rows * dim; ++i) hy_ref[i] *= hu_ref[i];
+            ref_quantize_row_f32_i8(rows, dim, hy_ref, dim, hq_ref, dim, hs_ref);
+
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "s6 gq g");
+            velri_storage_id sg = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * dim, dev);
+            velri_storage_id su = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * dim, dev);
+            velri_storage_id sy = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows * dim, dev);
+            velri_storage_id suo = (clamp > 0.0f)
+                                       ? add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows * dim, dev)
+                                       : 0U;
+            velri_storage_id sq = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_I8, rows * dim, dev);
+            velri_storage_id ss = add_store(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, rows, dev);
+            velri_view_id vg = add_view_2d_strided(g, sg, VELRI_DTYPE_F32, rows, dim, dim);
+            velri_view_id vu = add_view_2d_strided(g, su, VELRI_DTYPE_F32, rows, dim, dim);
+            velri_view_id vy = add_view_2d_strided(g, sy, VELRI_DTYPE_F32, rows, dim, dim);
+            velri_view_id vuo = (clamp > 0.0f)
+                                    ? add_view_2d_strided(g, suo, VELRI_DTYPE_F32, rows, dim, dim)
+                                    : vu;
+            velri_view_id vq = add_view_2d_strided(g, sq, VELRI_DTYPE_I8, rows, dim, dim);
+            velri_view_id vs = add_view_1d(g, ss, VELRI_DTYPE_F32, rows, 0U);
+
+            velri_op_desc act0 = {.kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
+                                  .inputs = {vg}, .outputs = {vy},
+                                  .attr.activation = {.kind = gcases[ci].kind, .clamp_limit = clamp}};
+            CHECK_OK(velri_graph_add_op(g, &act0, dev, nullptr), "s6 gq act0");
+            if (clamp > 0.0f) {
+                velri_op_desc act1 = {.kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
+                                      .inputs = {vu}, .outputs = {vuo},
+                                      .attr.activation = {.kind = VELRI_ACT_IDENTITY, .clamp_limit = clamp}};
+                CHECK_OK(velri_graph_add_op(g, &act1, dev, nullptr), "s6 gq clamp_u");
+            }
+            velri_op_desc mul = {.kind = VELRI_OP_VEC_MUL, .num_inputs = 2U, .num_outputs = 1U,
+                                 .inputs = {vy, vuo}, .outputs = {vy}};
+            velri_op_desc qr = {.kind = VELRI_OP_QUANTIZE_ROW, .num_inputs = 1U, .num_outputs = 2U,
+                                .inputs = {vy}, .outputs = {vq, vs}};
+            CHECK_OK(velri_graph_add_op(g, &mul, dev, nullptr), "s6 gq mul");
+            CHECK_OK(velri_graph_add_op(g, &qr, dev, nullptr), "s6 gq qr");
+
+            velri_plan *plan = nullptr;
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "s6 gq prep");
+            CHECK_OK(velri_slot_create(plan, &slot), "s6 gq slot");
+            CHECK_OK(velri_slot_bind_host(slot, sg, hg, rows * dim * sizeof(float)), "s6 gq bg");
+            CHECK_OK(velri_slot_bind_host(slot, su, hu, rows * dim * sizeof(float)), "s6 gq bu");
+            CHECK_OK(velri_slot_bind_host(slot, sy, hy, rows * dim * sizeof(float)), "s6 gq by");
+            if (clamp > 0.0f) {
+                CHECK_OK(velri_slot_bind_host(slot, suo, hu_out, rows * dim * sizeof(float)), "s6 gq buo");
+            }
+            CHECK_OK(velri_slot_bind_host(slot, sq, hq, rows * dim), "s6 gq bq");
+            CHECK_OK(velri_slot_bind_host(slot, ss, hs, rows * sizeof(float)), "s6 gq bs");
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "s6 gq run");
+            CHECK(velri_slot_last_run_allocs(slot) == 0U, "s6 gq 0 allocs");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hy_ref, hy, rows, dim, dim) <= 1e-4,
+                  "s6 gated_act_quant y accuracy");
+            if (clamp > 0.0f) {
+                CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hu_ref, hu_out, rows, dim, dim) <= 1e-6,
+                      "s6 gated_act_quant clamped up observable output");
+            }
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hs_ref, hs, 1U, rows, rows) <= 1e-5,
+                  "s6 gated_act_quant scale accuracy");
+            for (size_t i = 0U; i < rows * dim; ++i) {
+                int diff = abs((int)hq[i] - (int)hq_ref[i]);
+                CHECK(diff <= 1, "s6 gated_act_quant i8 accuracy");
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+            free(hg); free(hu); free(hy); free(hu_out); free(hq); free(hs);
+            free(hy_ref); free(hu_ref); free(hq_ref); free(hs_ref);
+        }
+    }
+
     printf("  [PASS] %-14s — all 16 ops + Split-KV + 40-op DAG batch verified vs FP64 reference.\n", tag);
 }
 
@@ -3782,6 +3974,9 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
     verify_attention_case(ctx, dev, tag, "vk_w6_hd128_f32", 8U, 2U, 128U,
                           128U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6001ULL, VELRI_DTYPE_F32, false);
+    verify_attention_case(ctx, dev, tag, "vk_w6_hd128_f32_fast", 8U, 2U, 128U,
+                          128U, 600U, 512U, 5U, 0U, true, false, 0U, false,
+                          0xA77E6011ULL, VELRI_DTYPE_F32, true);
     verify_attention_case(ctx, dev, tag, "vk_w6_hd128_f16", 8U, 2U, 128U,
                           128U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6002ULL, VELRI_DTYPE_F16, false);
@@ -3791,9 +3986,15 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
     verify_attention_case(ctx, dev, tag, "vk_w6_hd256_f32", 4U, 2U, 256U,
                           64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6004ULL, VELRI_DTYPE_F32, false);
+    verify_attention_case(ctx, dev, tag, "vk_w6_hd256_f32_fast", 4U, 2U, 256U,
+                          64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
+                          0xA77E6014ULL, VELRI_DTYPE_F32, true);
     verify_attention_case(ctx, dev, tag, "vk_w6_hd256_f16", 4U, 2U, 256U,
                           64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6005ULL, VELRI_DTYPE_F16, false);
+    verify_attention_case(ctx, dev, tag, "vk_w6_hd256_f16_fast", 4U, 2U, 256U,
+                          64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
+                          0xA77E6015ULL, VELRI_DTYPE_F16, true);
 
     /* W6.4: ortho.slang groupshared DCT table round-trip at q=27 (cols=864=27*32 & 1728=27*64) */
     {

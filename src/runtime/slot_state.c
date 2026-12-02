@@ -275,6 +275,25 @@ bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id 
     return false;
 }
 
+bool velri_plan_weight_wants_dma_uva(const velri_plan *plan, velri_storage_id storage_id) {
+    if (!plan || !plan->ctx || storage_id >= plan->num_user_storages) {
+        return false;
+    }
+    const velri_plan *owner = plan->weight_owner ? plan->weight_owner : plan;
+    uint32_t widx = (plan->weight_owner && plan->weight_peer_sid) ? plan->weight_peer_sid[storage_id]
+                                                                  : storage_id;
+    if (widx >= owner->num_user_storages || !owner->storages) {
+        return false;
+    }
+    uint32_t mask = owner->storages[widx].dma_uva_peer_mask | owner->storages[widx].uva_peer_mask;
+    for (uint32_t d = 0U; d < owner->ctx->num_devices && d < 32U; ++d) {
+        if (((mask >> d) & 1U) != 0U && owner->ctx->devices[d].caps.supports_host_ptr_import) {
+            return true;
+        }
+    }
+    return false;
+}
+
 velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id storage_id,
                                          const void *host_ptr, size_t byte_size) {
     if (!plan || plan->dry_run) {

@@ -210,6 +210,8 @@ velri_tensor velri_b_layernorm(velri_builder *b, velri_tensor x, velri_tensor w,
                                velri_tensor b_opt, float eps);
 velri_tensor velri_b_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
                              bool unit_offset);
+velri_tensor velri_b_rmsnorm_inplace(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
+                                     bool unit_offset);
 velri_tensor velri_b_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                           velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
                           velri_rope_mode mode);
@@ -224,6 +226,7 @@ velri_tensor velri_b_gated_mlp_act_inplace(velri_builder *b, velri_tensor gate, 
                                            velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
+velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
 velri_tensor velri_b_attention(velri_builder *b, velri_tensor q, velri_tensor k_in,
                                velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
                                uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
@@ -263,6 +266,7 @@ typedef struct {
     uint32_t dim;
     uint32_t max_seq_len;
     velri_dtype dtype;
+    float embed_scale;        /* Optional post-gather scale (0.0f or 1.0f => no scaling) */
 } velri_embedding_spec;
 
 typedef struct {
@@ -298,6 +302,9 @@ typedef struct {
     velri_rope_spec rope;       /* Optional Rotary Position Embeddings applied to Q and K */
     velri_dtype dtype;
     bool f16_kv;                /* Store dense K/V state in IEEE binary16. Zero uses activation dtype. */
+    const char *q_norm_name;    /* Optional per-head Q-Norm prefix (e.g. "self_attn.q_norm") */
+    const char *k_norm_name;    /* Optional per-head K-Norm prefix (e.g. "self_attn.k_norm") */
+    velri_norm_spec qk_norm;    /* Used when q_norm_name or k_norm_name is non-null */
 } velri_attention_spec;
 
 typedef struct {
@@ -319,6 +326,8 @@ typedef struct {
     const char *mlp_scope;   /* Optional scope around norm2 + mlp + residual add */
     const char *norm1_name;  /* Prefix inside layer (e.g. "ln_1") */
     const char *norm2_name;  /* Prefix inside layer (e.g. "ln_2") */
+    const char *post_attn_norm_name; /* Optional post-attention norm (e.g. Gemma-2/3 4-norm) */
+    const char *post_mlp_norm_name;  /* Optional post-MLP norm (e.g. Gemma-2/3 4-norm) */
     velri_norm_spec norm;
     velri_attention_spec attn;
     velri_mlp_spec mlp;
@@ -354,6 +363,8 @@ typedef struct {
 /* Named normalization block (LayerNorm or RMSNorm with automatic weight/bias registration). */
 velri_tensor velri_block_norm(velri_builder *b, velri_tensor x, const char *prefix,
                               const char *norm_name, const velri_norm_spec *spec);
+velri_tensor velri_block_norm_inplace(velri_builder *b, velri_tensor x, const char *prefix,
+                                      const char *norm_name, const velri_norm_spec *spec);
 
 /* Named linear projection block (registers `<prefix>.<proj_name>.weight` + optional `.bias`). */
 velri_tensor velri_block_linear(velri_builder *b, velri_tensor x, const char *prefix,

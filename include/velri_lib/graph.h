@@ -112,6 +112,7 @@ bool velri_plan_weight_is_packed(const velri_plan *plan, velri_storage_id storag
 
 /* True when a host-memory weight was zero-copy imported into an accelerator address space (UVA). */
 bool velri_plan_weight_is_uva_imported(const velri_plan *plan, velri_storage_id storage_id);
+bool velri_plan_weight_wants_dma_uva(const velri_plan *plan, velri_storage_id storage_id);
 
 velri_status velri_plan_memory_report(const velri_plan *plan, velri_memory_report *out_report);
 uint32_t velri_plan_launch_step_count(const velri_plan *plan);

@@ -126,110 +126,6 @@ static_assert(offsetof(vk_gated_gemv_slab_args, m) == 72);
 static_assert(offsetof(vk_gated_gemv_slab_args, eps) == 96);
 
 typedef struct {
-    alignas(8) uint64_t x;
-    alignas(8) uint64_t gate_w;
-    alignas(8) uint64_t up_w;
-    alignas(8) uint64_t x_scale;
-    alignas(8) uint64_t gate_scale;
-    alignas(8) uint64_t up_scale;
-    alignas(8) uint64_t gate_bias;
-    alignas(8) uint64_t up_bias;
-    alignas(8) uint64_t up;
-    alignas(8) uint64_t y;
-    alignas(4) uint32_t m;
-    alignas(4) uint32_t k16;
-    alignas(4) float clamp_limit;
-    alignas(4) uint32_t flags;
-} vk_gated_w8_slab_args;
-static_assert(sizeof(vk_gated_w8_slab_args) == 96);
-static_assert(offsetof(vk_gated_w8_slab_args, m) == 80);
-
-typedef struct {
-    alignas(8) uint64_t x;
-    alignas(8) uint64_t norm_w;
-    alignas(8) uint64_t norm_y;
-    alignas(8) uint64_t x_i8;
-    alignas(8) uint64_t x_scale;
-    alignas(8) uint64_t gate_w;
-    alignas(8) uint64_t up_w;
-    alignas(8) uint64_t gate_scale;
-    alignas(8) uint64_t up_scale;
-    alignas(8) uint64_t gate_bias;
-    alignas(8) uint64_t up_bias;
-    alignas(8) uint64_t up;
-    alignas(8) uint64_t y;
-    alignas(4) uint32_t m;
-    alignas(4) uint32_t k16;
-    alignas(4) float eps;
-    alignas(4) float clamp_limit;
-    alignas(4) uint32_t flags;
-    alignas(4) uint32_t pad;
-} vk_rms_gated_w8_slab_args;
-static_assert(sizeof(vk_rms_gated_w8_slab_args) == 128);
-static_assert(offsetof(vk_rms_gated_w8_slab_args, m) == 104);
-
-typedef struct {
-    alignas(8) uint64_t x;
-    alignas(8) uint64_t qw;
-    alignas(8) uint64_t kw;
-    alignas(8) uint64_t vw;
-    alignas(8) uint64_t x_scale;
-    alignas(8) uint64_t q_scale;
-    alignas(8) uint64_t k_scale;
-    alignas(8) uint64_t v_scale;
-    alignas(8) uint64_t q_bias;
-    alignas(8) uint64_t k_bias;
-    alignas(8) uint64_t v_bias;
-    alignas(8) uint64_t q;
-    alignas(8) uint64_t k;
-    alignas(8) uint64_t v;
-    alignas(8) uint64_t cos_tbl;
-    alignas(8) uint64_t sin_tbl;
-    alignas(8) uint64_t step;
-    alignas(4) uint32_t q_rows;
-    alignas(4) uint32_t kv_rows;
-    alignas(4) uint32_t k16;
-    alignas(4) uint32_t half_dim;
-    alignas(4) uint32_t pos;
-    alignas(4) uint32_t pad;
-} vk_qkv_rope_w8_slab_args;
-static_assert(sizeof(vk_qkv_rope_w8_slab_args) == 160);
-static_assert(offsetof(vk_qkv_rope_w8_slab_args, q_rows) == 136);
-
-typedef struct {
-    alignas(8) uint64_t x;
-    alignas(8) uint64_t norm_w;
-    alignas(8) uint64_t norm_y;
-    alignas(8) uint64_t x_i8;
-    alignas(8) uint64_t x_scale;
-    alignas(8) uint64_t qw;
-    alignas(8) uint64_t kw;
-    alignas(8) uint64_t vw;
-    alignas(8) uint64_t q_scale;
-    alignas(8) uint64_t k_scale;
-    alignas(8) uint64_t v_scale;
-    alignas(8) uint64_t q_bias;
-    alignas(8) uint64_t k_bias;
-    alignas(8) uint64_t v_bias;
-    alignas(8) uint64_t q;
-    alignas(8) uint64_t k;
-    alignas(8) uint64_t v;
-    alignas(8) uint64_t cos_tbl;
-    alignas(8) uint64_t sin_tbl;
-    alignas(8) uint64_t step;
-    alignas(4) uint32_t q_pairs;
-    alignas(4) uint32_t kv_pairs;
-    alignas(4) uint32_t k16;
-    alignas(4) uint32_t half_dim;
-    alignas(4) uint32_t pos;
-    alignas(4) uint32_t flags;
-    alignas(4) float eps;
-    alignas(4) uint32_t pad;
-} vk_rms_qkv_w8_slab_args;
-static_assert(sizeof(vk_rms_qkv_w8_slab_args) == 192);
-static_assert(offsetof(vk_rms_qkv_w8_slab_args, q_pairs) == 160);
-
-typedef struct {
     uint32_t bt_off;
     uint32_t kv_len_before;
     uint32_t local_t;
@@ -332,6 +228,8 @@ enum {
     PIPE_ROPE_BF16,
     PIPE_ACT_SILU_F32,
     PIPE_ACT_GELU_F32,
+    PIPE_ACT_GELU_EXACT_F32,
+    PIPE_ACT_RELU_F32,
     PIPE_ACT_RELU2_F32,
     PIPE_ACT_IDENTITY_F32,
     PIPE_GATED_SILU_F32,
@@ -351,19 +249,14 @@ enum {
     PIPE_PREFILL_ROPE_KV_F32,
     PIPE_PREFILL_ROPE_KV_F16KV,
     PIPE_GEMV_F32,
-    PIPE_QKV_ROPE_CACHE_F32,
-    PIPE_QKV_ROPE_CACHE_F16KV,
     PIPE_RMS_QKV_F32,
     PIPE_RMS_QKV_F16KV,
     PIPE_RMS_GATED_GEMV_F32,
-    PIPE_GATED_GEMV_F32,
-    PIPE_GEMV_RESIDUAL_F32,
     PIPE_GEMV_F16,
     PIPE_GEMV_BF16,
     PIPE_GEMV_F32X_F16W,
     PIPE_GEMV_F32X_BF16W,
     PIPE_GEMV_W8A8,
-    PIPE_QUANT_GEMV_W8A8,
     PIPE_GEMM_F32,
     PIPE_GEMM_F32_128x256,
     PIPE_GEMM_SHORT_F32,
@@ -413,6 +306,14 @@ enum {
     PIPE_PREFILL_NV_D64_F32_FAST,
     PIPE_PREFILL_NV_D64_F16KV_COMP,
     PIPE_PREFILL_NV_D64_F16KV_FAST,
+    PIPE_PREFILL_NV_D128_F32_COMP,
+    PIPE_PREFILL_NV_D128_F32_FAST,
+    PIPE_PREFILL_NV_D128_F16KV_COMP,
+    PIPE_PREFILL_NV_D128_F16KV_FAST,
+    PIPE_PREFILL_NV_D256_F32_COMP,
+    PIPE_PREFILL_NV_D256_F32_FAST,
+    PIPE_PREFILL_NV_D256_F16KV_COMP,
+    PIPE_PREFILL_NV_D256_F16KV_FAST,
     PIPE_ATTENTION_WIDE_F32,
     PIPE_ATTENTION_WIDE_F16KV,
     PIPE_ATTENTION_SPLITKV_F32,
@@ -428,10 +329,6 @@ enum {
     PIPE_BMM_SEQ_NT_F16KV,
     PIPE_BMM_SEQ_NN_F32,
     PIPE_BMM_SEQ_NN_F16KV,
-    PIPE_GATED_W8A8,
-    PIPE_RMS_GATED_W8A8,
-    PIPE_QKV_ROPE_W8A8,
-    PIPE_RMS_QKV_W8A8,
     PIPE_W8_FAST_EMBED,
     PIPE_W8_FAST_PREMETA_RMS_QUANT,
     PIPE_W8_FAST_QKV_F32,
@@ -849,11 +746,12 @@ static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
 static inline uint32_t velri_vk_nv_fa2_qh_per_wg(const velri_backend_device *dev,
                                                  const velri_resolved_region *reg, uint32_t rows) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
+    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(reg);
     if (rows < 16U || (rows & 15U) != 0U || reg->raw.attr.sdpa.ring_kv ||
         dev->subgroup_size != 32U || (dev->caps_mask & VK_CAP_NV_ATTENTION) == 0U ||
-        (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) == 0U ||
-        reg->raw.attr.sdpa.head_dim_k != 64U || velri_region_sdpa_dv(reg) != 64U ||
-        (q->strides[0] & 3U) != 0U) {
+        (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) == 0U || dk != dv ||
+        (dk != 64U && dk != 128U && dk != 256U) || (q->strides[0] & 3U) != 0U) {
         return 0U;
     }
     size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
@@ -872,7 +770,23 @@ static inline uint32_t velri_vk_nv_fa2_qh_per_wg(const velri_backend_device *dev
     return 0U;
 }
 
-static inline int velri_vk_nv_fa2_pipe_id(const velri_backend_device *dev, bool f16) {
+static inline int velri_vk_nv_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {
+    if (dk == 128U) {
+        if (f16) {
+            return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D128_F16KV_FAST
+                                                   : PIPE_PREFILL_NV_D128_F16KV_COMP;
+        }
+        return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D128_F32_FAST
+                                               : PIPE_PREFILL_NV_D128_F32_COMP;
+    }
+    if (dk == 256U) {
+        if (f16) {
+            return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D256_F16KV_FAST
+                                                   : PIPE_PREFILL_NV_D256_F16KV_COMP;
+        }
+        return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D256_F32_FAST
+                                               : PIPE_PREFILL_NV_D256_F32_COMP;
+    }
     if (f16) {
         return dev->allow_f16_attention_matmul ? PIPE_PREFILL_NV_D64_F16KV_FAST
                                                : PIPE_PREFILL_NV_D64_F16KV_COMP;

@@ -49,7 +49,16 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
         endif()
         set(_slang_entry "${_entry}")
         set(_extra_caps)
-        if(_entry MATCHES "^vk_prefill_fa2_(d64|d128|d256)_comp_f16kv$")
+        if(_entry MATCHES "^vk_prefill_nv_d(64|128|256)_(f32|f16kv)_(comp|fast)$")
+            set(_nv_d "${CMAKE_MATCH_1}")
+            set(_nv_kv "${CMAKE_MATCH_2}")
+            set(_nv_mode "${CMAKE_MATCH_3}")
+            set(_slang_entry "vk_prefill_nv_${_nv_kv}_${_nv_mode}")
+            list(APPEND _extra_caps "-DVELRI_NV_D=${_nv_d}")
+            if(_nv_kv STREQUAL "f16kv")
+                list(APPEND _extra_caps -DVELRI_F16_KV=1)
+            endif()
+        elseif(_entry MATCHES "^vk_prefill_fa2_(d64|d128|d256)_comp_f16kv$")
             string(REGEX REPLACE "_comp_f16kv$" "_f32" _slang_entry "${_entry}")
             list(APPEND _extra_caps -DVELRI_F16_KV=1 -DVELRI_F16_KV_COMP=1)
         elseif(_entry MATCHES "_f16kv$")
@@ -121,6 +130,8 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/rope.slang|vk_rope_bf16"
     "${_vk_kernels}/elementwise.slang|vk_activation_silu_f32"
     "${_vk_kernels}/elementwise.slang|vk_activation_gelu_f32"
+    "${_vk_kernels}/elementwise.slang|vk_activation_gelu_exact_f32"
+    "${_vk_kernels}/elementwise.slang|vk_activation_relu_f32"
     "${_vk_kernels}/elementwise.slang|vk_activation_relu2_f32"
     "${_vk_kernels}/elementwise.slang|vk_activation_identity_f32"
     "${_vk_kernels}/fused/batch_fusion.slang|vk_gated_silu_f32"
@@ -140,23 +151,14 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f32"
     "${_vk_kernels}/fused/batch_fusion.slang|vk_prefill_rope_kv_f16kv"
     "${_vk_kernels}/gemv.slang|vk_gemv_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_qkv_rope_cache_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_qkv_rope_cache_f16kv"
     "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_qkv_f32"
     "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_qkv_f16kv"
     "${_vk_kernels}/fused/decode_fusion.slang|vk_rms_gated_gemv_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_gated_gemv_f32"
-    "${_vk_kernels}/fused/decode_fusion.slang|vk_gemv_residual_f32"
     "${_vk_kernels}/gemv.slang|vk_gemv_f16"
     "${_vk_kernels}/gemv.slang|vk_gemv_bf16"
     "${_vk_kernels}/gemv.slang|vk_gemv_f32x_f16w"
     "${_vk_kernels}/gemv.slang|vk_gemv_f32x_bf16w"
     "${_vk_kernels}/gemv.slang|vk_gemv_w8a8"
-    "${_vk_kernels}/fused/w8_projections.slang|vk_quant_gemv_w8a8"
-    "${_vk_kernels}/fused/w8_projections.slang|vk_gated_w8a8"
-    "${_vk_kernels}/fused/w8_projections.slang|vk_rms_gated_w8a8"
-    "${_vk_kernels}/fused/w8_projections.slang|vk_qkv_rope_w8a8"
-    "${_vk_kernels}/fused/w8_projections.slang|vk_rms_qkv_w8a8"
     "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_embed"
     "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_premeta_rms_quant"
     "${_vk_kernels}/fused/w8_fast_decode.slang|vk_w8_fast_qkv_f32"
@@ -220,6 +222,14 @@ set(VELRI_VK_PROD_SPECS
     "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f32_fast"
     "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_comp"
     "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d64_f16kv_fast"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f32_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f32_fast"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f16kv_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d128_f16kv_fast"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f32_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f32_fast"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f16kv_comp"
+    "${_vk_kernels}/fused/sdpa_prefill_nv.slang|vk_prefill_nv_d256_f16kv_fast"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f32"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_wide_f16kv"
     "${_vk_kernels}/fused/sdpa_decode.slang|vk_attention_splitkv_f32"

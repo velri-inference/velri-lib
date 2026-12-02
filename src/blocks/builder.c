@@ -827,18 +827,19 @@ velri_tensor velri_b_layernorm(velri_builder *b, velri_tensor x, velri_tensor w,
     return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
 }
 
-velri_tensor velri_b_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
-                             bool unit_offset) {
+static velri_tensor emit_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
+                                 bool unit_offset, bool inplace) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    if (!x.valid || x.rank != 2U) {
+    if (!x.valid || (x.rank != 2U && x.rank != 3U)) {
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
 
-    velri_tensor out = velri_b_scratch(b, x.dtype, 2U, x.dims);
-    if (!out.valid) {
+    velri_device_id compute_dev = 0U;
+    velri_tensor out = VELRI_TENSOR_NONE;
+    if (!alloc_or_reuse_out(b, x, inplace, &compute_dev, &out)) {
         return VELRI_TENSOR_NONE;
     }
     out.is_seq_dynamic = x.is_seq_dynamic;
@@ -853,7 +854,17 @@ velri_tensor velri_b_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, f
     op.attr.rmsnorm.eps = eps;
     op.attr.rmsnorm.unit_offset = unit_offset;
 
-    return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
+    return velri_blocks_emit_op_on(b, &op, compute_dev) ? out : VELRI_TENSOR_NONE;
+}
+
+velri_tensor velri_b_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
+                             bool unit_offset) {
+    return emit_rmsnorm(b, x, w, eps, unit_offset, false);
+}
+
+velri_tensor velri_b_rmsnorm_inplace(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
+                                     bool unit_offset) {
+    return emit_rmsnorm(b, x, w, eps, unit_offset, true);
 }
 
 static velri_tensor emit_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
@@ -1034,6 +1045,31 @@ velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in) {
 
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in) {
     return emit_add(b, a, b_in, true);
+}
+
+velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale) {
+    if (!b || b->err != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    if (!x.valid) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return VELRI_TENSOR_NONE;
+    }
+    velri_device_id compute_dev = 0U;
+    velri_tensor out = VELRI_TENSOR_NONE;
+    if (!alloc_or_reuse_out(b, x, true, &compute_dev, &out)) {
+        return VELRI_TENSOR_NONE;
+    }
+    out.is_seq_dynamic = x.is_seq_dynamic;
+
+    velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_VEC_AXPBY, 1U, 1U);
+    op.dynamic_seq = x.is_seq_dynamic;
+    op.inputs[0] = x.view_id;
+    op.outputs[0] = out.view_id;
+    op.attr.axpby.alpha = scale;
+    op.attr.axpby.beta = 0.0f;
+
+    return velri_blocks_emit_op_on(b, &op, compute_dev) ? out : VELRI_TENSOR_NONE;
 }
 
 velri_tensor velri_b_batched_linear(velri_builder *b, velri_tensor x, velri_tensor w,

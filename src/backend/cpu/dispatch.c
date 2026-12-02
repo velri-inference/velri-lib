@@ -792,9 +792,14 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
 
     switch (op->kind) {
     case VELRI_OP_RMSNORM: {
-        uint32_t dim = (uint32_t)op->inputs[0].dims[1];
-        uint32_t xs = (uint32_t)op->inputs[0].strides[0];
-        uint32_t ys = (uint32_t)op->outputs[0].strides[0];
+        const bool is_3d = (op->inputs[0].rank == 3U);
+        const uint32_t dim = (uint32_t)op->inputs[0].dims[is_3d ? 2U : 1U];
+        const uint32_t nh = is_3d ? (uint32_t)op->inputs[0].dims[1] : 1U;
+        const size_t xs0 = op->inputs[0].strides[0];
+        const size_t ys0 = op->outputs[0].strides[0];
+        const size_t xs1 = is_3d ? op->inputs[0].strides[1] : xs0;
+        const size_t ys1 = is_3d ? op->outputs[0].strides[1] : ys0;
+        const bool flat_ok = !is_3d || (xs0 == (size_t)nh * xs1 && ys0 == (size_t)nh * ys1);
         const void *x = velri_binding_cptr(&c->in_b[0]);
         const void *w = (op->num_inputs > 1U && op->input_present[1])
                             ? velri_binding_cptr(&c->in_b[1])
@@ -803,15 +808,35 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
         uint32_t has_w = w ? 1U : 0U;
         uint32_t uo = op->raw.attr.rmsnorm.unit_offset ? 1U : 0U;
         float eps = op->raw.attr.rmsnorm.eps;
-        if (op->inputs[0].dtype == VELRI_DTYPE_F32) {
-            vt->rmsnorm_f32((const float *)x, xs, (const float *)w, has_w, (float *)y, ys, r0, r1,
-                            dim, eps, uo);
-        } else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) {
-            vt->rmsnorm_bf16((const uint16_t *)x, xs, (const uint16_t *)w, has_w, (uint16_t *)y, ys,
-                             r0, r1, dim, eps, uo);
+        if (flat_ok) {
+            if (op->inputs[0].dtype == VELRI_DTYPE_F32) {
+                vt->rmsnorm_f32((const float *)x, (uint32_t)xs1, (const float *)w, has_w,
+                                (float *)y, (uint32_t)ys1, r0, r1, dim, eps, uo);
+            } else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) {
+                vt->rmsnorm_bf16((const uint16_t *)x, (uint32_t)xs1, (const uint16_t *)w, has_w,
+                                 (uint16_t *)y, (uint32_t)ys1, r0, r1, dim, eps, uo);
+            } else {
+                vt->rmsnorm_f16((const uint16_t *)x, (uint32_t)xs1, (const uint16_t *)w, has_w,
+                                (uint16_t *)y, (uint32_t)ys1, r0, r1, dim, eps, uo);
+            }
         } else {
-            vt->rmsnorm_f16((const uint16_t *)x, xs, (const uint16_t *)w, has_w, (uint16_t *)y, ys,
-                            r0, r1, dim, eps, uo);
+            size_t eb = velri_dtype_bytes(op->inputs[0].dtype);
+            for (uint32_t r = r0; r < r1; ++r) {
+                uint32_t t = r / nh;
+                uint32_t h = r - t * nh;
+                const uint8_t *xr = (const uint8_t *)x + ((size_t)t * xs0 + (size_t)h * xs1) * eb;
+                uint8_t *yr = (uint8_t *)y + ((size_t)t * ys0 + (size_t)h * ys1) * eb;
+                if (op->inputs[0].dtype == VELRI_DTYPE_F32) {
+                    vt->rmsnorm_f32((const float *)xr, dim, (const float *)w, has_w, (float *)yr,
+                                    dim, 0U, 1U, dim, eps, uo);
+                } else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) {
+                    vt->rmsnorm_bf16((const uint16_t *)xr, dim, (const uint16_t *)w, has_w,
+                                     (uint16_t *)yr, dim, 0U, 1U, dim, eps, uo);
+                } else {
+                    vt->rmsnorm_f16((const uint16_t *)xr, dim, (const uint16_t *)w, has_w,
+                                    (uint16_t *)yr, dim, 0U, 1U, dim, eps, uo);
+                }
+            }
         }
         break;
     }
@@ -886,6 +911,8 @@ static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
         float lim = op->raw.attr.activation.clamp_limit;
         if (k == VELRI_ACT_SILU) vt->activation_silu_f32(x, y, i0, i1, lim);
         else if (k == VELRI_ACT_GELU_TANH) vt->activation_gelu_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_GELU_EXACT) vt->activation_gelu_exact_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_RELU) vt->activation_relu_f32(x, y, i0, i1, lim);
         else if (k == VELRI_ACT_RELU2) vt->activation_relu2_f32(x, y, i0, i1, lim);
         else vt->activation_identity_f32(x, y, i0, i1, lim);
         break;
@@ -1300,7 +1327,20 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
                          ? ((size_t)ctx->elem_count / CPU_ELEMWISE_CHUNK_ELEMS)
                          : 1U;
         break;
-    case VELRI_OP_RMSNORM:
+    case VELRI_OP_RMSNORM: {
+        uint32_t t_rows = 0U;
+        st = velri_op_active_rows(op, item->params, &t_rows);
+        if (st != VELRI_OK) return st;
+        if (op->inputs[0].rank == 3U) {
+            uint64_t total = (uint64_t)t_rows * (uint64_t)op->inputs[0].dims[1];
+            if (total > UINT32_MAX) return VELRI_ERR_OVERFLOW;
+            ctx->active_rows = (uint32_t)total;
+        } else {
+            ctx->active_rows = t_rows;
+        }
+        work_units = ctx->active_rows;
+        break;
+    }
     case VELRI_OP_LAYERNORM:
     case VELRI_OP_FWHT:
     case VELRI_OP_QUANTIZE_ROW:

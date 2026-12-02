@@ -241,6 +241,15 @@ static double ref_act_f64(velri_act_kind kind, double x) {
         if (arg > 500.0) return 0.0;
         return x / (1.0 + exp(arg));
     }
+    if (kind == VELRI_ACT_GELU_EXACT) {
+        return 0.5 * x * (1.0 + erf(x * 0.7071067811865475));
+    }
+    if (kind == VELRI_ACT_RELU) {
+        return x > 0.0 ? x : 0.0;
+    }
+    if (kind == VELRI_ACT_IDENTITY) {
+        return x;
+    }
     double r = x > 0.0 ? x : 0.0;
     return r * r;
 }

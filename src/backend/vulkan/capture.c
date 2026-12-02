@@ -363,7 +363,8 @@ static bool persist_match_rmsnorm(const velri_submit_item *it, uint64_t exp_x, u
         return false;
     }
     const velri_resolved_op *op = it->op;
-    if (op->inputs[0].dtype != VELRI_DTYPE_F32 || op->outputs[0].dtype != VELRI_DTYPE_F32) {
+    if (op->inputs[0].rank != 2U || op->inputs[0].dtype != VELRI_DTYPE_F32 ||
+        op->outputs[0].dtype != VELRI_DTYPE_F32) {
         return false;
     }
     uint32_t rows = 0U;
@@ -471,6 +472,15 @@ static inline size_t persist_align256(size_t v) {
     return (v + 255U) & ~(size_t)255U;
 }
 
+static inline bool persist_bda_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) {
+    if (a == 0ULL || b == 0ULL || a_bytes == 0ULL || b_bytes == 0ULL) {
+        return false;
+    }
+    uint64_t a_end = (a <= UINT64_MAX - a_bytes) ? (a + a_bytes) : UINT64_MAX;
+    uint64_t b_end = (b <= UINT64_MAX - b_bytes) ? (b + b_bytes) : UINT64_MAX;
+    return a < b_end && b < a_end;
+}
+
 typedef struct {
     uint64_t in_norm_w, post_norm_w;
     uint64_t qw, kw, vw, ow;
@@ -481,20 +491,20 @@ typedef struct {
     uint64_t gate_bias, up_bias, down_bias;
     uint64_t q_buf, attn_out, mlp_buf;
     uint64_t k_cache, v_cache;
+    uint64_t cos_tbl, sin_tbl;
     uint32_t k_head_stride, k_row_stride;
     uint32_t v_head_stride, v_row_stride;
     uint32_t sliding_window, causal_flags, layer_flags, max_ctx;
-    float clamp_limit, in_eps, post_eps;
+    float clamp_limit, in_eps, post_eps, attn_scale;
 } fast_w8_layer_info;
 
 typedef struct {
     uint64_t token_ids, embed_w, x;
-    uint64_t cos_tbl, sin_tbl;
     uint64_t final_norm_w, lm_head_w, lm_head_scale, lm_head_bias, logits;
     uint32_t dim, q_dim, kv_dim, ff, vocab_size;
     uint32_t n_heads, n_kv_heads, head_dim, half_rot_dim;
     uint32_t embed_dtype, embed_stride, model_flags, lm_head_stride16;
-    float final_eps, attn_scale;
+    float final_eps, embed_scale;
 } fast_w8_model_info;
 
 static velri_status alloc_tail_cmd_locked(velri_backend_device *dev, VkCommandPool pool,
@@ -539,7 +549,23 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 md.embed_dtype = (op->inputs[0].dtype == VELRI_DTYPE_F32)
                                      ? 1U
                                      : ((op->inputs[0].dtype == VELRI_DTYPE_F16) ? 2U : 3U);
+                md.embed_scale = 1.0f;
                 idx = 1U;
+                /* Optional Gemma-style in-place embedding scale (VEC_AXPBY alpha=s, beta=0). */
+                if (idx < count && items[idx].op && items[idx].op->kind == VELRI_OP_VEC_AXPBY &&
+                    items[idx].op->raw.attr.axpby.beta == 0.0f &&
+                    items[idx].op->raw.attr.axpby.alpha != 0.0f) {
+                    uint32_t sn = 0U;
+                    uint64_t sx = 0ULL, sy = 0ULL;
+                    if (velri_op_effective_elemwise_count(items[idx].op, &items[idx].op->inputs[0],
+                                                          items[idx].params, &sn) == VELRI_OK &&
+                        sn == md.dim && velri_vk_binding_bda(&items[idx].inputs[0], &sx) &&
+                        velri_vk_binding_bda(&items[idx].outputs[0], &sy) && sx == md.x &&
+                        sy == md.x) {
+                        md.embed_scale = items[idx].op->raw.attr.axpby.alpha;
+                        idx++;
+                    }
+                }
             } else {
                 return false;
             }
@@ -639,8 +665,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         kv_dtype_set = true;
 
         uint64_t qr_y = 0ULL, kr_y = 0ULL;
-        if (!persist_match_rope(&items[idx + 5U], qy, nh, aa.d_k, &md.cos_tbl, &md.sin_tbl, &qr_y) ||
-            !persist_match_rope(&items[idx + 6U], ky, nkvh, aa.d_k, &md.cos_tbl, &md.sin_tbl,
+        if (!persist_match_rope(&items[idx + 5U], qy, nh, aa.d_k, &ld.cos_tbl, &ld.sin_tbl, &qr_y) ||
+            !persist_match_rope(&items[idx + 6U], ky, nkvh, aa.d_k, &ld.cos_tbl, &ld.sin_tbl,
                                 &kr_y)) {
             ok = false;
             break;
@@ -656,7 +682,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
             break;
         }
         if (sq != qr_y || sk != kr_y || sv != vy || kc == vc || ((kc | vc | qr_y | sy) & 15ULL) != 0ULL ||
-            qr_y == sy) {
+            persist_bda_overlap(qr_y, (uint64_t)qm * sizeof(float), sy,
+                                (uint64_t)qm * sizeof(float))) {
             ok = false;
             break;
         }
@@ -676,6 +703,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         ld.causal_flags = (reg->raw.attr.sdpa.causal ? 1U : 0U) |
                           (reg->raw.attr.sdpa.ring_kv ? 2U : 0U);
         ld.max_ctx = aa.max_ctx;
+        ld.attn_scale = aa.scale;
 
         if (n_layers == 0U) {
             md.q_dim = qm;
@@ -684,9 +712,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
             md.n_kv_heads = nkvh;
             md.head_dim = aa.d_k;
             md.half_rot_dim = aa.d_k / 2U;
-            md.attn_scale = aa.scale;
-        } else if (md.n_heads != nh || md.n_kv_heads != nkvh || md.head_dim != aa.d_k ||
-                   md.attn_scale != aa.scale) {
+        } else if (md.n_heads != nh || md.n_kv_heads != nkvh || md.head_dim != aa.d_k) {
             ok = false;
             break;
         }
@@ -742,10 +768,40 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         if (n_layers == 0U) md.ff = gm;
 
         const velri_resolved_op *act = items[m_off + 4U].op;
-        const velri_resolved_op *mul = items[m_off + 5U].op;
-        if (!act || act->kind != VELRI_OP_ACTIVATION || !mul || mul->kind != VELRI_OP_VEC_MUL ||
+        if (!act || act->kind != VELRI_OP_ACTIVATION ||
             (act->raw.attr.activation.kind != VELRI_ACT_SILU &&
              act->raw.attr.activation.kind != VELRI_ACT_GELU_TANH)) {
+            ok = false;
+            break;
+        }
+        uint64_t up_eff_bda = uy;
+        uint32_t mul_idx = m_off + 5U;
+        if (act->raw.attr.activation.clamp_limit > 0.0f) {
+            if (m_off + 10U > count) {
+                ok = false;
+                break;
+            }
+            const velri_resolved_op *uclamp = items[m_off + 5U].op;
+            uint32_t uc_n = 0U;
+            uint64_t ucx = 0ULL, ucy = 0ULL;
+            if (!uclamp || uclamp->kind != VELRI_OP_ACTIVATION ||
+                uclamp->raw.attr.activation.kind != VELRI_ACT_IDENTITY ||
+                uclamp->raw.attr.activation.clamp_limit != act->raw.attr.activation.clamp_limit ||
+                velri_op_effective_elemwise_count(uclamp, &uclamp->inputs[0],
+                                                  items[m_off + 5U].params, &uc_n) != VELRI_OK ||
+                uc_n != gm || !velri_vk_binding_bda(&items[m_off + 5U].inputs[0], &ucx) ||
+                !velri_vk_binding_bda(&items[m_off + 5U].outputs[0], &ucy) || ucx != uy) {
+                ok = false;
+                break;
+            }
+            up_eff_bda = ucy;
+            mul_idx = m_off + 6U;
+        } else if (act->raw.attr.activation.clamp_limit != 0.0f) {
+            ok = false;
+            break;
+        }
+        const velri_resolved_op *mul = items[mul_idx].op;
+        if (!mul || mul->kind != VELRI_OP_VEC_MUL) {
             ok = false;
             break;
         }
@@ -753,15 +809,16 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         uint64_t ax = 0ULL, ay = 0ULL, ma = 0ULL, mb = 0ULL, my = 0ULL;
         if (velri_op_effective_elemwise_count(act, &act->inputs[0], items[m_off + 4U].params,
                                               &act_n) != VELRI_OK ||
-            velri_op_effective_elemwise_count(mul, &mul->inputs[0], items[m_off + 5U].params,
+            velri_op_effective_elemwise_count(mul, &mul->inputs[0], items[mul_idx].params,
                                               &mul_n) != VELRI_OK ||
             act_n != gm || mul_n != gm ||
             !velri_vk_binding_bda(&items[m_off + 4U].inputs[0], &ax) ||
             !velri_vk_binding_bda(&items[m_off + 4U].outputs[0], &ay) ||
-            !velri_vk_binding_bda(&items[m_off + 5U].inputs[0], &ma) ||
-            !velri_vk_binding_bda(&items[m_off + 5U].inputs[1], &mb) ||
-            !velri_vk_binding_bda(&items[m_off + 5U].outputs[0], &my) ||
-            ax != gy || !((ma == ay && mb == uy) || (mb == ay && ma == uy)) || (my & 15ULL) != 0ULL) {
+            !velri_vk_binding_bda(&items[mul_idx].inputs[0], &ma) ||
+            !velri_vk_binding_bda(&items[mul_idx].inputs[1], &mb) ||
+            !velri_vk_binding_bda(&items[mul_idx].outputs[0], &my) ||
+            ax != gy || !((ma == ay && mb == up_eff_bda) || (mb == ay && ma == up_eff_bda)) ||
+            (my & 15ULL) != 0ULL) {
             ok = false;
             break;
         }
@@ -771,16 +828,16 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
 
         uint64_t di8 = 0ULL, ds = 0ULL, dy = 0ULL;
         uint32_t dws = 0U;
-        if (!persist_match_quant(&items[m_off + 6U], my, gm, &di8, &ds) ||
-            !persist_match_w8_linear(&items[m_off + 7U], dim, gm, di8, ds, &ld.down_w, &ld.down_scale,
-                                     &ld.down_bias, &dy, nullptr, nullptr, &dws) ||
-            dws != gm || !persist_match_add_inplace(&items[m_off + 8U], x_cur, dy, dim)) {
+        if (!persist_match_quant(&items[mul_idx + 1U], my, gm, &di8, &ds) ||
+            !persist_match_w8_linear(&items[mul_idx + 2U], dim, gm, di8, ds, &ld.down_w,
+                                     &ld.down_scale, &ld.down_bias, &dy, nullptr, nullptr, &dws) ||
+            dws != gm || !persist_match_add_inplace(&items[mul_idx + 3U], x_cur, dy, dim)) {
             ok = false;
             break;
         }
 
         ld_arr[n_layers++] = ld;
-        idx = m_off + 9U;
+        idx = mul_idx + 4U;
     }
 
     if (!ok || n_layers == 0U || !kv_dtype_set) {
@@ -799,6 +856,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 return false;
             }
             h_bda = sy;
+            elided_slice = true;
             idx++;
         }
         if (idx + 3U != count) {
@@ -831,6 +889,28 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         free(ld_arr);
         return false;
     }
+
+    /* When an intermediate SLICE_READ is elided (e.g. pre_norm last_row_only), the planner may
+     * recycle pre-slice `md.x` for post-slice scratch such as `mlp_buf`. Detect any overlap and
+     * isolate the residual stream in a private `x_work` slot inside `cg->fast_meta_buf` (0 extra
+     * dispatches) whenever `elided_slice` or aliasing is present. */
+    bool x_aliases = false;
+    const uint64_t x_bytes = (uint64_t)md.dim * sizeof(float);
+    const uint64_t q_bytes = (uint64_t)md.q_dim * sizeof(float);
+    const uint64_t ff_bytes = (uint64_t)md.ff * sizeof(float);
+    for (uint32_t L = 0U; L < n_layers; ++L) {
+        if (persist_bda_overlap(md.x, x_bytes, ld_arr[L].q_buf, q_bytes) ||
+            persist_bda_overlap(md.x, x_bytes, ld_arr[L].attn_out, q_bytes) ||
+            persist_bda_overlap(md.x, x_bytes, ld_arr[L].mlp_buf, ff_bytes)) {
+            x_aliases = true;
+            break;
+        }
+    }
+    if (x_aliases && (md.model_flags & 1U) == 0U) {
+        free(ld_arr);
+        return false;
+    }
+    const bool use_private_x = elided_slice || x_aliases;
 
     VkPipeline pipe_setup = velri_vk_get_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
     VkPipeline pipe_embed = velri_vk_get_pipe(dev, PIPE_W8_FAST_EMBED);
@@ -893,9 +973,9 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     const uint32_t lm_gx =
         (md.model_flags & 1U) ? velri_vk_clamp_gx(dev, velri_div_ceil_u32(md.vocab_size, 8U)) : 0U;
     VkPipeline pipe_o =
-        (md.q_dim <= 2048U && o_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
+        (md.q_dim <= 4096U && o_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
     VkPipeline pipe_d =
-        (md.ff <= 2048U && d_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
+        (md.ff <= 4096U && d_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
 
     uint32_t max_meta_wgs = md.n_heads * 2U;
     if (o_gx > max_meta_wgs) max_meta_wgs = o_gx;
@@ -904,7 +984,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     if (max_meta_wgs < 1U) max_meta_wgs = 1U;
     size_t meta_slot_bytes = persist_align256((size_t)max_meta_wgs * 8U);
     size_t xi8_bytes = persist_align256((size_t)md.dim);
-    size_t fast_buf_bytes = meta_slot_bytes * 2U + xi8_bytes + 256U;
+    size_t x_work_bytes = use_private_x ? persist_align256((size_t)md.dim * sizeof(float)) : 0U;
+    size_t fast_buf_bytes = meta_slot_bytes * 2U + xi8_bytes + 256U + x_work_bytes;
 
     const uint32_t gqa_group = md.n_heads / md.n_kv_heads;
     const bool use_gqa2_4slice =
@@ -1021,8 +1102,8 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
             .q_out = ld->q_buf,
             .k_cache = ld->k_cache,
             .v_cache = ld->v_cache,
-            .cos_tbl = md.cos_tbl,
-            .sin_tbl = md.sin_tbl,
+            .cos_tbl = ld->cos_tbl,
+            .sin_tbl = ld->sin_tbl,
             .step = (uint64_t)cg->step_bda,
             .k_head_stride = ld->k_head_stride,
             .k_row_stride = ld->k_row_stride,
@@ -1037,6 +1118,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
     uint64_t meta_b = meta_a + (uint64_t)meta_slot_bytes;
     uint64_t xi8_bda = meta_b + (uint64_t)meta_slot_bytes;
     uint64_t xsc_bda = xi8_bda + (uint64_t)xi8_bytes;
+    uint64_t x_work = use_private_x ? (xsc_bda + 256ULL) : md.x;
     uint64_t skv_bda = cg->splitkv_buf ? (uint64_t)cg->splitkv_buf->bda : 0ULL;
     uint64_t ind_base_bda = cg->indirect_buf ? (uint64_t)cg->indirect_buf->bda : 0ULL;
 
@@ -1091,9 +1173,9 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
 
         vk_fast_embed_args ea = {
             .token_ids = md.token_ids,
-            .embed_w = md.embed_w,
+            .embed_w = (md.embed_dtype == 0U && use_private_x) ? md.x : md.embed_w,
             .next_norm_w = ld_arr[0].in_norm_w,
-            .x_out = md.x,
+            .x_out = x_work,
             .meta_out = meta_a,
             .dim4 = md.dim / 4U,
             .vocab_size = md.vocab_size,
@@ -1101,7 +1183,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
             .embed_dtype = md.embed_dtype,
             .norm_flags = ((ld_arr[0].layer_flags & 1U) ? 1U : 0U) |
                           ((ld_arr[0].layer_flags & 4U) ? 2U : 0U),
-            .pad = 0U,
+            .embed_scale = md.embed_scale,
         };
         set_dispatch_stage(&st, pipe_embed, &ea, sizeof(ea), 1U, 1U, 1U);
         velri_vk_record_stage(dev, cmd, &st);
@@ -1137,7 +1219,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
 
             /* 2a. Direct-PC 256-thread 2 KiB SMEM Pre-Meta QKV + RoPE + Direct KV-Cache Write. */
             vk_fast_qkv_direct_args qa = {
-                .x = md.x,
+                .x = x_work,
                 .norm_w = ld->in_norm_w,
                 .meta_in = meta_a,
                 .qw = ld->qw,
@@ -1179,7 +1261,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 .causal_flags = ld->causal_flags,
                 .part_stride = part_stride,
                 .is_split_stage = 0U,
-                .scale = md.attn_scale,
+                .scale = ld->attn_scale,
                 .pad = 0U,
             };
             const uint32_t sdpa_meta_cnt = md.n_heads * 2U;
@@ -1232,7 +1314,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 .w = ld->ow,
                 .w_scale = ld->o_scale,
                 .bias = ld->o_bias,
-                .residual = md.x,
+                .residual = x_work,
                 .next_norm_w = ld->post_norm_w,
                 .meta_out = meta_a,
                 .channels = md.dim,
@@ -1249,7 +1331,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
 
             /* 2d. Direct-PC 256-thread SM-Balanced Pre-Meta Gate/Up + SiLU/GeGLU + Amax Meta. */
             vk_fast_gated_direct_args ga = {
-                .x = md.x,
+                .x = x_work,
                 .norm_w = ld->post_norm_w,
                 .meta_in = meta_a,
                 .gate_w = ld->gate_w,
@@ -1291,7 +1373,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
                 .w = ld->down_w,
                 .w_scale = ld->down_scale,
                 .bias = ld->down_bias,
-                .residual = md.x,
+                .residual = x_work,
                 .next_norm_w = next_nw,
                 .meta_out = meta_a,
                 .channels = md.dim,
@@ -1312,7 +1394,7 @@ static bool try_capture_fast_w8a8_decode(velri_backend_device *dev, const velri_
         /* 3. Fast Final Pre-Meta RMS-Quant + Pure Zero-SMEM vk_gemv_w8a8 LM-Head (801+ GB/s!). */
         if ((md.model_flags & 1U) != 0U) {
             vk_fast_premeta_rms_quant_args fqa = {
-                .x = md.x,
+                .x = x_work,
                 .norm_w = md.final_norm_w,
                 .meta_in = meta_a,
                 .x_i8_out = xi8_bda,

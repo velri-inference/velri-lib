@@ -78,6 +78,12 @@ static float apply_act(velri_act_kind kind, float v) {
         double inner = 0.7978845608028654 * (x + 0.044715 * x * x * x);
         return (float)(0.5 * x * (1.0 + tanh(inner)));
     }
+    case VELRI_ACT_GELU_EXACT: {
+        double x = (double)v;
+        return (float)(0.5 * x * (1.0 + erf(x * 0.7071067811865475)));
+    }
+    case VELRI_ACT_RELU:
+        return v > 0.0f ? v : 0.0f;
     case VELRI_ACT_RELU2:
         return v > 0.0f ? (v * v) : 0.0f;
     case VELRI_ACT_IDENTITY:
@@ -293,10 +299,25 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
     case VELRI_OP_RMSNORM: {
         const void *w = (op->num_inputs > 1U && op->input_present[1]) ? bind_cptr(&item->inputs[1]) : nullptr;
         velri_dtype wdt = w ? op->inputs[1].dtype : op->inputs[0].dtype;
-        ref_rmsnorm(op->inputs[0].dtype, wdt, active_rows_for(op, p), op->inputs[0].dims[1],
-                    op->raw.attr.rmsnorm.eps, op->raw.attr.rmsnorm.unit_offset,
-                    bind_cptr(&item->inputs[0]), op->inputs[0].strides[0], w,
-                    bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+        size_t t_rows = active_rows_for(op, p);
+        if (op->inputs[0].rank == 3U) {
+            size_t nh = op->inputs[0].dims[1];
+            size_t d = op->inputs[0].dims[2];
+            size_t eb = velri_dtype_bytes(op->inputs[0].dtype);
+            const uint8_t *xb = (const uint8_t *)bind_cptr(&item->inputs[0]);
+            uint8_t *yb = (uint8_t *)bind_ptr(&item->outputs[0]);
+            for (size_t t = 0U; t < t_rows; ++t) {
+                ref_rmsnorm(op->inputs[0].dtype, wdt, nh, d, op->raw.attr.rmsnorm.eps,
+                            op->raw.attr.rmsnorm.unit_offset,
+                            xb + t * op->inputs[0].strides[0] * eb, op->inputs[0].strides[1], w,
+                            yb + t * op->outputs[0].strides[0] * eb, op->outputs[0].strides[1]);
+            }
+        } else {
+            ref_rmsnorm(op->inputs[0].dtype, wdt, t_rows, op->inputs[0].dims[1],
+                        op->raw.attr.rmsnorm.eps, op->raw.attr.rmsnorm.unit_offset,
+                        bind_cptr(&item->inputs[0]), op->inputs[0].strides[0], w,
+                        bind_ptr(&item->outputs[0]), op->outputs[0].strides[0]);
+        }
         return VELRI_OK;
     }
 
