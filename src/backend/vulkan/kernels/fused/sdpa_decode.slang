@@ -698,8 +698,136 @@ void vk_attention_splitkv_reduce_f32(uniform SplitKvReduceArgs a, uint3 gtid : S
 // 3. Parameterized Grouped F16-KV Split-KV Decode (D in {64, 128, 256})
 //    Shares every F16 KV load across `Heads` Q heads (2, 3, or 4) for any n_splits in 2..64.
 // ============================================================================
+static const float kGroupedLn2 = 0.6931471805599453f;
 groupshared float group_high[4][4], group_mass[4][4];
-groupshared float4 group_value[4][4][16];
+groupshared float4 group_value[4][4][32];
+
+void update_group_d128<let Heads : uint, let Full : bool>(
+    SplitKvArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v,
+    DenseRangeIter keys, uint base_off, uint count, float scale_log2,
+    float4 q0[Heads], float4 q1[Heads], inout vector<float, Heads> high,
+    inout vector<float, Heads> mass, inout float4 acc0[Heads], inout float4 acc1[Heads])
+{
+    uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
+    uint channel = lane & 15u, key = wave * 2u + (lane >> 4u);
+    vector<float, Heads> scores[2], next = high;
+    [ForceUnroll] for (uint i = 0u; i < 2u; ++i) {
+        uint row = i * 8u + key;
+        vector<float, Heads> score = 0.0f;
+        if (Full || row < count) {
+            uint kpos = keys.key_index(base_off + row);
+            Ptr<uint4, Access.Read> src = Ptr<uint4, Access.Read>(k + uint64_t(kpos) * a.k_row_stride);
+            uint4 packed = load_a16(src + channel);
+            float4 k0 = float4(bit_cast<half4>(packed.xy));
+            float4 k1 = float4(bit_cast<half4>(packed.zw));
+            [ForceUnroll] for (uint g = 0u; g < Heads; ++g) {
+                score[g] = dot(q0[g], k0) + dot(q1[g], k1);
+            }
+        }
+        [ForceUnroll] for (uint mask = 8u; mask > 0u; mask >>= 1u) {
+            score += WaveReadLaneAt(score, lane ^ mask);
+        }
+        scores[i] = (Full || row < count) ? (score * scale_log2) : vector<float, Heads>(kNegInf);
+        next = max(next, scores[i]);
+    }
+    next = WaveActiveMax(next);
+    vector<float, Heads> carry = select(mass > 0.0f, exp2(high - next), vector<float, Heads>(0.0f));
+    high = next;
+    mass *= carry;
+    [ForceUnroll] for (uint g = 0u; g < Heads; ++g) {
+        acc0[g] *= carry[g];
+        acc1[g] *= carry[g];
+    }
+    [ForceUnroll] for (uint i = 0u; i < 2u; ++i) {
+        uint row = i * 8u + key;
+        if (Full || row < count) {
+            vector<float, Heads> weights = exp2(scores[i] - high);
+            mass += weights;
+            uint vpos = keys.key_index(base_off + row);
+            Ptr<uint4, Access.Read> src = Ptr<uint4, Access.Read>(v + uint64_t(vpos) * a.v_row_stride);
+            uint4 packed = load_a16(src + channel);
+            float4 v0 = float4(bit_cast<half4>(packed.xy));
+            float4 v1 = float4(bit_cast<half4>(packed.zw));
+            [ForceUnroll] for (uint g = 0u; g < Heads; ++g) {
+                acc0[g] = fma(float4(weights[g]), v0, acc0[g]);
+                acc1[g] = fma(float4(weights[g]), v1, acc1[g]);
+            }
+        }
+    }
+}
+
+void grouped_decode_d128<let Heads : uint>(
+    SplitKvArgs a, uint group, uint split, uint n_splits, DenseRangeIter keys)
+{
+    uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
+    uint first_head = group * Heads, kv_head = first_head / (a.n_heads / a.n_kv_heads);
+    Ptr<CacheScalar, Access.Read> k = a.k_cache + uint64_t(kv_head) * a.k_head_stride;
+    Ptr<CacheScalar, Access.Read> v = a.v_cache + uint64_t(kv_head) * a.v_head_stride;
+
+    uint strips = keys.len / 16u, extra = strips % n_splits, per_split = strips / n_splits;
+    uint begin = (per_split * split + min(split, extra)) * 16u;
+    uint count = (split + 1u == n_splits) ? (keys.len > begin ? keys.len - begin : 0u)
+                                          : (per_split + uint(split < extra)) * 16u;
+    if (count == 0u) {
+        if (wave < Heads && lane == 0u) {
+            Ptr<float> dst = a.partials + (uint64_t(first_head + wave) * n_splits + split) * a.part_stride;
+            dst[0] = kNegInfSentinel;
+            dst[1] = 0.0f;
+        }
+        return;
+    }
+
+    uint channel = lane & 15u;
+    float4 q0[Heads], q1[Heads], acc0[Heads], acc1[Heads];
+    [ForceUnroll] for (uint g = 0u; g < Heads; ++g) {
+        Ptr<float4, Access.Read> q = Ptr<float4, Access.Read>(a.q + uint64_t(first_head + g) * 128u);
+        q0[g] = load_a16(q + channel * 2u + 0u);
+        q1[g] = load_a16(q + channel * 2u + 1u);
+        acc0[g] = 0.0f;
+        acc1[g] = 0.0f;
+    }
+    float scale_log2 = a.scale * kLog2E;
+    uint base_off = begin;
+    vector<float, Heads> high = kNegInf, mass = 0.0f;
+    while (count >= 16u) {
+        update_group_d128<Heads, true>(a, k, v, keys, base_off, 16u, scale_log2, q0, q1, high, mass, acc0, acc1);
+        base_off += 16u; count -= 16u;
+    }
+    if (count != 0u) {
+        update_group_d128<Heads, false>(a, k, v, keys, base_off, count, scale_log2, q0, q1, high, mass, acc0, acc1);
+    }
+
+    mass += WaveReadLaneAt(mass, lane ^ 16u);
+    [ForceUnroll] for (uint g = 0u; g < Heads; ++g) {
+        acc0[g] += WaveReadLaneAt(acc0[g], lane ^ 16u);
+        acc1[g] += WaveReadLaneAt(acc1[g], lane ^ 16u);
+        if (lane == 0u) { group_high[g][wave] = high[g]; group_mass[g][wave] = mass[g]; }
+        if (lane < 16u) {
+            group_value[g][wave][2u * lane + 0u] = acc0[g];
+            group_value[g][wave][2u * lane + 1u] = acc1[g];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (wave < Heads) {
+        float largest = kNegInf, total = 0.0f;
+        float4 value = 0.0f;
+        [ForceUnroll] for (uint w = 0u; w < 4u; ++w) largest = max(largest, group_high[wave][w]);
+        bool valid = !is_neg_inf(largest);
+        [ForceUnroll] for (uint w = 0u; w < 4u; ++w) {
+            float gm = group_mass[wave][w];
+            float factor = (gm > 0.0f && valid) ? exp2(group_high[wave][w] - largest) : 0.0f;
+            total += gm * factor;
+            value = fma(float4(factor), group_value[wave][w][lane], value);
+        }
+        Ptr<float> dst = a.partials + (uint64_t(first_head + wave) * n_splits + split) * a.part_stride;
+        if (lane == 0u) {
+            dst[0] = valid ? (largest * kGroupedLn2) : kNegInfSentinel;
+            dst[1] = total;
+        }
+        store_f32x4_maybe_a16(dst + 4u + lane * 4u, value);
+    }
+}
 
 void update_group_tile<let Heads : uint, let D : uint, let Full : bool>(
     SplitKvArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v,
@@ -852,7 +980,11 @@ void vk_attention_grouped_f32(uniform SplitKvArgs a, uint3 gid : SV_GroupID) {
     uint pos = cache_step_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter keys = make_dense_range_iter(pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
     if (a.d_k == 64u) dispatch_grouped_dim<64u>(a, gid, n_splits, keys);
-    else if (a.d_k == 128u) dispatch_grouped_dim<128u>(a, gid, n_splits, keys);
+    else if (a.d_k == 128u) {
+        if (a.group_heads == 3u) grouped_decode_d128<3u>(a, gid.x, gid.y, n_splits, keys);
+        else if (a.group_heads == 2u) grouped_decode_d128<2u>(a, gid.x, gid.y, n_splits, keys);
+        else grouped_decode_d128<4u>(a, gid.x, gid.y, n_splits, keys);
+    }
     else grouped_decode_partition<2u, 256u>(a, gid.x, gid.y, n_splits, keys);
 }
 
@@ -908,9 +1040,7 @@ void vk_sdpa_indirect_setup(uniform SdpaIndirectSetupArgs a, uint3 tid : SV_Disp
             if (eff_kv >= 4096u) target_wgs *= 2u;
             else lim = 32u;
         }
-        uint g_est = max(d.group_heads, 1u);
-        uint n_groups = max(d.n_heads / g_est, 1u);
-        uint cand = (target_wgs + n_groups - 1u) / n_groups;
+        uint cand = (target_wgs + d.n_heads - 1u) / d.n_heads;
         uint by_len = eff_kv / max(d.keys_per_split, 1u);
         if (cand > by_len) cand = by_len;
         if (cand > lim) cand = lim;
@@ -926,8 +1056,10 @@ void vk_sdpa_indirect_setup(uniform SdpaIndirectSetupArgs a, uint3 tid : SV_Disp
     if (sp >= 2u) {
         uint g = max(d.group_heads, 1u);
         uint vs = 0u;
-        if (d.allow_reduce_slice != 0u && (d.d_v % 8u) == 0u) {
+        if (d.allow_reduce_slice == 1u && (d.d_v % 8u) == 0u) {
             vs = d.d_v / ((sp >= 32u) ? 4u : 8u);
+        } else if (d.allow_reduce_slice == 2u && (d.d_v % 32u) == 0u) {
+            vs = d.d_v / 32u;
         }
         // split_cmd
         a.entries[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = d.n_heads / g;

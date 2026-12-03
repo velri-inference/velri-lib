@@ -214,6 +214,21 @@ void velri_vk_fill_splitkv_reduce_stage(VkPipeline pipe, uint64_t partials, uint
                            ind_buf, ind_off);
 }
 
+void velri_vk_fill_sdpa_indirect_setup_stage(VkPipeline pipe_setup, uint64_t step_bda,
+                                             uint64_t layer_desc_bda, uint64_t indirect_bda,
+                                             uint32_t n_layers, bool indirect_barrier_after,
+                                             vk_dispatch_stage *out) {
+    vk_sdpa_indirect_setup_args sa = {
+        .step_params = step_bda,
+        .descs = layer_desc_bda,
+        .entries = indirect_bda,
+        .num_layers = n_layers,
+        .pad = 0U,
+    };
+    set_dispatch_stage(out, pipe_setup, &sa, sizeof(sa), velri_div_ceil_u32(n_layers, 64U), 1U, 1U);
+    out->indirect_barrier_after = indirect_barrier_after;
+}
+
 void velri_vk_record_shared_host_barrier(velri_backend_device *dev, VkCommandBuffer cmd,
                                          const velri_submit_item *items, uint32_t count) {
     for (uint32_t i = 0U; i < count; ++i) {
@@ -1323,15 +1338,26 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
     return VELRI_OK;
 }
 
-/* Encode an entire batch with typed fusion first, assigning disjoint Split-K wave offsets
- * upfront so command recording NEVER touches or mutates push-constant bytes. */
-velri_status velri_vk_encode_batch_ex(velri_backend_device *dev, const velri_submit_item *items,
-                                      uint32_t count, uint64_t step_params_bda, bool allow_splitk,
-                                      bool reject_wanted_splitk, uint64_t splitk_bda,
-                                      size_t splitk_cap, vk_arg_writer *args_w,
-                                      vk_encode_item_override_fn override_fn, void *override_ctx,
-                                      vk_encoded_dispatch *out_enc, uint32_t *out_num_enc,
-                                      size_t *out_max_splitk) {
+/* Encode an entire batch with typed fusion first (whole-batch fast-W8 fusion when matched,
+ * otherwise per-item fusions in lowering.c), assigning disjoint Split-K wave offsets upfront
+ * so command recording NEVER touches or mutates push-constant bytes. */
+velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                   uint32_t count, uint64_t step_params_bda, bool allow_splitk,
+                                   bool reject_wanted_splitk, uint64_t splitk_bda,
+                                   size_t splitk_cap, vk_arg_writer *args_w,
+                                   vk_encode_item_override_fn override_fn, void *override_ctx,
+                                   const vk_fast_w8_emit_ctx *fast_w8,
+                                   vk_encoded_dispatch *out_enc, uint32_t out_cap,
+                                   uint32_t *out_num_enc, size_t *out_max_splitk) {
+    if (fast_w8 && fast_w8->match) {
+        velri_status fst =
+            velri_vk_fuse_fast_w8a8_decode(dev, fast_w8, out_enc, out_cap, out_num_enc);
+        if (fst == VELRI_OK && out_max_splitk) {
+            *out_max_splitk = 0U;
+        }
+        return fst;
+    }
+
     uint32_t n = 0U;
     size_t max_sk = 0U;
     bool skip_next_append = false;
@@ -1347,6 +1373,9 @@ velri_status velri_vk_encode_batch_ex(velri_backend_device *dev, const velri_sub
     }
 
     for (uint32_t i = 0U; i < count;) {
+        if (n >= out_cap) {
+            return VELRI_ERR_OVERFLOW;
+        }
         if (!items[i].no_barrier_before) {
             wave_sk_off = 0U;
             in_wave = false;
@@ -1437,16 +1466,6 @@ velri_status velri_vk_encode_batch_ex(velri_backend_device *dev, const velri_sub
     return VELRI_OK;
 }
 
-velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
-                                   uint32_t count, uint64_t step_params_bda, bool allow_splitk,
-                                   uint64_t splitk_bda, size_t splitk_cap, vk_arg_writer *args_w,
-                                   vk_encoded_dispatch *out_enc, uint32_t *out_num_enc,
-                                   size_t *out_max_splitk) {
-    return velri_vk_encode_batch_ex(dev, items, count, step_params_bda, allow_splitk, false,
-                                    splitk_bda, splitk_cap, args_w, nullptr, nullptr, out_enc,
-                                    out_num_enc, out_max_splitk);
-}
-
 /* ---- 2. Command Buffer Recording ---- */
 
 void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
@@ -1463,18 +1482,51 @@ void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
     }
 }
 
-void velri_vk_record_encoded_dispatches_ex(velri_backend_device *dev, VkCommandBuffer cmd,
-                                           const velri_submit_item *items, uint32_t num_items,
-                                           const vk_encoded_dispatch *enc, uint32_t num_enc,
-                                           uint64_t splitk_bda, size_t splitk_cap,
-                                           bool skip_initial_barrier) {
+static void record_indirect_compute_barrier(velri_backend_device *dev, VkCommandBuffer cmd) {
+    VkMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    dev->vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &bar,
+        0U, nullptr, 0U, nullptr);
+}
+
+/*
+ * Single Command-Buffer Recorder & Barrier Rules (used by both submit_batch and capture.c):
+ *   1. Batch prologue: emit a COMPUTE -> COMPUTE barrier before the first dispatch so prior
+ *      back-to-back queued compute batches are visible in FIFO order.
+ *   2. Inter-dispatch barriers (stage s == 0 of dispatch e > 0): emit a COMPUTE -> COMPUTE
+ *      barrier unless `items[item_idx].no_barrier_before` is true AND neither the previous nor
+ *      current dispatch is fused AND the shared Split-K/Split-KV buffer is not dirty for a
+ *      subsequent Split-K user (or an indirect+compute barrier was just emitted after e - 1).
+ *   3. Intra-dispatch barriers (stage s > 0 of dispatch e): emit a COMPUTE -> COMPUTE barrier
+ *      between stages unless `stages[s].no_barrier_before` is true (used for concurrent prologue
+ *      stages like indirect-setup + embed and mutually exclusive indirect SDPA dispatches).
+ *   4. Indirect setup barriers: when `stages[s].indirect_barrier_after` is true, emit a
+ *      COMPUTE -> DRAW_INDIRECT | COMPUTE barrier immediately after recording stage s and
+ *      suppress a redundant COMPUTE -> COMPUTE barrier before the next stage/dispatch.
+ *   5. Split-K wave batching: consecutive non-fused `no_barrier_before` Split-K GEMMs whose
+ *      partials occupy disjoint slices run all Stage-0 GEMMs concurrently, then ONE compute
+ *      barrier, then all Stage-1 reduces.
+ *   6. Shared-host epilogue: if any output buffer is host-visible shared memory (`is_shared_host`),
+ *      emit a COMPUTE | TRANSFER -> HOST barrier after the final dispatch.
+ */
+void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuffer cmd,
+                                        const velri_submit_item *items, uint32_t num_items,
+                                        const vk_encoded_dispatch *enc, uint32_t num_enc,
+                                        uint64_t splitk_bda, size_t splitk_cap) {
     bool previous_fused = false;
     bool any_dispatched = false;
     bool splitk_dirty = false;
+    bool after_full_barrier = false;
     uint32_t item_idx = 0U;
 
-    /* Ensure visibility and FIFO ordering against any back-to-back queued compute batch. */
-    if (num_enc > 0U && !skip_initial_barrier) {
+    /* Rule 1: ensure visibility and FIFO ordering against any back-to-back queued compute batch. */
+    if (num_enc > 0U) {
         velri_vk_record_compute_barrier(dev, cmd);
     }
 
@@ -1482,8 +1534,8 @@ void velri_vk_record_encoded_dispatches_ex(velri_backend_device *dev, VkCommandB
         const vk_encoded_dispatch *active = &enc[e];
         const bool no_bar = (item_idx < num_items) ? items[item_idx].no_barrier_before : false;
 
-        /* Wave-schedule consecutive no_barrier_before Split-K GEMMs whose partials were already
-         * assigned disjoint slices during velri_vk_encode_batch (zero pc[128] mutation). */
+        /* Rule 5: wave-schedule consecutive no_barrier_before Split-K GEMMs whose partials were
+         * already assigned disjoint slices during velri_vk_encode_batch (zero pc[128] mutation). */
         if (!active->fused && e + 1U < num_enc && splitk_bda != 0ULL &&
             ((active->splitk_kind == VK_SPLITK_NONE && active->num_stages == 1U) ||
              (active->splitk_kind == VK_SPLITK_GEMM && active->num_stages == 2U))) {
@@ -1508,10 +1560,12 @@ void velri_vk_record_encoded_dispatches_ex(velri_backend_device *dev, VkCommandB
                 end++;
             }
             if (sk_count > 0U && end > e + 1U) {
-                if (any_dispatched && (previous_fused || !no_bar || splitk_dirty)) {
+                if (any_dispatched && !after_full_barrier &&
+                    (previous_fused || !no_bar || splitk_dirty)) {
                     velri_vk_record_compute_barrier(dev, cmd);
                     splitk_dirty = false;
                 }
+                after_full_barrier = false;
                 for (uint32_t k = e; k < end; ++k) {
                     velri_vk_record_stage(dev, cmd, &enc[k].stages[0]);
                 }
@@ -1534,35 +1588,37 @@ void velri_vk_record_encoded_dispatches_ex(velri_backend_device *dev, VkCommandB
         for (uint32_t s = 0U; s < active->num_stages; ++s) {
             bool need_bar = false;
             if (s > 0U) {
+                /* Rule 3: intra-dispatch barrier unless explicitly suppressed. */
                 need_bar = !active->stages[s].no_barrier_before;
             } else if (any_dispatched) {
+                /* Rule 2: inter-dispatch barrier for fused/dependent/Split-K dispatches. */
                 if (active->fused || previous_fused || !no_bar || (item_uses_sk && splitk_dirty)) {
                     need_bar = true;
                 }
             }
-            if (need_bar) {
+            if (need_bar && !after_full_barrier) {
                 velri_vk_record_compute_barrier(dev, cmd);
                 splitk_dirty = false;
             }
+            after_full_barrier = false;
             velri_vk_record_stage(dev, cmd, &active->stages[s]);
             any_dispatched = true;
+            if (active->stages[s].indirect_barrier_after) {
+                /* Rule 4: indirect setup visibility barrier (covers COMPUTE + DRAW_INDIRECT). */
+                record_indirect_compute_barrier(dev, cmd);
+                splitk_dirty = false;
+                after_full_barrier = true;
+            }
         }
         previous_fused = active->fused;
         if (item_uses_sk) splitk_dirty = true;
         item_idx += active->consumed;
     }
 
+    /* Rule 6: host visibility barrier if any output resides in shared host memory. */
     if (any_dispatched) {
         velri_vk_record_shared_host_barrier(dev, cmd, items, num_items);
     }
-}
-
-void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuffer cmd,
-                                        const velri_submit_item *items, uint32_t num_items,
-                                        const vk_encoded_dispatch *enc, uint32_t num_enc,
-                                        uint64_t splitk_bda, size_t splitk_cap) {
-    velri_vk_record_encoded_dispatches_ex(dev, cmd, items, num_items, enc, num_enc, splitk_bda,
-                                          splitk_cap, false);
 }
 
 /* ---- 3. GPU Greedy Argmax (2-Stage, 16-Byte Readback) ---- */
@@ -1649,21 +1705,8 @@ velri_status velri_vk_argmax_f32(velri_backend_device *dev, const velri_buffer_b
     velri_status st = velri_vk_activate_locked(dev);
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) return st;
-    if (!velri_vk_load_pipe(dev, PIPE_ARGMAX_F32) && !velri_vk_get_pipe(dev, PIPE_ARGMAX_F32)) {
+    if (!velri_vk_load_pipe(dev, PIPE_ARGMAX_F32)) {
         return VELRI_ERR_UNSUPPORTED;
-    }
-
-    if (!dev->argmax_part_buf || !dev->argmax_out_buf) {
-        velri_os_mutex_lock(dev->mtx);
-        if (!dev->argmax_part_buf) {
-            st = velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
-                                           &dev->argmax_part_buf);
-        }
-        if (st == VELRI_OK && !dev->argmax_out_buf) {
-            st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
-        }
-        velri_os_mutex_unlock(dev->mtx);
-        if (st != VELRI_OK) return st;
     }
 
     velri_os_mutex_lock(dev->readback_mtx);
@@ -1830,8 +1873,9 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
     const uint64_t sk_bda = sk_buf ? (uint64_t)sk_buf->bda : 0ULL;
     const size_t sk_cap = sk_buf ? sk_buf->size : 0U;
     uint32_t num_enc = 0U;
-    st = velri_vk_encode_batch(dev, items, count, 0ULL, sk_bda != 0ULL, sk_bda, sk_cap, &arg_w,
-                               slot->enc_scratch, &num_enc, nullptr);
+    st = velri_vk_encode_batch(dev, items, count, 0ULL, sk_bda != 0ULL, false, sk_bda, sk_cap,
+                               &arg_w, nullptr, nullptr, nullptr, slot->enc_scratch,
+                               slot->enc_scratch_cap, &num_enc, nullptr);
 
     if (st == VELRI_OK) {
         VkCommandBufferBeginInfo bi = {
