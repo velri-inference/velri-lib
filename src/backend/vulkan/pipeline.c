@@ -916,14 +916,14 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
             f16 ? PIPE_ATTENTION_DECODE_F16KV : PIPE_ATTENTION_DECODE_F32;
         if (max_q >= VK_FLASH_PREFILL_MIN_ROWS) {
             out_plan->stage2_prefill_pipe_id =
-                f16 ? PIPE_ATTENTION_WIDE_F16KV : PIPE_ATTENTION_WIDE_F32;
+                f16 ? PIPE_ATTENTION_PREFILL_F16KV : PIPE_ATTENTION_PREFILL_F32;
         }
         const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
         const size_t strides =
             q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
         const int flash_pid = velri_vk_flash_pipe_id(dev, f16);
         out_plan->flash_prefill =
-            !reg->raw.attr.sdpa.ring_kv && q->dims[0] >= VK_FLASH_PREFILL_MIN_ROWS &&
+            q->dims[0] >= VK_FLASH_PREFILL_MIN_ROWS &&
             has_pipe_caps(dev, flash_pid) &&
             dk == dv && (dk == 32U || dk == 64U || dk == 128U || dk == 256U) &&
             (strides & 3U) == 0U;

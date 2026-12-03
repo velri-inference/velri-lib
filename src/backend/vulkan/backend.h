@@ -334,7 +334,7 @@ struct velri_prepared_op {
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
     uint32_t custom_builtin_mask;
-    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_WIDE_* fallback for non-flash prefill */
+    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_PREFILL_* (non-wide) or PIPE_ATTENTION_WIDE_* (wide) */
     int stage2_splitkv_pipe_id;        /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;

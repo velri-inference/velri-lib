@@ -31,8 +31,14 @@ public struct DenseRangeIter : IKeyIter {
     }
 }
 
+// Logical visible key range [start, start + len) before ring-buffer modulo mapping.
+public struct LogicalKeyRange {
+    public uint start;
+    public uint len;
+}
+
 // `causal_flags`: bit 0 = causal masking, bit 1 = ring-buffered KV cache indexed mod `cache_cap`.
-public DenseRangeIter make_dense_range_iter(
+public LogicalKeyRange make_logical_key_range(
     uint kv_pos, uint q_row, uint active_rows,
     uint cache_cap, uint sliding_window, uint causal_flags)
 {
@@ -46,15 +52,31 @@ public DenseRangeIter make_dense_range_iter(
                         ? (kv_end - sliding_window)
                         : 0u;
     uint len = (kv_end > kv_start) ? (kv_end - kv_start) : 0u;
+    if (ring_kv != 0u && cache_cap > 0u && len > cache_cap) {
+        len = cache_cap;
+    }
+    LogicalKeyRange r;
+    r.start = kv_start;
+    r.len = len;
+    return r;
+}
+
+// `causal_flags`: bit 0 = causal masking, bit 1 = ring-buffered KV cache indexed mod `cache_cap`.
+public DenseRangeIter make_dense_range_iter(
+    uint kv_pos, uint q_row, uint active_rows,
+    uint cache_cap, uint sliding_window, uint causal_flags)
+{
+    uint ring_kv = causal_flags & 2u;
+    LogicalKeyRange r = make_logical_key_range(
+        kv_pos, q_row, active_rows, cache_cap, sliding_window, causal_flags);
     DenseRangeIter it;
     if (ring_kv != 0u && cache_cap > 0u) {
-        if (len > cache_cap) len = cache_cap;
-        it.start = kv_start % cache_cap;
-        it.len = len;
-        it.wrap_mod = (it.start + len > cache_cap) ? cache_cap : 0u;
+        it.start = r.start % cache_cap;
+        it.len = r.len;
+        it.wrap_mod = (it.start + r.len > cache_cap) ? cache_cap : 0u;
     } else {
-        it.start = kv_start;
-        it.len = len;
+        it.start = r.start;
+        it.len = r.len;
         it.wrap_mod = 0u;
     }
     return it;

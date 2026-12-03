@@ -23,7 +23,8 @@ groupshared float partial_high[4][kFlashWaves], partial_mass[4][kFlashWaves];
 groupshared float4 partial_values[64u * kFlashWaves]; // 8/4/2 KiB for SG=16/32/64: fits 4*Waves*16 (d=64), 2*Waves*32 (d=128), 1*Waves*64 (d=256)
 
 void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint, let Masked : bool>(
-    AttentionArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v, uint base, uint remaining,
+    AttentionArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v,
+    DenseRangeIter tile_iter, uint base, uint remaining,
     uint start[Rows], uint end[Rows], float4 q[Rows][D/(4u*Lanes)], float scale_log2,
     inout float high[Rows], inout float mass[Rows], inout float4 values[Rows][D/(4u*Lanes)])
 {
@@ -36,8 +37,10 @@ void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes :
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) maxima[r] = high[r];
     [ForceUnroll] for (uint i = 0u; i < Rounds; ++i) {
         uint index = (waves * i + wave) * keys_per_wave + key;
-        uint t = base + (Masked ? min(index, remaining - 1u) : index);
-        Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(k + uint64_t(t) * a.k_row_stride);
+        uint off = Masked ? min(index, remaining - 1u) : index;
+        uint t = base + off;
+        uint phys = Masked ? tile_iter.key_index(off) : (tile_iter.start + index);
+        Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(k + uint64_t(phys) * a.k_row_stride);
         float dots[Rows];
         [ForceUnroll] for (uint r = 0u; r < Rows; ++r) dots[r] = 0.0f;
         [ForceUnroll] for (uint j = 0u; j < vectors; ++j) {
@@ -64,8 +67,10 @@ void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes :
     }
     [ForceUnroll] for (uint i = 0u; i < Rounds; ++i) {
         uint index = (waves * i + wave) * keys_per_wave + key;
-        uint t = base + (Masked ? min(index, remaining - 1u) : index);
-        Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(v + uint64_t(t) * a.v_row_stride);
+        uint off = Masked ? min(index, remaining - 1u) : index;
+        uint t = base + off;
+        uint phys = Masked ? tile_iter.key_index(off) : (tile_iter.start + index);
+        Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(v + uint64_t(phys) * a.v_row_stride);
         float weights[Rows];
         [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {
             bool valid = !Masked || (index < remaining && t >= start[r] && t < end[r]);
@@ -106,7 +111,7 @@ void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : u
     float scale_log2 = a.scale * kLog2E;
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {
         uint row = first_row + min(r, a.rows - 1u - first_row);
-        DenseRangeIter range = make_dense_range_iter(pos, row, a.rows, a.max_ctx, a.sliding_window, a.causal);
+        LogicalKeyRange range = make_logical_key_range(pos, row, a.rows, a.max_ctx, a.sliding_window, a.causal);
         start[r] = range.start;
         end[r] = range.start + range.len;
         Ptr<float4, Access.Read> query = Ptr<float4, Access.Read>(
@@ -121,16 +126,24 @@ void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : u
 
     uint base = start[0];
     uint remaining = end[Rows - 1u] - base;
+    uint ring_mod = ((a.causal & 2u) != 0u && a.max_ctx > 0u) ? a.max_ctx : 0u;
+    DenseRangeIter tile_iter;
+    tile_iter.start = (ring_mod != 0u) ? (base % ring_mod) : base;
+    tile_iter.len = remaining;
+    tile_iter.wrap_mod = ring_mod;
     while (remaining != 0u) {
-        bool interior = base >= start[Rows - 1u] && remaining >= tile_keys && end[0] - base >= tile_keys && base < end[0];
+        uint tile_len = min(remaining, tile_keys);
+        bool wraps = (ring_mod != 0u) && (tile_iter.start + tile_len > ring_mod);
+        bool interior = !wraps && base >= start[Rows - 1u] && remaining >= tile_keys && end[0] - base >= tile_keys && base < end[0];
         if (interior) {
-            update_flash_tile<SG, D, Rows, Lanes, Rounds, false>(a, k, v, base, remaining, start, end, q, scale_log2, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, false>(a, k, v, tile_iter, base, remaining, start, end, q, scale_log2, high, mass, values);
         } else {
-            update_flash_tile<SG, D, Rows, Lanes, Rounds, true>(a, k, v, base, remaining, start, end, q, scale_log2, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, true>(a, k, v, tile_iter, base, remaining, start, end, q, scale_log2, high, mass, values);
         }
         if (remaining <= tile_keys) break;
         remaining -= tile_keys;
         base += tile_keys;
+        tile_iter = tile_iter.sub_range(tile_keys, remaining);
     }
 
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {

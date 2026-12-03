@@ -516,6 +516,13 @@ void vk_attention_decode_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThrea
     attention_online_impl<8u, DenseRangeIter>(a, 0u, gid.x, gtid.x, iter);
 }
 
+[shader("compute")] [numthreads(128, 1, 1)]
+void vk_attention_prefill_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    uint eff_kv_pos = attention_kv_pos(a);
+    DenseRangeIter iter = make_dense_range_iter(eff_kv_pos, gid.x, a.rows, a.max_ctx, a.sliding_window, a.causal);
+    attention_online_impl<4u, DenseRangeIter>(a, gid.x, gid.y, gtid.x, iter);
+}
+
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_attention_wide_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint eff_kv_pos = attention_kv_pos(a);

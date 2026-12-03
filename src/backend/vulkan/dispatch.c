@@ -368,7 +368,7 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
         }
     }
 
-    /* Resolve prefill Stage-2 in strict priority order (KHR FA2 -> Flash -> wide fallback)
+    /* Resolve prefill Stage-2 in strict priority order (KHR FA2 -> Flash -> prefill/wide fallback)
      * so we never touch/compile a lower-priority pipeline that will immediately be overridden. */
     VkPipeline pipe2 = VK_NULL_HANDLE;
     if (!decode) {
@@ -379,7 +379,7 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
                 gx2 = velri_div_ceil_u32(aa.active_t, 64U);
             }
         }
-        if (!pipe2 && plan.flash_prefill && !reg->raw.attr.sdpa.ring_kv &&
+        if (!pipe2 && plan.flash_prefill &&
             aa.active_t >= VK_FLASH_PREFILL_MIN_ROWS && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL) {
             pipe2 = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, f16));
             if (pipe2) {
