@@ -15,7 +15,7 @@
 | Velri-lib | Velri (движок) |
 | :--- | :--- |
 | Описания тензоров, хранилищ (`logical_id`), раскладок и числовых форматов | Метаданные модели (`velri_model_params`), парсинг конфига, сопоставление имён весов и адаптеры семейств |
-| Единая база кернелов (**Slang AOT**) и независимые C23-эталоны | JSON-правила размещения (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), хелперы слоёв (`src/models/layers.{h,c}`) и архитектуры (`src/models/arch/`) |
+| Единая база кернелов (**Slang AOT**) и независимые C23-эталоны | JSON-скоупы размещения (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), хелперы слоёв (`src/models/layers.{h,c}`) и архитектуры (`src/models/arch/`) |
 | Граф операций, `velri_builder` (`builder.h`, явный `velri_b_set_devices`), конструкторы MatOps и генераторы регионов (`velri_region_sdpa`) | Внутренние блоки и слои движка (`src/blocks/blocks.h`: именованный реестр весов/состояний, построитель размещения `velri_model_builder`, расчёт KV-кэша, хуки форматов, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
 | Валидация, выбор кернелов, план памяти, упаковка весов, передачи через RAM и план запусков | Политики размещения, бюджеты ресурсов и пределы нагрузки |
 | Реестр бэкендов, устройства, `velri_pool`, очереди GPU и завершение | `Model`, `Program`, `Session`, батчинг запросов, генерация и семплирование |

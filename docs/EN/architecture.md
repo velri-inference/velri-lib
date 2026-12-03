@@ -15,7 +15,7 @@ Adding a new model architecture or engine layer descriptor built from supported 
 | Velri-lib | Velri (Engine) |
 | :--- | :--- |
 | Tensor views, storage descriptors (`logical_id`), layouts, and numeric formats | Model metadata (`velri_model_params`), config parsing, weight-name mapping, and family adapters |
-| Unified kernel suite (**Slang AOT**) and independent C23 references | Placement JSON rules (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), metadata-driven layer helpers (`src/models/layers.{h,c}`), and model architectures (`src/models/arch/`) |
+| Unified kernel suite (**Slang AOT**) and independent C23 references | Placement JSON scopes (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), metadata-driven layer helpers (`src/models/layers.{h,c}`), and model architectures (`src/models/arch/`) |
 | Operation graph, `velri_builder` (`builder.h`, explicit `velri_b_set_devices`), MatOp constructors, and region emitters (`velri_region_sdpa`) | Engine-internal reusable blocks & layers (`src/blocks/blocks.h`: named weight/state registry, placement builder `velri_model_builder`, KV-cache sizing, format hooks, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
 | Validation, kernel selection, memory planning, weight packing, RAM transfers, and launch plans | Placement policies, resource budgets, and workload limits |
 | Backend registry, devices, `velri_pool`, GPU queues, and completion | `Model`, `Program`, `Session`, request batching, generation, and sampling |
@@ -80,7 +80,7 @@ The allocator allocates only explicitly declared storages and never branches on 
 
 ## 5. Backend Registry and Shared Contract
 
-Backends are registered **statically at build time** through an explicit CMake registration list (disabled backends pull in no headers, SDKs, or build dependencies; CPU builds never require the Vulkan SDK). Dynamic `.so`/`.dll` plugin loading and a stable binary ABI are outside the goals of the initial version.
+Backends are registered **statically at build time** through an explicit CMake registration list (disabled backends pull in no headers, SDKs, or build dependencies; CPU builds never require the Vulkan SDK). Dynamic `.so`/`.dll` plugin loading and a stable binary ABI are out of scope for the initial version.
 
 Each backend implements six function groups in a plain C struct — without adding a separate function pointer per operation (`gemm`, `rope`, `qsa`, etc.):
 

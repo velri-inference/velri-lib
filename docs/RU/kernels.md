@@ -36,7 +36,7 @@ src/backend/vulkan/kernels/ (SPIR-V 1.6 compute-шейдеры)
 - **`IActivation` (`common/activations.slang`):** `SiLU`, `GELU_tanh`, `ReLU2`, `Identity` (+ опциональный симметричный `clamp`) — переиспользуются одновременно в standalone-активациях, `GatedMLP` и эпилогах `Linear`.
 - **`IEpilogue` (`common/epilogue.slang`):** добавление `bias`, масштабирование (`W8A8` / `W8A32`) и опциональная активация — общие для `GEMV` и `GEMM` на CPU и GPU.
 - **`IKVSource`:** источник ключей и значений для attention — раздельные буферы, общий буфер или восстановление на лету `K = RoPE(V * w_k)` (Gemma 4) без лишнего буфера `K`.
-- **AOT-слияния (fusion):** горячие связки (`Residual + RMSNorm`, `GatedMLP`, `Linear + Epilogue`, `K=V + Attention`) собираются как AOT-специализации тех же интерфейсов из контролируемого списка CMake.
+- **AOT-слияния (fusion):** горячие связки (`Residual + RMSNorm`, `GatedMLP`, `Linear + Epilogue`, `K=V + Attention`) собираются как AOT-специализации тех же интерфейсов из контролируемого манифеста CMake.
 - **Autodiff (`bwd_diff`):** встроенная возможность Slang, доступная при необходимости для будущих инструментов квантования/калибровки без переписывания математики.
 
 ---
