@@ -1854,9 +1854,10 @@ static void test_flash_sg_selection_policy(void) {
     printf("  [PASS] vulkan_splitkv: flash subgroup-size gating (16/32/64 supported, 8/128 gracefully unsupported)\n");
 }
 
-/* 8. Verify prefill (t >= 2) kernel selection (scalar flash for t >= 2, KHR FA2 for t >= 32
- *    when available, wide fallback for odd-D/unaligned/ring-KV) and exact captured vs uncaptured
- *    kernel-selection parity across t in {2, 4, 8, 16, 31, 32, 64, 127}. */
+/* 8. Verify prefill (t >= 2) kernel selection (scalar flash for t >= 2 including ring KV,
+ *    KHR FA2 for t >= 32 when available, attention_prefill for odd-D/dk!=dv/unaligned,
+ *    attention_wide for wide heads) and exact captured vs uncaptured kernel-selection parity
+ *    across t in {2, 4, 8, 16, 31, 32, 64, 127}. */
 static void test_prefill_kernel_selection_and_capture_parity(void) {
     const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
     velri_backend_device *dev = nullptr;
