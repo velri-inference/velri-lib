@@ -361,9 +361,11 @@ function(velri_backend_vulkan_register_targets)
     endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"
-            "${VELRI_VK_CEILING_HEADER}")
+            "${VELRI_VK_CEILING_HEADER}"
+            "${VELRI_VK_ABI_HEADER}")
         target_include_directories(bench_vulkan PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
             "${VELRI_VK_GEN_DIR}"
             "${VELRI_VULKAN_INCLUDE_DIR}"
         )

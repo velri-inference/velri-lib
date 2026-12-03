@@ -4,6 +4,7 @@
 #include "os.h"
 #include "reference.h"
 #include "velri_lib/velri_lib.h"
+#include "velri_vk_abi.h"
 #include "velri_vk_ceilings.h"
 
 #include <math.h>
@@ -848,14 +849,21 @@ static int run_splitkv_suite(velri_context *ctx, velri_device_id vk_dev, bool w8
     return 0;
 }
 
+static int run_prefill_ab_suite(void);
+
 int main(int argc, char **argv) {
     bool decode = argc == 2 && strcmp(argv[1], "--decode") == 0;
     bool splitkv = (argc == 2 || argc == 3) && strcmp(argv[1], "--splitkv") == 0;
     bool w8_decode = (argc == 2 || argc == 3) && strcmp(argv[1], "--w8-decode") == 0;
+    bool prefill_ab = argc == 2 && strcmp(argv[1], "--prefill-ab") == 0;
     const char *filter = ((splitkv || w8_decode) && argc == 3) ? argv[2] : nullptr;
-    if (argc != 1 && !decode && !splitkv && !w8_decode) {
-        fprintf(stderr, "usage: %s [--decode | --splitkv [case] | --w8-decode [case]]\n", argv[0]);
+    if (argc != 1 && !decode && !splitkv && !w8_decode && !prefill_ab) {
+        fprintf(stderr, "usage: %s [--decode | --splitkv [case] | --w8-decode [case] | --prefill-ab]\n",
+                argv[0]);
         return 2;
+    }
+    if (prefill_ab) {
+        return run_prefill_ab_suite();
     }
     const char *backends[1] = {"vulkan"};
     velri_context_config cfg = {
@@ -942,5 +950,399 @@ int main(int argc, char **argv) {
     }
 
     velri_context_destroy(ctx);
+    return 0;
+}
+
+/* ---- A3/X4 Prefill A/B Harness: Scalar Flash vs Fallback (`attention_prefill`) ---- */
+
+typedef struct {
+    PFN_vkCreateQueryPool vkCreateQueryPool;
+    PFN_vkDestroyQueryPool vkDestroyQueryPool;
+    PFN_vkGetQueryPoolResults vkGetQueryPoolResults;
+    PFN_vkCmdResetQueryPool vkCmdResetQueryPool;
+    PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp;
+    VkQueryPool qpool;
+    double ts_period_ns;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+} prefill_ab_timer;
+
+static bool prefill_ab_timer_init(velri_backend_device *dev, prefill_ab_timer *t) {
+    memset(t, 0, sizeof(*t));
+    velri_os_mutex_lock(dev->mtx);
+    velri_status st = velri_vk_init_cmd_slot(dev, &t->cmd_pool, &t->cmd, &t->fence);
+    velri_os_mutex_unlock(dev->mtx);
+    if (st != VELRI_OK) return false;
+
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2);
+    uint32_t nq = 0U;
+    dev->inst.vkGetPhysicalDeviceQueueFamilyProperties(dev->phys, &nq, nullptr);
+    VkQueueFamilyProperties *qps = (VkQueueFamilyProperties *)calloc(nq ? nq : 1U, sizeof(*qps));
+    uint32_t ts_bits = 0U;
+    if (qps) {
+        dev->inst.vkGetPhysicalDeviceQueueFamilyProperties(dev->phys, &nq, qps);
+        if (dev->queue_family < nq) ts_bits = qps[dev->queue_family].timestampValidBits;
+        free(qps);
+    }
+
+    if (ts_bits > 0U && p2.properties.limits.timestampPeriod > 0.0f) {
+#define LOAD_QFN(N)                                                                                \
+    do {                                                                                           \
+        PFN_vkVoidFunction _f = dev->inst.vkGetDeviceProcAddr(dev->device, #N);                    \
+        memcpy(&t->N, &_f, sizeof(t->N));                                                          \
+    } while (0)
+        LOAD_QFN(vkCreateQueryPool);
+        LOAD_QFN(vkDestroyQueryPool);
+        LOAD_QFN(vkGetQueryPoolResults);
+        LOAD_QFN(vkCmdResetQueryPool);
+        LOAD_QFN(vkCmdWriteTimestamp);
+#undef LOAD_QFN
+        if (t->vkCreateQueryPool && t->vkDestroyQueryPool && t->vkGetQueryPoolResults &&
+            t->vkCmdResetQueryPool && t->vkCmdWriteTimestamp) {
+            VkQueryPoolCreateInfo qpci = {
+                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                .queryCount = 2U,
+            };
+            if (t->vkCreateQueryPool(dev->device, &qpci, nullptr, &t->qpool) == VK_SUCCESS) {
+                t->ts_period_ns = (double)p2.properties.limits.timestampPeriod;
+            }
+        }
+    }
+    return true;
+}
+
+static void prefill_ab_timer_destroy(velri_backend_device *dev, prefill_ab_timer *t) {
+    if (t->qpool && t->vkDestroyQueryPool) {
+        t->vkDestroyQueryPool(dev->device, t->qpool, nullptr);
+    }
+    velri_os_mutex_lock(dev->mtx);
+    if (t->fence) dev->vkDestroyFence(dev->device, t->fence, nullptr);
+    if (t->cmd_pool) dev->vkDestroyCommandPool(dev->device, t->cmd_pool, nullptr);
+    velri_os_mutex_unlock(dev->mtx);
+}
+
+static double prefill_ab_measure_us(velri_backend_device *dev, prefill_ab_timer *t, VkPipeline pipe,
+                                    const vk_attention_args *aa, uint32_t gx, uint32_t gy,
+                                    uint32_t reps) {
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    double samples[5];
+    for (int iter = -2; iter < 5; ++iter) {
+        velri_os_mutex_lock(dev->mtx);
+        if (dev->vkResetFences(dev->device, 1U, &t->fence) != VK_SUCCESS ||
+            dev->vkResetCommandBuffer(t->cmd, 0U) != VK_SUCCESS ||
+            dev->vkBeginCommandBuffer(t->cmd, &bi) != VK_SUCCESS) {
+            velri_os_mutex_unlock(dev->mtx);
+            fprintf(stderr, "ERROR: failed to record prefill A/B command buffer\n");
+            exit(1);
+        }
+        if (t->qpool) {
+            t->vkCmdResetQueryPool(t->cmd, t->qpool, 0U, 2U);
+            t->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t->qpool, 0U);
+        }
+        dev->vkCmdBindPipeline(t->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        dev->vkCmdPushConstants(t->cmd, dev->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                                (uint32_t)sizeof(*aa), aa);
+        for (uint32_t r = 0U; r < reps; ++r) {
+            dev->vkCmdDispatch(t->cmd, gx, gy, 1U);
+            if (r + 1U < reps) velri_vk_record_compute_barrier(dev, t->cmd);
+        }
+        if (t->qpool) {
+            t->vkCmdWriteTimestamp(t->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t->qpool, 1U);
+        }
+        if (dev->vkEndCommandBuffer(t->cmd) != VK_SUCCESS) {
+            velri_os_mutex_unlock(dev->mtx);
+            fprintf(stderr, "ERROR: vkEndCommandBuffer failed\n");
+            exit(1);
+        }
+        uint64_t t0 = velri_os_monotonic_ns();
+        check_ok(velri_vk_submit_compute_locked(dev, t->cmd, t->fence), "prefill_ab submit");
+        if (dev->vkWaitForFences(dev->device, 1U, &t->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            velri_os_mutex_unlock(dev->mtx);
+            fprintf(stderr, "ERROR: vkWaitForFences failed\n");
+            exit(1);
+        }
+        uint64_t t1 = velri_os_monotonic_ns();
+        velri_os_mutex_unlock(dev->mtx);
+
+        if (iter >= 0) {
+            double us = (double)(t1 - t0) * 1e-3 / (double)reps;
+            if (t->qpool) {
+                uint64_t ts[2] = {0ULL, 0ULL};
+                if (t->vkGetQueryPoolResults(dev->device, t->qpool, 0U, 2U, sizeof(ts), ts,
+                                             sizeof(uint64_t),
+                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) ==
+                        VK_SUCCESS &&
+                    ts[1] > ts[0]) {
+                    us = ((double)(ts[1] - ts[0]) * t->ts_period_ns * 1e-3) / (double)reps;
+                }
+            }
+            samples[iter] = us;
+        }
+    }
+    qsort(samples, 5U, sizeof(double), compare_times);
+    return samples[2];
+}
+
+typedef struct {
+    uint32_t d, kv, nh, nkvh, t;
+    bool f16;
+    double fb_rounds[3];
+    double fl_rounds[3];
+    double fb_med;
+    double fl_med;
+    double diff_pct;
+} prefill_ab_case;
+
+static int run_prefill_ab_suite(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    uint32_t count = 0U;
+    check_ok(vt->enumerate_devices(&count), "vk enumerate");
+    if (count == 0U) {
+        fprintf(stderr, "No Vulkan 1.3 GPU found.\n");
+        return 1;
+    }
+    velri_backend_device *dev = nullptr;
+    check_ok(vt->open_device(0U, nullptr, 0U, &dev), "open vk 0");
+    velri_os_mutex_lock(dev->mtx);
+    check_ok(velri_vk_activate_locked(dev), "activate vk 0");
+    velri_os_mutex_unlock(dev->mtx);
+
+    const uint32_t flash_sg = velri_vk_flash_subgroup_size(dev);
+    if (flash_sg == 0U) {
+        fprintf(stderr, "Device %s has no supported flash subgroup size (16/32/64).\n",
+                dev->caps.device_name);
+        vt->close_device(dev);
+        return 1;
+    }
+
+    VkPipeline p_fb_f32 = velri_vk_get_pipe(dev, PIPE_ATTENTION_PREFILL_F32);
+    VkPipeline p_fl_f32 = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, false));
+    VkPipeline p_fb_f16 = (dev->caps_mask & VK_CAP_F16_KV)
+                              ? velri_vk_get_pipe(dev, PIPE_ATTENTION_PREFILL_F16KV)
+                              : VK_NULL_HANDLE;
+    VkPipeline p_fl_f16 = (dev->caps_mask & VK_CAP_F16_KV)
+                              ? velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, true))
+                              : VK_NULL_HANDLE;
+    if (!p_fb_f32 || !p_fl_f32) {
+        fprintf(stderr, "Failed to compile F32 prefill/flash pipelines.\n");
+        vt->close_device(dev);
+        return 1;
+    }
+
+    prefill_ab_timer timer;
+    if (!prefill_ab_timer_init(dev, &timer)) {
+        fprintf(stderr, "Failed to initialize GPU timer.\n");
+        vt->close_device(dev);
+        return 1;
+    }
+
+    /* Sampled t set including both powers of two and non-multiples of Rows (3, 5, 31, 127). */
+    static const uint32_t k_ts[] = {2U, 3U, 4U, 5U, 8U, 16U, 31U, 32U, 64U, 127U};
+    static const uint32_t k_kvs[] = {512U, 4096U};
+    static const uint32_t k_ds[] = {64U, 128U};
+    static const uint32_t k_nkvhs[] = {32U, 8U}; /* GQA-1, GQA-4 with nh=32 */
+    const uint32_t max_nh = 32U, max_d = 128U, max_t = 127U, max_kv = 4096U;
+    const size_t q_bytes = (size_t)max_t * max_nh * max_d * sizeof(float);
+    const size_t kv_f32_bytes = (size_t)max_kv * max_nh * max_d * sizeof(float);
+    const size_t kv_f16_bytes = (size_t)max_kv * max_nh * max_d * sizeof(uint16_t);
+
+    void *hq = xalloc(q_bytes);
+    void *hk32 = xalloc(kv_f32_bytes);
+    void *hv32 = xalloc(kv_f32_bytes);
+    void *hk16 = xalloc(kv_f16_bytes);
+    void *hv16 = xalloc(kv_f16_bytes);
+    uint64_t rng = 0xA3F1A54000000001ULL;
+    float *fq = (float *)hq, *fk32 = (float *)hk32, *fv32 = (float *)hv32;
+    uint16_t *fk16 = (uint16_t *)hk16, *fv16 = (uint16_t *)hv16;
+    for (size_t i = 0U; i < q_bytes / sizeof(float); ++i) fq[i] = splitkv_rand_f32(&rng, 0.25f);
+    for (size_t i = 0U; i < kv_f32_bytes / sizeof(float); ++i) {
+        float k = splitkv_rand_f32(&rng, 0.25f);
+        float v = splitkv_rand_f32(&rng, 0.25f);
+        fk32[i] = k;
+        fv32[i] = v;
+        fk16[i] = splitkv_f32_to_f16(k);
+        fv16[i] = splitkv_f32_to_f16(v);
+    }
+
+    void *dq = nullptr, *dy = nullptr, *dk32 = nullptr, *dv32 = nullptr, *dk16 = nullptr, *dv16 = nullptr;
+    check_ok(velri_vk_alloc(dev, q_bytes, 256U, VELRI_ARENA_WEIGHT, &dq), "alloc dq");
+    check_ok(velri_vk_alloc(dev, q_bytes, 256U, VELRI_ARENA_STATE, &dy), "alloc dy");
+    check_ok(velri_vk_alloc(dev, kv_f32_bytes, 256U, VELRI_ARENA_STATE, &dk32), "alloc dk32");
+    check_ok(velri_vk_alloc(dev, kv_f32_bytes, 256U, VELRI_ARENA_STATE, &dv32), "alloc dv32");
+    check_ok(velri_vk_alloc(dev, kv_f16_bytes, 256U, VELRI_ARENA_STATE, &dk16), "alloc dk16");
+    check_ok(velri_vk_alloc(dev, kv_f16_bytes, 256U, VELRI_ARENA_STATE, &dv16), "alloc dv16");
+
+    velri_buffer_binding bq = {.mem_handle = dq, .byte_size = q_bytes};
+    velri_buffer_binding bk32 = {.mem_handle = dk32, .byte_size = kv_f32_bytes};
+    velri_buffer_binding bv32 = {.mem_handle = dv32, .byte_size = kv_f32_bytes};
+    velri_buffer_binding bk16 = {.mem_handle = dk16, .byte_size = kv_f16_bytes};
+    velri_buffer_binding bv16 = {.mem_handle = dv16, .byte_size = kv_f16_bytes};
+    check_ok(velri_vk_copy_from_ram(dev, &bq, hq, q_bytes), "upload q");
+    check_ok(velri_vk_copy_from_ram(dev, &bk32, hk32, kv_f32_bytes), "upload k32");
+    check_ok(velri_vk_copy_from_ram(dev, &bv32, hv32, kv_f32_bytes), "upload v32");
+    check_ok(velri_vk_copy_from_ram(dev, &bk16, hk16, kv_f16_bytes), "upload k16");
+    check_ok(velri_vk_copy_from_ram(dev, &bv16, hv16, kv_f16_bytes), "upload v16");
+
+    const size_t n_ts = sizeof(k_ts) / sizeof(k_ts[0]);
+    const size_t n_cases_max = n_ts * 2U * 2U * 2U * 2U;
+    prefill_ab_case *cases = (prefill_ab_case *)calloc(n_cases_max, sizeof(*cases));
+    if (!cases) {
+        fprintf(stderr, "OOM\n");
+        exit(1);
+    }
+    size_t n_cases = 0U;
+    for (size_t ti = 0U; ti < n_ts; ++ti) {
+        for (size_t di = 0U; di < 2U; ++di) {
+            for (size_t ki = 0U; ki < 2U; ++ki) {
+                for (size_t gi = 0U; gi < 2U; ++gi) {
+                    for (int f16 = 0; f16 < 2; ++f16) {
+                        if (f16 && (!p_fb_f16 || !p_fl_f16)) continue;
+                        cases[n_cases++] = (prefill_ab_case){
+                            .d = k_ds[di],
+                            .kv = k_kvs[ki],
+                            .nh = max_nh,
+                            .nkvh = k_nkvhs[gi],
+                            .t = k_ts[ti],
+                            .f16 = (f16 != 0),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3 interleaved A/B rounds: R0 (fallback->flash), R1 (flash->fallback), R2 (fallback->flash). */
+    for (int round = 0; round < 3; ++round) {
+        const bool flash_first = (round == 1);
+        for (size_t ci = 0U; ci < n_cases; ++ci) {
+            prefill_ab_case *c = &cases[ci];
+            const uint32_t reps = (c->kv == 512U && c->t <= 8U)
+                                      ? 24U
+                                      : ((c->kv == 512U && c->t <= 32U)
+                                             ? 16U
+                                             : ((c->t <= 16U) ? 10U : ((c->t <= 64U) ? 6U : 4U)));
+            vk_attention_args aa = {
+                .q = (uint64_t)((const vk_buf *)dq)->bda,
+                .k_cache = (uint64_t)((const vk_buf *)(c->f16 ? dk16 : dk32))->bda,
+                .v_cache = (uint64_t)((const vk_buf *)(c->f16 ? dv16 : dv32))->bda,
+                .y = (uint64_t)((const vk_buf *)dy)->bda,
+                .step_params = 0ULL,
+                .rows = c->t,
+                .n_heads = c->nh,
+                .n_kv_heads = c->nkvh,
+                .d_k = c->d,
+                .d_v = c->d,
+                .max_ctx = c->kv,
+                .kv_pos = c->kv - c->t,
+                .q_stride = c->nh * c->d,
+                .o_stride = c->nh * c->d,
+                .k_head_stride = c->d,
+                .k_row_stride = c->nkvh * c->d,
+                .v_head_stride = c->d,
+                .v_row_stride = c->nkvh * c->d,
+                .sliding_window = 0U,
+                .causal = 1U,
+                .scale = 1.0f / sqrtf((float)c->d),
+                .value_slices = 0U,
+                .k_new = 0ULL,
+                .v_new = 0ULL,
+            };
+            VkPipeline p_fb = c->f16 ? p_fb_f16 : p_fb_f32;
+            VkPipeline p_fl = c->f16 ? p_fl_f16 : p_fl_f32;
+            const uint32_t rpw = (c->d == 128U) ? 2U : 4U;
+            const uint32_t gx_fb = c->t;
+            const uint32_t gx_fl = velri_div_ceil_u32(c->t, rpw);
+            if (!flash_first) {
+                c->fb_rounds[round] = prefill_ab_measure_us(dev, &timer, p_fb, &aa, gx_fb, c->nh, reps);
+                c->fl_rounds[round] = prefill_ab_measure_us(dev, &timer, p_fl, &aa, gx_fl, c->nh, reps);
+            } else {
+                c->fl_rounds[round] = prefill_ab_measure_us(dev, &timer, p_fl, &aa, gx_fl, c->nh, reps);
+                c->fb_rounds[round] = prefill_ab_measure_us(dev, &timer, p_fb, &aa, gx_fb, c->nh, reps);
+            }
+        }
+    }
+
+    printf("Velri-lib Vulkan Prefill A/B (scalar flash SG=%u vs attention_prefill fallback) — %s\n",
+           flash_sg, dev->caps.device_name);
+    printf("Timer: %s | Rounds: 3 interleaved (AB/BA/AB) | Sampled t in {2,3,4,5,8,16,31,32,64,127} | "
+           "causal, kv_pos=kv-t, max_ctx=kv (note: on SG32 CoopMat GPUs, production selects KHR FA2 for t>=32)\n\n",
+           timer.qpool ? "Vulkan GPU timestamps" : "host monotonic clock");
+
+    printf("| t | D | kv | GQA | KV | fallback_us | flash_us | diff_pct |\n");
+    printf("|---:|---:|---:|---:|---|---:|---:|---:|\n");
+
+    double *all_diffs = (double *)calloc(n_cases, sizeof(double));
+    size_t n_faster = 0U, n_within_2_5 = 0U;
+    double min_diff = 1e9, max_diff = -1e9;
+    size_t worst_idx = 0U;
+    for (size_t ci = 0U; ci < n_cases; ++ci) {
+        prefill_ab_case *c = &cases[ci];
+        double fb3[3] = {c->fb_rounds[0], c->fb_rounds[1], c->fb_rounds[2]};
+        double fl3[3] = {c->fl_rounds[0], c->fl_rounds[1], c->fl_rounds[2]};
+        qsort(fb3, 3U, sizeof(double), compare_times);
+        qsort(fl3, 3U, sizeof(double), compare_times);
+        c->fb_med = fb3[1];
+        c->fl_med = fl3[1];
+        c->diff_pct = 100.0 * (c->fl_med - c->fb_med) / c->fb_med;
+        all_diffs[ci] = c->diff_pct;
+        if (c->diff_pct < 0.0) n_faster++;
+        if (c->diff_pct <= 2.5) n_within_2_5++;
+        if (c->diff_pct < min_diff) min_diff = c->diff_pct;
+        if (c->diff_pct > max_diff) {
+            max_diff = c->diff_pct;
+            worst_idx = ci;
+        }
+        printf("| %u | %u | %u | %u | %s | %.2f | %.2f | %+.2f%% |\n",
+               c->t, c->d, c->kv, c->nh / c->nkvh, c->f16 ? "F16" : "F32",
+               c->fb_med, c->fl_med, c->diff_pct);
+    }
+
+    qsort(all_diffs, n_cases, sizeof(double), compare_times);
+    double med_diff = all_diffs[n_cases / 2U];
+
+    printf("\nPer-t summary (sampled t in {2,3,4,5,8,16,31,32,64,127}, negative = flash faster):\n");
+    printf("| t | Cases | Faster | <= +2.5%% | Min diff | Median diff | Max diff | Worst case |\n");
+    printf("|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    for (size_t ti = 0U; ti < n_ts; ++ti) {
+        double td[16];
+        size_t tn = 0U, tf = 0U, tw = 0U, widx = 0U;
+        double tmin = 1e9, tmax = -1e9;
+        for (size_t ci = 0U; ci < n_cases; ++ci) {
+            if (cases[ci].t != k_ts[ti]) continue;
+            double d = cases[ci].diff_pct;
+            td[tn++] = d;
+            if (d < 0.0) tf++;
+            if (d <= 2.5) tw++;
+            if (d < tmin) tmin = d;
+            if (d > tmax) { tmax = d; widx = ci; }
+        }
+        qsort(td, tn, sizeof(double), compare_times);
+        const prefill_ab_case *wc = &cases[widx];
+        printf("| %u | %zu | %zu/%zu | %zu/%zu | %+.2f%% | %+.2f%% | %+.2f%% | D=%u kv=%u GQA-%u %s (%.2f->%.2f us) |\n",
+               k_ts[ti], tn, tf, tn, tw, tn, tmin, td[tn / 2U], tmax,
+               wc->d, wc->kv, wc->nh / wc->nkvh, wc->f16 ? "F16" : "F32", wc->fb_med, wc->fl_med);
+    }
+    const prefill_ab_case *ow = &cases[worst_idx];
+    printf("\nOverall (%zu sampled cases): min=%+.2f%%, median=%+.2f%%, max=%+.2f%% (t=%u D=%u kv=%u GQA-%u %s: %.2f->%.2f us), "
+           "%zu/%zu faster, %zu/%zu <= +2.5%%\n",
+           n_cases, min_diff, med_diff, max_diff, ow->t, ow->d, ow->kv, ow->nh / ow->nkvh,
+           ow->f16 ? "F16" : "F32", ow->fb_med, ow->fl_med, n_faster, n_cases, n_within_2_5, n_cases);
+
+    free(all_diffs);
+    free(cases);
+    velri_vk_free(dev, dv16); velri_vk_free(dev, dk16);
+    velri_vk_free(dev, dv32); velri_vk_free(dev, dk32);
+    velri_vk_free(dev, dy); velri_vk_free(dev, dq);
+    velri_os_aligned_free(hv16); velri_os_aligned_free(hk16);
+    velri_os_aligned_free(hv32); velri_os_aligned_free(hk32);
+    velri_os_aligned_free(hq);
+    prefill_ab_timer_destroy(dev, &timer);
+    vt->close_device(dev);
     return 0;
 }
