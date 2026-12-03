@@ -1,4 +1,5 @@
 #include "attention_splitkv_cases.h"
+#include "reference.h"
 #include "velri_vk_abi.h"
 #include "velri_lib/velri_lib.h"
 
@@ -1537,7 +1538,1068 @@ static void test_reference_splitkv_cases_actually_split(void) {
     vt->close_device(dev);
 }
 
-int main(void) {
+static void ref_attention_ring_f32(uint32_t rows, uint32_t nh, uint32_t nkvh, uint32_t d,
+                                   uint32_t kv_pos, uint32_t cache_cap, uint32_t sw, bool causal,
+                                   const float *q, const float *k_in, const float *v_in,
+                                   float *kc, float *vc, float *out);
+
+static void run_flash_sg_case(velri_backend_device *dev, VkCommandPool pool, VkCommandBuffer cmd,
+                              VkFence fence, VkPipeline pipe, const char *label, uint32_t nh,
+                              uint32_t nkvh, uint32_t d, uint32_t rows, uint32_t kv_pos,
+                              uint32_t max_ctx, uint32_t sw, bool causal, bool ring_kv, bool f16_kv,
+                              uint64_t seed, double *out_max_err) {
+    const size_t q_elems = (size_t)rows * nh * d;
+    const size_t kv_elems = (size_t)max_ctx * nkvh * d;
+    const size_t kv_elem_sz = f16_kv ? sizeof(uint16_t) : sizeof(float);
+
+    float *hq = (float *)malloc(q_elems * sizeof(float));
+    float *ho = (float *)calloc(q_elems, sizeof(float));
+    float *ho_ref = (float *)calloc(q_elems, sizeof(float));
+    float *hk_ref = (float *)malloc(kv_elems * sizeof(float));
+    float *hv_ref = (float *)malloc(kv_elems * sizeof(float));
+    void *hk_dev = malloc(kv_elems * kv_elem_sz);
+    void *hv_dev = malloc(kv_elems * kv_elem_sz);
+    CHECK(hq && ho && ho_ref && hk_ref && hv_ref && hk_dev && hv_dev, "flash sg host alloc");
+
+    uint64_t rng = seed;
+    for (size_t i = 0U; i < q_elems; ++i) hq[i] = rand_f32(&rng, 0.5f);
+    for (size_t i = 0U; i < kv_elems; ++i) {
+        float kf = rand_f32(&rng, 0.5f);
+        float vf = rand_f32(&rng, 0.5f);
+        if (f16_kv) {
+            uint16_t kh = velri_f32_to_f16_scalar(kf);
+            uint16_t vh = velri_f32_to_f16_scalar(vf);
+            ((uint16_t *)hk_dev)[i] = kh;
+            ((uint16_t *)hv_dev)[i] = vh;
+            hk_ref[i] = velri_f16_to_f32_scalar(kh);
+            hv_ref[i] = velri_f16_to_f32_scalar(vh);
+        } else {
+            ((float *)hk_dev)[i] = kf;
+            ((float *)hv_dev)[i] = vf;
+            hk_ref[i] = kf;
+            hv_ref[i] = vf;
+        }
+    }
+
+    if (ring_kv) {
+        ref_attention_ring_f32(rows, nh, nkvh, d, kv_pos, max_ctx, sw, causal, hq, nullptr,
+                               nullptr, hk_ref, hv_ref, ho_ref);
+    } else {
+        /* Reference expects K/V cache as [max_ctx, nkvh, d] and appends rows starting at kv_pos.
+         * Pass k_in/v_in pointing directly at the already-populated slice at kv_pos so ref and GPU
+         * read identical cached K/V values. */
+        const float *k_in_ref = hk_ref + (size_t)kv_pos * nkvh * d;
+        const float *v_in_ref = hv_ref + (size_t)kv_pos * nkvh * d;
+        velri_ref_attention_ex_f32(rows, nh, nkvh, d, d, kv_pos, max_ctx, 0.0f, sw, causal,
+                                   hq, (size_t)nh * d, k_in_ref, (size_t)nkvh * d, v_in_ref,
+                                   (size_t)nkvh * d, hk_ref, d, (size_t)nkvh * d,
+                                   hv_ref, d, (size_t)nkvh * d, ho_ref, (size_t)nh * d);
+    }
+
+    vk_test_buf bq = alloc_dev_buf(dev, q_elems * sizeof(float), hq);
+    vk_test_buf bkc = alloc_dev_buf(dev, kv_elems * kv_elem_sz, hk_dev);
+    vk_test_buf bvc = alloc_dev_buf(dev, kv_elems * kv_elem_sz, hv_dev);
+    vk_test_buf bo = alloc_dev_buf(dev, q_elems * sizeof(float), nullptr);
+
+    const uint32_t rows_per_wg = (d == 256U) ? 1U : ((d == 128U) ? 2U : 4U);
+    const uint32_t gx = velri_div_ceil_u32(rows, rows_per_wg);
+    vk_attention_args aa = {
+        .q = (uint64_t)((const vk_buf *)bq.h)->bda,
+        .k_cache = (uint64_t)((const vk_buf *)bkc.h)->bda,
+        .v_cache = (uint64_t)((const vk_buf *)bvc.h)->bda,
+        .y = (uint64_t)((const vk_buf *)bo.h)->bda,
+        .step_params = 0ULL,
+        .rows = rows,
+        .n_heads = nh,
+        .n_kv_heads = nkvh,
+        .d_k = d,
+        .d_v = d,
+        .max_ctx = max_ctx,
+        .kv_pos = kv_pos,
+        .q_stride = nh * d,
+        .o_stride = nh * d,
+        .k_head_stride = d,
+        .k_row_stride = nkvh * d,
+        .v_head_stride = d,
+        .v_row_stride = nkvh * d,
+        .sliding_window = sw,
+        .causal = (causal ? 1U : 0U) | (ring_kv ? 2U : 0U),
+        .scale = 1.0f / sqrtf((float)d),
+        .value_slices = 0U,
+        .k_new = 0ULL,
+        .v_new = 0ULL,
+    };
+
+    velri_os_mutex_lock(dev->mtx);
+    CHECK(dev->vkResetFences(dev->device, 1U, &fence) == VK_SUCCESS, "flash reset fence");
+    CHECK(dev->vkResetCommandBuffer(cmd, 0U) == VK_SUCCESS, "flash reset cmd");
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    CHECK(dev->vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS, "flash begin cmd");
+    dev->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    dev->vkCmdPushConstants(cmd, dev->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                            (uint32_t)sizeof(aa), &aa);
+    dev->vkCmdDispatch(cmd, gx, nh, 1U);
+    CHECK(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS, "flash end cmd");
+    CHECK_OK(velri_vk_submit_compute_locked(dev, cmd, fence), "flash submit");
+    CHECK(dev->vkWaitForFences(dev->device, 1U, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS,
+          "flash wait");
+    velri_os_mutex_unlock(dev->mtx);
+
+    velri_buffer_binding obind = bind_tb(bo);
+    CHECK_OK(velri_vk_copy_to_ram(dev, ho, &obind, q_elems * sizeof(float)), "flash readback");
+
+    const double tol = 5e-5;
+    double err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, rows, (size_t)nh * d,
+                                            (size_t)nh * d);
+    if (!(err <= tol)) {
+        fprintf(stderr, "FAIL [flash %s]: max_abs_diff=%.3e > %.3e\n", label, err, tol);
+        exit(1);
+    }
+    if (err > *out_max_err) *out_max_err = err;
+
+    /* Masked-NaN isolation check on causal F32 cases (including small-t and ring-KV):
+     * poison future K/V at row = rows - 1 and verify rows 0..rows-2 are untouched while rows-1 is NaN. */
+    if (causal && !f16_kv && rows >= 2U && (!ring_kv || (sw + rows - 1U <= max_ctx))) {
+        const size_t logical_poison = (size_t)kv_pos + (size_t)(rows - 1U);
+        const size_t poison_pos = ring_kv ? (logical_poison % max_ctx) : logical_poison;
+        const size_t poison_idx = poison_pos * nkvh * d;
+        float saved_k = ((float *)hk_dev)[poison_idx];
+        ((float *)hk_dev)[poison_idx] = NAN;
+        velri_buffer_binding kbind = bind_tb(bkc);
+        CHECK_OK(velri_vk_copy_from_ram(dev, &kbind, hk_dev, kv_elems * kv_elem_sz),
+                 "flash upload poisoned k");
+        velri_os_mutex_lock(dev->mtx);
+        CHECK(dev->vkResetFences(dev->device, 1U, &fence) == VK_SUCCESS, "flash nan fence");
+        CHECK(dev->vkResetCommandBuffer(cmd, 0U) == VK_SUCCESS, "flash nan cmd");
+        CHECK(dev->vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS, "flash nan begin");
+        dev->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        dev->vkCmdPushConstants(cmd, dev->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                                (uint32_t)sizeof(aa), &aa);
+        dev->vkCmdDispatch(cmd, gx, nh, 1U);
+        CHECK(dev->vkEndCommandBuffer(cmd) == VK_SUCCESS, "flash nan end");
+        CHECK_OK(velri_vk_submit_compute_locked(dev, cmd, fence), "flash nan submit");
+        CHECK(dev->vkWaitForFences(dev->device, 1U, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS,
+              "flash nan wait");
+        velri_os_mutex_unlock(dev->mtx);
+        CHECK_OK(velri_vk_copy_to_ram(dev, ho, &obind, q_elems * sizeof(float)), "flash nan read");
+        double prev_err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, rows - 1U,
+                                                     (size_t)nh * d, (size_t)nh * d);
+        CHECK(prev_err <= tol, "flash masked NaN leaked into earlier causal rows");
+        CHECK(isnan(ho[(size_t)(rows - 1U) * nh * d]), "flash visible NaN was dropped");
+        ((float *)hk_dev)[poison_idx] = saved_k;
+    }
+
+    (void)pool;
+    velri_vk_free(dev, bo.h);
+    velri_vk_free(dev, bvc.h);
+    velri_vk_free(dev, bkc.h);
+    velri_vk_free(dev, bq.h);
+    free(hv_dev); free(hk_dev); free(hv_ref); free(hk_ref); free(ho_ref); free(ho); free(hq);
+}
+
+/* 6. Forced subgroup-size (16/32/64) scalar flash prefill acceptance test.
+ *    Returns 0 on PASS, 77 (CTest SKIP) if the driver does not support `forced_sg`. */
+static int test_flash_prefill_forced_sg(uint32_t dev_idx, uint32_t forced_sg) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    uint32_t count = 0U;
+    CHECK_OK(vt->enumerate_devices(&count), "vk enumerate");
+    if (dev_idx >= count) {
+        printf("  [SKIP] vulkan_flash_sg%u: device %u not available (count=%u)\n",
+               forced_sg, dev_idx, count);
+        return 77;
+    }
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(dev_idx, nullptr, 0U, &dev), "open vk dev for flash sg");
+
+    if (!velri_vk_flash_supports_sg(dev, forced_sg)) {
+        velri_os_mutex_lock(dev->mtx);
+        CHECK_OK(velri_vk_activate_locked(dev), "activate for unsupported sg check");
+        velri_os_mutex_unlock(dev->mtx);
+        int pid = velri_vk_flash_pipe_id_for_sg(forced_sg, false);
+        CHECK(velri_vk_get_pipe(dev, pid) == VK_NULL_HANDLE,
+              "unsupported subgroup-size flash pipeline must gracefully return VK_NULL_HANDLE");
+        printf("  [SKIP] vulkan_flash_sg%u on %s (native=%u min=%u max=%u ctl=%d full=%d)\n",
+               forced_sg, dev->caps.device_name, dev->native_subgroup_size,
+               dev->min_subgroup_size, dev->max_subgroup_size,
+               (int)dev->has_subgroup_size_control, (int)dev->compute_full_subgroups);
+        vt->close_device(dev);
+        return 77;
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    CHECK_OK(velri_vk_activate_locked(dev), "activate vk dev for flash sg");
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    CHECK_OK(velri_vk_init_cmd_slot(dev, &pool, &cmd, &fence), "flash cmd slot");
+    velri_os_mutex_unlock(dev->mtx);
+
+    int pid_f32 = velri_vk_flash_pipe_id_for_sg(forced_sg, false);
+    int pid_f16 = velri_vk_flash_pipe_id_for_sg(forced_sg, true);
+    VkPipeline pipe_f32 = velri_vk_get_pipe(dev, pid_f32);
+    CHECK(pipe_f32 != VK_NULL_HANDLE, "compile forced-SG F32 flash pipeline");
+    VkPipeline pipe_f16 =
+        (dev->caps_mask & VK_CAP_F16_KV) ? velri_vk_get_pipe(dev, pid_f16) : VK_NULL_HANDLE;
+
+    static const struct {
+        const char *label;
+        uint32_t nh, nkvh, d, rows, kv_pos, max_ctx, sw;
+        bool causal, ring_kv;
+    } k_cases[] = {
+        {"d32_causal",          4U, 2U,  32U, 131U,  19U, 256U,   0U, true,  false},
+        {"d64_causal",          8U, 2U,  64U, 133U, 270U, 512U,   0U, true,  false},
+        {"d64_win192",          4U, 2U,  64U, 130U, 270U, 512U, 192U, true,  false},
+        {"d64_short_bidir",     4U, 2U,  64U,   9U,   0U,  64U,   0U, false, false},
+        {"d128_causal",         4U, 2U, 128U, 129U,  73U, 256U,   0U, true,  false},
+        {"d256_causal",         4U, 2U, 256U,  67U,  41U, 128U,   0U, true,  false},
+        /* Small-t causal (t in {2, 3, 5}), kv_pos > 0, with & without sliding window and ring KV. */
+        {"d64_t2_causal",       4U, 2U,  64U,   2U,  37U, 128U,   0U, true,  false},
+        {"d64_t3_causal",       4U, 2U,  64U,   3U,  85U, 128U,   0U, true,  false},
+        {"d128_t5_causal",      4U, 2U, 128U,   5U,  71U, 128U,   0U, true,  false},
+        {"d64_t2_win48",        4U, 2U,  64U,   2U,  90U, 128U,  48U, true,  false},
+        {"d64_t3_win48",        4U, 2U,  64U,   3U,  85U, 128U,  48U, true,  false},
+        {"d128_t5_win64",       4U, 2U, 128U,   5U,  95U, 128U,  64U, true,  false},
+        {"d64_t2_ring_win48",   4U, 2U,  64U,   2U, 110U,  64U,  48U, true,  true},
+        {"d64_t3_ring_win48",   4U, 2U,  64U,   3U, 110U,  64U,  48U, true,  true},
+        {"d128_t5_ring_win96",  4U, 2U, 128U,   5U, 200U, 128U,  96U, true,  true},
+        {"d64_t33_ring_win192", 4U, 2U,  64U,  33U, 400U, 240U, 192U, true,  true},
+    };
+    double max_err = 0.0;
+    size_t ran = 0U;
+    for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); ++i) {
+        const uint64_t base_seed = 0xF1A50000ULL ^ ((uint64_t)forced_sg << 16U) ^ (uint64_t)i;
+        run_flash_sg_case(dev, pool, cmd, fence, pipe_f32, k_cases[i].label,
+                          k_cases[i].nh, k_cases[i].nkvh, k_cases[i].d, k_cases[i].rows,
+                          k_cases[i].kv_pos, k_cases[i].max_ctx, k_cases[i].sw, k_cases[i].causal,
+                          k_cases[i].ring_kv, false, base_seed, &max_err);
+        ran++;
+        if (pipe_f16 != VK_NULL_HANDLE) {
+            run_flash_sg_case(dev, pool, cmd, fence, pipe_f16, k_cases[i].label,
+                              k_cases[i].nh, k_cases[i].nkvh, k_cases[i].d, k_cases[i].rows,
+                              k_cases[i].kv_pos, k_cases[i].max_ctx, k_cases[i].sw,
+                              k_cases[i].causal, k_cases[i].ring_kv, true,
+                              base_seed ^ 0x55AAULL, &max_err);
+            ran++;
+        }
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    dev->vkDestroyFence(dev->device, fence, nullptr);
+    dev->vkDestroyCommandPool(dev->device, pool, nullptr);
+    velri_os_mutex_unlock(dev->mtx);
+
+    printf("  [PASS] vulkan_flash_sg%u on %s (native=%u min=%u max=%u): %zu cases verified (max_err=%.3e <= 5.0e-5)\n",
+           forced_sg, dev->caps.device_name, dev->native_subgroup_size,
+           dev->min_subgroup_size, dev->max_subgroup_size, ran, max_err);
+    vt->close_device(dev);
+    return 0;
+}
+
+/* 7. Verify flash subgroup-size gating accepts 16/32/64 and gracefully rejects unsupported sizes (8, 128). */
+static void test_flash_sg_selection_policy(void) {
+    velri_resolved_region reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.kind = VELRI_REGION_SDPA;
+    reg.num_inputs = 3U;
+    reg.num_outputs = 3U;
+    reg.input_present[0] = true;
+    reg.input_present[1] = true;
+    reg.input_present[2] = true;
+    reg.raw.kind = VELRI_REGION_SDPA;
+    reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+        .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = 64U, .head_dim_v = 64U, .causal = true,
+    };
+    make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, 128U, 4U * 64U);
+    make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, 128U, 2U * 64U);
+    make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, 128U, 2U * 64U);
+    make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, 128U, 4U * 64U);
+    make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, 256U, 2U, 64U);
+    make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, 256U, 2U, 64U);
+
+    static const struct {
+        uint32_t sg, nat, mn, mx;
+        bool ctl, full;
+        uint32_t want_sg;
+        bool want_flash;
+    } k_pol[] = {
+        {16U,  16U,  16U,  16U, true,  true,  16U, true},
+        {32U,  32U,  32U,  32U, true,  true,  32U, true},
+        {64U,  64U,  64U,  64U, true,  true,  64U, true},
+        {64U,  64U,  64U,  64U, false, false, 64U, true},
+        {128U, 128U, 64U, 128U, true,  true,  64U, true},
+        {8U,    8U,   8U,   8U, true,  true,   0U, false},
+        {128U, 128U, 128U, 128U, true, true,   0U, false},
+        {32U,  32U,  32U,  32U, true,  false,  0U, false},
+    };
+    for (size_t i = 0U; i < sizeof(k_pol) / sizeof(k_pol[0]); ++i) {
+        velri_backend_device fake;
+        memset(&fake, 0, sizeof(fake));
+        fake.subgroup_size = k_pol[i].sg;
+        fake.native_subgroup_size = k_pol[i].nat;
+        fake.min_subgroup_size = k_pol[i].mn;
+        fake.max_subgroup_size = k_pol[i].mx;
+        fake.max_wg_subgroups = 32U;
+        fake.has_subgroup_size_control = k_pol[i].ctl;
+        fake.compute_full_subgroups = k_pol[i].full;
+        fake.max_shared_mem_bytes = 32768U;
+        fake.target_wgs = 64U;
+        CHECK(velri_vk_flash_subgroup_size(&fake) == k_pol[i].want_sg, "flash sg selection mismatch");
+        struct velri_prepared_op plan;
+        CHECK_OK(velri_vk_resolve_region_pipes(&fake, &reg, &plan), "resolve region pipes");
+        CHECK(plan.flash_prefill == k_pol[i].want_flash, "flash_prefill gate mismatch");
+    }
+    printf("  [PASS] vulkan_splitkv: flash subgroup-size gating (16/32/64 supported, 8/128 gracefully unsupported)\n");
+}
+
+/* 8. Verify prefill (t >= 2) kernel selection (scalar flash for t >= 2 including ring KV,
+ *    KHR FA2 for t >= 32 when available, attention_prefill for odd-D/dk!=dv/unaligned,
+ *    attention_wide for wide heads) and exact captured vs uncaptured kernel-selection parity
+ *    across t in {2, 4, 8, 16, 31, 32, 64, 127}. */
+static void test_prefill_kernel_selection_and_capture_parity(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(0U, nullptr, 0U, &dev), "open vk 0 for prefill parity");
+    velri_os_mutex_lock(dev->mtx);
+    CHECK_OK(velri_vk_activate_locked(dev), "activate vk 0 for prefill parity");
+    vk_buf *arg_buf = nullptr;
+    CHECK_OK(velri_vk_alloc_arg_buf_locked(dev, 4096U, &arg_buf), "arg buf");
+    velri_os_mutex_unlock(dev->mtx);
+
+    const uint32_t ts[] = {2U, 4U, 8U, 16U, 31U, 32U, 64U, 127U};
+    const uint32_t ds[] = {64U, 128U};
+    const uint32_t max_t = 128U, max_ctx = 256U, nh = 8U, nkvh = 2U;
+    size_t cases_checked = 0U;
+
+    for (size_t di = 0U; di < 2U; ++di) {
+        uint32_t d = ds[di];
+        for (int f16 = 0; f16 < 2; ++f16) {
+            if (f16 && !(dev->caps_mask & VK_CAP_F16_KV)) continue;
+            velri_dtype kv_dt = f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+            size_t kv_elem_sz = f16 ? sizeof(uint16_t) : sizeof(float);
+
+            vk_test_buf bq = alloc_dev_buf(dev, (size_t)max_t * nh * d * sizeof(float), nullptr);
+            vk_test_buf bki = alloc_dev_buf(dev, (size_t)max_t * nkvh * d * sizeof(float), nullptr);
+            vk_test_buf bvi = alloc_dev_buf(dev, (size_t)max_t * nkvh * d * sizeof(float), nullptr);
+            vk_test_buf bo = alloc_dev_buf(dev, (size_t)max_t * nh * d * sizeof(float), nullptr);
+            vk_test_buf bkc = alloc_dev_buf(dev, (size_t)max_ctx * nkvh * d * kv_elem_sz, nullptr);
+            vk_test_buf bvc = alloc_dev_buf(dev, (size_t)max_ctx * nkvh * d * kv_elem_sz, nullptr);
+
+            velri_resolved_region reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.kind = VELRI_REGION_SDPA;
+            reg.num_inputs = 3U;
+            reg.num_outputs = 3U;
+            reg.input_present[0] = true;
+            reg.input_present[1] = true;
+            reg.input_present[2] = true;
+            reg.raw.kind = VELRI_REGION_SDPA;
+            reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = d, .head_dim_v = d, .causal = true,
+            };
+            make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, max_t, (size_t)nh * d);
+            make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, max_t, (size_t)nkvh * d);
+            make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, max_t, (size_t)nkvh * d);
+            make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, max_t, (size_t)nh * d);
+            make_view_3d(&reg.outputs[1], 4U, kv_dt, max_ctx, nkvh, d);
+            make_view_3d(&reg.outputs[2], 5U, kv_dt, max_ctx, nkvh, d);
+
+            velri_prepared_op *prep = nullptr;
+            CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep), "prepare prefill sdpa");
+            CHECK(prep->flash_prefill == (velri_vk_flash_pipe_id(dev, f16 != 0) >= 0),
+                  "flash_prefill must be enabled for aligned prefill on supported SG");
+
+            velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+            velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+            VkPipeline p_flash = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, f16 != 0));
+            VkPipeline p_fa2 = velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, d, f16 != 0));
+
+            for (size_t ti = 0U; ti < sizeof(ts) / sizeof(ts[0]); ++ti) {
+                uint32_t t = ts[ti];
+                velri_step_params sp = {
+                    .has_seq_len = true, .seq_len_override = t,
+                    .has_kv_len = true, .kv_len_override = 32U,
+                };
+                velri_submit_item item = {
+                    .region = &reg, .prepared = prep, .inputs = ins, .num_inputs = 3U,
+                    .outputs = outs, .num_outputs = 3U, .params = &sp,
+                };
+                vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_encoded_dispatch enc_u[2], enc_c[2];
+                uint32_t nu = 0U, nc = 0U;
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                               nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                         "encode uncaptured prefill");
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                               0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc,
+                                               nullptr),
+                         "encode captured prefill");
+                CHECK(nu == 1U && nc == 1U && enc_u[0].num_stages == 2U && enc_c[0].num_stages == 2U,
+                      "prefill stage count parity");
+                const vk_dispatch_stage *su = &enc_u[0].stages[1];
+                const vk_dispatch_stage *sc = &enc_c[0].stages[1];
+                CHECK(su->pipe == sc->pipe && su->gx == sc->gx && su->gy == sc->gy &&
+                          su->gz == sc->gz,
+                      "captured and uncaptured prefill must select identical pipeline & grid");
+
+                if (t < 32U) {
+                    if (p_flash != VK_NULL_HANDLE) {
+                        uint32_t rpw = (d == 128U) ? 2U : 4U;
+                        CHECK(su->pipe == p_flash && su->gx == velri_div_ceil_u32(t, rpw) &&
+                                  su->gy == nh,
+                              "t in [2..31] must select scalar flash pipeline");
+                    }
+                } else if (velri_vk_fa2_fits(dev, &reg, t) && p_fa2 != VK_NULL_HANDLE) {
+                    CHECK(su->pipe == p_fa2 && su->gx == velri_div_ceil_u32(t, 64U) && su->gy == nh,
+                          "t >= 32 with CoopMat must select KHR FA2 pipeline");
+                } else if (p_flash != VK_NULL_HANDLE) {
+                    uint32_t rpw = (d == 128U) ? 2U : 4U;
+                    CHECK(su->pipe == p_flash && su->gx == velri_div_ceil_u32(t, rpw),
+                          "t >= 32 without CoopMat must select scalar flash pipeline");
+                }
+                cases_checked++;
+            }
+
+            velri_vk_destroy_prepared_op(dev, prep);
+            velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+            velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+            velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+        }
+    }
+
+    /* Verify ring_kv=true (d=64) now selects scalar flash (and skips FA2), while non-flash
+     * non-wide shapes (d=80, dk=192/dv=128) pick PIPE_ATTENTION_PREFILL_F32 and wide shapes
+     * (d=320) pick PIPE_ATTENTION_WIDE_F32 consistently in captured & uncaptured paths. */
+    static const struct {
+        const char *label;
+        uint32_t dk, dv;
+        bool ring;
+        bool expect_flash;
+        int expect_pipe;
+    } k_fb[] = {
+        {"ring_kv_d64",  64U,  64U, true,  true,  -1},
+        {"odd_d80",      80U,  80U, false, false, PIPE_ATTENTION_PREFILL_F32},
+        {"asym_192_128", 192U, 128U, false, false, PIPE_ATTENTION_PREFILL_F32},
+        {"wide_d320",    320U, 320U, false, false, PIPE_ATTENTION_WIDE_F32},
+    };
+    for (size_t fi = 0U; fi < sizeof(k_fb) / sizeof(k_fb[0]); ++fi) {
+        const uint32_t dk = k_fb[fi].dk, dv = k_fb[fi].dv;
+        const bool ring = k_fb[fi].ring;
+        vk_test_buf bq = alloc_dev_buf(dev, (size_t)16U * nh * dk * sizeof(float), nullptr);
+        vk_test_buf bki = alloc_dev_buf(dev, (size_t)16U * nkvh * dk * sizeof(float), nullptr);
+        vk_test_buf bvi = alloc_dev_buf(dev, (size_t)16U * nkvh * dv * sizeof(float), nullptr);
+        vk_test_buf bo = alloc_dev_buf(dev, (size_t)16U * nh * dv * sizeof(float), nullptr);
+        vk_test_buf bkc = alloc_dev_buf(dev, (size_t)64U * nkvh * dk * sizeof(float), nullptr);
+        vk_test_buf bvc = alloc_dev_buf(dev, (size_t)64U * nkvh * dv * sizeof(float), nullptr);
+
+        velri_resolved_region reg;
+        memset(&reg, 0, sizeof(reg));
+        reg.kind = VELRI_REGION_SDPA;
+        reg.num_inputs = 3U;
+        reg.num_outputs = 3U;
+        reg.input_present[0] = true;
+        reg.input_present[1] = true;
+        reg.input_present[2] = true;
+        reg.raw.kind = VELRI_REGION_SDPA;
+        reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+            .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = dk, .head_dim_v = dv,
+            .causal = true, .ring_kv = ring, .sliding_window = ring ? 48U : 0U,
+            .max_ctx = ring ? 256U : 0U,
+        };
+        make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, 16U, (size_t)nh * dk);
+        make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, 16U, (size_t)nkvh * dk);
+        make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, 16U, (size_t)nkvh * dv);
+        make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, 16U, (size_t)nh * dv);
+        make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, 64U, nkvh, dk);
+        make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, 64U, nkvh, dv);
+
+        velri_prepared_op *prep = nullptr;
+        CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep), k_fb[fi].label);
+        const bool has_flash = (velri_vk_flash_pipe_id(dev, false) >= 0);
+        CHECK(prep->flash_prefill == (k_fb[fi].expect_flash && has_flash),
+              "flash_prefill eligibility mismatch");
+        velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+        velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+        velri_step_params sp = {.has_seq_len = true, .seq_len_override = 8U,
+                                .has_kv_len = true, .kv_len_override = 16U};
+        velri_submit_item item = {
+            .region = &reg, .prepared = prep, .inputs = ins, .num_inputs = 3U,
+            .outputs = outs, .num_outputs = 3U, .params = &sp,
+        };
+        vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+        vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+        vk_encoded_dispatch enc_u[2], enc_c[2];
+        uint32_t nu = 0U, nc = 0U;
+        CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                       nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                 "encode uncaptured fallback");
+        CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                       0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc, nullptr),
+                 "encode captured fallback");
+        int want_pid = k_fb[fi].expect_flash
+                           ? (has_flash ? velri_vk_flash_pipe_id(dev, false)
+                                        : PIPE_ATTENTION_PREFILL_F32)
+                           : k_fb[fi].expect_pipe;
+        VkPipeline p_want = velri_vk_get_pipe(dev, want_pid);
+        CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == p_want &&
+                  enc_c[0].stages[1].pipe == p_want &&
+                  enc_u[0].stages[1].gx == enc_c[0].stages[1].gx &&
+                  enc_u[0].stages[1].gy == enc_c[0].stages[1].gy,
+              "prefill fallback / ring-KV selection mismatch between captured & uncaptured");
+        cases_checked++;
+        velri_vk_destroy_prepared_op(dev, prep);
+        velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+        velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+        velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    velri_vk_free_buf_locked(dev, arg_buf);
+    velri_os_mutex_unlock(dev->mtx);
+    vt->close_device(dev);
+    printf("  [PASS] vulkan_splitkv: prefill selection & captured/uncaptured parity across %zu cases (t=2..127 + ring-KV + fallbacks)\n",
+           cases_checked);
+}
+
+/* 9. Independent FP64 reference check for scalar flash prefill with ring-buffered sliding-window KV
+ *    across t in {2, 5, 33, 300}, D in {64, 128}, F32 & F16 KV, covering pre-wrap, mid-WG wrap,
+ *    exact tile-boundary wrap, multi-tile wrap, and non-causal ring KV. */
+static void ref_attention_ring_f32(uint32_t rows, uint32_t nh, uint32_t nkvh, uint32_t d,
+                                   uint32_t kv_pos, uint32_t cache_cap, uint32_t sw, bool causal,
+                                   const float *q, const float *k_in, const float *v_in,
+                                   float *kc, float *vc, float *out) {
+    const uint32_t gqa = nh / nkvh;
+    const double sc = 1.0 / sqrt((double)d);
+    if (k_in && v_in) {
+        for (uint32_t r = 0U; r < rows; ++r) {
+            uint32_t slot = (kv_pos + r) % cache_cap;
+            for (uint32_t kvh = 0U; kvh < nkvh; ++kvh) {
+                memcpy(kc + ((size_t)slot * nkvh + kvh) * d,
+                       k_in + ((size_t)r * nkvh + kvh) * d, (size_t)d * sizeof(float));
+                memcpy(vc + ((size_t)slot * nkvh + kvh) * d,
+                       v_in + ((size_t)r * nkvh + kvh) * d, (size_t)d * sizeof(float));
+            }
+        }
+    }
+    double *acc = (double *)malloc((size_t)d * sizeof(double));
+    CHECK(acc != nullptr, "ring ref acc");
+    for (uint32_t r = 0U; r < rows; ++r) {
+        uint64_t kv_end64 = causal ? ((uint64_t)kv_pos + (uint64_t)r + 1ULL)
+                                   : ((uint64_t)kv_pos + (uint64_t)rows);
+        uint32_t kv_end = (uint32_t)kv_end64;
+        uint32_t kv_start = (sw > 0U && kv_end > sw) ? (kv_end - sw) : 0U;
+        uint32_t len = (kv_end > kv_start) ? (kv_end - kv_start) : 0U;
+        if (len > cache_cap) len = cache_cap;
+        for (uint32_t h = 0U; h < nh; ++h) {
+            uint32_t kvh = h / gqa;
+            const float *qr = q + ((size_t)r * nh + h) * d;
+            float *orow = out + ((size_t)r * nh + h) * d;
+            if (len == 0U) {
+                memset(orow, 0, (size_t)d * sizeof(float));
+                continue;
+            }
+            double m = -INFINITY;
+            for (uint32_t i = 0U; i < len; ++i) {
+                uint32_t slot = (kv_start + i) % cache_cap;
+                const float *kr = kc + ((size_t)slot * nkvh + kvh) * d;
+                double dot = 0.0;
+                for (uint32_t c = 0U; c < d; ++c) dot += (double)qr[c] * (double)kr[c];
+                double s = dot * sc;
+                if (s > m) m = s;
+            }
+            for (uint32_t c = 0U; c < d; ++c) acc[c] = 0.0;
+            double sum_w = 0.0;
+            for (uint32_t i = 0U; i < len; ++i) {
+                uint32_t slot = (kv_start + i) % cache_cap;
+                const float *kr = kc + ((size_t)slot * nkvh + kvh) * d;
+                const float *vr = vc + ((size_t)slot * nkvh + kvh) * d;
+                double dot = 0.0;
+                for (uint32_t c = 0U; c < d; ++c) dot += (double)qr[c] * (double)kr[c];
+                double w = exp(dot * sc - m);
+                sum_w += w;
+                for (uint32_t c = 0U; c < d; ++c) acc[c] += w * (double)vr[c];
+            }
+            double inv = (sum_w > 0.0) ? (1.0 / sum_w) : 0.0;
+            for (uint32_t c = 0U; c < d; ++c) orow[c] = (float)(acc[c] * inv);
+        }
+    }
+    free(acc);
+}
+
+static void test_flash_prefill_ring_kv_reference(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(0U, nullptr, 0U, &dev), "open vk 0 for ring flash ref");
+    velri_os_mutex_lock(dev->mtx);
+    CHECK_OK(velri_vk_activate_locked(dev), "activate vk 0 for ring flash ref");
+    vk_buf *arg_buf = nullptr;
+    CHECK_OK(velri_vk_alloc_arg_buf_locked(dev, 4096U, &arg_buf), "ring arg buf");
+    velri_os_mutex_unlock(dev->mtx);
+
+    static const struct {
+        const char *label;
+        uint32_t nh, nkvh, rows, sw, cache_cap, logical_max_ctx, kv_pos;
+        bool causal;
+    } k_ring[] = {
+        /* t=2: row 0 starts at slot 79 (wraps 79->0 on key 1), row 1 starts at slot 0. */
+        {"t2_mid_wg_wrap",       8U, 2U,   2U,  64U,  80U,  512U, 142U, true},
+        /* t=5: spans 2 WGs on D=64 & 3 WGs on D=128, wraps across slot 79->0 in WG 0. */
+        {"t5_mid_wg_wrap",       8U, 2U,   5U,  64U,  80U,  512U, 141U, true},
+        /* t=5: crosses sliding-window onset (rows 0..1 pre-window, rows 2..4 sliding). */
+        {"t5_window_onset",      4U, 2U,   5U,  16U,  32U,  256U,  13U, true},
+        /* t=5: non-causal ring KV wraparound. */
+        {"t5_bidir_wrap",        4U, 2U,   5U,  64U,  80U,  512U, 141U, false},
+        /* t=33: mid-window wraparound across multiple tiles (D=128) and single tile (D=64). */
+        {"t33_multi_tile_wrap",  4U, 2U,  33U, 192U, 240U, 1024U, 400U, true},
+        /* t=33: exact tile-boundary wrap (tile_iter.start=256, tile_keys=64 -> 256+64==320==ring_mod). */
+        {"t33_exact_tile_wrap",  4U, 2U,  33U, 256U, 320U, 1024U, 511U, true},
+        /* t=300: multi-tile interior + wraparound tiles on BOTH D=64 (tile_keys=256) and D=128 (tile_keys=64). */
+        {"t300_long_wrap",       4U, 2U, 300U, 280U, 592U, 2048U, 700U, true},
+    };
+    const uint32_t ds[2] = {64U, 128U};
+    double worst_err = 0.0;
+    size_t ran = 0U;
+
+    for (size_t di = 0U; di < 2U; ++di) {
+        const uint32_t d = ds[di];
+        for (int f16 = 0; f16 < 2; ++f16) {
+            if (f16 && !(dev->caps_mask & VK_CAP_F16_KV)) continue;
+            const velri_dtype kv_dt = f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+            const size_t kv_es = f16 ? sizeof(uint16_t) : sizeof(float);
+            const int flash_pid = velri_vk_flash_pipe_id(dev, f16 != 0);
+            VkPipeline p_flash = (flash_pid >= 0) ? velri_vk_get_pipe(dev, flash_pid) : VK_NULL_HANDLE;
+
+            for (size_t ci = 0U; ci < sizeof(k_ring) / sizeof(k_ring[0]); ++ci) {
+                const uint32_t nh = k_ring[ci].nh, nkvh = k_ring[ci].nkvh;
+                const uint32_t rows = k_ring[ci].rows, sw = k_ring[ci].sw;
+                const uint32_t cap = k_ring[ci].cache_cap;
+                const uint32_t lmax = k_ring[ci].logical_max_ctx;
+                const uint32_t kv_pos = k_ring[ci].kv_pos;
+                const bool causal = k_ring[ci].causal;
+
+                const size_t q_elems = (size_t)rows * nh * d;
+                const size_t kvi_elems = (size_t)rows * nkvh * d;
+                const size_t kvc_elems = (size_t)cap * nkvh * d;
+
+                float *hq = (float *)malloc(q_elems * sizeof(float));
+                float *hki = (float *)malloc(kvi_elems * sizeof(float));
+                float *hvi = (float *)malloc(kvi_elems * sizeof(float));
+                float *hki_ref = (float *)malloc(kvi_elems * sizeof(float));
+                float *hvi_ref = (float *)malloc(kvi_elems * sizeof(float));
+                float *hkc_ref = (float *)malloc(kvc_elems * sizeof(float));
+                float *hvc_ref = (float *)malloc(kvc_elems * sizeof(float));
+                void *hkc_dev = malloc(kvc_elems * kv_es);
+                void *hvc_dev = malloc(kvc_elems * kv_es);
+                float *ho = (float *)calloc(q_elems, sizeof(float));
+                float *ho_ref = (float *)calloc(q_elems, sizeof(float));
+                CHECK(hq && hki && hvi && hki_ref && hvi_ref && hkc_ref && hvc_ref &&
+                          hkc_dev && hvc_dev && ho && ho_ref,
+                      "ring flash host allocs");
+
+                uint64_t rng = 0xB16B00B500000001ULL ^ ((uint64_t)d << 20U) ^
+                               ((uint64_t)f16 << 16U) ^ (uint64_t)ci;
+                for (size_t i = 0U; i < q_elems; ++i) hq[i] = rand_f32(&rng, 0.4f);
+                for (size_t i = 0U; i < kvi_elems; ++i) {
+                    float kf = rand_f32(&rng, 0.4f), vf = rand_f32(&rng, 0.4f);
+                    hki[i] = kf;
+                    hvi[i] = vf;
+                    hki_ref[i] = f16 ? velri_f16_to_f32_scalar(velri_f32_to_f16_scalar(kf)) : kf;
+                    hvi_ref[i] = f16 ? velri_f16_to_f32_scalar(velri_f32_to_f16_scalar(vf)) : vf;
+                }
+                for (size_t i = 0U; i < kvc_elems; ++i) {
+                    float kf = rand_f32(&rng, 0.4f), vf = rand_f32(&rng, 0.4f);
+                    if (f16) {
+                        uint16_t kh = velri_f32_to_f16_scalar(kf);
+                        uint16_t vh = velri_f32_to_f16_scalar(vf);
+                        ((uint16_t *)hkc_dev)[i] = kh;
+                        ((uint16_t *)hvc_dev)[i] = vh;
+                        hkc_ref[i] = velri_f16_to_f32_scalar(kh);
+                        hvc_ref[i] = velri_f16_to_f32_scalar(vh);
+                    } else {
+                        ((float *)hkc_dev)[i] = kf;
+                        ((float *)hvc_dev)[i] = vf;
+                        hkc_ref[i] = kf;
+                        hvc_ref[i] = vf;
+                    }
+                }
+
+                ref_attention_ring_f32(rows, nh, nkvh, d, kv_pos, cap, sw, causal, hq, hki_ref,
+                                       hvi_ref, hkc_ref, hvc_ref, ho_ref);
+
+                vk_test_buf bq = alloc_dev_buf(dev, q_elems * sizeof(float), hq);
+                vk_test_buf bki = alloc_dev_buf(dev, kvi_elems * sizeof(float), hki);
+                vk_test_buf bvi = alloc_dev_buf(dev, kvi_elems * sizeof(float), hvi);
+                vk_test_buf bo = alloc_dev_buf(dev, q_elems * sizeof(float), nullptr);
+                vk_test_buf bkc = alloc_dev_buf(dev, kvc_elems * kv_es, hkc_dev);
+                vk_test_buf bvc = alloc_dev_buf(dev, kvc_elems * kv_es, hvc_dev);
+
+                velri_resolved_region reg;
+                memset(&reg, 0, sizeof(reg));
+                reg.kind = VELRI_REGION_SDPA;
+                reg.num_inputs = 3U;
+                reg.num_outputs = 3U;
+                reg.input_present[0] = true;
+                reg.input_present[1] = true;
+                reg.input_present[2] = true;
+                reg.raw.kind = VELRI_REGION_SDPA;
+                reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                    .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = d, .head_dim_v = d,
+                    .sliding_window = sw, .max_ctx = lmax, .causal = causal, .ring_kv = true,
+                };
+                make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, rows, (size_t)nh * d);
+                make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, rows, (size_t)nkvh * d);
+                make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, rows, (size_t)nkvh * d);
+                make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, rows, (size_t)nh * d);
+                make_view_3d(&reg.outputs[1], 4U, kv_dt, cap, nkvh, d);
+                make_view_3d(&reg.outputs[2], 5U, kv_dt, cap, nkvh, d);
+
+                velri_prepared_op *prep = nullptr;
+                CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep), k_ring[ci].label);
+                CHECK(prep->flash_prefill == (p_flash != VK_NULL_HANDLE),
+                      "ring_kv sliding-window prefill must enable flash_prefill");
+
+                velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+                velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+                velri_step_params sp = {
+                    .has_seq_len = true, .seq_len_override = rows,
+                    .has_kv_len = true, .kv_len_override = kv_pos,
+                };
+                velri_submit_item item = {
+                    .region = &reg, .prepared = prep, .inputs = ins, .num_inputs = 3U,
+                    .outputs = outs, .num_outputs = 3U, .params = &sp,
+                };
+
+                /* Confirm encoder picks scalar flash (both uncaptured and captured). */
+                vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_encoded_dispatch enc_u[2], enc_c[2];
+                uint32_t nu = 0U, nc = 0U;
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                               nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                         "encode ring flash uncap");
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                               0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc,
+                                               nullptr),
+                         "encode ring flash cap");
+                if (p_flash != VK_NULL_HANDLE) {
+                    CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == p_flash &&
+                              enc_c[0].stages[1].pipe == p_flash,
+                          "ring_kv sliding-window prefill must dispatch scalar flash pipeline");
+                }
+
+                velri_completion *comp = nullptr;
+                CHECK_OK(velri_vk_submit_batch(dev, &item, 1U, &comp), "submit ring flash");
+                CHECK_OK(velri_vk_wait(dev, comp), "wait ring flash");
+                velri_vk_destroy_completion(dev, comp);
+
+                velri_buffer_binding ob = bind_tb(bo);
+                CHECK_OK(velri_vk_copy_to_ram(dev, ho, &ob, q_elems * sizeof(float)), "read ring flash");
+
+                const double tol = 5e-5;
+                double err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, rows,
+                                                        (size_t)nh * d, (size_t)nh * d);
+                if (!(err <= tol)) {
+                    fprintf(stderr, "FAIL [ring_flash %s D=%u %s]: max_abs_diff=%.3e > %.3e\n",
+                            k_ring[ci].label, d, f16 ? "F16" : "F32", err, tol);
+                    exit(1);
+                }
+                if (err > worst_err) worst_err = err;
+                ran++;
+
+                velri_vk_destroy_prepared_op(dev, prep);
+                velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+                velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+                velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+                free(ho_ref); free(ho); free(hvc_dev); free(hkc_dev);
+                free(hvc_ref); free(hkc_ref); free(hvi_ref); free(hki_ref);
+                free(hvi); free(hki); free(hq);
+            }
+        }
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    velri_vk_free_buf_locked(dev, arg_buf);
+    velri_os_mutex_unlock(dev->mtx);
+    vt->close_device(dev);
+    printf("  [PASS] vulkan_splitkv: scalar flash ring-KV + sliding-window reference verified across %zu cases "
+           "(t in {2,5,33,300}, D in {64,128}, F32/F16, max_err=%.3e <= 5.0e-5)\n",
+           ran, worst_err);
+}
+
+/* 9b. Tight ring-KV bounds gate + fallback reference check:
+ *     Scalar flash builds a single workgroup DenseRangeIter spanning up to
+ *     `sw + rows_per_wg - 1` keys. When `sw == 0` or `sw + rows_per_wg - 1 > cap`,
+ *     both prepare and encode must reject flash and fall back to `attention_prefill`. */
+static void test_flash_prefill_ring_kv_tight_fallback(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(0U, nullptr, 0U, &dev), "open vk 0 for tight ring fallback");
+    velri_os_mutex_lock(dev->mtx);
+    CHECK_OK(velri_vk_activate_locked(dev), "activate vk 0 for tight ring fallback");
+    vk_buf *arg_buf = nullptr;
+    CHECK_OK(velri_vk_alloc_arg_buf_locked(dev, 4096U, &arg_buf), "tight ring arg buf");
+    velri_os_mutex_unlock(dev->mtx);
+
+    /* Exact boundary check across D in {32, 64, 128, 256} (rows_per_wg in {4, 4, 2, 1}). */
+    const uint32_t bound_ds[4] = {32U, 64U, 128U, 256U};
+    const bool has_flash_f32 = (velri_vk_flash_pipe_id(dev, false) >= 0);
+    for (size_t di = 0U; di < 4U; ++di) {
+        const uint32_t d = bound_ds[di];
+        const uint32_t cap = 64U;
+        const uint32_t rwg = velri_vk_flash_rows_per_wg(d);
+        const uint32_t max_sw = cap - (rwg - 1U);
+        const uint32_t sws[3] = {0U, max_sw, max_sw + 1U};
+        const bool want[3] = {false, has_flash_f32, false};
+        for (size_t si = 0U; si < 3U; ++si) {
+            velri_resolved_region reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.kind = VELRI_REGION_SDPA;
+            reg.num_inputs = 3U;
+            reg.num_outputs = 3U;
+            reg.input_present[0] = true;
+            reg.input_present[1] = true;
+            reg.input_present[2] = true;
+            reg.raw.kind = VELRI_REGION_SDPA;
+            reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = d, .head_dim_v = d,
+                .sliding_window = sws[si], .max_ctx = 256U, .causal = true, .ring_kv = true,
+            };
+            make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, 4U, (size_t)4U * d);
+            make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, 4U, (size_t)2U * d);
+            make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, 4U, (size_t)2U * d);
+            make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, 4U, (size_t)4U * d);
+            make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, cap, 2U, d);
+            make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, cap, 2U, d);
+
+            struct velri_prepared_op plan;
+            CHECK_OK(velri_vk_resolve_region_pipes(dev, &reg, &plan), "resolve tight ring bound");
+            CHECK(plan.flash_prefill == want[si], "ring_kv exact rows_per_wg bound mismatch");
+            CHECK(velri_vk_flash_fits(&reg, 4U) == (sws[si] > 0U && sws[si] <= max_sw),
+                  "velri_vk_flash_fits exact ring_kv bound mismatch");
+        }
+    }
+
+    static const struct {
+        const char *label;
+        uint32_t nh, nkvh, d, rows, sw, cache_cap, logical_max_ctx, kv_pos;
+        bool use_prepare;
+    } k_tight[] = {
+        /* Valid velri_region_validate tight rings (sw + rows - 1 <= cap < sw + rows_per_wg - 1):
+         * go through full velri_vk_prepare_region + encode + submit. */
+        {"d64_t3_cap64_sw62",  4U, 2U,  64U, 3U, 62U, 64U, 256U, 125U, true},
+        {"d64_t2_cap64_sw63",  4U, 2U,  64U, 2U, 63U, 64U, 256U, 125U, true},
+        /* Tighter direct-API rings (sw + rows - 1 > cap, bypassing velri_region_validate via
+         * velri_vk_resolve_region_pipes): D=64 cap=64 sw=63 kv_pos=125 t=4 would read past
+         * slot 63 on flash, and D=128 cap=64 sw=64 t=3 exceeds sw+1<=cap. Both must select
+         * attention_prefill and match the FP64 reference cleanly. */
+        {"d64_t4_cap64_sw63",  4U, 2U,  64U, 4U, 63U, 64U, 256U, 125U, false},
+        {"d128_t3_cap64_sw64", 4U, 2U, 128U, 3U, 64U, 64U, 256U, 125U, false},
+    };
+    double worst_err = 0.0;
+    size_t ran = 0U;
+
+    for (int f16 = 0; f16 < 2; ++f16) {
+        if (f16 && !(dev->caps_mask & VK_CAP_F16_KV)) continue;
+        const velri_dtype kv_dt = f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+        const size_t kv_es = f16 ? sizeof(uint16_t) : sizeof(float);
+        const int fb_pid = f16 ? PIPE_ATTENTION_PREFILL_F16KV : PIPE_ATTENTION_PREFILL_F32;
+        VkPipeline p_fb = velri_vk_get_pipe(dev, fb_pid);
+        CHECK(p_fb != VK_NULL_HANDLE, "compile attention_prefill fallback pipe");
+
+        for (size_t ci = 0U; ci < sizeof(k_tight) / sizeof(k_tight[0]); ++ci) {
+            const uint32_t nh = k_tight[ci].nh, nkvh = k_tight[ci].nkvh;
+            const uint32_t d = k_tight[ci].d, rows = k_tight[ci].rows;
+            const uint32_t sw = k_tight[ci].sw, cap = k_tight[ci].cache_cap;
+            const uint32_t lmax = k_tight[ci].logical_max_ctx, kv_pos = k_tight[ci].kv_pos;
+
+            const size_t q_elems = (size_t)rows * nh * d;
+            const size_t kvi_elems = (size_t)rows * nkvh * d;
+            const size_t kvc_elems = (size_t)cap * nkvh * d;
+
+            float *hq = (float *)malloc(q_elems * sizeof(float));
+            float *hki = (float *)malloc(kvi_elems * sizeof(float));
+            float *hvi = (float *)malloc(kvi_elems * sizeof(float));
+            float *hki_ref = (float *)malloc(kvi_elems * sizeof(float));
+            float *hvi_ref = (float *)malloc(kvi_elems * sizeof(float));
+            float *hkc_ref = (float *)malloc(kvc_elems * sizeof(float));
+            float *hvc_ref = (float *)malloc(kvc_elems * sizeof(float));
+            void *hkc_dev = malloc(kvc_elems * kv_es);
+            void *hvc_dev = malloc(kvc_elems * kv_es);
+            float *ho = (float *)calloc(q_elems, sizeof(float));
+            float *ho_ref = (float *)calloc(q_elems, sizeof(float));
+            CHECK(hq && hki && hvi && hki_ref && hvi_ref && hkc_ref && hvc_ref &&
+                      hkc_dev && hvc_dev && ho && ho_ref,
+                  "tight ring host allocs");
+
+            uint64_t rng = 0x7168745200000001ULL ^ ((uint64_t)d << 20U) ^
+                           ((uint64_t)f16 << 16U) ^ (uint64_t)ci;
+            for (size_t i = 0U; i < q_elems; ++i) hq[i] = rand_f32(&rng, 0.4f);
+            for (size_t i = 0U; i < kvi_elems; ++i) {
+                float kf = rand_f32(&rng, 0.4f), vf = rand_f32(&rng, 0.4f);
+                hki[i] = kf;
+                hvi[i] = vf;
+                hki_ref[i] = f16 ? velri_f16_to_f32_scalar(velri_f32_to_f16_scalar(kf)) : kf;
+                hvi_ref[i] = f16 ? velri_f16_to_f32_scalar(velri_f32_to_f16_scalar(vf)) : vf;
+            }
+            for (size_t i = 0U; i < kvc_elems; ++i) {
+                float kf = rand_f32(&rng, 0.4f), vf = rand_f32(&rng, 0.4f);
+                if (f16) {
+                    uint16_t kh = velri_f32_to_f16_scalar(kf);
+                    uint16_t vh = velri_f32_to_f16_scalar(vf);
+                    ((uint16_t *)hkc_dev)[i] = kh;
+                    ((uint16_t *)hvc_dev)[i] = vh;
+                    hkc_ref[i] = velri_f16_to_f32_scalar(kh);
+                    hvc_ref[i] = velri_f16_to_f32_scalar(vh);
+                } else {
+                    ((float *)hkc_dev)[i] = kf;
+                    ((float *)hvc_dev)[i] = vf;
+                    hkc_ref[i] = kf;
+                    hvc_ref[i] = vf;
+                }
+            }
+
+            ref_attention_ring_f32(rows, nh, nkvh, d, kv_pos, cap, sw, true, hq, hki_ref, hvi_ref,
+                                   hkc_ref, hvc_ref, ho_ref);
+
+            vk_test_buf bq = alloc_dev_buf(dev, q_elems * sizeof(float), hq);
+            vk_test_buf bki = alloc_dev_buf(dev, kvi_elems * sizeof(float), hki);
+            vk_test_buf bvi = alloc_dev_buf(dev, kvi_elems * sizeof(float), hvi);
+            vk_test_buf bo = alloc_dev_buf(dev, q_elems * sizeof(float), nullptr);
+            vk_test_buf bkc = alloc_dev_buf(dev, kvc_elems * kv_es, hkc_dev);
+            vk_test_buf bvc = alloc_dev_buf(dev, kvc_elems * kv_es, hvc_dev);
+
+            velri_resolved_region reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.kind = VELRI_REGION_SDPA;
+            reg.num_inputs = 3U;
+            reg.num_outputs = 3U;
+            reg.input_present[0] = true;
+            reg.input_present[1] = true;
+            reg.input_present[2] = true;
+            reg.raw.kind = VELRI_REGION_SDPA;
+            reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = d, .head_dim_v = d,
+                .sliding_window = sw, .max_ctx = lmax, .causal = true, .ring_kv = true,
+            };
+            make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, rows, (size_t)nh * d);
+            make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, rows, (size_t)nkvh * d);
+            make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, rows, (size_t)nkvh * d);
+            make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, rows, (size_t)nh * d);
+            make_view_3d(&reg.outputs[1], 4U, kv_dt, cap, nkvh, d);
+            make_view_3d(&reg.outputs[2], 5U, kv_dt, cap, nkvh, d);
+
+            velri_prepared_op *prep_owned = nullptr;
+            struct velri_prepared_op plan_stack;
+            struct velri_prepared_op *plan_ptr = nullptr;
+            if (k_tight[ci].use_prepare) {
+                CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep_owned), k_tight[ci].label);
+                plan_ptr = prep_owned;
+            } else {
+                CHECK_OK(velri_vk_resolve_region_pipes(dev, &reg, &plan_stack), k_tight[ci].label);
+                plan_ptr = &plan_stack;
+            }
+            CHECK(!plan_ptr->flash_prefill, "tight ring_kv must disable flash_prefill");
+            CHECK(plan_ptr->stage2_prefill_pipe_id == fb_pid,
+                  "tight ring_kv must keep attention_prefill fallback pipe");
+
+            velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+            velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+            velri_step_params sp = {
+                .has_seq_len = true, .seq_len_override = rows,
+                .has_kv_len = true, .kv_len_override = kv_pos,
+            };
+            velri_submit_item item = {
+                .region = &reg, .prepared = plan_ptr, .inputs = ins, .num_inputs = 3U,
+                .outputs = outs, .num_outputs = 3U, .params = &sp,
+            };
+
+            vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+            vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+            vk_encoded_dispatch enc_u[2], enc_c[2];
+            uint32_t nu = 0U, nc = 0U;
+            CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                           nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                     "encode tight ring uncap");
+            CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                           0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc,
+                                           nullptr),
+                     "encode tight ring cap");
+            CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == p_fb &&
+                      enc_c[0].stages[1].pipe == p_fb,
+                  "tight ring_kv must select attention_prefill fallback in both modes");
+
+            /* Confirm dispatch-time gate independently rejects flash even if plan.flash_prefill
+             * were forced true (prepare and encode share the same bounds check). */
+            struct velri_prepared_op forced = *plan_ptr;
+            forced.flash_prefill = true;
+            velri_submit_item forced_item = item;
+            forced_item.prepared = &forced;
+            vk_arg_writer aw2 = {.buf = arg_buf, .cap = arg_buf->size};
+            uint32_t nf = 0U;
+            CHECK_OK(velri_vk_encode_batch(dev, &forced_item, 1U, 0ULL, false, false, 0ULL, 0U,
+                                           &aw2, nullptr, nullptr, enc_u, 2U, &nf, nullptr),
+                     "encode tight ring forced");
+            CHECK(nf == 1U && enc_u[0].stages[1].pipe == p_fb,
+                  "dispatch-time gate must independently reject out-of-bounds ring_kv flash");
+
+            velri_completion *comp = nullptr;
+            CHECK_OK(velri_vk_submit_batch(dev, &item, 1U, &comp), "submit tight ring");
+            CHECK_OK(velri_vk_wait(dev, comp), "wait tight ring");
+            velri_vk_destroy_completion(dev, comp);
+
+            velri_buffer_binding ob = bind_tb(bo);
+            CHECK_OK(velri_vk_copy_to_ram(dev, ho, &ob, q_elems * sizeof(float)), "read tight ring");
+
+            const double tol = 5e-5;
+            double err = velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, ho_ref, ho, rows,
+                                                    (size_t)nh * d, (size_t)nh * d);
+            if (!(err <= tol)) {
+                fprintf(stderr, "FAIL [tight_ring %s D=%u %s]: max_abs_diff=%.3e > %.3e\n",
+                        k_tight[ci].label, d, f16 ? "F16" : "F32", err, tol);
+                exit(1);
+            }
+            if (err > worst_err) worst_err = err;
+            ran++;
+
+            if (prep_owned) velri_vk_destroy_prepared_op(dev, prep_owned);
+            velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+            velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+            velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+            free(ho_ref); free(ho); free(hvc_dev); free(hkc_dev);
+            free(hvc_ref); free(hkc_ref); free(hvi_ref); free(hki_ref);
+            free(hvi); free(hki); free(hq);
+        }
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    velri_vk_free_buf_locked(dev, arg_buf);
+    velri_os_mutex_unlock(dev->mtx);
+    vt->close_device(dev);
+    printf("  [PASS] vulkan_splitkv: tight ring-KV bounds gate + attention_prefill fallback verified across %zu cases "
+           "(max_err=%.3e <= 5.0e-5)\n",
+           ran, worst_err);
+}
+
+int main(int argc, char **argv) {
+    uint32_t dev_idx = 0U;
+    uint32_t flash_sg = 0U;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--flash-sg") == 0 && i + 1 < argc) {
+            flash_sg = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            dev_idx = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        } else {
+            fprintf(stderr, "usage: %s [--device N] [--flash-sg 16|32|64]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (flash_sg != 0U) {
+        return test_flash_prefill_forced_sg(dev_idx, flash_sg);
+    }
+
     printf("=== Vulkan Split-KV Capture vs Uncaptured Parity Suite ===\n");
     const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
     uint32_t count = 0U;
@@ -1547,6 +2609,10 @@ int main(void) {
         return 77;
     }
 
+    test_flash_sg_selection_policy();
+    test_prefill_kernel_selection_and_capture_parity();
+    test_flash_prefill_ring_kv_reference();
+    test_flash_prefill_ring_kv_tight_fallback();
     test_gpu_indirect_setup_matches_cpu_policy();
     test_reference_splitkv_cases_actually_split();
     test_captured_vs_uncaptured_grouped_f16_decode();

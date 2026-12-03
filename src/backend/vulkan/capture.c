@@ -285,11 +285,22 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                 struct velri_prepared_op plan;
                 if (velri_region_validate(items[i].region) == VELRI_OK &&
                     velri_vk_resolve_region_pipes(dev, items[i].region, &plan) == VELRI_OK) {
+                    const bool reg_f16 = (items[i].region->outputs[1].dtype == VELRI_DTYPE_F16);
+                    const uint32_t reg_rows = (uint32_t)items[i].region->inputs[0].dims[0];
                     const int rp[5] = {plan.pipe_id, plan.stage2_decode_pipe_id,
                                        plan.stage2_prefill_pipe_id, plan.stage2_splitkv_pipe_id,
                                        plan.stage3_splitkv_reduce_pipe_id};
                     for (size_t k = 0U; k < 5U; ++k) {
                         push_unique_pipe(ids, seen, &n, rp[k]);
+                    }
+                    if (plan.flash_prefill) {
+                        push_unique_pipe(ids, seen, &n, velri_vk_flash_pipe_id(dev, reg_f16));
+                    }
+                    if (velri_vk_fa2_fits(dev, items[i].region, reg_rows)) {
+                        push_unique_pipe(
+                            ids, seen, &n,
+                            velri_vk_fa2_pipe_id(dev, items[i].region->raw.attr.sdpa.head_dim_k,
+                                                 reg_f16));
                     }
                 }
             }

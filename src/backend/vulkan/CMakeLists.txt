@@ -123,12 +123,15 @@ set(VELRI_VK_PROD_SPECS)
 set(_vk_pipe_xmacro_lines)
 
 function(velri_vk_pipe enum_name src spv_suffix req_caps)
-    cmake_parse_arguments(P "" "ENTRY;FLAGS" "" ${ARGN})
+    cmake_parse_arguments(P "" "ENTRY;FLAGS;REQ_SG" "" ${ARGN})
     if(NOT P_ENTRY)
         set(P_ENTRY "vk_${spv_suffix}")
     endif()
+    if(NOT P_REQ_SG)
+        set(P_REQ_SG "0U")
+    endif()
     list(APPEND VELRI_VK_PROD_SPECS "${src}|vk_${spv_suffix}|${P_ENTRY}|${P_FLAGS}")
-    list(APPEND _vk_pipe_xmacro_lines "    X(${enum_name}, ${spv_suffix}, ${req_caps})")
+    list(APPEND _vk_pipe_xmacro_lines "    X(${enum_name}, ${spv_suffix}, ${req_caps}, ${P_REQ_SG})")
     set(VELRI_VK_PROD_SPECS "${VELRI_VK_PROD_SPECS}" PARENT_SCOPE)
     set(_vk_pipe_xmacro_lines "${_vk_pipe_xmacro_lines}" PARENT_SCOPE)
 endfunction()
@@ -218,10 +221,17 @@ velri_vk_pipe(EMBEDDING_BF16_F32        "${_vk_kernels}/gather_copy.slang" embed
 velri_vk_pipe(COPY_LAST_ROW_F32         "${_vk_kernels}/gather_copy.slang" copy_last_row_f32 "VK_CAP_NONE")
 velri_vk_pipe_f16kv_pair(KV_APPEND      "${_vk_kernels}/gather_copy.slang" kv_append         "VK_CAP_NONE" "VK_CAP_F16_KV")
 
-# SDPA Decode, Prefill, FlashAttention-2, NV CoopMat2 FA2, Split-KV, Paged
+# SDPA Decode, Prefill, FlashAttention-2, Split-KV, Paged
 velri_vk_pipe_f16kv_pair(ATTENTION_DECODE  "${_vk_kernels}/fused/sdpa_decode.slang"  attention_decode  "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe_f16kv_pair(ATTENTION_PREFILL "${_vk_kernels}/fused/sdpa_decode.slang"  attention_prefill "VK_CAP_NONE" "VK_CAP_F16_KV")
-velri_vk_pipe_f16kv_pair(FLASH_ATTENTION   "${_vk_kernels}/fused/sdpa_prefill.slang" flash_attention   "VK_CAP_NONE" "VK_CAP_F16_KV")
+foreach(_sg 16 32 64)
+    velri_vk_pipe(FLASH_ATTENTION_SG${_sg}_F32 "${_vk_kernels}/fused/sdpa_prefill.slang"
+        flash_attention_sg${_sg}_f32 "VK_CAP_NONE"
+        ENTRY vk_flash_attention_f32 FLAGS "-DVELRI_FLASH_SG=${_sg}" REQ_SG ${_sg}U)
+    velri_vk_pipe(FLASH_ATTENTION_SG${_sg}_F16KV "${_vk_kernels}/fused/sdpa_prefill.slang"
+        flash_attention_sg${_sg}_f16kv "VK_CAP_F16_KV"
+        ENTRY vk_flash_attention_f32 FLAGS "-DVELRI_FLASH_SG=${_sg} -DVELRI_F16_KV=1" REQ_SG ${_sg}U)
+endforeach()
 
 foreach(_d 64 128 256)
     set(_fa2_caps "VK_CAP_CM_F16 | VK_CAP_SUBGROUP_VOTE")
@@ -236,23 +246,6 @@ foreach(_d 64 128 256)
     velri_vk_pipe(PREFILL_FA2_D${_d}_COMP_F16KV "${_vk_kernels}/fused/sdpa_prefill.slang"
         prefill_fa2_d${_d}_comp_f16kv "${_fa2_caps} | VK_CAP_F16_KV"
         ENTRY vk_prefill_fa2_d${_d}_f32 FLAGS "-DVELRI_F16_KV=1 -DVELRI_F16_KV_COMP=1")
-endforeach()
-
-foreach(_d 64 128 256)
-    set(_nv_f32_caps "VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE")
-    set(_nv_f16_caps "VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F32_COMP "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f32_comp "${_nv_f32_caps}"
-        ENTRY vk_prefill_nv_f32_comp FLAGS "-DVELRI_NV_D=${_d}")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F32_FAST "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f32_fast "${_nv_f32_caps}"
-        ENTRY vk_prefill_nv_f32_fast FLAGS "-DVELRI_NV_D=${_d}")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F16KV_COMP "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f16kv_comp "${_nv_f16_caps}"
-        ENTRY vk_prefill_nv_f16kv_comp FLAGS "-DVELRI_NV_D=${_d} -DVELRI_F16_KV=1")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F16KV_FAST "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f16kv_fast "${_nv_f16_caps}"
-        ENTRY vk_prefill_nv_f16kv_fast FLAGS "-DVELRI_NV_D=${_d} -DVELRI_F16_KV=1")
 endforeach()
 
 velri_vk_pipe_f16kv_pair(ATTENTION_WIDE    "${_vk_kernels}/fused/sdpa_decode.slang" attention_wide    "VK_CAP_NONE" "VK_CAP_F16_KV")
@@ -358,15 +351,40 @@ function(velri_backend_vulkan_register_targets)
             "${VELRI_VULKAN_INCLUDE_DIR}")
         target_compile_options(test_vulkan_splitkv PRIVATE ${VELRI_BASE_FLAGS})
         velri_strict_target(test_vulkan_splitkv)
-        target_link_libraries(test_vulkan_splitkv PRIVATE velri)
+        target_link_libraries(test_vulkan_splitkv PRIVATE velri velri_typed_reference)
         add_test(NAME vulkan_splitkv COMMAND test_vulkan_splitkv)
         set_tests_properties(vulkan_splitkv PROPERTIES SKIP_RETURN_CODE 77)
+        foreach(_sg 16 32 64)
+            add_test(NAME vulkan_flash_sg${_sg} COMMAND test_vulkan_splitkv --flash-sg ${_sg})
+            set_tests_properties(vulkan_flash_sg${_sg} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
+        add_executable(test_vulkan_flash_threshold
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/test_vulkan_flash_threshold.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/pipeline.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/dispatch.c"
+            "${VELRI_VK_SHADER_HEADER}"
+            "${VELRI_VK_ABI_HEADER}")
+        target_compile_definitions(test_vulkan_flash_threshold PRIVATE VK_FLASH_PREFILL_MIN_ROWS=64U)
+        target_include_directories(test_vulkan_flash_threshold PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/include"
+            "${VELRI_VK_GEN_DIR}"
+            "${VELRI_VULKAN_INCLUDE_DIR}")
+        target_compile_options(test_vulkan_flash_threshold PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(test_vulkan_flash_threshold)
+        target_link_libraries(test_vulkan_flash_threshold PRIVATE velri)
+        add_test(NAME vulkan_flash_threshold COMMAND test_vulkan_flash_threshold)
+        set_tests_properties(vulkan_flash_threshold PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"
-            "${VELRI_VK_CEILING_HEADER}")
+            "${VELRI_VK_CEILING_HEADER}"
+            "${VELRI_VK_ABI_HEADER}")
         target_include_directories(bench_vulkan PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
             "${VELRI_VK_GEN_DIR}"
             "${VELRI_VULKAN_INCLUDE_DIR}"
         )

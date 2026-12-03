@@ -429,12 +429,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkEnumerateDeviceExtensionProperties(dev->phys, nullptr, &nexts, exts);
     }
     bool ext_coopmat = has_ext(exts, nexts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
-#ifdef VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME
-    bool ext_cm2 = has_ext(exts, nexts, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME);
-    VkPhysicalDeviceCooperativeMatrix2FeaturesNV f_cm2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV,
-    };
-#endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
     bool ext_bf16 = has_ext(exts, nexts, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
     VkPhysicalDeviceShaderBfloat16FeaturesKHR f_bf16 = {
@@ -542,12 +536,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         .pNext = &f12,
     };
     void **tail_pnext = &f13.pNext;
-#ifdef VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME
-    if (ext_cm2) {
-        *tail_pnext = &f_cm2;
-        tail_pnext = &f_cm2.pNext;
-    }
-#endif
     if (ext_coopmat) {
         *tail_pnext = &f_cm;
         tail_pnext = &f_cm.pNext;
@@ -574,16 +562,32 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
     out_feats->subgroup_size_control = VK_FALSE;
     out_feats->compute_full_subgroups = VK_FALSE;
 
-    /* Force Wave32 on AMD RDNA (default Wave64) / Intel Xe (default Wave16) via Vulkan 1.3
-     * subgroupSizeControl so CoopMat, FA2, and Wave32 decode fusions unlock across vendors. */
-    if (dev->subgroup_size != 32U && f13.subgroupSizeControl == VK_TRUE &&
-        (props13->requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U &&
-        props13->minSubgroupSize <= 32U && props13->maxSubgroupSize >= 32U) {
-        dev->force_subgroup_32 = true;
+    dev->native_subgroup_size = dev->subgroup_size;
+    dev->min_subgroup_size = dev->subgroup_size;
+    dev->max_subgroup_size = dev->subgroup_size;
+    dev->max_wg_subgroups = 0U;
+    dev->has_subgroup_size_control = false;
+    dev->force_subgroup_32 = false;
+    dev->compute_full_subgroups = false;
+
+    if (f13.subgroupSizeControl == VK_TRUE &&
+        (props13->requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U) {
+        dev->has_subgroup_size_control = true;
+        dev->min_subgroup_size = props13->minSubgroupSize;
+        dev->max_subgroup_size = props13->maxSubgroupSize;
+        dev->max_wg_subgroups = props13->maxComputeWorkgroupSubgroups;
         dev->compute_full_subgroups = (f13.computeFullSubgroups == VK_TRUE);
-        dev->subgroup_size = 32U;
         out_feats->subgroup_size_control = VK_TRUE;
         out_feats->compute_full_subgroups = f13.computeFullSubgroups;
+    }
+
+    /* Force Wave32 on AMD RDNA (default Wave64) / Intel Xe (default Wave16) via Vulkan 1.3
+     * subgroupSizeControl so CoopMat, FA2, and Wave32 decode fusions unlock across vendors. */
+    if (dev->subgroup_size != 32U && dev->has_subgroup_size_control &&
+        dev->min_subgroup_size <= 32U && dev->max_subgroup_size >= 32U &&
+        (dev->max_wg_subgroups == 0U || (uint64_t)dev->max_wg_subgroups * 32ULL >= 256ULL)) {
+        dev->force_subgroup_32 = true;
+        dev->subgroup_size = 32U;
         snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info),
                  "vulkan1.3-sg32ctl-wgs%u", dev->target_wgs);
     } else {
@@ -659,13 +663,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         }
         free(cm_props);
     }
-#ifdef VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME
-    if ((dev->caps_mask & VK_CAP_CM_F16) && f_cm2.cooperativeMatrixReductions &&
-        f_cm2.cooperativeMatrixConversions && f_cm2.cooperativeMatrixPerElementOperations &&
-        max_smem >= 49152U && limits->maxComputeWorkGroupSize[0] >= 256U) {
-        dev->caps_mask |= VK_CAP_NV_ATTENTION;
-    }
-#endif
     return VELRI_OK;
 }
 
@@ -695,19 +692,6 @@ static velri_status create_logical_device(velri_backend_device *dev,
     void *bf16_next = enable_bf16 ? (void *)&en_bf16 : nullptr;
 #else
     void *bf16_next = nullptr;
-#endif
-#ifdef VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME
-    VkPhysicalDeviceCooperativeMatrix2FeaturesNV en_cm2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV,
-        .pNext = bf16_next,
-        .cooperativeMatrixReductions = VK_TRUE,
-        .cooperativeMatrixConversions = VK_TRUE,
-        .cooperativeMatrixPerElementOperations = VK_TRUE,
-    };
-    if (dev->caps_mask & VK_CAP_NV_ATTENTION) {
-        en_exts[n_en_exts++] = VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME;
-        bf16_next = &en_cm2;
-    }
 #endif
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,

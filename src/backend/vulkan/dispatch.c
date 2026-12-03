@@ -368,33 +368,22 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
         }
     }
 
-    /* Resolve prefill Stage-2 in strict priority order (NV FA2 -> FA2 -> Flash -> baseline)
+    /* Resolve prefill Stage-2 in strict priority order (KHR FA2 -> Flash -> prefill/wide fallback)
      * so we never touch/compile a lower-priority pipeline that will immediately be overridden. */
     VkPipeline pipe2 = VK_NULL_HANDLE;
     if (!decode) {
         const bool aligned_io = (ib[0] != ob[0] && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL);
-        const uint32_t nv_qh =
-            (!step_params_bda && aligned_io) ? velri_vk_nv_fa2_qh_per_wg(dev, reg, aa.active_t) : 0U;
-        if (nv_qh > 0U) {
-            pipe2 = velri_vk_get_pipe(dev, velri_vk_nv_fa2_pipe_id(dev, aa.d_k, f16));
-            if (pipe2) {
-                value_slices = nv_qh;
-                gx2 = aa.active_t / ((8U / nv_qh) * 16U);
-                gy2 = nh / nv_qh;
-            }
-        }
-        if (!pipe2 && aligned_io && velri_vk_fa2_fits(dev, reg, aa.active_t)) {
+        if (aligned_io && velri_vk_fa2_fits(dev, reg, aa.active_t)) {
             pipe2 = velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, aa.d_k, f16));
             if (pipe2) {
                 gx2 = velri_div_ceil_u32(aa.active_t, 64U);
             }
         }
-        if (!pipe2 && plan.flash_prefill && !reg->raw.attr.sdpa.ring_kv && aa.active_t >= 128U &&
+        if (!pipe2 && plan.flash_prefill && velri_vk_flash_fits(reg, aa.active_t) &&
             ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL) {
-            pipe2 = velri_vk_get_pipe(dev, f16 ? PIPE_FLASH_ATTENTION_F16KV : PIPE_FLASH_ATTENTION_F32);
+            pipe2 = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, f16));
             if (pipe2) {
-                uint32_t rows_per_wg = (aa.d_k == 256U) ? 1U : ((aa.d_k == 128U) ? 2U : 4U);
-                gx2 = velri_div_ceil_u32(aa.active_t, rows_per_wg);
+                gx2 = velri_div_ceil_u32(aa.active_t, velri_vk_flash_rows_per_wg(aa.d_k));
             }
         }
     }

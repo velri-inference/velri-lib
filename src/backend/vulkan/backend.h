@@ -67,6 +67,10 @@ enum {
 static inline bool vk_attn_is_wide(uint32_t dk, uint32_t dv) {
     return dk > VK_ATTN_FAST_HEAD_DIM || dv > VK_ATTN_FAST_HEAD_DIM;
 }
+#ifndef VK_FLASH_PREFILL_MIN_ROWS
+#define VK_FLASH_PREFILL_MIN_ROWS 2U
+#endif
+static_assert(VK_FLASH_PREFILL_MIN_ROWS >= 2U, "flash prefill threshold must be >= 2");
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
 
@@ -91,13 +95,12 @@ enum {
     VK_CAP_CM_I8         = 1U << 5,
     VK_CAP_F16_KV        = 1U << 6,
     VK_CAP_SHARED_32K    = 1U << 7,
-    VK_CAP_NV_ATTENTION  = 1U << 8,
-    VK_CAP_SHARED_48K    = 1U << 9,
-    VK_CAP_SUBGROUP_VOTE = 1U << 10
+    VK_CAP_SHARED_48K    = 1U << 8,
+    VK_CAP_SUBGROUP_VOTE = 1U << 9
 };
 
 enum {
-#define VK_PIPE_ENUM(NAME, SPV, CAPS) PIPE_##NAME,
+#define VK_PIPE_ENUM(NAME, SPV, CAPS, REQ_SG) PIPE_##NAME,
     VK_PIPELINES(VK_PIPE_ENUM)
 #undef VK_PIPE_ENUM
     PIPE_COUNT
@@ -334,7 +337,7 @@ struct velri_prepared_op {
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
     uint32_t custom_builtin_mask;
-    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_PREFILL_F32 */
+    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_PREFILL_* (non-wide) or PIPE_ATTENTION_WIDE_* (wide) */
     int stage2_splitkv_pipe_id;        /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;
@@ -391,6 +394,11 @@ struct velri_backend_device {
     bool has_dedicated_xfer_queue;
     uint32_t local_index;
     uint32_t subgroup_size;
+    uint32_t native_subgroup_size;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
+    uint32_t max_wg_subgroups;
+    bool has_subgroup_size_control;
     bool force_subgroup_32;
     bool compute_full_subgroups;
     uint32_t target_wgs;
@@ -488,6 +496,77 @@ static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uin
            velri_div_ceil_u32(rows, 64U) <= dev->max_wg_count[1];
 }
 
+static inline bool velri_vk_flash_supports_sg(const velri_backend_device *dev, uint32_t sg) {
+    if (!dev || (sg != 16U && sg != 32U && sg != 64U)) {
+        return false;
+    }
+    if (dev->has_subgroup_size_control) {
+        return dev->compute_full_subgroups && sg >= dev->min_subgroup_size &&
+               sg <= dev->max_subgroup_size &&
+               (dev->max_wg_subgroups == 0U ||
+                (uint64_t)dev->max_wg_subgroups * (uint64_t)sg >= 128ULL);
+    }
+    return dev->native_subgroup_size == sg;
+}
+
+static inline uint32_t velri_vk_flash_subgroup_size(const velri_backend_device *dev) {
+    if (!dev) return 0U;
+    if (velri_vk_flash_supports_sg(dev, dev->subgroup_size)) {
+        return dev->subgroup_size;
+    }
+    static const uint32_t k_order[3] = {32U, 64U, 16U};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (velri_vk_flash_supports_sg(dev, k_order[i])) {
+            return k_order[i];
+        }
+    }
+    return 0U;
+}
+
+static inline int velri_vk_flash_pipe_id_for_sg(uint32_t sg, bool f16) {
+    switch (sg) {
+    case 16U: return f16 ? PIPE_FLASH_ATTENTION_SG16_F16KV : PIPE_FLASH_ATTENTION_SG16_F32;
+    case 32U: return f16 ? PIPE_FLASH_ATTENTION_SG32_F16KV : PIPE_FLASH_ATTENTION_SG32_F32;
+    case 64U: return f16 ? PIPE_FLASH_ATTENTION_SG64_F16KV : PIPE_FLASH_ATTENTION_SG64_F32;
+    default:  return -1;
+    }
+}
+
+static inline int velri_vk_flash_pipe_id(const velri_backend_device *dev, bool f16) {
+    return velri_vk_flash_pipe_id_for_sg(velri_vk_flash_subgroup_size(dev), f16);
+}
+
+static inline uint32_t velri_vk_flash_rows_per_wg(uint32_t dk) {
+    return (dk == 256U) ? 1U : ((dk == 128U) ? 2U : 4U);
+}
+
+/* Scalar flash builds one workgroup DenseRangeIter over up to `rows_per_wg` query rows
+ * (span up to `sw + rows_per_wg - 1` keys). DenseRangeIter's single-subtract wrap requires
+ * `span <= cache_cap`, so ring KV is provably in bounds iff `sw > 0` and
+ * `sw + rows_per_wg - 1 <= cache_cap`. Shared by prepare (pipeline.c) and encode (dispatch.c). */
+static inline bool velri_vk_flash_fits(const velri_resolved_region *reg, size_t rows) {
+    const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
+    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(reg);
+    if (rows < VK_FLASH_PREFILL_MIN_ROWS || dk != dv ||
+        (dk != 32U && dk != 64U && dk != 128U && dk != 256U)) {
+        return false;
+    }
+    const size_t strides =
+        q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
+    if ((strides & 3U) != 0U) {
+        return false;
+    }
+    if (reg->raw.attr.sdpa.ring_kv) {
+        const uint32_t sw = reg->raw.attr.sdpa.sliding_window;
+        const uint32_t rows_per_wg = velri_vk_flash_rows_per_wg(dk);
+        if (sw == 0U || (uint64_t)sw + (uint64_t)(rows_per_wg - 1U) > (uint64_t)k->dims[0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */
 static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
                                      const velri_resolved_region *reg, uint32_t rows) {
@@ -499,48 +578,6 @@ static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
            (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U && dk == dv &&
            (dk == 64U || dk == 128U || dk == 256U) && (q->strides[0] & 3U) == 0U &&
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
-}
-
-/* GQA-adaptive NV CoopMat2 FlashAttention-2 (D=64, 8 warps/WG, 2 WGs/SM, F32KV & F16KV).
- * Returns qh_per_wg in {8, 4, 2, 1} dividing gqa with (16 * (8/qh_per_wg)) dividing rows, else 0. */
-static inline uint32_t velri_vk_nv_fa2_qh_per_wg(const velri_backend_device *dev,
-                                                 const velri_resolved_region *reg, uint32_t rows) {
-    const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
-    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
-    const uint32_t dv = velri_region_sdpa_dv(reg);
-    if (rows < 16U || (rows & 15U) != 0U || reg->raw.attr.sdpa.ring_kv ||
-        dev->subgroup_size != 32U || (dev->caps_mask & VK_CAP_NV_ATTENTION) == 0U ||
-        (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) == 0U || dk != dv ||
-        (dk != 64U && dk != 128U && dk != 256U) || (q->strides[0] & 3U) != 0U) {
-        return 0U;
-    }
-    size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
-    if (((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) != 0U) {
-        return 0U;
-    }
-    uint32_t gqa = reg->raw.attr.sdpa.n_heads / reg->raw.attr.sdpa.n_kv_heads;
-    const uint32_t cands[4] = {8U, 4U, 2U, 1U};
-    for (uint32_t i = 0U; i < 4U; ++i) {
-        uint32_t qh = cands[i];
-        uint32_t wg_q_rows = (8U / qh) * 16U;
-        if (gqa % qh == 0U && rows % wg_q_rows == 0U) {
-            return qh;
-        }
-    }
-    return 0U;
-}
-
-static inline int velri_vk_nv_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {
-    static const int k_tbl[3][2][2] = {
-        {{PIPE_PREFILL_NV_D64_F32_COMP, PIPE_PREFILL_NV_D64_F32_FAST},
-         {PIPE_PREFILL_NV_D64_F16KV_COMP, PIPE_PREFILL_NV_D64_F16KV_FAST}},
-        {{PIPE_PREFILL_NV_D128_F32_COMP, PIPE_PREFILL_NV_D128_F32_FAST},
-         {PIPE_PREFILL_NV_D128_F16KV_COMP, PIPE_PREFILL_NV_D128_F16KV_FAST}},
-        {{PIPE_PREFILL_NV_D256_F32_COMP, PIPE_PREFILL_NV_D256_F32_FAST},
-         {PIPE_PREFILL_NV_D256_F16KV_COMP, PIPE_PREFILL_NV_D256_F16KV_FAST}},
-    };
-    uint32_t di = (dk == 128U) ? 1U : ((dk == 256U) ? 2U : 0U);
-    return k_tbl[di][f16 ? 1U : 0U][dev->allow_f16_attention_matmul ? 1U : 0U];
 }
 
 static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {

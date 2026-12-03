@@ -2414,7 +2414,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                               513U, 520U, 513U, 1U, 0U, true, false, 0U, true, 0xA77E0021ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_cooperative_half_operands", 3U, 1U, 64U,
                               513U, 520U, 513U, 1U, 0U, true, false, 0U, true, 0xA77E0021ULL, VELRI_DTYPE_F16, true);
-        // The third 512-row chunk selects the long-prefix NV cooperative kernel when available.
+        // Three 512-row chunks accumulate a 1536-token F16 prefix (long-prefix chunked prefill).
         verify_attention_case(ctx, dev, tag, "attn_cooperative_long_append", 2U, 1U, 64U,
                               512U, 1568U, 1536U, 1U, 0U, true, false, 0U, true, 0xA77E0029ULL, VELRI_DTYPE_F16, true);
         verify_attention_case(ctx, dev, tag, "attn_cooperative_compensated_short_append", 3U, 1U, 64U,
@@ -3487,7 +3487,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         velri_graph_destroy(g_ref);
     }
 
-    /* 22. Wave 3 Step 6: D=256 Flash SDPA (GEMM+q2 on CPU / NV FA2 on GPU),
+    /* 22. Wave 3 Step 6: D=256 Flash SDPA (GEMM+q2 on CPU / KHR FA2 on GPU),
      * LayerNorm+QuantizeRow, GeLU-Tanh+QuantizeRow, and clamped (3-op+quant) Gated MLP. */
     verify_attention_case(ctx, dev, tag, "w3_s6_hd256_f32", 4U, 2U, 256U,
                           24U, 36U, 18U, 3U, 0U, true, false, 0U, false,
