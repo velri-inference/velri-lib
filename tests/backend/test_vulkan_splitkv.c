@@ -1,5 +1,6 @@
 #include "attention_splitkv_cases.h"
 #include "reference.h"
+#include "test_graph_helpers.h"
 #include "velri_vk_abi.h"
 #include "velri_lib/velri_lib.h"
 
@@ -255,10 +256,8 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     enum { NH = 32, NKVH = 8, D = 128, MAX_CTX = 2048 };
     velri_graph *g = nullptr;
     CHECK_OK(velri_graph_create(&g), "graph");
-    velri_manifest man;
-    velri_manifest_init(&man);
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, &man, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
+    CHECK_OK(velri_b_create(g, nullptr, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
 
     const size_t dq[2] = {1U, (size_t)NH * D};
     const size_t dkv_in[2] = {1U, (size_t)NKVH * D};
@@ -266,12 +265,14 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     velri_tensor q = velri_b_input(b, VELRI_DTYPE_F32, 2U, dq);
     velri_tensor ki = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
     velri_tensor vi = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
-    velri_tensor kc = velri_b_state(b, "k_cache", VELRI_DTYPE_F16, 3U, dkv_c);
-    velri_tensor vc = velri_b_state(b, "v_cache", VELRI_DTYPE_F16, 3U, dkv_c);
-    const velri_attention_core_spec spec = {
+    velri_tensor kc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev, 1ULL,
+                                                 VELRI_DTYPE_F16, 3U, dkv_c, 0U);
+    velri_tensor vc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev, 2ULL,
+                                                 VELRI_DTYPE_F16, 3U, dkv_c, 0U);
+    const velri_sdpa_params spec = {
         .n_heads = NH, .n_kv_heads = NKVH, .head_dim_k = D, .head_dim_v = D, .causal = true,
     };
-    velri_tensor attn_out = velri_block_attention_core(b, q, ki, vi, kc, vc, &spec);
+    velri_tensor attn_out = velri_region_sdpa(b, q, ki, vi, kc, vc, &spec);
     velri_tensor out = velri_b_output(b, VELRI_DTYPE_F32, 2U, dq);
     velri_op_desc copy_op = {
         .kind = VELRI_OP_VEC_AXPBY,
@@ -358,7 +359,6 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     velri_slot_destroy(slot_uncap);
     velri_slot_destroy(slot_cap);
     velri_plan_destroy(plan);
-    velri_manifest_destroy(&man);
     velri_graph_destroy(g);
     velri_context_destroy(ctx);
     printf("  [PASS] vulkan_splitkv: bit-exact captured vs uncaptured grouped F16KV decode parity (kv=512,1024,2048)\n");
@@ -1015,55 +1015,24 @@ static void test_fast_w8_public_slot_parity(void) {
         const uint32_t nkvh = gqa_nkvh[gi];
         velri_graph *g = nullptr;
         CHECK_OK(velri_graph_create(&g), "pub w8 graph");
-        velri_manifest man;
-        velri_manifest_init(&man);
-        velri_builder *b = nullptr;
-        CHECK_OK(velri_b_create(g, &man, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
-
-        const velri_embedding_spec espec = {
-            .token_weight = "model.embed_tokens.weight",
-            .vocab_size = VOCAB, .dim = DIM, .max_seq_len = 1U, .dtype = VELRI_DTYPE_F32,
+        vtest_w8_graph_cfg wcfg = {
+            .vocab = VOCAB, .dim = DIM, .ff = FF,
+            .n_heads = NH, .n_kv_heads = nkvh, .head_dim = HD,
+            .max_ctx = MAX_CTX, .n_layers = 1U, .f16_kv = true,
         };
-        velri_tensor x = velri_block_embedding(b, &espec);
-        const velri_layer_spec lspec = {
-            .norm1_name = "input_layernorm",
-            .norm2_name = "post_attention_layernorm",
-            .norm = {.kind = VELRI_NORM_RMS, .eps = 1e-6f},
-            .attn = {
-                .q_name = "self_attn.q_proj", .k_name = "self_attn.k_proj",
-                .v_name = "self_attn.v_proj", .o_name = "self_attn.o_proj",
-                .n_heads = NH, .n_kv_heads = nkvh, .head_dim = HD, .max_ctx = MAX_CTX,
-                .causal = true, .f16_kv = true, .dtype = VELRI_DTYPE_I8,
-                .rope = {.enabled = true, .rotary_dim = HD, .mode = VELRI_ROPE_HALF,
-                         .cos_name = "rope.cos", .sin_name = "rope.sin"},
-            },
-            .mlp = {
-                .gate_name = "mlp.gate_proj", .up_name = "mlp.up_proj",
-                .down_name = "mlp.down_proj", .intermediate_size = FF,
-                .act = VELRI_ACT_SILU, .is_gated = true, .dtype = VELRI_DTYPE_I8,
-            },
-        };
-        x = velri_layer_pre_norm(b, x, "model.layers", 0U, &lspec);
-        const velri_lm_head_spec hspec = {
-            .norm_name = "model.norm", .norm = {.kind = VELRI_NORM_RMS, .eps = 1e-6f},
-            .weight_name = "lm_head.weight", .vocab_size = VOCAB, .dim = DIM,
-            .dtype = VELRI_DTYPE_I8,
-        };
-        (void)velri_block_lm_head(b, x, &hspec);
-        CHECK_OK(velri_b_status(b), "build pub w8 model");
-        velri_b_destroy(b);
+        vtest_w8_graph_io gio;
+        CHECK_OK(vtest_build_w8_decode_graph(g, vk_dev, &wcfg, &gio), "build pub w8 model");
 
         velri_plan *plan = nullptr;
         CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "prepare pub w8 plan");
 
         uint64_t rng = 0xCAFEBABE00000001ULL + (uint64_t)gi;
-        void **wbufs = (void **)calloc(man.num_weights, sizeof(void *));
+        void **wbufs = (void **)calloc(gio.weights.count, sizeof(void *));
         CHECK(wbufs != nullptr, "wbufs");
-        for (uint32_t w = 0U; w < man.num_weights; ++w) {
-            const velri_manifest_entry *e = &man.weights[w];
-            size_t elems = 1U;
-            for (uint32_t r = 0U; r < e->rank; ++r) elems *= e->dims[r];
-            size_t bytes = elems * velri_dtype_bytes(e->dtype);
+        for (uint32_t w = 0U; w < gio.weights.count; ++w) {
+            const vtest_tensor_rec *e = &gio.weights.items[w];
+            size_t elems = vtest_rec_elems(e);
+            size_t bytes = vtest_rec_bytes(e);
             wbufs[w] = malloc(bytes);
             CHECK(wbufs[w] != nullptr, "wbuf");
             if (e->dtype == VELRI_DTYPE_I8) {
@@ -1071,18 +1040,18 @@ static void test_fast_w8_public_slot_parity(void) {
                 for (size_t k = 0U; k < elems; ++k) {
                     p[k] = (int8_t)((int32_t)(next_rng(&rng) % 127ULL) - 63);
                 }
-            } else if (strcmp(e->name, "rope.cos") == 0 || strcmp(e->name, "rope.sin") == 0) {
+            } else if (e->role == VTEST_ROLE_ROPE_COS || e->role == VTEST_ROLE_ROPE_SIN) {
                 float *ct = (float *)malloc(bytes);
                 float *st = (float *)malloc(bytes);
                 CHECK(ct && st, "rope tmp");
                 init_rope_tables(ct, st, MAX_CTX, HD);
-                memcpy(wbufs[w], strcmp(e->name, "rope.cos") == 0 ? ct : st, bytes);
+                memcpy(wbufs[w], e->role == VTEST_ROLE_ROPE_COS ? ct : st, bytes);
                 free(ct); free(st);
-            } else if (strstr(e->name, "weight_scale") != nullptr) {
+            } else if (e->role == VTEST_ROLE_WEIGHT_SCALE) {
                 float *p = (float *)wbufs[w];
                 float sc = 1.0f / (64.0f * sqrtf((float)DIM));
                 for (size_t k = 0U; k < elems; ++k) p[k] = sc;
-            } else if (strstr(e->name, "norm") != nullptr) {
+            } else if (e->role == VTEST_ROLE_NORM_WEIGHT) {
                 float *p = (float *)wbufs[w];
                 for (size_t k = 0U; k < elems; ++k) p[k] = 1.0f + rand_f32(&rng, 0.05f);
             } else {
@@ -1098,13 +1067,12 @@ static void test_fast_w8_public_slot_parity(void) {
         CHECK_OK(velri_slot_create_ex(plan, nullptr, VELRI_SLOT_NO_CAPTURE, &slot_uncap),
                  "slot_uncap pub w8");
 
-        void **sbufs = (void **)calloc(man.num_states, sizeof(void *));
+        void **sbufs = (void **)calloc(gio.states.count, sizeof(void *));
         CHECK(sbufs != nullptr, "sbufs");
-        for (uint32_t s = 0U; s < man.num_states; ++s) {
-            const velri_manifest_entry *e = &man.states[s];
-            size_t elems = 1U;
-            for (uint32_t r = 0U; r < e->rank; ++r) elems *= e->dims[r];
-            size_t bytes = elems * velri_dtype_bytes(e->dtype);
+        for (uint32_t s = 0U; s < gio.states.count; ++s) {
+            const vtest_tensor_rec *e = &gio.states.items[s];
+            size_t elems = vtest_rec_elems(e);
+            size_t bytes = vtest_rec_bytes(e);
             sbufs[s] = malloc(bytes);
             CHECK(sbufs[s] != nullptr, "sbuf");
             uint16_t *p = (uint16_t *)sbufs[s];
@@ -1118,10 +1086,10 @@ static void test_fast_w8_public_slot_parity(void) {
         int32_t tok = 7;
         float out_cap[VOCAB] = {0};
         float out_uncap[VOCAB] = {0};
-        CHECK_OK(velri_slot_bind_host(slot_cap, man.token_ids_in, &tok, sizeof(tok)), "bind tok c");
-        CHECK_OK(velri_slot_bind_host(slot_cap, man.logits_out, out_cap, sizeof(out_cap)), "bind o c");
-        CHECK_OK(velri_slot_bind_host(slot_uncap, man.token_ids_in, &tok, sizeof(tok)), "bind tok u");
-        CHECK_OK(velri_slot_bind_host(slot_uncap, man.logits_out, out_uncap, sizeof(out_uncap)), "bind o u");
+        CHECK_OK(velri_slot_bind_host(slot_cap, gio.token_ids_in, &tok, sizeof(tok)), "bind tok c");
+        CHECK_OK(velri_slot_bind_host(slot_cap, gio.logits_out, out_cap, sizeof(out_cap)), "bind o c");
+        CHECK_OK(velri_slot_bind_host(slot_uncap, gio.token_ids_in, &tok, sizeof(tok)), "bind tok u");
+        CHECK_OK(velri_slot_bind_host(slot_uncap, gio.logits_out, out_uncap, sizeof(out_uncap)), "bind o u");
 
         for (size_t ki = 0U; ki < 4U; ++ki) {
             uint32_t pos = kv_lens[ki] - 1U;
@@ -1151,14 +1119,15 @@ static void test_fast_w8_public_slot_parity(void) {
             }
         }
 
-        for (uint32_t s = 0U; s < man.num_states; ++s) free(sbufs[s]);
+        for (uint32_t s = 0U; s < gio.states.count; ++s) free(sbufs[s]);
         free(sbufs);
         velri_slot_destroy(slot_uncap);
         velri_slot_destroy(slot_cap);
         velri_plan_destroy(plan);
-        for (uint32_t w = 0U; w < man.num_weights; ++w) free(wbufs[w]);
+        for (uint32_t w = 0U; w < gio.weights.count; ++w) free(wbufs[w]);
         free(wbufs);
-        velri_manifest_destroy(&man);
+        vtest_list_destroy(&gio.states);
+        vtest_list_destroy(&gio.weights);
         velri_graph_destroy(g);
     }
 
@@ -1193,10 +1162,8 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
     enum { N_OPS = 300, LEN = 256, N_SLOTS = 8 };
     velri_graph *g = nullptr;
     CHECK_OK(velri_graph_create(&g), "300-op graph");
-    velri_manifest man;
-    velri_manifest_init(&man);
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, &man, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
+    CHECK_OK(velri_b_create(g, nullptr, vk_dev, vk_dev, nullptr, nullptr, &b), "builder");
 
     const size_t dims[2] = {1U, LEN};
     velri_tensor inp = velri_b_input(b, VELRI_DTYPE_F32, 2U, dims);
@@ -1265,7 +1232,6 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
     }
 
     velri_plan_destroy(plan);
-    velri_manifest_destroy(&man);
     velri_graph_destroy(g);
     velri_context_destroy(ctx);
     printf("  [PASS] vulkan_splitkv: first-run 0 hot-path allocs across 8 concurrent uncaptured 300-op + argmax slots\n");

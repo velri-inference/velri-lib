@@ -222,7 +222,9 @@ if(VELRI_LIB_BUILD_TESTS)
         tests/core/mock_async_backend.c
         tests/core/minimal_matops_backend.c
     )
-    target_include_directories(test_core_contract PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
+    target_include_directories(test_core_contract PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     target_compile_options(test_core_contract PRIVATE ${VELRI_BASE_FLAGS})
     velri_strict_target(test_core_contract)
     target_link_libraries(test_core_contract PRIVATE velri velri_typed_reference)

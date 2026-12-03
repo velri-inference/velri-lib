@@ -1,6 +1,7 @@
 #include "attention_splitkv_cases.h"
 #include "reference.h"
 #include "guard_buffer.h"
+#include "test_graph_helpers.h"
 #include "velri_lib/velri_lib.h"
 #include <float.h>
 #include <math.h>
@@ -3339,18 +3340,18 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         const double tol = f16_kv ? 1e-2 : 2e-4;
 
         velri_graph *g_pre = nullptr, *g_dec = nullptr, *g_ref = nullptr;
-        velri_manifest m_pre, m_dec, m_ref;
-        velri_manifest_init(&m_pre);
-        velri_manifest_init(&m_dec);
-        velri_manifest_init(&m_ref);
+        vtest_tensor_list w_pre, w_dec, w_ref;
+        vtest_list_init(&w_pre);
+        vtest_list_init(&w_dec);
+        vtest_list_init(&w_ref);
         CHECK_OK(velri_graph_create(&g_pre), "w3 k pre g");
         CHECK_OK(velri_graph_create(&g_dec), "w3 k dec g");
         CHECK_OK(velri_graph_create(&g_ref), "w3 k ref g");
 
         velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(g_pre, &m_pre, dev, dev, nullptr, nullptr, &bp), "w3 k bp create");
-        CHECK_OK(velri_b_create(g_dec, &m_dec, dev, dev, nullptr, nullptr, &bd), "w3 k bd create");
-        CHECK_OK(velri_b_create(g_ref, &m_ref, dev, dev, nullptr, nullptr, &br), "w3 k br create");
+        CHECK_OK(velri_b_create(g_pre, nullptr, dev, dev, nullptr, nullptr, &bp), "w3 k bp create");
+        CHECK_OK(velri_b_create(g_dec, nullptr, dev, dev, nullptr, nullptr, &bd), "w3 k bd create");
+        CHECK_OK(velri_b_create(g_ref, nullptr, dev, dev, nullptr, nullptr, &br), "w3 k br create");
 
         const size_t xdims_p[2] = {chunk, dim};
         const size_t xdims_d[2] = {1U, dim};
@@ -3361,13 +3362,13 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims_p);
         xr.is_seq_dynamic = true;
 
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
+        vtest_dense_sdpa_cfg as = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = chunk,
-            .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = f16_kv,
+            .max_ctx = max_ctx, .sliding_window = sw, .ring_step_tokens = chunk,
+            .causal = true, .f16_kv = f16_kv,
+            .store_dev = dev, .kv_store_dev = dev, .id_base = 100ULL,
         };
-        velri_tensor yp = velri_block_dense_attention(bp, xp, "l0", &as);
+        velri_tensor yp = vtest_emit_dense_sdpa(g_pre, bp, xp, &as, &w_pre, nullptr, nullptr, nullptr);
         velri_tensor op_out = velri_b_output(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_p = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3376,7 +3377,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         };
         CHECK_OK(velri_graph_add_op(g_pre, &cp_p, dev, nullptr), "w3 k pre out");
 
-        velri_tensor yd = velri_block_dense_attention(bd, xd, "l0", &as);
+        velri_tensor yd = vtest_emit_dense_sdpa(g_dec, bd, xd, &as, &w_dec, nullptr, nullptr, nullptr);
         velri_tensor od_out = velri_b_output(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         velri_op_desc cp_d = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3386,8 +3387,8 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         CHECK_OK(velri_graph_add_op(g_dec, &cp_d, dev, nullptr), "w3 k dec out");
 
         /* Unringed full max_ctx reference on the same device. */
-        as.kv_ring_step_tokens = max_ctx;
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        as.ring_step_tokens = max_ctx;
+        velri_tensor yr = vtest_emit_dense_sdpa(g_ref, br, xr, &as, &w_ref, nullptr, nullptr, nullptr);
         velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3418,13 +3419,12 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         uint64_t rng = 0x3A17B901ULL + (uint64_t)f16_pass;
         float *wbuf = (float *)xcalloc(dim * dim, sizeof(float));
         velri_test_fill_dtype(VELRI_DTYPE_F32, wbuf, dim * dim, &rng, 0.08f);
-        for (uint32_t i = 0U; i < m_dec.num_weights; ++i) {
-            size_t elems = 1U;
-            for (uint32_t d = 0U; d < m_dec.weights[i].rank; ++d) elems *= m_dec.weights[i].dims[d];
-            CHECK_OK(velri_plan_bind_weight_host(p_dec, m_dec.weights[i].storage_id, wbuf,
-                                                 elems * sizeof(float)), "w3 k bind dec");
-            CHECK_OK(velri_plan_bind_weight_host(p_ref, m_ref.weights[i].storage_id, wbuf,
-                                                 elems * sizeof(float)), "w3 k bind ref");
+        for (uint32_t i = 0U; i < w_dec.count; ++i) {
+            size_t bsz = vtest_rec_bytes(&w_dec.items[i]);
+            CHECK_OK(velri_plan_bind_weight_host(p_dec, w_dec.items[i].storage_id, wbuf, bsz),
+                     "w3 k bind dec");
+            CHECK_OK(velri_plan_bind_weight_host(p_ref, w_ref.items[i].storage_id, wbuf, bsz),
+                     "w3 k bind ref");
         }
 
         velri_slot *s_dec = nullptr, *s_pre = nullptr, *s_ref = nullptr;
@@ -3479,9 +3479,9 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         velri_plan_destroy(p_pre);
         velri_plan_destroy(p_dec);
         velri_plan_destroy(p_ref);
-        velri_manifest_destroy(&m_pre);
-        velri_manifest_destroy(&m_dec);
-        velri_manifest_destroy(&m_ref);
+        vtest_list_destroy(&w_pre);
+        vtest_list_destroy(&w_dec);
+        vtest_list_destroy(&w_ref);
         velri_graph_destroy(g_pre);
         velri_graph_destroy(g_dec);
         velri_graph_destroy(g_ref);

@@ -2,6 +2,7 @@
 #include "mock_async_backend.h"
 #include "os.h"
 #include "reference.h"
+#include "test_graph_helpers.h"
 #include "velri_lib/velri_lib.h"
 #include <math.h>
 #include <stdio.h>
@@ -1351,99 +1352,225 @@ typedef struct {
     uint32_t sliding_window;
 } block_model_cfg;
 
-static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_device_id dev,
-                                   const block_model_cfg *cfg, uint32_t max_t, uint32_t max_ctx,
-                                   uint32_t vocab, uint32_t dim, uint32_t nh, uint32_t nkvh,
-                                   uint32_t hd, uint32_t ff) {
+static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
+                                   velri_storage_id *out_tok_in, velri_storage_id *out_logits,
+                                   velri_device_id dev, const block_model_cfg *cfg, uint32_t max_t,
+                                   uint32_t max_ctx, uint32_t vocab, uint32_t dim, uint32_t nh,
+                                   uint32_t nkvh, uint32_t hd, uint32_t ff) {
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, m, dev, dev, nullptr, nullptr, &b), "tiny builder");
+    CHECK_OK(velri_b_create(g, nullptr, dev, dev, nullptr, nullptr, &b), "tiny builder");
 
-    velri_embedding_spec emb = {
-        .scope = "embed",
-        .token_weight = "tok.weight",
-        .pos_weight = cfg->use_rope ? nullptr : "pos.weight",
-        .vocab_size = vocab,
-        .max_pos = max_ctx,
-        .dim = dim,
-        .max_seq_len = max_t,
-        .dtype = VELRI_DTYPE_F32,
-    };
-    velri_tensor h = velri_block_embedding(b, &emb);
+    uint64_t next_id = 1ULL;
+    const size_t d_ids[1] = {max_t};
+    const size_t d_tok[2] = {vocab, dim};
+    const size_t d_pos[2] = {max_ctx, dim};
+    const size_t d_norm[1] = {dim};
+    const size_t q_dim = (size_t)nh * hd;
+    const size_t kv_dim = (size_t)nkvh * hd;
+    const bool has_bias = !cfg->gated_mlp;
 
-    velri_layer_spec layer = {
-        .scope = "layer",
-        .attn_scope = "attn",
-        .mlp_scope = "mlp",
-        .norm1_name = "norm1",
-        .norm2_name = "norm2",
-        .norm = {
-            .kind = cfg->gated_mlp ? VELRI_NORM_RMS : VELRI_NORM_LAYER,
-            .eps = 1e-5f,
-            .has_bias = !cfg->gated_mlp,
-            .rms_unit_offset = false,
-        },
-        .attn = {
-            .scope = "self_attn",
-            .kv_cache_scope = "kv_cache",
-            .state_prefix = "kv",
-            .qkv_name = "qkv",
-            .q_name = "q_proj",
-            .k_name = "k_proj",
-            .v_name = "v_proj",
-            .o_name = "o_proj",
+    velri_tensor tok_ids = velri_b_input(b, VELRI_DTYPE_I32, 1U, d_ids);
+    velri_tensor tok_w = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_tok,
+                                          VTEST_ROLE_GENERIC);
+    velri_tensor h = velri_b_embedding(b, tok_w, tok_ids, 0U, max_t);
+    if (!cfg->use_rope) {
+        velri_tensor pos_w = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_pos,
+                                              VTEST_ROLE_GENERIC);
+        velri_tensor pos = velri_b_embedding(b, pos_w, VELRI_TENSOR_NONE, 0U, max_t);
+        h = velri_b_add_inplace(b, h, pos);
+    }
+
+    /* Norm 1 */
+    velri_tensor nw1 = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                        VTEST_ROLE_NORM_WEIGHT);
+    velri_tensor n1 = VELRI_TENSOR_NONE;
+    if (cfg->gated_mlp) {
+        n1 = velri_b_rmsnorm(b, h, nw1, 1e-5f, false);
+    } else {
+        velri_tensor nb1 = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                            VTEST_ROLE_GENERIC);
+        n1 = velri_b_layernorm(b, h, nw1, nb1, 1e-5f);
+    }
+
+    /* Attention (dense or weight-absorbed latent KV) built purely on MatOps + velri_region_sdpa */
+    velri_tensor a_out = VELRI_TENSOR_NONE;
+    if (cfg->use_latent) {
+        const size_t dq_w[2] = {q_dim, dim};
+        const size_t dkv_w[2] = {kv_dim, dim};
+        const size_t do_w[2] = {dim, q_dim};
+        const size_t dh_c[3] = {max_ctx, 1U, dim};
+        velri_tensor wq = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, dq_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor wk = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, dkv_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor wv = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, dkv_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor q = velri_b_linear(b, n1, wq, VELRI_TENSOR_NONE);
+        velri_tensor q_abs =
+            velri_b_batched_linear(b, q, wk, VELRI_TENSOR_NONE, nh, nkvh, hd, dim, true);
+        velri_tensor hc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, dev, next_id++,
+                                                     VELRI_DTYPE_F32, 3U, dh_c,
+                                                     VELRI_STORAGE_FLAG_NO_ZERO_INIT);
+        const velri_sdpa_params sp = {
+            .n_heads = nh,
+            .n_kv_heads = 1U,
+            .head_dim_k = dim,
+            .head_dim_v = dim,
+            .sliding_window = cfg->sliding_window,
+            .scale = 1.0f / sqrtf((float)hd),
+            .causal = true,
+            .inplace_q = true,
+        };
+        velri_tensor h_bar = velri_region_sdpa(b, q_abs, n1, n1, hc, hc, &sp);
+        velri_tensor attn =
+            velri_b_batched_linear(b, h_bar, wv, VELRI_TENSOR_NONE, nh, nkvh, dim, hd, false);
+        velri_tensor wo = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, do_w,
+                                           VTEST_ROLE_GENERIC);
+        a_out = velri_b_linear(b, attn, wo, VELRI_TENSOR_NONE);
+    } else {
+        const bool fused_qkv = !cfg->use_rope;
+        velri_tensor q = VELRI_TENSOR_NONE, k = VELRI_TENSOR_NONE, v = VELRI_TENSOR_NONE;
+        if (fused_qkv) {
+            const size_t qkv_dim = q_dim + 2U * kv_dim;
+            const size_t dw[2] = {qkv_dim, dim};
+            const size_t db[1] = {qkv_dim};
+            velri_tensor w = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, dw,
+                                              VTEST_ROLE_GENERIC);
+            velri_tensor bi =
+                has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, db,
+                                            VTEST_ROLE_GENERIC)
+                         : VELRI_TENSOR_NONE;
+            velri_tensor qkv = velri_b_linear(b, n1, w, bi);
+            q = velri_b_subview_2d_cols(b, qkv, 0U, q_dim);
+            k = velri_b_subview_2d_cols(b, qkv, q_dim, kv_dim);
+            v = velri_b_subview_2d_cols(b, qkv, q_dim + kv_dim, kv_dim);
+        } else {
+            const size_t dqw[2] = {q_dim, dim}, dqb[1] = {q_dim};
+            const size_t dkvw[2] = {kv_dim, dim}, dkvb[1] = {kv_dim};
+            velri_tensor wq = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, dqw,
+                                               VTEST_ROLE_GENERIC);
+            velri_tensor bq =
+                has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, dqb,
+                                            VTEST_ROLE_GENERIC)
+                         : VELRI_TENSOR_NONE;
+            velri_tensor wk = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U,
+                                               dkvw, VTEST_ROLE_GENERIC);
+            velri_tensor bk =
+                has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, dkvb,
+                                            VTEST_ROLE_GENERIC)
+                         : VELRI_TENSOR_NONE;
+            velri_tensor wv = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U,
+                                               dkvw, VTEST_ROLE_GENERIC);
+            velri_tensor bv =
+                has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, dkvb,
+                                            VTEST_ROLE_GENERIC)
+                         : VELRI_TENSOR_NONE;
+            q = velri_b_linear(b, n1, wq, bq);
+            k = velri_b_linear(b, n1, wk, bk);
+            v = velri_b_linear(b, n1, wv, bv);
+        }
+        if (cfg->use_rope) {
+            const size_t drope[2] = {max_ctx, hd / 2U};
+            velri_tensor cos_t = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U,
+                                                  drope, VTEST_ROLE_ROPE_COS);
+            velri_tensor sin_t = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U,
+                                                  drope, VTEST_ROLE_ROPE_SIN);
+            velri_tensor q3 = velri_b_reshape_2d_to_3d(b, q, nh, hd);
+            velri_tensor k3 = velri_b_reshape_2d_to_3d(b, k, nkvh, hd);
+            (void)velri_b_rope_inplace(b, q3, cos_t, sin_t, hd, 0U, VELRI_ROPE_HALF);
+            (void)velri_b_rope_inplace(b, k3, cos_t, sin_t, hd, 0U, VELRI_ROPE_HALF);
+        }
+        bool ring_kv = false;
+        size_t kv_slots = vtest_ring_kv_slots(max_ctx, cfg->sliding_window, 0U, max_t, &ring_kv);
+        const size_t dkv_c[3] = {kv_slots, nkvh, hd};
+        velri_dtype kv_dt = cfg->f16_kv ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+        velri_tensor kc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, dev, next_id++, kv_dt,
+                                                     3U, dkv_c, VELRI_STORAGE_FLAG_NO_ZERO_INIT);
+        velri_tensor vc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, dev, next_id++, kv_dt,
+                                                     3U, dkv_c, VELRI_STORAGE_FLAG_NO_ZERO_INIT);
+        const velri_sdpa_params sp = {
             .n_heads = nh,
             .n_kv_heads = nkvh,
-            .head_dim = hd,
-            .max_ctx = max_ctx,
+            .head_dim_k = hd,
+            .head_dim_v = hd,
             .sliding_window = cfg->sliding_window,
-            .scale = 0.0f,
+            .max_ctx = ring_kv ? max_ctx : 0U,
             .causal = true,
-            .fused_qkv = !cfg->use_rope && !cfg->use_latent,
-            .qkv_bias = !cfg->gated_mlp,
-            .o_bias = !cfg->gated_mlp,
-            .latent_kv = cfg->use_latent,
-            .rope = {
-                .enabled = cfg->use_rope,
-                .rotary_dim = hd,
-                .mode = VELRI_ROPE_HALF,
-                .cos_name = "rope.cos",
-                .sin_name = "rope.sin",
-            },
-            .dtype = VELRI_DTYPE_F32,
-            .f16_kv = cfg->f16_kv,
-        },
-        .mlp = {
-            .scope = "ffn",
-            .gate_name = "gate_proj",
-            .up_name = "up_proj",
-            .down_name = "down_proj",
-            .intermediate_size = ff,
-            .act = cfg->gated_mlp ? VELRI_ACT_SILU : VELRI_ACT_GELU_TANH,
-            .clamp_limit = cfg->clamp_limit,
-            .is_gated = cfg->gated_mlp,
-            .has_bias = !cfg->gated_mlp,
-            .dtype = VELRI_DTYPE_F32,
-        },
-        .last_row_only = false,
-    };
-    h = velri_layer_pre_norm(b, h, "layers.0", 0U, &layer);
+            .ring_kv = ring_kv,
+        };
+        velri_tensor attn = velri_region_sdpa(b, q, k, v, kc, vc, &sp);
+        const size_t do_w[2] = {dim, q_dim}, do_b[1] = {dim};
+        velri_tensor wo = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, do_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor bo =
+            has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, do_b,
+                                        VTEST_ROLE_GENERIC)
+                     : VELRI_TENSOR_NONE;
+        a_out = velri_b_linear(b, attn, wo, bo);
+    }
+    h = velri_b_add_inplace(b, h, a_out);
 
-    velri_lm_head_spec lm = {
-        .scope = "lm_head",
-        .norm_name = "final_norm",
-        .norm = layer.norm,
-        .weight_name = "lm_head.weight",
-        .tie_to = "tok.weight",
-        .vocab_size = vocab,
-        .dim = dim,
-        .dtype = VELRI_DTYPE_F32,
-        .full_seq_logits = false,
-        .has_bias = false,
-    };
-    (void)velri_block_lm_head(b, h, &lm);
+    /* Norm 2 + FFN */
+    velri_tensor nw2 = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                        VTEST_ROLE_NORM_WEIGHT);
+    velri_tensor n2 = VELRI_TENSOR_NONE;
+    if (cfg->gated_mlp) {
+        n2 = velri_b_rmsnorm(b, h, nw2, 1e-5f, false);
+    } else {
+        velri_tensor nb2 = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                            VTEST_ROLE_GENERIC);
+        n2 = velri_b_layernorm(b, h, nw2, nb2, 1e-5f);
+    }
+    const size_t d_up_w[2] = {ff, dim}, d_up_b[1] = {ff};
+    const size_t d_dn_w[2] = {dim, ff}, d_dn_b[1] = {dim};
+    velri_tensor f_h = VELRI_TENSOR_NONE;
+    if (cfg->gated_mlp) {
+        velri_tensor wg = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_up_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor wu = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_up_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor g_t = velri_b_linear(b, n2, wg, VELRI_TENSOR_NONE);
+        velri_tensor u_t = velri_b_linear(b, n2, wu, VELRI_TENSOR_NONE);
+        f_h = velri_b_gated_mlp_act_inplace(b, g_t, u_t, VELRI_ACT_SILU, cfg->clamp_limit);
+    } else {
+        velri_tensor wu = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_up_w,
+                                           VTEST_ROLE_GENERIC);
+        velri_tensor bu = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_up_b,
+                                           VTEST_ROLE_GENERIC);
+        f_h = velri_b_linear(b, n2, wu, bu);
+        f_h = velri_b_activation_inplace(b, f_h, VELRI_ACT_GELU_TANH);
+    }
+    velri_tensor wd = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_dn_w,
+                                       VTEST_ROLE_GENERIC);
+    velri_tensor bd_w =
+        has_bias ? vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_dn_b,
+                                    VTEST_ROLE_GENERIC)
+                 : VELRI_TENSOR_NONE;
+    velri_tensor f_out = velri_b_linear(b, f_h, wd, bd_w);
+    h = velri_b_add_inplace(b, h, f_out);
+
+    /* Final norm + tied linear output */
+    h = velri_b_copy_last_row(b, h);
+    velri_tensor nwf = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                        VTEST_ROLE_NORM_WEIGHT);
+    velri_tensor nf = VELRI_TENSOR_NONE;
+    if (cfg->gated_mlp) {
+        nf = velri_b_rmsnorm(b, h, nwf, 1e-5f, false);
+    } else {
+        velri_tensor nbf = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 1U, d_norm,
+                                            VTEST_ROLE_GENERIC);
+        nf = velri_b_layernorm(b, h, nwf, nbf, 1e-5f);
+    }
+    const size_t d_log[2] = {nf.dims[0], vocab};
+    velri_tensor logits = velri_b_output(b, VELRI_DTYPE_F32, 2U, d_log);
+    logits.is_seq_dynamic = nf.is_seq_dynamic;
+    (void)velri_b_linear_into(b, nf, tok_w, VELRI_TENSOR_NONE, logits);
+
     CHECK_OK(velri_b_status(b), "build_tiny_transformer");
     velri_b_destroy(b);
-    CHECK(velri_graph_region_count(g) == 1U, "attention emits 1 semantic region over pure MatOps");
+    *out_tok_in = tok_ids.storage_id;
+    *out_logits = logits.storage_id;
+    CHECK(velri_graph_region_count(g) == 1U, "sdpa emits 1 semantic region over pure MatOps");
 }
 
 static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
@@ -1453,10 +1580,12 @@ static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
                                       uint32_t vocab) {
     const uint32_t max_t = 6U, max_ctx = 16U, dim = 32U, nh = 4U, nkvh = 2U, hd = 8U, ff = 48U;
     velri_graph *g = nullptr;
-    velri_manifest m;
-    velri_manifest_init(&m);
+    vtest_tensor_list weights;
+    vtest_list_init(&weights);
+    velri_storage_id tok_in = VELRI_INVALID_ID, logits_out = VELRI_INVALID_ID;
     CHECK_OK(velri_graph_create(&g), "mm graph");
-    build_tiny_transformer(g, &m, dev, cfg, max_t, max_ctx, vocab, dim, nh, nkvh, hd, ff);
+    build_tiny_transformer(g, &weights, &tok_in, &logits_out, dev, cfg, max_t, max_ctx, vocab, dim,
+                           nh, nkvh, hd, ff);
 
     velri_plan *plan = nullptr;
     CHECK_OK(velri_plan_prepare(ctx, g, nullptr, &plan), "mm prepare");
@@ -1464,22 +1593,20 @@ static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
     CHECK_OK(velri_plan_memory_report(plan, &rep), "mm report");
     size_t scratch_unpacked = rep.devices[dev].scratch_unpacked_bytes;
 
-    /* Deterministically populate every weight in manifest by logical name. */
-    float **wbufs = (float **)calloc(m.num_weights ? m.num_weights : 1U, sizeof(*wbufs));
+    /* Deterministically populate every weight by its stable tag. */
+    float **wbufs = (float **)calloc(weights.count ? weights.count : 1U, sizeof(*wbufs));
     CHECK(wbufs != nullptr, "wbufs");
-    for (uint32_t i = 0U; i < m.num_weights; ++i) {
-        const velri_manifest_entry *e = &m.weights[i];
-        size_t elems = 1U;
-        for (uint32_t d = 0U; d < e->rank; ++d) elems *= e->dims[d];
+    for (uint32_t i = 0U; i < weights.count; ++i) {
+        const vtest_tensor_rec *e = &weights.items[i];
+        size_t elems = vtest_rec_elems(e);
         wbufs[i] = (float *)calloc(elems, sizeof(float));
         CHECK(wbufs[i] != nullptr, "wbuf");
-        uint64_t rng = seed ^ ((uint64_t)i * 0x9E3779B97F4A7C15ULL);
-        for (const char *p = e->name; *p; ++p) rng = rng * 131ULL + (uint8_t)*p;
-        if (strstr(e->name, "cos")) {
+        uint64_t rng = seed ^ ((uint64_t)e->tag * 0x9E3779B97F4A7C15ULL);
+        if (e->role == VTEST_ROLE_ROPE_COS) {
             for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = cosf((float)k * 0.13f);
-        } else if (strstr(e->name, "sin")) {
+        } else if (e->role == VTEST_ROLE_ROPE_SIN) {
             for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = sinf((float)k * 0.13f);
-        } else if (strstr(e->name, "norm") && strstr(e->name, "weight")) {
+        } else if (e->role == VTEST_ROLE_NORM_WEIGHT) {
             for (size_t k = 0U; k < elems; ++k) wbufs[i][k] = 0.8f + velri_test_rand_f32(&rng, 0.0f, 0.4f);
         } else {
             velri_test_fill_dtype(VELRI_DTYPE_F32, wbufs[i], elems, &rng, 0.25f);
@@ -1492,8 +1619,8 @@ static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
     CHECK_OK(velri_slot_create(plan, &slot), "mm slot");
     int32_t ids[6] = {0};
     for (size_t i = 0U; i < prefill_n; ++i) ids[i] = prefill_ids[i];
-    CHECK_OK(velri_slot_bind_host(slot, m.token_ids_in, ids, sizeof(ids)), "bind ids");
-    CHECK_OK(velri_slot_bind_host(slot, m.logits_out, out_pre_logits, vocab * sizeof(float)), "bind out");
+    CHECK_OK(velri_slot_bind_host(slot, tok_in, ids, sizeof(ids)), "bind ids");
+    CHECK_OK(velri_slot_bind_host(slot, logits_out, out_pre_logits, vocab * sizeof(float)), "bind out");
     velri_step_params sp_pre = {
         .has_seq_len = true, .seq_len_override = prefill_n,
         .has_pos_offset = true, .pos_offset_override = 0U,
@@ -1502,7 +1629,7 @@ static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
     CHECK_OK(velri_slot_run(slot, &sp_pre, nullptr), "run prefill");
 
     ids[0] = dec_id;
-    CHECK_OK(velri_slot_bind_host(slot, m.logits_out, out_dec_logits, vocab * sizeof(float)), "bind dec out");
+    CHECK_OK(velri_slot_bind_host(slot, logits_out, out_dec_logits, vocab * sizeof(float)), "bind dec out");
     velri_step_params sp_dec = {
         .has_seq_len = true, .seq_len_override = 1U,
         .has_pos_offset = true, .pos_offset_override = prefill_n,
@@ -1513,9 +1640,9 @@ static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,
     velri_slot_destroy(slot);
     velri_plan_destroy(plan);
     velri_graph_destroy(g);
-    for (uint32_t i = 0U; i < m.num_weights; ++i) free(wbufs[i]);
+    for (uint32_t i = 0U; i < weights.count; ++i) free(wbufs[i]);
     free(wbufs);
-    velri_manifest_destroy(&m);
+    vtest_list_destroy(&weights);
     return scratch_unpacked;
 }
 
@@ -2332,53 +2459,6 @@ static void test_core_audit_regressions(void) {
         velri_graph_destroy(g);
     }
 
-    /* 6. (#6 MEDIUM) Anonymous cross-device tied weights (weight_name == nullptr, tie_to != nullptr). */
-    {
-        velri_graph *g = nullptr;
-        velri_manifest m;
-        velri_manifest_init(&m);
-        CHECK_OK(velri_graph_create(&g), "reg6 g");
-        velri_builder *b = nullptr;
-        CHECK_OK(velri_b_create(g, &m, mm_dev, mm_dev, nullptr, nullptr, &b), "reg6 b1");
-        velri_embedding_spec emb = {
-            .token_weight = "tok.weight",
-            .vocab_size = 8U,
-            .dim = 4U,
-            .max_seq_len = 2U,
-            .dtype = VELRI_DTYPE_F32,
-        };
-        velri_tensor h = velri_block_embedding(b, &emb);
-        CHECK_OK(velri_b_status(b), "reg6 emb");
-        velri_b_destroy(b);
-
-        /* Tie anonymously on a different store device: must synthesize tok.weight@devN and reuse. */
-        CHECK_OK(velri_b_create(g, &m, mock_dev, mm_dev, nullptr, nullptr, &b), "reg6 b2");
-        const size_t wdims[2] = {8U, 4U};
-        velri_tensor r1 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
-        velri_tensor r2 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
-        CHECK_OK(velri_b_status(b), "reg6 anon cross-device tie");
-        CHECK(r1.valid && r2.valid && r1.storage_id == r2.storage_id &&
-                  r1.device_id == mock_dev && m.num_weights == 2U,
-              "reg6 anon cross-device replica created once and reused");
-        CHECK(strcmp(velri_manifest_weight_source(&m.weights[1]), "tok.weight") == 0,
-              "reg6 replica preserves canonical source_name");
-
-        velri_lm_head_spec lm = {
-            .weight_name = nullptr,
-            .tie_to = "tok.weight",
-            .vocab_size = 8U,
-            .dim = 4U,
-            .dtype = VELRI_DTYPE_F32,
-        };
-        velri_tensor logits = velri_block_lm_head(b, h, &lm);
-        CHECK_OK(velri_b_status(b), "reg6 lm_head anon cross-device tie");
-        CHECK(logits.valid && m.num_weights == 2U, "reg6 lm_head reuses anon replica");
-
-        velri_b_destroy(b);
-        velri_manifest_destroy(&m);
-        velri_graph_destroy(g);
-    }
-
     /* 7. (#7 LOW & #9 LOW) packed_mem effective min_align_bytes, host align match, unbound capture. */
     {
         atomic_store(&g_ap_ctrl.capture_calls, 0U);
@@ -3033,18 +3113,6 @@ static velri_status w3_dummy_ext_validate(const velri_resolved_op *op, void *use
 typedef struct {
     uint32_t tag;
 } w3_dummy_ext_provider;
-static bool w3_custom_linear_intercept(velri_builder *b, const char *w_name, const char *b_name,
-                                       velri_tensor x_f32, velri_tensor out_or_none,
-                                       size_t out_dim, bool is_tied, void *user,
-                                       velri_tensor *out_result) {
-    (void)w_name; (void)b_name; (void)is_tied;
-    uint32_t *calls = (uint32_t *)user;
-    (*calls)++;
-    const size_t dims[2] = {x_f32.dims[0], out_dim};
-    velri_tensor y = out_or_none.valid ? out_or_none : velri_b_scratch(b, VELRI_DTYPE_F32, 2U, dims);
-    *out_result = y;
-    return true;
-}
 
 static void test_wave3_core_and_slabs(void) {
     const char *none_backends[1] = {"__none__"};
@@ -3344,7 +3412,7 @@ static void test_wave3_core_and_slabs(void) {
         velri_graph_destroy(g);
     }
 
-    /* 5. Region encapsulation validation, push_scope error balance, lazy QUANTIZE_ROW, ext_op providers. */
+    /* 5. Region encapsulation validation and ext_op providers. */
     {
         /* 5a. Region omitting a non-scratch output must be rejected by velri_graph_add_region. */
         velri_graph *g = nullptr;
@@ -3366,43 +3434,7 @@ static void test_wave3_core_and_slabs(void) {
               "w3 region missing non-scratch output rejected");
         velri_graph_destroy(g);
 
-        /* 5b. push_scope / push_layer error balance preserves parent scope depth. */
-        velri_graph *gb = nullptr;
-        CHECK_OK(velri_graph_create(&gb), "w3 scope g");
-        velri_builder *b = nullptr;
-        CHECK_OK(velri_b_create(gb, nullptr, mm_dev, mm_dev, nullptr, nullptr, &b), "w3 scope b");
-        velri_b_push_scope(b, "parent");
-        velri_b_push_layer(b, 0);
-        velri_b_push_scope(b, ""); /* sets error AND increments skipped_scope_pushes */
-        velri_b_push_layer(b, -1); /* already errored -> skipped_layer_pushes */
-        CHECK(velri_b_status(b) == VELRI_ERR_INVALID, "w3 errored push sets sticky error");
-        velri_b_pop_layer(b);
-        velri_b_pop_scope(b);
-        velri_b_pop_layer(b);
-        velri_b_pop_scope(b);
-        velri_b_destroy(b);
-        velri_graph_destroy(gb);
-
-        /* 5c. Lazy QUANTIZE_ROW: W8A8 block_linear intercepted by custom_linear_fn emits 0 ops! */
-        velri_graph *gq = nullptr;
-        CHECK_OK(velri_graph_create(&gq), "w3 lazy q g");
-        velri_manifest mq;
-        velri_manifest_init(&mq);
-        velri_builder *bq = nullptr;
-        CHECK_OK(velri_b_create(gq, &mq, mm_dev, mm_dev, nullptr, nullptr, &bq), "w3 lazy q b");
-        uint32_t custom_calls = 0U;
-        velri_b_set_custom_linear(bq, w3_custom_linear_intercept, &custom_calls);
-        const size_t xdims[2] = {2U, 8U};
-        velri_tensor x = velri_b_input(bq, VELRI_DTYPE_F32, 2U, xdims);
-        velri_tensor y = velri_block_linear(bq, x, "blk", "proj", VELRI_DTYPE_I8, 8U, false);
-        CHECK_OK(velri_b_status(bq), "w3 lazy quant build");
-        CHECK(y.valid && custom_calls == 1U && velri_graph_node_count(gq) == 0U,
-              "w3 custom_linear_fn on I8 leaves 0 dead QUANTIZE_ROW ops");
-        velri_b_destroy(bq);
-        velri_manifest_destroy(&mq);
-        velri_graph_destroy(gq);
-
-        /* 5d. ABI-tagged ext_op provider registration, idempotence, and conflict detection. */
+        /* 5b. ABI-tagged ext_op provider registration, idempotence, and conflict detection. */
         velri_ext_op_desc ed = {.name = "w3.test.op", .validate_op = w3_dummy_ext_validate};
         velri_ext_op_id eid = VELRI_EXT_OP_INVALID_ID;
         CHECK_OK(velri_context_register_ext_op(ctx, &ed, &eid), "w3 ext reg");
@@ -3422,27 +3454,26 @@ static void test_wave3_core_and_slabs(void) {
         const uint32_t max_ctx = 64U, sw = 8U, chunk = 4U;
         const uint32_t nh = 4U, nkvh = 2U, hd = 8U, dim = nh * hd;
         velri_graph *g_ring = nullptr, *g_full = nullptr;
-        velri_manifest m_ring, m_full;
-        velri_manifest_init(&m_ring);
-        velri_manifest_init(&m_full);
+        vtest_tensor_list w_ring, w_full;
+        vtest_list_init(&w_ring);
+        vtest_list_init(&w_full);
         CHECK_OK(velri_graph_create(&g_ring), "w3 ring g");
         CHECK_OK(velri_graph_create(&g_full), "w3 full g");
 
         velri_builder *br = nullptr, *bf = nullptr;
-        CHECK_OK(velri_b_create(g_ring, &m_ring, mm_dev, mm_dev, nullptr, nullptr, &br), "w3 br");
-        CHECK_OK(velri_b_create(g_full, &m_full, mm_dev, mm_dev, nullptr, nullptr, &bf), "w3 bf");
+        CHECK_OK(velri_b_create(g_ring, nullptr, mm_dev, mm_dev, nullptr, nullptr, &br), "w3 br");
+        CHECK_OK(velri_b_create(g_full, nullptr, mm_dev, mm_dev, nullptr, nullptr, &bf), "w3 bf");
         const size_t xdims[2] = {chunk, dim};
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         xr.is_seq_dynamic = true;
         velri_tensor xf = velri_b_input(bf, VELRI_DTYPE_F32, 2U, xdims);
         xf.is_seq_dynamic = true;
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
+        vtest_dense_sdpa_cfg as = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = chunk,
-            .causal = true, .dtype = VELRI_DTYPE_F32,
+            .max_ctx = max_ctx, .sliding_window = sw, .ring_step_tokens = chunk,
+            .causal = true, .store_dev = mm_dev, .kv_store_dev = mm_dev, .id_base = 100ULL,
         };
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor yr = vtest_emit_dense_sdpa(g_ring, br, xr, &as, &w_ring, nullptr, nullptr, nullptr);
         velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3451,8 +3482,8 @@ static void test_wave3_core_and_slabs(void) {
         };
         CHECK_OK(velri_graph_add_op(g_ring, &cp_r, mm_dev, nullptr), "w3 ring out");
 
-        as.kv_ring_step_tokens = max_ctx; /* Forces non-ring full max_ctx allocation for exact ref */
-        velri_tensor yf = velri_block_dense_attention(bf, xf, "l0", &as);
+        as.ring_step_tokens = max_ctx; /* Forces non-ring full max_ctx allocation for exact ref */
+        velri_tensor yf = vtest_emit_dense_sdpa(g_full, bf, xf, &as, &w_full, nullptr, nullptr, nullptr);
         velri_tensor of_out = velri_b_output(bf, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_f = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3480,12 +3511,10 @@ static void test_wave3_core_and_slabs(void) {
         for (size_t i = 0U; i < 1024U; ++i) {
             wbuf[i] = 0.05f * sinf((float)(i + 1U) * 0.37f);
         }
-        for (uint32_t i = 0U; i < m_ring.num_weights; ++i) {
-            size_t bsz = 1U;
-            for (uint32_t d = 0U; d < m_ring.weights[i].rank; ++d) bsz *= m_ring.weights[i].dims[d];
-            bsz *= sizeof(float);
-            CHECK_OK(velri_plan_bind_weight_host(pr, m_ring.weights[i].storage_id, wbuf, bsz), "w3 br");
-            CHECK_OK(velri_plan_bind_weight_host(pf, m_full.weights[i].storage_id, wbuf, bsz), "w3 bf");
+        for (uint32_t i = 0U; i < w_ring.count; ++i) {
+            size_t bsz = vtest_rec_bytes(&w_ring.items[i]);
+            CHECK_OK(velri_plan_bind_weight_host(pr, w_ring.items[i].storage_id, wbuf, bsz), "w3 br");
+            CHECK_OK(velri_plan_bind_weight_host(pf, w_full.items[i].storage_id, wbuf, bsz), "w3 bf");
         }
 
         velri_slot *sr = nullptr, *sf = nullptr;
@@ -3519,8 +3548,8 @@ static void test_wave3_core_and_slabs(void) {
         velri_slot_destroy(sf);
         velri_plan_destroy(pr);
         velri_plan_destroy(pf);
-        velri_manifest_destroy(&m_ring);
-        velri_manifest_destroy(&m_full);
+        vtest_list_destroy(&w_ring);
+        vtest_list_destroy(&w_full);
         velri_graph_destroy(g_ring);
         velri_graph_destroy(g_full);
     }
@@ -3729,28 +3758,6 @@ static const velri_backend_vtable g_w4_remote_matops_vt = {
     .destroy_completion = w4_destroy_comp,
 };
 
-typedef struct {
-    velri_device_id kv_store_dev;
-    velri_device_id default_store_dev;
-    velri_device_id default_compute_dev;
-} w4_kv_place_ctx;
-
-static velri_status w4_kv_place_resolver(const char *scope_path, int32_t layer_idx, void *user,
-                                         velri_device_id *out_store,
-                                         velri_device_id *out_compute) {
-    (void)layer_idx;
-    const w4_kv_place_ctx *p = (const w4_kv_place_ctx *)user;
-    if (scope_path && (strstr(scope_path, "kv_cache") || strstr(scope_path, "k_cache") ||
-                       strstr(scope_path, "v_cache"))) {
-        if (out_store) *out_store = p->kv_store_dev;
-        if (out_compute) *out_compute = p->default_compute_dev;
-    } else {
-        if (out_store) *out_store = p->default_store_dev;
-        if (out_compute) *out_compute = p->default_compute_dev;
-    }
-    return VELRI_OK;
-}
-
 static void test_wave4_slice_transfers(void) {
     const char *none_backends[1] = {"__none__"};
     velri_context_config empty_cfg = {
@@ -3770,33 +3777,26 @@ static void test_wave4_slice_transfers(void) {
         const uint32_t max_ctx = 64U, nh = 2U, nkvh = 2U, hd = 8U, dim = nh * hd;
         const size_t tok_bytes = (size_t)nkvh * (size_t)hd * sizeof(float);
         velri_graph *g_off = nullptr, *g_ref = nullptr;
-        velri_manifest m_off, m_ref;
-        velri_manifest_init(&m_off);
-        velri_manifest_init(&m_ref);
+        vtest_tensor_list w_off, w_ref;
+        vtest_list_init(&w_off);
+        vtest_list_init(&w_ref);
         CHECK_OK(velri_graph_create(&g_off), "w4 kv off g");
         CHECK_OK(velri_graph_create(&g_ref), "w4 kv ref g");
 
-        w4_kv_place_ctx pctx = {
-            .kv_store_dev = host_dev,
-            .default_store_dev = acc_dev,
-            .default_compute_dev = acc_dev,
-        };
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(g_off, &m_off, acc_dev, acc_dev, w4_kv_place_resolver, &pctx, &bo),
-                 "w4 bo");
-        CHECK_OK(velri_b_create(g_ref, &m_ref, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
+        CHECK_OK(velri_b_create(g_off, nullptr, acc_dev, acc_dev, nullptr, nullptr, &bo), "w4 bo");
+        CHECK_OK(velri_b_create(g_ref, nullptr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
         const size_t xdims[2] = {4U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         xo.is_seq_dynamic = true;
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         xr.is_seq_dynamic = true;
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
-            .kv_cache_scope = "kv_cache",
+        vtest_dense_sdpa_cfg as_off = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
+            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true,
+            .store_dev = acc_dev, .kv_store_dev = host_dev, .id_base = 100ULL,
         };
-        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_tensor yo = vtest_emit_dense_sdpa(g_off, bo, xo, &as_off, &w_off, nullptr, nullptr, nullptr);
         velri_tensor out_o = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3805,7 +3805,10 @@ static void test_wave4_slice_transfers(void) {
         };
         CHECK_OK(velri_graph_add_op(g_off, &cp_o, acc_dev, nullptr), "w4 off out");
 
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        vtest_dense_sdpa_cfg as_ref = as_off;
+        as_ref.store_dev = host_dev;
+        as_ref.kv_store_dev = host_dev;
+        velri_tensor yr = vtest_emit_dense_sdpa(g_ref, br, xr, &as_ref, &w_ref, nullptr, nullptr, nullptr);
         velri_tensor out_r = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3828,10 +3831,10 @@ static void test_wave4_slice_transfers(void) {
 
         float wbuf[256];
         for (size_t i = 0U; i < 256U; ++i) wbuf[i] = 0.05f * cosf((float)(i + 1U) * 0.41f);
-        for (uint32_t i = 0U; i < m_off.num_weights; ++i) {
+        for (uint32_t i = 0U; i < w_off.count; ++i) {
             size_t bsz = (size_t)dim * (size_t)dim * sizeof(float);
-            CHECK_OK(velri_plan_bind_weight_host(po, m_off.weights[i].storage_id, wbuf, bsz), "w4 bo");
-            CHECK_OK(velri_plan_bind_weight_host(pr, m_ref.weights[i].storage_id, wbuf, bsz), "w4 br");
+            CHECK_OK(velri_plan_bind_weight_host(po, w_off.items[i].storage_id, wbuf, bsz), "w4 bo");
+            CHECK_OK(velri_plan_bind_weight_host(pr, w_ref.items[i].storage_id, wbuf, bsz), "w4 br");
         }
 
         velri_slot *so = nullptr, *sr = nullptr;
@@ -3865,8 +3868,8 @@ static void test_wave4_slice_transfers(void) {
         velri_slot_destroy(sr);
         velri_plan_destroy(po);
         velri_plan_destroy(pr);
-        velri_manifest_destroy(&m_off);
-        velri_manifest_destroy(&m_ref);
+        vtest_list_destroy(&w_off);
+        vtest_list_destroy(&w_ref);
         velri_graph_destroy(g_off);
         velri_graph_destroy(g_ref);
     }
@@ -4073,29 +4076,24 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         const uint32_t max_ctx = 64U, sw = 8U, nh = 4U, nkvh = 2U, hd = 64U, dim = nh * hd;
         const size_t tok_bytes = (size_t)nkvh * (size_t)hd * sizeof(float);
         velri_graph *go = nullptr, *gr = nullptr;
-        velri_manifest mo, mr;
-        velri_manifest_init(&mo);
-        velri_manifest_init(&mr);
+        vtest_tensor_list wo, wr;
+        vtest_list_init(&wo);
+        vtest_list_init(&wr);
         CHECK_OK(velri_graph_create(&go), "w4 no-uva kv g");
         CHECK_OK(velri_graph_create(&gr), "w4 no-uva ref g");
 
-        w4_kv_place_ctx pctx = {
-            .kv_store_dev = nhost, .default_store_dev = nvk, .default_compute_dev = nvk,
-        };
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(go, &mo, nvk, nvk, w4_kv_place_resolver, &pctx, &bo), "w4 no-uva bo");
-        CHECK_OK(velri_b_create(gr, &mr, nvk, nvk, nullptr, nullptr, &br), "w4 no-uva br");
+        CHECK_OK(velri_b_create(go, nullptr, nvk, nvk, nullptr, nullptr, &bo), "w4 no-uva bo");
+        CHECK_OK(velri_b_create(gr, nullptr, nvk, nvk, nullptr, nullptr, &br), "w4 no-uva br");
         const size_t xdims[2] = {1U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
-            .kv_cache_scope = "kv_cache",
+        vtest_dense_sdpa_cfg as_o = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = 1U,
-            .causal = true, .dtype = VELRI_DTYPE_F32,
+            .max_ctx = max_ctx, .sliding_window = sw, .ring_step_tokens = 1U,
+            .causal = true, .store_dev = nvk, .kv_store_dev = nhost, .id_base = 100ULL,
         };
-        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_tensor yo = vtest_emit_dense_sdpa(go, bo, xo, &as_o, &wo, nullptr, nullptr, nullptr);
         velri_tensor oo = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4103,7 +4101,9 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         };
         CHECK_OK(velri_graph_add_op(go, &cp_o, nvk, nullptr), "w4 no-uva o");
 
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        vtest_dense_sdpa_cfg as_r = as_o;
+        as_r.kv_store_dev = nvk;
+        velri_tensor yr = vtest_emit_dense_sdpa(gr, br, xr, &as_r, &wr, nullptr, nullptr, nullptr);
         velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4120,11 +4120,10 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         for (size_t i = 0U; i < (size_t)dim * (size_t)dim; ++i) {
             wbuf[i] = 0.02f * sinf((float)(i + 1U) * 0.13f);
         }
-        for (uint32_t i = 0U; i < mo.num_weights; ++i) {
-            size_t elems = 1U;
-            for (uint32_t d = 0U; d < mo.weights[i].rank; ++d) elems *= mo.weights[i].dims[d];
-            CHECK_OK(velri_plan_bind_weight_host(po, mo.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 bo");
-            CHECK_OK(velri_plan_bind_weight_host(pr, mr.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 br");
+        for (uint32_t i = 0U; i < wo.count; ++i) {
+            size_t bsz = vtest_rec_bytes(&wo.items[i]);
+            CHECK_OK(velri_plan_bind_weight_host(po, wo.items[i].storage_id, wbuf, bsz), "w4 bo");
+            CHECK_OK(velri_plan_bind_weight_host(pr, wr.items[i].storage_id, wbuf, bsz), "w4 br");
         }
         velri_slot *so = nullptr, *sr = nullptr;
         CHECK_OK(velri_slot_create(po, &so), "w4 no-uva so");
@@ -4153,8 +4152,8 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         velri_slot_destroy(sr);
         velri_plan_destroy(po);
         velri_plan_destroy(pr);
-        velri_manifest_destroy(&mo);
-        velri_manifest_destroy(&mr);
+        vtest_list_destroy(&wo);
+        vtest_list_destroy(&wr);
         velri_graph_destroy(go);
         velri_graph_destroy(gr);
         free(wbuf);
@@ -4170,29 +4169,25 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
     {
         const uint32_t max_ctx = 64U, nh = 4U, nkvh = 2U, hd = 64U, dim = nh * hd;
         velri_graph *go = nullptr, *gr = nullptr;
-        velri_manifest mo, mr;
-        velri_manifest_init(&mo);
-        velri_manifest_init(&mr);
+        vtest_tensor_list wo, wr;
+        vtest_list_init(&wo);
+        vtest_list_init(&wr);
         CHECK_OK(velri_graph_create(&go), "w4 uva kv g");
         CHECK_OK(velri_graph_create(&gr), "w4 uva ref g");
 
-        w4_kv_place_ctx pctx = {
-            .kv_store_dev = host_dev, .default_store_dev = vk_dev, .default_compute_dev = vk_dev,
-        };
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(go, &mo, vk_dev, vk_dev, w4_kv_place_resolver, &pctx, &bo),
-                 "w4 uva bo");
-        CHECK_OK(velri_b_create(gr, &mr, vk_dev, vk_dev, nullptr, nullptr, &br), "w4 uva br");
+        CHECK_OK(velri_b_create(go, nullptr, vk_dev, vk_dev, nullptr, nullptr, &bo), "w4 uva bo");
+        CHECK_OK(velri_b_create(gr, nullptr, vk_dev, vk_dev, nullptr, nullptr, &br), "w4 uva br");
         const size_t xdims[2] = {1U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
-            .kv_cache_scope = "kv_cache",
+        vtest_dense_sdpa_cfg as_o = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
+            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true,
+            .store_dev = vk_dev, .kv_store_dev = host_dev, .id_base = 100ULL,
         };
-        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_storage_id ko_sid = VELRI_INVALID_ID, kr_sid = VELRI_INVALID_ID;
+        velri_tensor yo = vtest_emit_dense_sdpa(go, bo, xo, &as_o, &wo, nullptr, &ko_sid, nullptr);
         velri_tensor oo = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4200,7 +4195,9 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         };
         CHECK_OK(velri_graph_add_op(go, &cp_o, vk_dev, nullptr), "w4 uva o");
 
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        vtest_dense_sdpa_cfg as_r = as_o;
+        as_r.kv_store_dev = vk_dev;
+        velri_tensor yr = vtest_emit_dense_sdpa(gr, br, xr, &as_r, &wr, nullptr, &kr_sid, nullptr);
         velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4222,11 +4219,10 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         for (size_t i = 0U; i < (size_t)dim * (size_t)dim; ++i) {
             wbuf[i] = 0.02f * cosf((float)(i + 5U) * 0.11f);
         }
-        for (uint32_t i = 0U; i < mo.num_weights; ++i) {
-            size_t elems = 1U;
-            for (uint32_t d = 0U; d < mo.weights[i].rank; ++d) elems *= mo.weights[i].dims[d];
-            CHECK_OK(velri_plan_bind_weight_host(po, mo.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 ubo");
-            CHECK_OK(velri_plan_bind_weight_host(pr, mr.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 ubr");
+        for (uint32_t i = 0U; i < wo.count; ++i) {
+            size_t bsz = vtest_rec_bytes(&wo.items[i]);
+            CHECK_OK(velri_plan_bind_weight_host(po, wo.items[i].storage_id, wbuf, bsz), "w4 ubo");
+            CHECK_OK(velri_plan_bind_weight_host(pr, wr.items[i].storage_id, wbuf, bsz), "w4 ubr");
         }
         velri_slot *so = nullptr, *sr = nullptr;
         CHECK_OK(velri_slot_create(po, &so), "w4 uva so");
@@ -4254,16 +4250,14 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         }
 
         /* Verify CPU coherence directly reading back GPU-written UVA K-cache vs VRAM ref K-cache! */
-        const velri_manifest_entry *ko = velri_manifest_find_state(&mo, "l0.attn.k_cache");
-        const velri_manifest_entry *kr = velri_manifest_find_state(&mr, "l0.attn.k_cache");
-        CHECK(ko && kr, "w4 find k_cache states");
+        CHECK(ko_sid != VELRI_INVALID_ID && kr_sid != VELRI_INVALID_ID, "w4 find k_cache states");
         const size_t kbytes = (size_t)max_ctx * (size_t)nkvh * (size_t)hd * sizeof(float);
         float *hko = (float *)calloc(kbytes / sizeof(float), sizeof(float));
         float *hkr = (float *)calloc(kbytes / sizeof(float), sizeof(float));
-        CHECK_OK(velri_slot_bind_host(so, ko->storage_id, hko, kbytes), "w4 bind ko");
-        CHECK_OK(velri_slot_bind_host(sr, kr->storage_id, hkr, kbytes), "w4 bind kr");
-        CHECK_OK(velri_slot_sync_state_to_host(so, ko->storage_id), "w4 sync ko");
-        CHECK_OK(velri_slot_sync_state_to_host(sr, kr->storage_id), "w4 sync kr");
+        CHECK_OK(velri_slot_bind_host(so, ko_sid, hko, kbytes), "w4 bind ko");
+        CHECK_OK(velri_slot_bind_host(sr, kr_sid, hkr, kbytes), "w4 bind kr");
+        CHECK_OK(velri_slot_sync_state_to_host(so, ko_sid), "w4 sync ko");
+        CHECK_OK(velri_slot_sync_state_to_host(sr, kr_sid), "w4 sync kr");
         for (size_t i = 0U; i < 10U * (size_t)nkvh * (size_t)hd; ++i) {
             CHECK(fabsf(hko[i] - hkr[i]) < 1e-4f, "w4 UVA K-cache host coherence exact");
         }
@@ -4273,8 +4267,8 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         velri_slot_destroy(sr);
         velri_plan_destroy(po);
         velri_plan_destroy(pr);
-        velri_manifest_destroy(&mo);
-        velri_manifest_destroy(&mr);
+        vtest_list_destroy(&wo);
+        vtest_list_destroy(&wr);
         velri_graph_destroy(go);
         velri_graph_destroy(gr);
         free(wbuf);
@@ -4284,22 +4278,18 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
     {
         const uint32_t max_ctx = 64U, nh = 4U, nkvh = 2U, hd = 64U, dim = nh * hd;
         velri_graph *gp = nullptr, *gd = nullptr, *gr = nullptr;
-        velri_manifest mp, md, mr;
-        velri_manifest_init(&mp);
-        velri_manifest_init(&md);
-        velri_manifest_init(&mr);
+        vtest_tensor_list wp, wd, wr;
+        vtest_list_init(&wp);
+        vtest_list_init(&wd);
+        vtest_list_init(&wr);
         CHECK_OK(velri_graph_create(&gp), "w4 split prefill g");
         CHECK_OK(velri_graph_create(&gd), "w4 split decode g");
         CHECK_OK(velri_graph_create(&gr), "w4 split ref g");
 
-        w4_kv_place_ctx pctx_d = {
-            .kv_store_dev = host_dev, .default_store_dev = vk_dev, .default_compute_dev = vk_dev,
-        };
         velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(gp, &mp, host_dev, host_dev, nullptr, nullptr, &bp), "w4 bp");
-        CHECK_OK(velri_b_create(gd, &md, vk_dev, vk_dev, w4_kv_place_resolver, &pctx_d, &bd),
-                 "w4 bd");
-        CHECK_OK(velri_b_create(gr, &mr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
+        CHECK_OK(velri_b_create(gp, nullptr, host_dev, host_dev, nullptr, nullptr, &bp), "w4 bp");
+        CHECK_OK(velri_b_create(gd, nullptr, vk_dev, vk_dev, nullptr, nullptr, &bd), "w4 bd");
+        CHECK_OK(velri_b_create(gr, nullptr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
 
         const size_t pdims[2] = {4U, dim}, ddims[2] = {1U, dim};
         velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, pdims);
@@ -4307,13 +4297,12 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         velri_tensor xd = velri_b_input(bd, VELRI_DTYPE_F32, 2U, ddims);
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, pdims);
         xr.is_seq_dynamic = true;
-        velri_attention_spec as = {
-            .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
-            .kv_cache_scope = "kv_cache",
+        vtest_dense_sdpa_cfg as_p = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
+            .max_ctx = max_ctx, .sliding_window = 0U, .causal = true,
+            .store_dev = host_dev, .kv_store_dev = host_dev, .id_base = 100ULL,
         };
-        velri_tensor yp = velri_block_dense_attention(bp, xp, "l0", &as);
+        velri_tensor yp = vtest_emit_dense_sdpa(gp, bp, xp, &as_p, &wp, nullptr, nullptr, nullptr);
         velri_tensor op = velri_b_output(bp, VELRI_DTYPE_F32, 2U, pdims);
         velri_op_desc cpp = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4322,7 +4311,9 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         };
         CHECK_OK(velri_graph_add_op(gp, &cpp, host_dev, nullptr), "w4 split op");
 
-        velri_tensor yd = velri_block_dense_attention(bd, xd, "l0", &as);
+        vtest_dense_sdpa_cfg as_d = as_p;
+        as_d.store_dev = vk_dev;
+        velri_tensor yd = vtest_emit_dense_sdpa(gd, bd, xd, &as_d, &wd, nullptr, nullptr, nullptr);
         velri_tensor od = velri_b_output(bd, VELRI_DTYPE_F32, 2U, ddims);
         velri_op_desc cpd = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4330,7 +4321,7 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         };
         CHECK_OK(velri_graph_add_op(gd, &cpd, vk_dev, nullptr), "w4 split od");
 
-        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor yr = vtest_emit_dense_sdpa(gr, br, xr, &as_p, &wr, nullptr, nullptr, nullptr);
         velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, pdims);
         velri_op_desc cpr = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -4350,12 +4341,11 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         for (size_t i = 0U; i < (size_t)dim * (size_t)dim; ++i) {
             wbuf[i] = 0.02f * sinf((float)(i + 3U) * 0.09f);
         }
-        for (uint32_t i = 0U; i < mp.num_weights; ++i) {
-            size_t elems = 1U;
-            for (uint32_t d = 0U; d < mp.weights[i].rank; ++d) elems *= mp.weights[i].dims[d];
-            CHECK_OK(velri_plan_bind_weight_host(pp, mp.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 sbp");
-            CHECK_OK(velri_plan_bind_weight_host(pd, md.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 sbd");
-            CHECK_OK(velri_plan_bind_weight_host(pr, mr.weights[i].storage_id, wbuf, elems * sizeof(float)), "w4 sbr");
+        for (uint32_t i = 0U; i < wp.count; ++i) {
+            size_t bsz = vtest_rec_bytes(&wp.items[i]);
+            CHECK_OK(velri_plan_bind_weight_host(pp, wp.items[i].storage_id, wbuf, bsz), "w4 sbp");
+            CHECK_OK(velri_plan_bind_weight_host(pd, wd.items[i].storage_id, wbuf, bsz), "w4 sbd");
+            CHECK_OK(velri_plan_bind_weight_host(pr, wr.items[i].storage_id, wbuf, bsz), "w4 sbr");
         }
         velri_slot *sp_slot = nullptr, *sd_slot = nullptr, *sr_slot = nullptr;
         CHECK_OK(velri_slot_create(pp, &sp_slot), "w4 split sp_slot");
@@ -4393,9 +4383,9 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         velri_plan_destroy(pd);
         velri_plan_destroy(pp);
         velri_plan_destroy(pr);
-        velri_manifest_destroy(&md);
-        velri_manifest_destroy(&mp);
-        velri_manifest_destroy(&mr);
+        vtest_list_destroy(&wd);
+        vtest_list_destroy(&wp);
+        vtest_list_destroy(&wr);
         velri_graph_destroy(gd);
         velri_graph_destroy(gp);
         velri_graph_destroy(gr);
@@ -5141,38 +5131,36 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
         const uint32_t nh = 4U, nkvh = 2U, hd = 128U, dim = nh * hd;
         const uint32_t max_ctx = 560U, sw = 64U;
         velri_graph *vg = nullptr, *cg = nullptr;
-        velri_manifest vm, cm;
-        velri_manifest_init(&vm);
-        velri_manifest_init(&cm);
+        vtest_tensor_list vw, cw;
+        vtest_list_init(&vw);
+        vtest_list_init(&cw);
         CHECK_OK(velri_graph_create(&vg), "w6 hyb vg");
         if (has_cpu) CHECK_OK(velri_graph_create(&cg), "w6 hyb cg");
 
         velri_storage_id vsx = add_f32_storage(vg, VELRI_STORAGE_INPUT, dim, vk_dev);
         velri_storage_id vsy = add_f32_storage(vg, VELRI_STORAGE_OUTPUT, dim, vk_dev);
         velri_builder *vb = nullptr;
-        CHECK_OK(velri_b_create(vg, &vm, vk_dev, vk_dev, nullptr, nullptr, &vb), "w6 hyb vb");
+        CHECK_OK(velri_b_create(vg, nullptr, vk_dev, vk_dev, nullptr, nullptr, &vb), "w6 hyb vb");
         velri_tensor vx = {
             .storage_id = vsx,
             .view_id = add_2d_view(vg, vsx, 1U, dim),
             .dtype = VELRI_DTYPE_F32,
             .rank = 2U, .dims = {1U, dim}, .device_id = vk_dev, .valid = true,
         };
-        velri_attention_spec l0 = {
-            .scope = "l0", .state_prefix = "l0",
-            .q_name = "l0.q", .k_name = "l0.k", .v_name = "l0.v", .o_name = "l0.o",
+        vtest_dense_sdpa_cfg l0_vk = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
-            .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = 1U,
-            .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = true,
+            .max_ctx = max_ctx, .sliding_window = sw, .ring_step_tokens = 1U,
+            .causal = true, .f16_kv = true,
+            .store_dev = vk_dev, .kv_store_dev = vk_dev, .id_base = 100ULL,
         };
-        velri_attention_spec l1 = {
-            .scope = "l1", .state_prefix = "l1",
-            .q_name = "l1.q", .k_name = "l1.k", .v_name = "l1.v", .o_name = "l1.o",
+        vtest_dense_sdpa_cfg l1_vk = {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
             .max_ctx = max_ctx, .sliding_window = 0U,
-            .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = true,
+            .causal = true, .f16_kv = true,
+            .store_dev = vk_dev, .kv_store_dev = vk_dev, .id_base = 200ULL,
         };
-        velri_tensor vh1 = velri_block_attention(vb, vx, "l0", &l0);
-        velri_tensor vh2 = velri_block_attention(vb, vh1, "l1", &l1);
+        velri_tensor vh1 = vtest_emit_dense_sdpa(vg, vb, vx, &l0_vk, &vw, nullptr, nullptr, nullptr);
+        velri_tensor vh2 = vtest_emit_dense_sdpa(vg, vb, vh1, &l1_vk, &vw, nullptr, nullptr, nullptr);
         CHECK_OK(velri_b_status(vb), "w6 hyb vk build");
         velri_b_destroy(vb);
         velri_op_desc vcp = {
@@ -5191,15 +5179,21 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
             csx = add_f32_storage(cg, VELRI_STORAGE_INPUT, dim, cpu_dev);
             csy = add_f32_storage(cg, VELRI_STORAGE_OUTPUT, dim, cpu_dev);
             velri_builder *cb = nullptr;
-            CHECK_OK(velri_b_create(cg, &cm, cpu_dev, cpu_dev, nullptr, nullptr, &cb), "w6 hyb cb");
+            CHECK_OK(velri_b_create(cg, nullptr, cpu_dev, cpu_dev, nullptr, nullptr, &cb), "w6 hyb cb");
             velri_tensor cx = {
                 .storage_id = csx,
                 .view_id = add_2d_view(cg, csx, 1U, dim),
                 .dtype = VELRI_DTYPE_F32,
                 .rank = 2U, .dims = {1U, dim}, .device_id = cpu_dev, .valid = true,
             };
-            velri_tensor ch1 = velri_block_attention(cb, cx, "l0", &l0);
-            velri_tensor ch2 = velri_block_attention(cb, ch1, "l1", &l1);
+            vtest_dense_sdpa_cfg l0_cpu = l0_vk;
+            l0_cpu.store_dev = cpu_dev;
+            l0_cpu.kv_store_dev = cpu_dev;
+            vtest_dense_sdpa_cfg l1_cpu = l1_vk;
+            l1_cpu.store_dev = cpu_dev;
+            l1_cpu.kv_store_dev = cpu_dev;
+            velri_tensor ch1 = vtest_emit_dense_sdpa(cg, cb, cx, &l0_cpu, &cw, nullptr, nullptr, nullptr);
+            velri_tensor ch2 = vtest_emit_dense_sdpa(cg, cb, ch1, &l1_cpu, &cw, nullptr, nullptr, nullptr);
             CHECK_OK(velri_b_status(cb), "w6 hyb cpu build");
             velri_b_destroy(cb);
             velri_op_desc ccp = {
@@ -5212,25 +5206,23 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
         }
 
         /* Allocate and bind identical small deterministic weights */
-        float **wbufs = (float **)calloc(vm.num_weights, sizeof(float *));
+        float **wbufs = (float **)calloc(vw.count, sizeof(float *));
         CHECK(wbufs != nullptr, "w6 hyb wbufs");
         uint32_t seed = 0x60061234U;
-        for (uint32_t i = 0U; i < vm.num_weights; ++i) {
-            size_t elems = 1U;
-            for (uint32_t r = 0U; r < vm.weights[i].rank; ++r) elems *= vm.weights[i].dims[r];
+        for (uint32_t i = 0U; i < vw.count; ++i) {
+            size_t elems = vtest_rec_elems(&vw.items[i]);
             wbufs[i] = (float *)malloc(elems * sizeof(float));
             CHECK(wbufs[i] != nullptr, "w6 hyb w");
             for (size_t j = 0U; j < elems; ++j) {
                 seed = seed * 1664525U + 1013904223U;
                 wbufs[i][j] = ((float)((int32_t)(seed >> 8) % 201) - 100.0f) * 0.0005f;
             }
-            CHECK_OK(velri_plan_bind_weight_host(vplan, vm.weights[i].storage_id, wbufs[i],
+            CHECK_OK(velri_plan_bind_weight_host(vplan, vw.items[i].storage_id, wbufs[i],
                                                  elems * sizeof(float)),
                      "w6 hyb vk bind w");
             if (has_cpu) {
-                const velri_manifest_entry *ce = velri_manifest_find_weight(&cm, vm.weights[i].name);
-                CHECK(ce != nullptr, "w6 hyb find cpu w");
-                CHECK_OK(velri_plan_bind_weight_host(cplan, ce->storage_id, wbufs[i],
+                CHECK(i < cw.count && cw.items[i].tag == vw.items[i].tag, "w6 hyb match cpu w");
+                CHECK_OK(velri_plan_bind_weight_host(cplan, cw.items[i].storage_id, wbufs[i],
                                                      elems * sizeof(float)),
                          "w6 hyb cpu bind w");
             }
@@ -5274,16 +5266,16 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
             }
         }
 
-        for (uint32_t i = 0U; i < vm.num_weights; ++i) free(wbufs[i]);
+        for (uint32_t i = 0U; i < vw.count; ++i) free(wbufs[i]);
         free(wbufs);
         velri_slot_destroy(vslot);
         velri_plan_destroy(vplan);
-        velri_manifest_destroy(&vm);
+        vtest_list_destroy(&vw);
         velri_graph_destroy(vg);
         if (has_cpu) {
             velri_slot_destroy(cslot);
             velri_plan_destroy(cplan);
-            velri_manifest_destroy(&cm);
+            vtest_list_destroy(&cw);
             velri_graph_destroy(cg);
         }
     }
