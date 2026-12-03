@@ -494,11 +494,10 @@ static velri_tensor alloc_registered_tensor(velri_builder *b, velri_storage_kind
 static velri_tensor placed_storage(velri_builder *b, velri_storage_kind kind, const char *name,
                                    velri_dtype dtype, uint32_t rank, const size_t *dims,
                                    uint32_t storage_flags) {
-    velri_device_id store_dev = 0U;
-    if (velri_b_resolve_devices(b, &store_dev, nullptr) != VELRI_OK) {
+    if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    return alloc_registered_tensor(b, kind, store_dev, name, nullptr, true, dtype, rank, dims,
+    return alloc_registered_tensor(b, kind, b->store_dev, name, nullptr, true, dtype, rank, dims,
                                    storage_flags);
 }
 
@@ -571,10 +570,7 @@ static velri_tensor resolve_weight(velri_builder *b, const char *name, const cha
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
-    velri_device_id dev = 0U;
-    if (velri_b_resolve_devices(b, &dev, nullptr) != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
+    velri_device_id dev = b->store_dev;
     if (!src) {
         return alloc_registered_tensor(b, VELRI_STORAGE_WEIGHT, dev, name, nullptr, true, dtype,
                                        rank, dims, 0U);

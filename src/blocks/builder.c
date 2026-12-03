@@ -4,38 +4,6 @@
 
 /* ---- Shared Builder Helpers ---- */
 
-static size_t current_scope_path_len(const velri_builder *b) {
-    size_t len = 0U;
-    for (uint32_t i = 0U; i < b->scope_depth; ++i) {
-        if (i > 0U) {
-            len += 1U;
-        }
-        len += strlen(b->scopes[i]);
-    }
-    return len;
-}
-
-static void format_scope_path(const velri_builder *b, char out_path[VELRI_BUILDER_MAX_SCOPE_PATH]) {
-    size_t pos = 0U;
-    out_path[0] = '\0';
-    for (uint32_t i = 0U; i < b->scope_depth; ++i) {
-        if (i > 0U && pos + 1U < VELRI_BUILDER_MAX_SCOPE_PATH) {
-            out_path[pos++] = '/';
-        }
-        const char *seg = b->scopes[i];
-        size_t slen = strlen(seg);
-        size_t avail = (VELRI_BUILDER_MAX_SCOPE_PATH - 1U) - pos;
-        if (slen > avail) {
-            slen = avail;
-        }
-        if (slen > 0U) {
-            memcpy(out_path + pos, seg, slen);
-            pos += slen;
-        }
-    }
-    out_path[pos] = '\0';
-}
-
 static velri_tensor_view view_from_tensor(const velri_tensor *t) {
     velri_tensor_view v;
     memset(&v, 0, sizeof(v));
@@ -126,11 +94,7 @@ static velri_tensor alloc_compute_tensor(velri_builder *b, velri_storage_kind ki
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
-    return velri_blocks_alloc_tensor(b, kind, compute_dev, dtype, rank, dims);
+    return velri_blocks_alloc_tensor(b, kind, b->compute_dev, dtype, rank, dims);
 }
 
 static velri_tensor make_subview(velri_builder *b, velri_tensor base, uint32_t rank,
@@ -176,17 +140,12 @@ bool velri_blocks_emit_op_on(velri_builder *b, const velri_op_desc *op, velri_de
 }
 
 static bool emit_op(velri_builder *b, const velri_op_desc *op) {
-    velri_device_id compute_dev = 0U;
-    return velri_b_resolve_devices(b, nullptr, &compute_dev) == VELRI_OK &&
-           velri_blocks_emit_op_on(b, op, compute_dev);
+    return velri_blocks_emit_op_on(b, op, b->compute_dev);
 }
 
 static bool alloc_or_reuse_out(velri_builder *b, velri_tensor src, bool inplace,
                                velri_device_id *out_dev, velri_tensor *out_tensor) {
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
-        return false;
-    }
+    velri_device_id compute_dev = b->compute_dev;
     velri_tensor out = src;
     if (!inplace || src.device_id != compute_dev) {
         out = velri_blocks_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, src.dtype, src.rank,
@@ -212,11 +171,10 @@ static bool same_shape(const velri_tensor *a, const velri_tensor *b) {
     return true;
 }
 
-/* ---- Lifecycle & Sticky Error Handling ---- */
+/* ---- Lifecycle, Sticky Error Handling & Explicit Device Selection ---- */
 
 velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
-                            velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                            velri_placement_resolve_fn resolve_fn, void *resolve_user,
+                            velri_device_id store_dev, velri_device_id compute_dev,
                             velri_builder **out_builder) {
     if (!out_builder) {
         return VELRI_ERR_INVALID;
@@ -232,11 +190,8 @@ velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
     b->graph = graph;
     b->manifest = manifest;
     b->err = VELRI_OK;
-    b->default_store_dev = default_store_dev;
-    b->default_compute_dev = default_compute_dev;
-    b->resolve_fn = resolve_fn;
-    b->resolve_user = resolve_user;
-    b->current_layer = -1;
+    b->store_dev = store_dev;
+    b->compute_dev = compute_dev;
     *out_builder = b;
     return VELRI_OK;
 }
@@ -259,128 +214,22 @@ void velri_b_set_error(velri_builder *b, velri_status err) {
     }
 }
 
-/* ---- Scope Stack & Placement Resolution ---- */
-
-void velri_b_push_scope(velri_builder *b, const char *name) {
+void velri_b_set_devices(velri_builder *b, velri_device_id store_dev, velri_device_id compute_dev) {
     if (!b) {
         return;
     }
-    if (b->err != VELRI_OK) {
-        b->skipped_scope_pushes++;
-        return;
-    }
-    if (!name || name[0] == '\0') {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        b->skipped_scope_pushes++;
-        return;
-    }
-    if (b->scope_depth >= VELRI_BUILDER_MAX_SCOPE_DEPTH) {
-        velri_b_set_error(b, VELRI_ERR_OVERFLOW);
-        b->skipped_scope_pushes++;
-        return;
-    }
-    size_t cur_len = current_scope_path_len(b);
-    size_t add_len = strlen(name) + (b->scope_depth > 0U ? 1U : 0U);
-    if (add_len >= VELRI_BUILDER_MAX_SCOPE_PATH ||
-        cur_len >= VELRI_BUILDER_MAX_SCOPE_PATH - add_len) {
-        velri_b_set_error(b, VELRI_ERR_OVERFLOW);
-        b->skipped_scope_pushes++;
-        return;
-    }
-    b->scopes[b->scope_depth++] = name;
-}
-
-void velri_b_pop_scope(velri_builder *b) {
-    if (!b) {
-        return;
-    }
-    if (b->skipped_scope_pushes > 0U) {
-        b->skipped_scope_pushes--;
-        return;
-    }
-    if (b->scope_depth == 0U) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return;
-    }
-    b->scope_depth--;
-    b->scopes[b->scope_depth] = nullptr;
-}
-
-void velri_b_push_layer(velri_builder *b, int32_t layer_idx) {
-    if (!b) {
-        return;
-    }
-    if (b->err != VELRI_OK) {
-        b->skipped_layer_pushes++;
-        return;
-    }
-    if (layer_idx < 0) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        b->skipped_layer_pushes++;
-        return;
-    }
-    if (b->layer_depth >= VELRI_BUILDER_MAX_SCOPE_DEPTH) {
-        velri_b_set_error(b, VELRI_ERR_OVERFLOW);
-        b->skipped_layer_pushes++;
-        return;
-    }
-    b->layer_stack[b->layer_depth++] = b->current_layer;
-    b->current_layer = layer_idx;
-}
-
-void velri_b_pop_layer(velri_builder *b) {
-    if (!b) {
-        return;
-    }
-    if (b->skipped_layer_pushes > 0U) {
-        b->skipped_layer_pushes--;
-        return;
-    }
-    if (b->layer_depth == 0U) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return;
-    }
-    b->layer_depth--;
-    b->current_layer = b->layer_stack[b->layer_depth];
-    b->layer_stack[b->layer_depth] = 0;
-}
-
-static velri_status current_devices(const velri_builder *b, velri_device_id *out_store,
-                                    velri_device_id *out_compute) {
-    velri_device_id store = b ? b->default_store_dev : 0U;
-    velri_device_id compute = b ? b->default_compute_dev : 0U;
-    velri_status st = velri_b_status(b);
-
-    if (st == VELRI_OK && b->resolve_fn) {
-        char path[VELRI_BUILDER_MAX_SCOPE_PATH];
-        format_scope_path(b, path);
-        st = b->resolve_fn(path, b->current_layer, b->resolve_user,
-                           out_store ? &store : nullptr,
-                           out_compute ? &compute : nullptr);
-        if (st != VELRI_OK) {
-            store = b->default_store_dev;
-            compute = b->default_compute_dev;
-        }
-    }
-    if (out_store) {
-        *out_store = store;
-    }
-    if (out_compute) {
-        *out_compute = compute;
-    }
-    return st;
+    b->store_dev = store_dev;
+    b->compute_dev = compute_dev;
 }
 
 void velri_b_devices(const velri_builder *b, velri_device_id *out_store,
                      velri_device_id *out_compute) {
-    (void)current_devices(b, out_store, out_compute);
-}
-
-velri_status velri_b_resolve_devices(velri_builder *b, velri_device_id *out_store,
-                                     velri_device_id *out_compute) {
-    velri_status st = current_devices(b, out_store, out_compute);
-    velri_b_set_error(b, st);
-    return st;
+    if (out_store) {
+        *out_store = b ? b->store_dev : 0U;
+    }
+    if (out_compute) {
+        *out_compute = b ? b->compute_dev : 0U;
+    }
 }
 
 /* ---- Tensor Constructors & Subviews ---- */

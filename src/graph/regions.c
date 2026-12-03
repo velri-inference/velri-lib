@@ -99,10 +99,7 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     const uint32_t eff_max_ctx = ring_kv ? (logical_max_ctx ? logical_max_ctx : (uint32_t)cache_len)
                                          : 0U;
 
-    velri_device_id compute_dev = 0U;
-    if (velri_b_resolve_devices(b, nullptr, &compute_dev) != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
+    velri_device_id compute_dev = b->compute_dev;
     velri_tensor out = q;
     bool can_inplace = inplace && dv == head_dim_k && q.device_id == compute_dev &&
                        q.dims[1] == attn_dim && q.strides[1] == 1U && q.strides[0] == q.dims[1];

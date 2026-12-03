@@ -4,24 +4,15 @@
 #include "velri_lib/graph.h"
 
 /*
- * Composable Neural Network Graph Builder, Named Manifest, and Reusable Blocks.
- *
- * Composition hierarchy:
- *   Operations (graph.h) -> Builder & Reusable Blocks (blocks.h)
- *     -> Engine Layer Helpers & Model Architectures (Velri `src/models/`)
+ * Composable Neural Network Graph Builder and Named Manifest.
  *
  * Design guarantees:
- *   - Zero model-family branches (`if (family == ...)`) and zero engine config/scope hardcoding.
- *   - Automatic named weight & state registration in `velri_manifest` (rejects duplicate names).
- *   - Scope & layer stack with optional `velri_placement_resolve_fn` callback for cascading
- *     per-component/per-layer `(store, compute)` device placement.
- *   - Memory-efficient by default: zero-copy QKV views, in-place activations, residual adds,
- *     and attention outputs, automatic tied-weight sharing, and optional last-row slicing.
+ *   - Explicit device placement via `velri_b_set_devices(store_dev, compute_dev)`.
+ *   - Sticky first-error propagation via `velri_b_status()` / `velri_b_set_error()`.
+ *   - Pure MatOps and semantic region emitters (`velri_region_sdpa`).
  */
 
 enum {
-    VELRI_BUILDER_MAX_SCOPE_DEPTH = 8,
-    VELRI_BUILDER_MAX_SCOPE_PATH = 256,
     VELRI_MANIFEST_NAME_MAX = 128
 };
 
@@ -86,35 +77,23 @@ void velri_manifest_destroy(velri_manifest *m);
 const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, const char *name);
 const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name);
 
-/* ---- Placement Callback & Opaque Graph Builder ---- */
-
-/* Checked placement resolver: only the requested placement outputs are non-null.
- * A failing resolver aborts the tensor or operation being built and sets the builder error. */
-typedef velri_status (*velri_placement_resolve_fn)(
-    const char *scope_path, int32_t layer_idx, void *user, velri_device_id *out_store,
-    velri_device_id *out_compute);
+/* ---- Opaque Graph Builder ---- */
 
 typedef struct velri_builder velri_builder;
 
 velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
-                            velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                            velri_placement_resolve_fn resolve_fn, void *resolve_user,
+                            velri_device_id store_dev, velri_device_id compute_dev,
                             velri_builder **out_builder);
 void velri_b_destroy(velri_builder *b);
 bool velri_b_has_manifest(const velri_builder *b);
 velri_status velri_b_status(const velri_builder *b);
 void velri_b_set_error(velri_builder *b, velri_status err);
 
-void velri_b_push_scope(velri_builder *b, const char *name);
-void velri_b_pop_scope(velri_builder *b);
-void velri_b_push_layer(velri_builder *b, int32_t layer_idx);
-void velri_b_pop_layer(velri_builder *b);
-/* Read the current scope's placement, returning defaults when the resolver fails. */
+/* Explicitly set the active `(store_dev, compute_dev)` devices for subsequent tensors and ops. */
+void velri_b_set_devices(velri_builder *b, velri_device_id store_dev, velri_device_id compute_dev);
+/* Read the active `(store_dev, compute_dev)` devices configured on the builder. */
 void velri_b_devices(const velri_builder *b, velri_device_id *out_store,
                      velri_device_id *out_compute);
-/* Resolve placement for graph construction and retain a failure as the builder's first error. */
-velri_status velri_b_resolve_devices(velri_builder *b, velri_device_id *out_store,
-                                     velri_device_id *out_compute);
 
 /* ---- Tensor Constructors & Named Registration ---- */
 

@@ -1358,7 +1358,7 @@ static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
                                    uint32_t max_ctx, uint32_t vocab, uint32_t dim, uint32_t nh,
                                    uint32_t nkvh, uint32_t hd, uint32_t ff) {
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, nullptr, dev, dev, nullptr, nullptr, &b), "tiny builder");
+    CHECK_OK(velri_b_create(g, nullptr, dev, dev, &b), "tiny builder");
 
     uint64_t next_id = 1ULL;
     const size_t d_ids[1] = {max_t};
@@ -3373,7 +3373,13 @@ static void test_wave3_core_and_slabs(void) {
         velri_graph *g = nullptr;
         CHECK_OK(velri_graph_create(&g), "w3 rope g");
         velri_builder *b = nullptr;
-        CHECK_OK(velri_b_create(g, nullptr, w3_dev, w3_dev, nullptr, nullptr, &b), "w3 rope b");
+        CHECK_OK(velri_b_create(g, nullptr, w3_dev, w3_dev, &b), "w3 rope b");
+        /* Exercise explicit velri_b_set_devices / velri_b_devices placement switching. */
+        velri_b_set_devices(b, w3_dev + 1U, w3_dev + 2U);
+        velri_device_id cur_s = 0U, cur_c = 0U;
+        velri_b_devices(b, &cur_s, &cur_c);
+        CHECK(cur_s == w3_dev + 1U && cur_c == w3_dev + 2U, "velri_b_set_devices updates devices");
+        velri_b_set_devices(b, w3_dev, w3_dev);
         const size_t qkv_dims[2] = {2U, 8U};
         const size_t tbl_dims[2] = {4U, 1U};
         velri_tensor qkv_in = velri_b_input(b, VELRI_DTYPE_F32, 2U, qkv_dims);
@@ -3461,8 +3467,8 @@ static void test_wave3_core_and_slabs(void) {
         CHECK_OK(velri_graph_create(&g_full), "w3 full g");
 
         velri_builder *br = nullptr, *bf = nullptr;
-        CHECK_OK(velri_b_create(g_ring, nullptr, mm_dev, mm_dev, nullptr, nullptr, &br), "w3 br");
-        CHECK_OK(velri_b_create(g_full, nullptr, mm_dev, mm_dev, nullptr, nullptr, &bf), "w3 bf");
+        CHECK_OK(velri_b_create(g_ring, nullptr, mm_dev, mm_dev, &br), "w3 br");
+        CHECK_OK(velri_b_create(g_full, nullptr, mm_dev, mm_dev, &bf), "w3 bf");
         const size_t xdims[2] = {chunk, dim};
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         xr.is_seq_dynamic = true;
@@ -3784,8 +3790,8 @@ static void test_wave4_slice_transfers(void) {
         CHECK_OK(velri_graph_create(&g_ref), "w4 kv ref g");
 
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(g_off, nullptr, acc_dev, acc_dev, nullptr, nullptr, &bo), "w4 bo");
-        CHECK_OK(velri_b_create(g_ref, nullptr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
+        CHECK_OK(velri_b_create(g_off, nullptr, acc_dev, acc_dev, &bo), "w4 bo");
+        CHECK_OK(velri_b_create(g_ref, nullptr, host_dev, host_dev, &br), "w4 br");
         const size_t xdims[2] = {4U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         xo.is_seq_dynamic = true;
@@ -4083,8 +4089,8 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         CHECK_OK(velri_graph_create(&gr), "w4 no-uva ref g");
 
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(go, nullptr, nvk, nvk, nullptr, nullptr, &bo), "w4 no-uva bo");
-        CHECK_OK(velri_b_create(gr, nullptr, nvk, nvk, nullptr, nullptr, &br), "w4 no-uva br");
+        CHECK_OK(velri_b_create(go, nullptr, nvk, nvk, &bo), "w4 no-uva bo");
+        CHECK_OK(velri_b_create(gr, nullptr, nvk, nvk, &br), "w4 no-uva br");
         const size_t xdims[2] = {1U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
@@ -4176,8 +4182,8 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         CHECK_OK(velri_graph_create(&gr), "w4 uva ref g");
 
         velri_builder *bo = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(go, nullptr, vk_dev, vk_dev, nullptr, nullptr, &bo), "w4 uva bo");
-        CHECK_OK(velri_b_create(gr, nullptr, vk_dev, vk_dev, nullptr, nullptr, &br), "w4 uva br");
+        CHECK_OK(velri_b_create(go, nullptr, vk_dev, vk_dev, &bo), "w4 uva bo");
+        CHECK_OK(velri_b_create(gr, nullptr, vk_dev, vk_dev, &br), "w4 uva br");
         const size_t xdims[2] = {1U, dim};
         velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
@@ -4287,9 +4293,9 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         CHECK_OK(velri_graph_create(&gr), "w4 split ref g");
 
         velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(gp, nullptr, host_dev, host_dev, nullptr, nullptr, &bp), "w4 bp");
-        CHECK_OK(velri_b_create(gd, nullptr, vk_dev, vk_dev, nullptr, nullptr, &bd), "w4 bd");
-        CHECK_OK(velri_b_create(gr, nullptr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
+        CHECK_OK(velri_b_create(gp, nullptr, host_dev, host_dev, &bp), "w4 bp");
+        CHECK_OK(velri_b_create(gd, nullptr, vk_dev, vk_dev, &bd), "w4 bd");
+        CHECK_OK(velri_b_create(gr, nullptr, host_dev, host_dev, &br), "w4 br");
 
         const size_t pdims[2] = {4U, dim}, ddims[2] = {1U, dim};
         velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, pdims);
@@ -5140,7 +5146,7 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
         velri_storage_id vsx = add_f32_storage(vg, VELRI_STORAGE_INPUT, dim, vk_dev);
         velri_storage_id vsy = add_f32_storage(vg, VELRI_STORAGE_OUTPUT, dim, vk_dev);
         velri_builder *vb = nullptr;
-        CHECK_OK(velri_b_create(vg, nullptr, vk_dev, vk_dev, nullptr, nullptr, &vb), "w6 hyb vb");
+        CHECK_OK(velri_b_create(vg, nullptr, vk_dev, vk_dev, &vb), "w6 hyb vb");
         velri_tensor vx = {
             .storage_id = vsx,
             .view_id = add_2d_view(vg, vsx, 1U, dim),
@@ -5179,7 +5185,7 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
             csx = add_f32_storage(cg, VELRI_STORAGE_INPUT, dim, cpu_dev);
             csy = add_f32_storage(cg, VELRI_STORAGE_OUTPUT, dim, cpu_dev);
             velri_builder *cb = nullptr;
-            CHECK_OK(velri_b_create(cg, nullptr, cpu_dev, cpu_dev, nullptr, nullptr, &cb), "w6 hyb cb");
+            CHECK_OK(velri_b_create(cg, nullptr, cpu_dev, cpu_dev, &cb), "w6 hyb cb");
             velri_tensor cx = {
                 .storage_id = csx,
                 .view_id = add_2d_view(cg, csx, 1U, dim),

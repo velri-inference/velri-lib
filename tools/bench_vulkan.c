@@ -524,7 +524,7 @@ static void bench_sdpa_case(velri_context *ctx, velri_device_id vk_dev, const ch
     velri_graph *g = nullptr;
     check_ok(velri_graph_create(&g), "sdpa graph");
     velri_builder *b = nullptr;
-    check_ok(velri_b_create(g, nullptr, vk_dev, vk_dev, nullptr, nullptr, &b), "sdpa builder");
+    check_ok(velri_b_create(g, nullptr, vk_dev, vk_dev, &b), "sdpa builder");
 
     const size_t dq[2] = {1U, (size_t)nh * hd};
     const size_t dkv_in[2] = {1U, (size_t)nkvh * hd};
