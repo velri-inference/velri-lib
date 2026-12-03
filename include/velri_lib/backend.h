@@ -223,6 +223,7 @@ typedef struct {
     uint32_t num_outputs;
     velri_view_id inputs[VELRI_OP_MAX_INPUTS];
     velri_view_id outputs[VELRI_OP_MAX_OUTPUTS];
+    bool dynamic_seq;         /* True => axis-0 scales dynamically with seq_len_override */
     union {
         struct {
             uint32_t n_heads;

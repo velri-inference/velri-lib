@@ -902,11 +902,13 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
         }
         if (step->u.op.is_region) {
             const velri_resolved_region *reg = &step->u.op.region;
-            if (reg->kind == VELRI_REGION_SDPA) {
+            if (velri_region_is_dynamic_seq(reg)) {
                 size_t max_t = reg->inputs[0].dims[0];
-                size_t max_ctx = velri_region_sdpa_logical_max_ctx(reg);
                 min_bound(&db->has_dyn_seq, &db->min_dyn_seq_rows, max_t);
-                record_kv_bound(db, true, max_t, max_ctx);
+                if (reg->kind == VELRI_REGION_SDPA) {
+                    size_t max_ctx = velri_region_sdpa_logical_max_ctx(reg);
+                    record_kv_bound(db, true, max_t, max_ctx);
+                }
             }
             continue;
         }

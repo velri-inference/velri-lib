@@ -39,10 +39,12 @@ const velri_op_meta *velri_op_get_meta(velri_op_kind kind) {
 }
 
 bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
-    if (kind == VELRI_REGION_SDPA) {
+    switch (kind) {
+    case VELRI_REGION_SDPA:
         return out_idx == 1U || out_idx == 2U;
+    default:
+        return false;
     }
-    return false;
 }
 
 velri_linear_mode velri_linear_classify(const velri_linear_desc *d) {
@@ -649,14 +651,7 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     }
 }
 
-velri_status velri_region_validate(const velri_resolved_region *reg) {
-    if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
-        reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
-        return VELRI_ERR_INVALID;
-    }
-    if (reg->kind != VELRI_REGION_SDPA) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
+static velri_status validate_region_sdpa(const velri_resolved_region *reg) {
     if (reg->num_inputs != 3U || reg->num_outputs != 3U ||
         !reg->input_present[0] || !reg->input_present[1] || !reg->input_present[2]) {
         return VELRI_ERR_INVALID;
@@ -743,4 +738,17 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         return VELRI_ERR_INVALID;
     }
     return VELRI_OK;
+}
+
+velri_status velri_region_validate(const velri_resolved_region *reg) {
+    if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
+        reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
+        return VELRI_ERR_INVALID;
+    }
+    switch (reg->kind) {
+    case VELRI_REGION_SDPA:
+        return validate_region_sdpa(reg);
+    default:
+        return VELRI_ERR_UNSUPPORTED;
+    }
 }

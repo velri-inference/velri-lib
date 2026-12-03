@@ -42,4 +42,27 @@ static inline velri_op_desc velri_b_int_init_op_desc(velri_op_kind kind, uint32_
     return op;
 }
 
+static inline velri_graph_region velri_b_int_init_region_desc(velri_region_kind kind,
+                                                              velri_node_id first_node,
+                                                              velri_node_id last_node,
+                                                              uint32_t num_inputs,
+                                                              uint32_t num_outputs,
+                                                              bool dynamic_seq) {
+    velri_graph_region reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.kind = kind;
+    reg.first_node = first_node;
+    reg.last_node = last_node;
+    reg.num_inputs = num_inputs;
+    reg.num_outputs = num_outputs;
+    reg.dynamic_seq = dynamic_seq;
+    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) {
+        reg.inputs[i] = VELRI_INVALID_ID;
+    }
+    for (uint32_t o = 0U; o < VELRI_OP_MAX_OUTPUTS; ++o) {
+        reg.outputs[o] = VELRI_INVALID_ID;
+    }
+    return reg;
+}
+
 #endif /* VELRI_GRAPH_BUILDER_INTERNAL_H */

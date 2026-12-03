@@ -189,15 +189,8 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
         return VELRI_TENSOR_NONE;
     }
 
-    velri_graph_region reg;
-    memset(&reg, 0, sizeof(reg));
-    reg.kind = VELRI_REGION_SDPA;
-    reg.first_node = first_node;
-    reg.last_node = last_node;
-    reg.num_inputs = 3U;
-    reg.num_outputs = 3U;
-    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) reg.inputs[i] = VELRI_INVALID_ID;
-    for (uint32_t o = 0U; o < VELRI_OP_MAX_OUTPUTS; ++o) reg.outputs[o] = VELRI_INVALID_ID;
+    velri_graph_region reg = velri_b_int_init_region_desc(VELRI_REGION_SDPA, first_node, last_node,
+                                                          3U, 3U, true);
     reg.inputs[0] = q.view_id;
     reg.inputs[1] = k_in.view_id;
     reg.inputs[2] = v_in.view_id;
