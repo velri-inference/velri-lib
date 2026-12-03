@@ -377,9 +377,10 @@ vk_splitkv_cfg velri_vk_splitkv_config(const velri_backend_device *dev,
     if ((q->storage_id != y->storage_id || q->byte_offset != y->byte_offset) &&
         (offsets & 15U) == 0U && (strides & 3U) == 0U) {
         const uint32_t gqa = reg->raw.attr.sdpa.n_heads / reg->raw.attr.sdpa.n_kv_heads;
+        const bool f16 = (k->dtype == VELRI_DTYPE_F16);
         const uint32_t min_len =
-            (gqa >= 2U && (d_k == 64U || d_k == 128U)) ? VK_SPLITKV_SLICED_GQA_MIN_KV_LEN
-                                                       : VK_SPLITKV_SLICED_MIN_KV_LEN;
+            (gqa >= 2U && (d_k == 64U || (d_k == 128U && f16))) ? VK_SPLITKV_SLICED_GQA_MIN_KV_LEN
+                                                                : VK_SPLITKV_SLICED_MIN_KV_LEN;
         return (vk_splitkv_cfg){min_len, VK_SPLITKV_MODE_SLICED};
     }
     return (d_k == 32U) ? (vk_splitkv_cfg){VK_SPLITKV_MIN_KV_LEN, VK_SPLITKV_MODE_STD}
