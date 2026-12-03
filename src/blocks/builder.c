@@ -249,22 +249,6 @@ bool velri_b_has_manifest(const velri_builder *b) {
     return b && b->manifest != nullptr;
 }
 
-void velri_b_set_custom_linear(velri_builder *b, velri_custom_linear_fn fn, void *user) {
-    if (!b) {
-        return;
-    }
-    b->custom_linear_fn = fn;
-    b->custom_linear_user = user;
-}
-
-void velri_b_set_custom_gather(velri_builder *b, velri_custom_gather_fn fn, void *user) {
-    if (!b) {
-        return;
-    }
-    b->custom_gather_fn = fn;
-    b->custom_gather_user = user;
-}
-
 velri_status velri_b_status(const velri_builder *b) {
     return b ? b->err : VELRI_ERR_INVALID;
 }
@@ -556,24 +540,6 @@ velri_tensor velri_b_embedding(velri_builder *b, velri_tensor table, velri_tenso
     return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
 }
 
-velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_tensor x,
-                                                     velri_dtype w_dtype) {
-    if (!b || b->err != VELRI_OK) {
-        return (velri_projection_input){0};
-    }
-    if (w_dtype == VELRI_DTYPE_I8 && (!x.valid || x.rank != 2U || x.dtype != VELRI_DTYPE_F32)) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return (velri_projection_input){0};
-    }
-    return (velri_projection_input){
-        .values = x,
-        .scale = VELRI_TENSOR_NONE,
-        .f32_values = x,
-        .target_w_dtype = w_dtype,
-        .quantized = false,
-    };
-}
-
 bool velri_b_quantize_row(velri_builder *b, velri_tensor x, velri_tensor *out_q,
                           velri_tensor *out_scale) {
     if (out_q) {
@@ -605,24 +571,6 @@ bool velri_b_quantize_row(velri_builder *b, velri_tensor x, velri_tensor *out_q,
     }
     *out_q = q;
     *out_scale = scale;
-    return true;
-}
-
-bool velri_blocks_materialize_projection_input(velri_builder *b, velri_projection_input *input) {
-    if (!b || b->err != VELRI_OK || !input) {
-        return false;
-    }
-    if (input->target_w_dtype != VELRI_DTYPE_I8 || input->quantized) {
-        return input->values.valid;
-    }
-    velri_tensor q = VELRI_TENSOR_NONE;
-    velri_tensor scale = VELRI_TENSOR_NONE;
-    if (!velri_b_quantize_row(b, input->f32_values, &q, &scale)) {
-        return false;
-    }
-    input->values = q;
-    input->scale = scale;
-    input->quantized = true;
     return true;
 }
 
@@ -666,13 +614,6 @@ velri_tensor velri_b_linear_scaled_into(velri_builder *b, velri_tensor x,
 
     out.is_seq_dynamic = x.is_seq_dynamic;
     return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
-}
-
-velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
-                                      velri_tensor bias_or_none, velri_tensor weight_scale,
-                                      velri_tensor out) {
-    return velri_b_linear_scaled_into(b, input.values, input.scale, w, weight_scale, bias_or_none,
-                                      out);
 }
 
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
@@ -764,67 +705,6 @@ velri_tensor velri_b_custom_op(velri_builder *b, velri_ext_op_id ext_op_id,
 
     out.is_seq_dynamic = dynamic_seq;
     return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
-}
-
-velri_tensor velri_blocks_project(velri_builder *b, velri_projection_input *input,
-                                  const char *prefix, const char *proj_name, velri_dtype w_dtype,
-                                  size_t out_dim, bool has_bias) {
-    if (!b || b->err != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
-    velri_tensor x_in = input ? input->values : VELRI_TENSOR_NONE;
-    if (!input || !x_in.valid || x_in.rank != 2U || out_dim == 0U ||
-        velri_dtype_bytes(w_dtype) == 0U || !proj_name || proj_name[0] == '\0') {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return VELRI_TENSOR_NONE;
-    }
-
-    if (b->custom_linear_fn) {
-        char w_name[VELRI_MANIFEST_NAME_MAX];
-        if (!velri_blocks_format_name(b, w_name, prefix, proj_name, ".weight")) {
-            return VELRI_TENSOR_NONE;
-        }
-        char b_name[VELRI_MANIFEST_NAME_MAX];
-        const char *bias_arg = nullptr;
-        if (has_bias) {
-            if (!velri_blocks_format_name(b, b_name, prefix, proj_name, ".bias")) {
-                return VELRI_TENSOR_NONE;
-            }
-            bias_arg = b_name;
-        }
-        velri_tensor qx = input->f32_values.valid ? input->f32_values : x_in;
-        velri_tensor custom_out = VELRI_TENSOR_NONE;
-        if (b->custom_linear_fn(b, w_name, bias_arg, qx, VELRI_TENSOR_NONE, out_dim, false,
-                                b->custom_linear_user, &custom_out)) {
-            return (b->err == VELRI_OK) ? custom_out : VELRI_TENSOR_NONE;
-        }
-        if (b->err != VELRI_OK) {
-            return VELRI_TENSOR_NONE;
-        }
-    }
-
-    if (!velri_blocks_materialize_projection_input(b, input)) {
-        return VELRI_TENSOR_NONE;
-    }
-    velri_tensor x = input->values;
-    velri_dtype act_dtype = velri_blocks_linear_out_dtype(x.dtype, w_dtype);
-    velri_tensor w = VELRI_TENSOR_NONE;
-    velri_tensor bias = VELRI_TENSOR_NONE;
-    if (!velri_blocks_make_proj_weights(b, prefix, proj_name, w_dtype, act_dtype, out_dim,
-                                        x.dims[1], has_bias, &w, &bias)) {
-        return VELRI_TENSOR_NONE;
-    }
-    velri_tensor scale = velri_blocks_weight_scale(b, prefix, proj_name, ".weight_scale", w);
-    const size_t dims[2] = {x.dims[0], out_dim};
-    velri_tensor out = velri_b_scratch(b, act_dtype, 2U, dims);
-    return velri_blocks_linear_into(b, *input, w, bias, scale, out);
-}
-
-velri_tensor velri_block_linear(velri_builder *b, velri_tensor x, const char *prefix,
-                                const char *proj_name, velri_dtype w_dtype, size_t out_dim,
-                                bool has_bias) {
-    velri_projection_input input = velri_blocks_projection_input(b, x, w_dtype);
-    return velri_blocks_project(b, &input, prefix, proj_name, w_dtype, out_dim, has_bias);
 }
 
 static velri_tensor emit_same_shape_op(velri_builder *b, velri_tensor primary, bool inplace,

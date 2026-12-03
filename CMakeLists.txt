@@ -137,12 +137,6 @@ set(VELRI_SOURCES
     src/graph/regions.c
     src/blocks/builder.c
     src/blocks/manifest.c
-    src/blocks/norm.c
-    src/blocks/embedding.c
-    src/blocks/attention.c
-    src/blocks/mlp.c
-    src/blocks/lm_head.c
-    src/layers/pre_norm.c
     src/plan/planner.c
     src/plan/arenas.c
     src/plan/lowering.c
