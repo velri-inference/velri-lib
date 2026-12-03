@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 
 /*
- * Controllable asynchronous mock backend (Contract v2) for core runtime tests.
+ * Controllable asynchronous mock backend (Contract v4) for core runtime tests.
  * - Exposes one non-host device (`mock_async:0`, isolated device memory).
  * - Supports ONLY `VELRI_OP_VEC_AXPBY` (verifies strict no silent CPU fallback).
  * - Executes work on a real background OS thread with configurable delay,

@@ -8,6 +8,7 @@ import numeric;
 import activations;
 import epilogue;
 import key_iter;
+#include "vk_constants.h"
 
 static const uint kFastWg256 = 256u;
 static const uint kFastWarps8 = 8u;
@@ -27,7 +28,6 @@ groupshared float s_sdpa_m2[8];
 groupshared float s_sdpa_l2[8];
 groupshared float4 s_sdpa_gval[128];     // 2 KiB: GQA-2 4-slice
 groupshared float4 s_sdpa_lval[512];     // 8 KiB: 2-slice, online SDPA & reduce (8 warps up to D=256)
-groupshared float4 s_sdpa_lval2[256];    // 4 KiB: GQA-2 Split-KV SDPA (h1)
 
 // ---- 256-thread (8-warp) & 512-thread (16-warp) meta loaders ----
 float2 publish_and_reduce_meta_8w(float ws, float wm, uint lane, uint wave) {
@@ -503,7 +503,8 @@ void vk_w8_fast_qkv_f32(uniform FastQkvDirectArgs a, uint3 gid : SV_GroupID, uin
 }
 
 // ============================================================================
-// 3. Direct-Push-Constant 1-Barrier SDPA (2-Key Unrolled GQA-2 4-Slice + Aligned Split-KV)
+// 3. Direct-Push-Constant 1-Barrier SDPA (2-Key Unrolled GQA-2 4-Slice + 2-Slice Short
+//    + 64-Split Natural-Exp Pre-Meta Reduce Consuming Canonical Split-KV Partials)
 // ============================================================================
 struct FastSdpaArgs {
     Ptr<float, Access.Read> q;
@@ -512,7 +513,6 @@ struct FastSdpaArgs {
     Ptr<float> out_buf;
     Ptr<float2> meta_out;
     Ptr<uint, Access.Read> step;
-    Ptr<uint, Access.Read> indirect_entry;
     uint n_heads;
     uint gqa_group;
     uint head_dim;
@@ -523,8 +523,8 @@ struct FastSdpaArgs {
     uint max_ctx;
     uint sliding_window;
     uint causal_flags;
-    uint part_stride;
     float scale;
+    uint pad;
 };
 
 void fast_sdpa_gqa2_4slice<let D : uint>(FastSdpaArgs a, uint pair_idx, uint slice,
@@ -688,179 +688,6 @@ void vk_w8_fast_sdpa_short_f32(uniform FastSdpaArgs a, uint3 gid : SV_GroupID, u
     else fast_sdpa_slice_core<256u>(a, h, slice, iter, tid, lane, wave);
 }
 
-// Unified 2-key unrolled Split-KV SDPA core for H=1 (all dims 32..256) and H=2 GQA-2 (D=64/128).
-void fast_sdpa_split_core<let D : uint, let H : uint>(
-    FastSdpaArgs a, uint first_h, uint sp, uint n_splits,
-    DenseRangeIter keys, uint lane, uint wave)
-{
-    static const uint lanes_per_key = (H == 2u || D >= 128u) ? 16u : 8u;
-    static const uint keys_per_wave = 32u / lanes_per_key;
-    static const uint vecs_per_lane = D / (4u * lanes_per_key);
-    static const uint tile_keys = kFastWarps8 * keys_per_wave;
-
-    uint kvh = first_h / a.gqa_group;
-    Ptr<CacheScalar, Access.Read> k_head = a.k_cache + uint64_t(kvh) * a.k_head_stride;
-    Ptr<CacheScalar, Access.Read> v_head = a.v_cache + uint64_t(kvh) * a.v_head_stride;
-
-    uint channel = lane % lanes_per_key;
-    uint ksub = lane / lanes_per_key;
-    uint key_in_wg = wave * keys_per_wave + ksub;
-
-    float4 qv[H][vecs_per_lane], acc[H][vecs_per_lane];
-    float m[H], l[H];
-    [ForceUnroll] for (uint g = 0u; g < H; ++g) {
-        Ptr<float4, Access.Read> qp = Ptr<float4, Access.Read>(a.q + uint64_t(first_h + g) * D);
-        m[g] = kNegInf; l[g] = 0.0f;
-        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-            qv[g][j] = load_a16(qp + channel + j * lanes_per_key);
-            acc[g][j] = float4(0.0f);
-        }
-    }
-
-    float scale_log2 = a.scale * kLog2E;
-    uint total = keys.count();
-    uint t = key_in_wg;
-    for (; t + tile_keys < total; t += 2u * tile_keys) {
-        uint ki0 = keys.key_index(t), ki1 = keys.key_index(t + tile_keys);
-        Ptr<CacheVector, Access.Read> kr0 = Ptr<CacheVector, Access.Read>(k_head + uint64_t(ki0) * a.k_row_stride);
-        Ptr<CacheVector, Access.Read> kr1 = Ptr<CacheVector, Access.Read>(k_head + uint64_t(ki1) * a.k_row_stride);
-        Ptr<CacheVector, Access.Read> vr0 = Ptr<CacheVector, Access.Read>(v_head + uint64_t(ki0) * a.v_row_stride);
-        Ptr<CacheVector, Access.Read> vr1 = Ptr<CacheVector, Access.Read>(v_head + uint64_t(ki1) * a.v_row_stride);
-        float4 k0[vecs_per_lane], k1[vecs_per_lane], v0[vecs_per_lane], v1[vecs_per_lane];
-        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-            uint off = channel + j * lanes_per_key;
-            k0[j] = load_cache4(kr0 + off); k1[j] = load_cache4(kr1 + off);
-            v0[j] = load_cache4(vr0 + off); v1[j] = load_cache4(vr1 + off);
-        }
-        [ForceUnroll] for (uint g = 0u; g < H; ++g) {
-            float d0 = 0.0f, d1 = 0.0f;
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                d0 += dot(qv[g][j], k0[j]);
-                d1 += dot(qv[g][j], k1[j]);
-            }
-            [ForceUnroll] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {
-                d0 += WaveReadLaneAt(d0, lane ^ sh);
-                d1 += WaveReadLaneAt(d1, lane ^ sh);
-            }
-            float alpha, p0, p1;
-            online_softmax_step2(d0, d1, scale_log2, m[g], l[g], alpha, p0, p1);
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                acc[g][j] = fma(float4(p1), v1[j], fma(float4(p0), v0[j], acc[g][j] * alpha));
-            }
-        }
-    }
-    if (t < total) {
-        uint ki = keys.key_index(t);
-        Ptr<CacheVector, Access.Read> kr = Ptr<CacheVector, Access.Read>(k_head + uint64_t(ki) * a.k_row_stride);
-        Ptr<CacheVector, Access.Read> vr = Ptr<CacheVector, Access.Read>(v_head + uint64_t(ki) * a.v_row_stride);
-        float4 kv[vecs_per_lane], vv[vecs_per_lane];
-        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-            uint off = channel + j * lanes_per_key;
-            kv[j] = load_cache4(kr + off);
-            vv[j] = load_cache4(vr + off);
-        }
-        [ForceUnroll] for (uint g = 0u; g < H; ++g) {
-            float d0 = 0.0f;
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) d0 += dot(qv[g][j], kv[j]);
-            [ForceUnroll] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) d0 += WaveReadLaneAt(d0, lane ^ sh);
-            float alpha, p0;
-            online_softmax_step1(d0, scale_log2, m[g], l[g], alpha, p0);
-            [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-                acc[g][j] = fma(float4(p0), vv[j], acc[g][j] * alpha);
-            }
-        }
-    }
-
-    [ForceUnroll] for (uint sh = lanes_per_key; sh < 32u; sh <<= 1u) {
-        [ForceUnroll] for (uint g = 0u; g < H; ++g) warp_merge_lse<vecs_per_lane>(lane, sh, m[g], l[g], acc[g]);
-    }
-    if (lane == 0u) {
-        s_sdpa_m[wave] = m[0]; s_sdpa_l[wave] = l[0];
-        if (H == 2u) { s_sdpa_m2[wave] = m[1]; s_sdpa_l2[wave] = l[1]; }
-    }
-    if (ksub == 0u) {
-        [ForceUnroll] for (uint j = 0u; j < vecs_per_lane; ++j) {
-            uint idx = wave * (D / 4u) + channel + j * lanes_per_key;
-            s_sdpa_lval[idx] = acc[0][j];
-            if (H == 2u) s_sdpa_lval2[idx] = acc[1][j];
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (wave < H) {
-        bool second = (H == 2u) && (wave == 1u);
-        uint h = first_h + wave;
-        float high_all = kNegInf, mass_all = 0.0f;
-        float fw_arr[8];
-        [ForceUnroll] for (uint w = 0u; w < kFastWarps8; ++w) {
-            high_all = max(high_all, second ? s_sdpa_m2[w] : s_sdpa_m[w]);
-        }
-        [ForceUnroll] for (uint w = 0u; w < kFastWarps8; ++w) {
-            float lw = second ? s_sdpa_l2[w] : s_sdpa_l[w];
-            float mw = second ? s_sdpa_m2[w] : s_sdpa_m[w];
-            float fw = (lw == 0.0f) ? 0.0f : exp2(mw - high_all);
-            fw_arr[w] = fw;
-            mass_all += lw * fw;
-        }
-        Ptr<float> dst = a.out_buf + (uint64_t(h) * n_splits + sp) * a.part_stride;
-        if (lane == 0u) { dst[0] = high_all; dst[1] = mass_all; }
-        Ptr<float4> dst4 = Ptr<float4>(dst + 4u);
-        for (uint vi = lane; vi < D / 4u; vi += 32u) {
-            float4 val = float4(0.0f);
-            [ForceUnroll] for (uint w = 0u; w < kFastWarps8; ++w) {
-                float4 sv = second ? s_sdpa_lval2[w * (D / 4u) + vi] : s_sdpa_lval[w * (D / 4u) + vi];
-                val = fma(sv, float4(fw_arr[w]), val);
-            }
-            store_a16(dst4 + vi, val);
-        }
-    }
-}
-
-[shader("compute")] [numthreads(256, 1, 1)]
-void vk_w8_fast_sdpa_f32(uniform FastSdpaArgs a, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint g_heads = a.indirect_entry[11], n_splits = a.indirect_entry[9], sp = gid.y;
-    if (sp >= n_splits) return;
-    DenseRangeIter full_iter = make_dense_range_iter(a.step[2], 0u, 1u, a.max_ctx, a.sliding_window, a.causal_flags);
-    uint total_kv = full_iter.count();
-    uint per_split = (total_kv > 0u) ? (((total_kv - 1u) / n_splits) + 1u) : 0u;
-    uint sp_start = sp * per_split;
-    uint sp_end = min(sp_start + per_split, total_kv);
-    uint sp_len = (sp_start < sp_end) ? (sp_end - sp_start) : 0u;
-    uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
-
-    if (g_heads == 2u) {
-        uint h0 = gid.x * 2u;
-        if (h0 + 1u >= a.n_heads) return;
-        if (sp_len == 0u) {
-            if (gtid.x == 0u) {
-                Ptr<float> d0 = a.out_buf + (uint64_t(h0) * n_splits + sp) * a.part_stride;
-                Ptr<float> d1 = a.out_buf + (uint64_t(h0 + 1u) * n_splits + sp) * a.part_stride;
-                d0[0] = kNegInf; d0[1] = 0.0f; d1[0] = kNegInf; d1[1] = 0.0f;
-            }
-            return;
-        }
-        DenseRangeIter sub = full_iter.sub_range(sp_start, sp_len);
-        if (a.head_dim == 64u) fast_sdpa_split_core<64u, 2u>(a, h0, sp, n_splits, sub, lane, wave);
-        else fast_sdpa_split_core<128u, 2u>(a, h0, sp, n_splits, sub, lane, wave);
-        return;
-    }
-
-    uint h = gid.x;
-    if (h >= a.n_heads) return;
-    if (sp_len == 0u) {
-        if (gtid.x == 0u) {
-            Ptr<float> dst = a.out_buf + (uint64_t(h) * n_splits + sp) * a.part_stride;
-            dst[0] = kNegInf; dst[1] = 0.0f;
-        }
-        return;
-    }
-    DenseRangeIter sub = full_iter.sub_range(sp_start, sp_len);
-    if (a.head_dim == 64u) fast_sdpa_split_core<64u, 1u>(a, h, sp, n_splits, sub, lane, wave);
-    else if (a.head_dim == 128u) fast_sdpa_split_core<128u, 1u>(a, h, sp, n_splits, sub, lane, wave);
-    else if (a.head_dim == 32u) fast_sdpa_split_core<32u, 1u>(a, h, sp, n_splits, sub, lane, wave);
-    else fast_sdpa_split_core<256u, 1u>(a, h, sp, n_splits, sub, lane, wave);
-}
-
 struct FastSdpaReduceArgs {
     Ptr<float, Access.Read> partials;
     Ptr<float> attn_out;
@@ -872,42 +699,56 @@ struct FastSdpaReduceArgs {
     uint pad;
 };
 
+// Coalesced 64-split natural-exp Pre-Meta Reduce consuming canonical Split-KV partials.
+// Each warp accumulates splits `wave, wave+8, ...` with 100%-coalesced LDG.128 across head_dim
+// (all 32 lanes active for WaveReadLaneAt), then wave 0 stores STG.128 attn_out and emits
+// meta_count = n_heads * 2 (<=64 for 0-barrier O-proj meta loads).
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_GroupID) {
     uint h = gid.x;
     if (h >= a.n_heads) return;
-    uint n_splits = a.indirect_entry[9];
+    uint n_splits = min(a.indirect_entry[VELRI_VK_SDPA_IND_SPLITS_WORD], 64u);
     uint lane = WaveGetLaneIndex();
     uint wave = WaveGetWaveIndex();
     Ptr<float, Access.Read> base_p = a.partials + uint64_t(h) * n_splits * a.part_stride;
 
-    float mh = kNegInf, lh = 0.0f;
+    float mh0 = kNegInf, lh0 = 0.0f;
+    float mh1 = kNegInf, lh1 = 0.0f;
     if (lane < n_splits) {
         Ptr<float, Access.Read> sp = base_p + uint64_t(lane) * a.part_stride;
-        lh = sp[1];
-        mh = (lh > 0.0f) ? sp[0] : kNegInf;
+        lh0 = sp[1];
+        mh0 = (lh0 > 0.0f) ? sp[0] : kNegInf;
     }
-    float max_m = WaveActiveMax(mh);
-    float w_sp = (lh > 0.0f) ? exp2(mh - max_m) : 0.0f;
-    float total_l = WaveActiveSum(lh * w_sp);
+    if (n_splits > 32u && (lane + 32u) < n_splits) {
+        Ptr<float, Access.Read> sp = base_p + uint64_t(lane + 32u) * a.part_stride;
+        lh1 = sp[1];
+        mh1 = (lh1 > 0.0f) ? sp[0] : kNegInf;
+    }
+    float max_m = WaveActiveMax(max(mh0, mh1));
+    bool valid_max = !is_neg_inf(max_m);
+    float w0 = (lh0 > 0.0f && valid_max) ? exp2((mh0 - max_m) * kLog2E) : 0.0f;
+    float w1 = (lh1 > 0.0f && valid_max) ? exp2((mh1 - max_m) * kLog2E) : 0.0f;
+    float total_l = WaveActiveSum(lh0 * w0 + lh1 * w1);
     float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
-    float my_w = (lane < n_splits) ? (w_sp * inv_l) : 0.0f;
+    float rw0 = w0 * inv_l;
+    float rw1 = w1 * inv_l;
 
     uint d4 = a.head_dim >> 2u;
-    uint r_warps = (d4 <= 64u) ? kFastWarps8 : 4u;
-    if (wave < r_warps) {
-        for (uint vi = lane; vi < d4; vi += 32u) {
-            float4 acc = float4(0.0f);
-            for (uint s = wave; s < n_splits; s += r_warps) {
-                float ws = WaveReadLaneAt(my_w, s);
-                if (ws > 0.0f) {
-                    Ptr<float4, Access.Read> p4 = Ptr<float4, Access.Read>(
-                        base_p + uint64_t(s) * a.part_stride + 4u);
-                    acc = fma(load_a16(p4 + vi), float4(ws), acc);
-                }
+    uint active_warps = min(n_splits, kFastWarps8);
+    if (wave < active_warps) {
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        for (uint s = wave; s < n_splits; s += kFastWarps8) {
+            float ws = (s < 32u) ? WaveReadLaneAt(rw0, s) : WaveReadLaneAt(rw1, s - 32u);
+            if (ws > 0.0f) {
+                Ptr<float4, Access.Read> p4 = Ptr<float4, Access.Read>(
+                    base_p + uint64_t(s) * a.part_stride + 4u);
+                if (lane < d4) acc0 = fma(load_a16(p4 + lane), float4(ws), acc0);
+                if (lane + 32u < d4) acc1 = fma(load_a16(p4 + lane + 32u), float4(ws), acc1);
             }
-            s_sdpa_lval[wave * d4 + vi] = acc;
         }
+        if (lane < d4) s_sdpa_lval[wave * d4 + lane] = acc0;
+        if (lane + 32u < d4) s_sdpa_lval[wave * d4 + lane + 32u] = acc1;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -916,7 +757,7 @@ void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_Gro
         float local_amax = 0.0f;
         for (uint vi = lane; vi < d4; vi += 32u) {
             float4 acc = float4(0.0f);
-            for (uint w = 0u; w < r_warps; ++w) acc += s_sdpa_lval[w * d4 + vi];
+            for (uint w = 0u; w < active_warps; ++w) acc += s_sdpa_lval[w * d4 + vi];
             store_a16(dst4 + vi, acc);
             local_amax = max(local_amax, max4(abs(acc)));
         }

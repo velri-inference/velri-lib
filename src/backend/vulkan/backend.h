@@ -5,8 +5,14 @@
 #define VK_NO_PROTOTYPES
 #endif
 
-#include "core_internal.h"
+#include "../../math/slang/math_constants.h"
+#include "os.h"
+#include "velri_lib/backend_util.h"
+#include "velri_lib/backend_vulkan_ext.h"
+#include "velri_vk_pipelines.h"
+#include "vk_constants.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -32,8 +38,7 @@ enum {
     VK_MAX_PC_BYTES               = 128U,
     VK_MAX_DISPATCH_STAGES        = 4U,
     VK_MIN_BUF_ALIGN_BYTES        = 16U,
-    VK_GEMM_F32_SMEM_BYTES        = 2U * 2U * 8U * 33U * 16U, /* 16896 B */
-    VK_COOPMAT_128_SMEM_BYTES     = 2U * 128U * 5U * 16U,     /* 20480 B */
+    VK_ATTN_FAST_HEAD_DIM         = VELRI_MATH_ATTN_FAST_HEAD_DIM,
     VK_DEFAULT_TARGET_WGS         = 140U,
     VK_SHORT_GEMM_TARGET_WGS      = 512U,
     VK_MIXED_GEMM_MIN_ROWS        = 64U,
@@ -42,9 +47,13 @@ enum {
     VK_SPLITKV_MIN_KV_LEN         = 256U,
     VK_SPLITKV_TILE_MIN_KV_LEN    = 128U,
     VK_SPLITKV_SLICED_MIN_KV_LEN  = 257U,
+    VK_SPLITKV_SLICED_GQA_MIN_KV_LEN = 512U,
     VK_SPLITKV_MAX_SPLITS         = 64U,
-    VK_SDPA_INDIRECT_ENTRY_UINTS  = 12U,
-    VK_SDPA_INDIRECT_ENTRY_BYTES  = 48U,
+    VK_SDPA_INDIRECT_SPLIT_BYTES  = VELRI_VK_SDPA_IND_SPLIT_UINTS * 4U,
+    VK_SDPA_INDIRECT_REDUCE_BYTES = VELRI_VK_SDPA_IND_REDUCE_UINTS * 4U,
+    VK_SDPA_INDIRECT_SINGLE_BYTES = VELRI_VK_SDPA_IND_SINGLE_UINTS * 4U,
+    VK_SDPA_INDIRECT_ENTRY_UINTS  = VELRI_VK_SDPA_IND_ENTRY_UINTS,
+    VK_SDPA_INDIRECT_ENTRY_BYTES  = VELRI_VK_SDPA_IND_ENTRY_UINTS * 4U,
     VK_ARGMAX_MAX_STAGE0_WGS      = 256U,
     VK_ARG_BUF_INIT_BYTES         = 64U * 1024U,
     VK_STEP_SLAB_SLOTS            = 1024U, /* 64 KiB shared host-BDA slab = 1024 captured batches */
@@ -54,6 +63,10 @@ enum {
     VK_SUBALLOC_HOST_BLOCK_BYTES  = 8U * 1024U * 1024U,
     VK_SUBALLOC_BAR_BLOCK_BYTES   = 4U * 1024U * 1024U
 };
+
+static inline bool vk_attn_is_wide(uint32_t dk, uint32_t dv) {
+    return dk > VK_ATTN_FAST_HEAD_DIM || dv > VK_ATTN_FAST_HEAD_DIM;
+}
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
 
@@ -66,152 +79,22 @@ typedef struct {
 } vk_gpu_step_params;
 static_assert(sizeof(vk_gpu_step_params) == 64, "vk_gpu_step_params size mismatch");
 
-/* ---- Capability Bitmask & Single-Source Pipeline Table ---- */
+/* ---- Capability Bitmask & Generated Single-Source Pipeline Enum ---- */
 
 enum {
     VK_CAP_NONE          = 0U,
     VK_CAP_INT16         = 1U << 0,
     VK_CAP_F16_I8        = 1U << 1,
     VK_CAP_INT_DOT       = 1U << 2,
-    VK_CAP_F32_GEMM      = 1U << 3,
-    VK_CAP_BF16_EXT      = 1U << 4,
-    VK_CAP_CM_F16        = 1U << 5,
-    VK_CAP_CM_BF16       = 1U << 6,
-    VK_CAP_CM_I8         = 1U << 7,
-    VK_CAP_F16_KV        = 1U << 8,
-    VK_CAP_SHARED_32K    = 1U << 9,
-    VK_CAP_NV_ATTENTION  = 1U << 10,
-    VK_CAP_SHARED_48K    = 1U << 11,
-    VK_CAP_SUBGROUP_VOTE = 1U << 12,
-    VK_CAP_NV_SM_BUILTINS = 1U << 13
+    VK_CAP_CM_F16        = 1U << 3,
+    VK_CAP_CM_BF16       = 1U << 4,
+    VK_CAP_CM_I8         = 1U << 5,
+    VK_CAP_F16_KV        = 1U << 6,
+    VK_CAP_SHARED_32K    = 1U << 7,
+    VK_CAP_NV_ATTENTION  = 1U << 8,
+    VK_CAP_SHARED_48K    = 1U << 9,
+    VK_CAP_SUBGROUP_VOTE = 1U << 10
 };
-
-/* X(ENUM_SUFFIX, spv_suffix, req_caps) — single source for PIPE_* enum and k_pipes[] table. */
-#define VK_PIPELINES(X)                                                                           \
-    X(RMSNORM_F32,                   rmsnorm_f32,                   VK_CAP_NONE)                  \
-    X(RMSNORM_BF16,                  rmsnorm_bf16,                  VK_CAP_INT16)                 \
-    X(RMSNORM_F16,                   rmsnorm_f16,                   VK_CAP_F16_I8)                \
-    X(FUSED_ADD_RMSNORM_F32,         fused_add_rmsnorm_f32,         VK_CAP_NONE)                  \
-    X(LAYERNORM_F32,                 layernorm_f32,                 VK_CAP_NONE)                  \
-    X(ROPE_F32,                      rope_f32,                      VK_CAP_NONE)                  \
-    X(ROPE_BF16,                     rope_bf16,                     VK_CAP_INT16)                 \
-    X(ACT_SILU_F32,                  activation_silu_f32,           VK_CAP_NONE)                  \
-    X(ACT_GELU_F32,                  activation_gelu_f32,           VK_CAP_NONE)                  \
-    X(ACT_GELU_EXACT_F32,            activation_gelu_exact_f32,     VK_CAP_NONE)                  \
-    X(ACT_RELU_F32,                  activation_relu_f32,           VK_CAP_NONE)                  \
-    X(ACT_RELU2_F32,                 activation_relu2_f32,          VK_CAP_NONE)                  \
-    X(ACT_IDENTITY_F32,              activation_identity_f32,       VK_CAP_NONE)                  \
-    X(GATED_SILU_F32,                gated_silu_f32,                VK_CAP_NONE)                  \
-    X(GATED_GELU_F32,                gated_gelu_f32,                VK_CAP_NONE)                  \
-    X(VEC_AXPBY_F32,                 vec_axpby_f32,                 VK_CAP_NONE)                  \
-    X(VEC_MUL_F32,                   vec_mul_f32,                   VK_CAP_NONE)                  \
-    X(MASK_F32,                      mask_f32,                      VK_CAP_NONE)                  \
-    X(SOFTMAX_F32,                   softmax_f32,                   VK_CAP_NONE)                  \
-    X(FWHT_F32,                      fwht_f32,                      VK_CAP_F16_I8)                \
-    X(ORTHO_DCT_FWHT_F32,            ortho_dct_fwht_f32,            VK_CAP_F16_I8)                \
-    X(ORTHO_HADAMARD_STRIDED_F32,    ortho_hadamard_strided_f32,    VK_CAP_F16_I8)                \
-    X(QUANTIZE_ROW_F32_I8,           quantize_row_f32_i8,           VK_CAP_F16_I8)                \
-    X(ARGMAX_F32,                    argmax_f32,                    VK_CAP_NONE)                  \
-    X(RMS_QUANT,                     rms_quant,                     VK_CAP_F16_I8)                \
-    X(ADD_RMS_QUANT,                 add_rms_quant,                 VK_CAP_F16_I8)                \
-    X(GATED_SILU_QUANT,              gated_silu_quant,              VK_CAP_F16_I8)                \
-    X(PREFILL_ROPE_KV_F32,           prefill_rope_kv_f32,           VK_CAP_NONE)                  \
-    X(PREFILL_ROPE_KV_F16KV,         prefill_rope_kv_f16kv,         VK_CAP_F16_KV)                \
-    X(GEMV_F32,                      gemv_f32,                      VK_CAP_NONE)                  \
-    X(RMS_QKV_F32,                   rms_qkv_f32,                   VK_CAP_NONE)                  \
-    X(RMS_QKV_F16KV,                 rms_qkv_f16kv,                 VK_CAP_F16_KV)                \
-    X(RMS_GATED_GEMV_F32,            rms_gated_gemv_f32,            VK_CAP_NONE)                  \
-    X(GEMV_F16,                      gemv_f16,                      VK_CAP_F16_I8)                \
-    X(GEMV_BF16,                     gemv_bf16,                     VK_CAP_INT16)                 \
-    X(GEMV_F32X_F16W,                gemv_f32x_f16w,                VK_CAP_F16_KV)                \
-    X(GEMV_F32X_BF16W,               gemv_f32x_bf16w,               VK_CAP_INT16)                 \
-    X(GEMV_W8A8,                     gemv_w8a8,                     VK_CAP_F16_I8 | VK_CAP_INT_DOT) \
-    X(GEMM_F32,                      gemm_f32,                      VK_CAP_F32_GEMM | VK_CAP_SHARED_32K) \
-    X(GEMM_F32_128x256,              gemm_f32_128x256,              VK_CAP_F32_GEMM | VK_CAP_SHARED_32K) \
-    X(GEMM_SHORT_F32,                gemm_short_f32,                VK_CAP_F32_GEMM)              \
-    X(GEMV_ROWS_F32,                 gemv_rows_f32,                 VK_CAP_NONE)                  \
-    X(SPLITK_REDUCE,                 splitk_reduce,                 VK_CAP_NONE)                  \
-    X(SPLITK_REDUCE_W8A8,            splitk_reduce_w8a8,            VK_CAP_NONE)                  \
-    X(GEMM_COOPMAT_F16,              gemm_coopmat_f16,              VK_CAP_CM_F16)                \
-    X(GEMM_COOPMAT_BF16,             gemm_coopmat_bf16,             VK_CAP_CM_BF16)               \
-    X(GEMM_COOPMAT_W8A8,             gemm_coopmat_w8a8,             VK_CAP_CM_I8)                 \
-    X(GEMM_COOPMAT_W8A8_128_K128,    gemm_coopmat_w8a8_128_k128,    VK_CAP_CM_I8 | VK_CAP_SHARED_48K) \
-    X(GEMM_COOPMAT_F16_64,           gemm_coopmat_f16_64,           VK_CAP_CM_F16)                \
-    X(GEMM_F32_AS_F16,               gemm_f32_as_f16,               VK_CAP_CM_F16)                \
-    X(GEMM_F32X_F16W,                gemm_f32x_f16w,                VK_CAP_CM_F16)                \
-    X(GEMM_F32X_F16W_128,            gemm_f32x_f16w_128,            VK_CAP_CM_F16)                \
-    X(GEMM_F32X_BF16W,               gemm_f32x_bf16w,               VK_CAP_CM_BF16)               \
-    X(GEMM_F32X_BF16W_128,           gemm_f32x_bf16w_128,           VK_CAP_CM_BF16)               \
-    X(GEMM_COOPMAT_BF16_64,          gemm_coopmat_bf16_64,          VK_CAP_CM_BF16)               \
-    X(GEMM_COOPMAT_W8A8_64,          gemm_coopmat_w8a8_64,          VK_CAP_CM_I8)                 \
-    X(GEMM_COOPMAT_W8A8_64_K128,     gemm_coopmat_w8a8_64_k128,     VK_CAP_CM_I8)                 \
-    X(GEMM_COOPMAT_W8A8_128x64,      gemm_coopmat_w8a8_128x64,      VK_CAP_CM_I8 | VK_CAP_SHARED_32K) \
-    X(GEMM_COOPMAT_W8A8_MULTI,       gemm_coopmat_w8a8_multi,       VK_CAP_CM_I8)                 \
-    X(GEMM_COOPMAT_W8A8_MULTI_K128,  gemm_coopmat_w8a8_multi_k128,  VK_CAP_CM_I8 | VK_CAP_SHARED_48K) \
-    X(GEMM_COOPMAT_W8A8_MULTI_64_K128, gemm_coopmat_w8a8_multi_64_k128, VK_CAP_CM_I8)             \
-    X(GEMM_SHORT_W8A8,               gemm_short_w8a8,               VK_CAP_CM_I8)                 \
-    X(EMBEDDING_F32,                 embedding_f32,                 VK_CAP_NONE)                  \
-    X(EMBEDDING_F16_F32,             embedding_f16_f32,             VK_CAP_F16_KV)                \
-    X(EMBEDDING_BF16_F32,            embedding_bf16_f32,            VK_CAP_INT16)                 \
-    X(COPY_LAST_ROW_F32,             copy_last_row_f32,             VK_CAP_NONE)                  \
-    X(KV_APPEND_F32,                 kv_append_f32,                 VK_CAP_NONE)                  \
-    X(KV_APPEND_F16KV,               kv_append_f16kv,               VK_CAP_F16_KV)                \
-    X(ATTENTION_DECODE_F32,          attention_decode_f32,          VK_CAP_NONE)                  \
-    X(ATTENTION_DECODE_F16KV,        attention_decode_f16kv,        VK_CAP_F16_KV)                \
-    X(ATTENTION_PREFILL_F32,         attention_prefill_f32,         VK_CAP_NONE)                  \
-    X(ATTENTION_PREFILL_F16KV,       attention_prefill_f16kv,       VK_CAP_F16_KV)                \
-    X(FLASH_ATTENTION_F32,           flash_attention_f32,           VK_CAP_NONE)                  \
-    X(FLASH_ATTENTION_F16KV,         flash_attention_f16kv,         VK_CAP_F16_KV)                \
-    X(PREFILL_FA2_D64_F32,           prefill_fa2_d64_f32,           VK_CAP_CM_F16 | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D64_F16KV,         prefill_fa2_d64_f16kv,         VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D64_COMP_F16KV,    prefill_fa2_d64_comp_f16kv,    VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D128_F32,          prefill_fa2_d128_f32,          VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D128_F16KV,        prefill_fa2_d128_f16kv,        VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D128_COMP_F16KV,   prefill_fa2_d128_comp_f16kv,   VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D256_F32,          prefill_fa2_d256_f32,          VK_CAP_CM_F16 | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D256_F16KV,        prefill_fa2_d256_f16kv,        VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_FA2_D256_COMP_F16KV,   prefill_fa2_d256_comp_f16kv,   VK_CAP_CM_F16 | VK_CAP_F16_KV | VK_CAP_SHARED_32K | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D64_F32_COMP,       prefill_nv_d64_f32_comp,       VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D64_F32_FAST,       prefill_nv_d64_f32_fast,       VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D64_F16KV_COMP,     prefill_nv_d64_f16kv_comp,     VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D64_F16KV_FAST,     prefill_nv_d64_f16kv_fast,     VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D128_F32_COMP,      prefill_nv_d128_f32_comp,      VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D128_F32_FAST,      prefill_nv_d128_f32_fast,      VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D128_F16KV_COMP,    prefill_nv_d128_f16kv_comp,    VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D128_F16KV_FAST,    prefill_nv_d128_f16kv_fast,    VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D256_F32_COMP,      prefill_nv_d256_f32_comp,      VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D256_F32_FAST,      prefill_nv_d256_f32_fast,      VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D256_F16KV_COMP,    prefill_nv_d256_f16kv_comp,    VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(PREFILL_NV_D256_F16KV_FAST,    prefill_nv_d256_f16kv_fast,    VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE) \
-    X(ATTENTION_WIDE_F32,            attention_wide_f32,            VK_CAP_NONE)                  \
-    X(ATTENTION_WIDE_F16KV,          attention_wide_f16kv,          VK_CAP_F16_KV)                \
-    X(ATTENTION_SPLITKV_F32,         attention_splitkv_f32,         VK_CAP_NONE)                  \
-    X(ATTENTION_SPLITKV_F16KV,       attention_splitkv_f16kv,       VK_CAP_F16_KV)                \
-    X(ATTENTION_SPLITKV_REDUCE_F32,  attention_splitkv_reduce_f32,  VK_CAP_NONE)                  \
-    X(ATTENTION_GROUPED_F16KV,       attention_grouped_f16kv,       VK_CAP_F16_KV)                \
-    X(ATTENTION_PAGED_F32,           attention_paged_f32,           VK_CAP_NONE)                  \
-    X(ATTENTION_PAGED_F16KV,         attention_paged_f16kv,         VK_CAP_F16_KV)                \
-    X(SDPA_INDIRECT_SETUP,           sdpa_indirect_setup,           VK_CAP_NONE)                  \
-    X(BATCHED_LINEAR_NT_F32,         batched_linear_nt_f32,         VK_CAP_NONE)                  \
-    X(BATCHED_LINEAR_NN_F32,         batched_linear_nn_f32,         VK_CAP_NONE)                  \
-    X(BMM_SEQ_NT_F32,                bmm_seq_nt_f32,                VK_CAP_NONE)                  \
-    X(BMM_SEQ_NT_F16KV,              bmm_seq_nt_f16kv,              VK_CAP_F16_KV)                \
-    X(BMM_SEQ_NN_F32,                bmm_seq_nn_f32,                VK_CAP_NONE)                  \
-    X(BMM_SEQ_NN_F16KV,              bmm_seq_nn_f16kv,              VK_CAP_F16_KV)                \
-    X(W8_FAST_EMBED,                 w8_fast_embed,                 VK_CAP_NONE)                  \
-    X(W8_FAST_PREMETA_RMS_QUANT,     w8_fast_premeta_rms_quant,     VK_CAP_F16_I8)                \
-    X(W8_FAST_QKV_F32,               w8_fast_qkv_f32,               VK_CAP_F16_I8 | VK_CAP_INT_DOT) \
-    X(W8_FAST_QKV_F16KV,             w8_fast_qkv_f16kv,             VK_CAP_F16_I8 | VK_CAP_INT_DOT | VK_CAP_F16_KV) \
-    X(W8_FAST_SDPA_GQA2_F32,         w8_fast_sdpa_gqa2_f32,         VK_CAP_NONE)                  \
-    X(W8_FAST_SDPA_GQA2_F16KV,       w8_fast_sdpa_gqa2_f16kv,       VK_CAP_F16_KV)                \
-    X(W8_FAST_SDPA_SHORT_F32,        w8_fast_sdpa_short_f32,        VK_CAP_NONE)                  \
-    X(W8_FAST_SDPA_SHORT_F16KV,      w8_fast_sdpa_short_f16kv,      VK_CAP_F16_KV)                \
-    X(W8_FAST_SDPA_F32,              w8_fast_sdpa_f32,              VK_CAP_NONE)                  \
-    X(W8_FAST_SDPA_F16KV,            w8_fast_sdpa_f16kv,            VK_CAP_F16_KV)                \
-    X(W8_FAST_SDPA_REDUCE_F32,       w8_fast_sdpa_reduce_f32,       VK_CAP_NONE)                  \
-    X(W8_FAST_GEMV_RES_S,            w8_fast_gemv_res_s,            VK_CAP_F16_I8 | VK_CAP_INT_DOT) \
-    X(W8_FAST_GEMV_RES,              w8_fast_gemv_res,              VK_CAP_F16_I8 | VK_CAP_INT_DOT) \
-    X(W8_FAST_GATED,                 w8_fast_gated,                 VK_CAP_F16_I8 | VK_CAP_INT_DOT)
 
 enum {
 #define VK_PIPE_ENUM(NAME, SPV, CAPS) PIPE_##NAME,
@@ -242,7 +125,6 @@ enum {
     X(vkResetCommandBuffer)                          \
     X(vkBeginCommandBuffer)                          \
     X(vkEndCommandBuffer)                            \
-    X(vkQueueSubmit)                                 \
     X(vkQueueWaitIdle)                               \
     X(vkCreateFence)                                 \
     X(vkDestroyFence)                                \
@@ -251,7 +133,6 @@ enum {
     X(vkCreateSemaphore)                             \
     X(vkDestroySemaphore)                            \
     X(vkWaitSemaphores)                              \
-    X(vkGetSemaphoreCounterValue)                    \
     X(vkQueueSubmit2)                                \
     X(vkCreateBuffer)                                \
     X(vkDestroyBuffer)                               \
@@ -319,6 +200,7 @@ typedef struct {
     vk_mem_block *sub_block;
     size_t sub_offset;
     size_t sub_size;
+    uint64_t last_upload_timeline; /* Target xfer_timeline of last async upload referencing this buffer (0 = none). */
     bool is_shared_host;   /* True => HOST_VISIBLE | HOST_COHERENT (+ CACHED) BDA shared with CPU. */
     bool is_imported_host; /* True => imported via VK_EXT_external_memory_host (skip vkUnmapMemory). */
 } vk_buf;
@@ -349,6 +231,8 @@ typedef struct {
     VkBuffer indirect_buf;
     VkDeviceSize indirect_offset;
     bool is_indirect;
+    bool no_barrier_before;      /* Skip intra-item compute barrier before this stage (e.g. mutually exclusive indirect dispatches). */
+    bool indirect_barrier_after; /* Emit COMPUTE -> DRAW_INDIRECT|COMPUTE barrier after this stage (e.g. vk_sdpa_indirect_setup). */
     uint32_t pc_size;
     alignas(8) uint8_t pc[VK_MAX_PC_BYTES];
 } vk_dispatch_stage;
@@ -362,6 +246,8 @@ static inline void set_dispatch_stage(vk_dispatch_stage *st, VkPipeline pipe, co
     st->indirect_buf = VK_NULL_HANDLE;
     st->indirect_offset = 0U;
     st->is_indirect = false;
+    st->no_barrier_before = false;
+    st->indirect_barrier_after = false;
     st->pc_size = (uint32_t)pc_size;
     memcpy(st->pc, pc, pc_size);
 }
@@ -377,6 +263,8 @@ static inline void set_indirect_dispatch_stage(vk_dispatch_stage *st, VkPipeline
     st->indirect_buf = indirect_buf;
     st->indirect_offset = indirect_offset;
     st->is_indirect = true;
+    st->no_barrier_before = false;
+    st->indirect_barrier_after = false;
     st->pc_size = (uint32_t)pc_size;
     memcpy(st->pc, pc, pc_size);
 }
@@ -441,6 +329,7 @@ struct velri_prepared_op {
     int alt_pipe_id;                   /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
     int reduce_pipe_id;                /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
     int stage2_decode_pipe_id;         /* SDPA: stage 2 decode/wide pipeline */
+    velri_linear_mode linear_mode;     /* LINEAR: classified mode for unified CoopMat tile selection */
     bool short_w8a8;
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
@@ -450,6 +339,8 @@ struct velri_prepared_op {
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;
     size_t splitk_bytes;
+    size_t arg_slab_bytes;             /* Worst-case per-op contribution to batch arg slab. */
+    size_t paged_arg_bytes;            /* Worst-case single-batch paged metadata bytes (SDPA). */
 };
 
 typedef struct {
@@ -507,6 +398,7 @@ struct velri_backend_device {
     uint32_t max_wg_count[3];
     uint32_t max_wg_size_x;
     uint32_t max_wg_invocations;
+    uint32_t max_shared_mem_bytes;
     uint32_t max_memory_alloc_count;
     uint32_t live_vk_allocs;
     uint32_t caps_mask;
@@ -530,7 +422,7 @@ struct velri_backend_device {
     size_t pipe_cache_saved_bytes;
     uint64_t pipe_cache_saved_hash;
     bool pipe_cache_dirty;
-    VkPipeline pipes[PIPE_COUNT];
+    _Atomic(VkPipeline) pipes[PIPE_COUNT];
     vk_ext_pipe_entry *ext_pipes;
     uint32_t num_ext_pipes;
     uint32_t cap_ext_pipes;
@@ -574,13 +466,13 @@ struct velri_backend_device {
     /* Shared host-BDA slab pool for captured-graph `vk_gpu_step_params`. */
     vk_step_slab *step_slabs;
     uint32_t live_prepared_ops;
+    size_t prepared_arg_slab_bytes;
+    size_t prepared_paged_arg_bytes;
 
     /* Backend-private options parsed from `backends.vulkan.*`. */
     bool allow_f16_matmul;
     bool allow_f16_attention_matmul;
     bool enable_uva;
-    bool ext_external_memory_host;
-    size_t min_host_ptr_align;
     vk_probed_feats features;
 };
 
@@ -800,6 +692,7 @@ velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *hos
                                       size_t *out_base_offset);
 velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
 uint64_t velri_vk_query_alloc_count(const velri_backend_device *dev);
+void velri_vk_note_host_alloc(void);
 
 /* lowering.c */
 typedef struct {
@@ -858,27 +751,17 @@ bool velri_vk_parse_axpby_add_inplace(const velri_submit_item *it, bool allow_co
                                       vk_axpby_info *out);
 bool velri_vk_parse_half_rope_f32(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
                                   bool require_inplace, vk_rope_info *out);
-void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
-                                    const velri_lifetime_step *steps, uint32_t num_steps,
-                                    uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
-uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
-                                 uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
-                                 vk_encoded_dispatch *out);
+typedef enum {
+    VK_SPLITKV_MODE_STD    = 0,
+    VK_SPLITKV_MODE_TILE   = 1,
+    VK_SPLITKV_MODE_SLICED = 2
+} vk_splitkv_mode;
 
-/* pipeline.c */
-VkPipeline velri_vk_get_pipe(velri_backend_device *dev, int id);
-void velri_vk_precompile_pipes(velri_backend_device *dev, const int *ids, size_t count);
-VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spirv_shader *sh);
-void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spirv_caps *out);
-bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *out_part_stride,
-                            size_t *out_bytes);
-uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
-                                 uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
-bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
-                               uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
-bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
-                             uint32_t *out_part_stride, size_t *out_bytes);
-uint32_t velri_vk_splitkv_min_len(const velri_backend_device *dev, const velri_resolved_region *reg);
+typedef struct {
+    uint32_t min_len;
+    vk_splitkv_mode mode;
+} vk_splitkv_cfg;
+
 /* Each group stays within the Q heads sharing one KV head. */
 static inline uint32_t velri_vk_decode_group_size(uint32_t queries_per_kv, uint32_t d_k) {
     if (d_k == 256U) {
@@ -891,9 +774,127 @@ static inline uint32_t velri_vk_decode_group_size(uint32_t queries_per_kv, uint3
     }
     return 1U;
 }
+
+typedef struct {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t d_v;
+    uint32_t min_len;
+    vk_splitkv_mode mode;
+    uint32_t split_limit;
+    uint32_t group_heads;
+    uint32_t target_wgs;
+    uint32_t keys_per_split;
+    uint32_t max_splits_cap;
+    uint32_t part_stride;
+    size_t max_bytes;
+} vk_splitkv_policy;
+
+typedef struct {
+    uint64_t in_norm_w, post_norm_w;
+    uint64_t qw, kw, vw, ow;
+    uint64_t q_scale, k_scale, v_scale, o_scale;
+    uint64_t q_bias, k_bias, v_bias, o_bias;
+    uint64_t gate_w, up_w, down_w;
+    uint64_t gate_scale, up_scale, down_scale;
+    uint64_t gate_bias, up_bias, down_bias;
+    uint64_t q_buf, attn_out, mlp_buf;
+    uint64_t k_cache, v_cache;
+    uint64_t cos_tbl, sin_tbl;
+    uint32_t k_head_stride, k_row_stride;
+    uint32_t v_head_stride, v_row_stride;
+    uint32_t sliding_window, causal_flags, layer_flags, max_ctx;
+    float clamp_limit, in_eps, post_eps, attn_scale;
+    vk_splitkv_policy splitkv_pol;
+    uint32_t max_splits;
+} vk_fast_w8_layer_info;
+
+typedef struct {
+    uint64_t token_ids, embed_w, x;
+    uint64_t final_norm_w, lm_head_w, lm_head_scale, lm_head_bias, logits;
+    uint32_t dim, q_dim, kv_dim, ff, vocab_size;
+    uint32_t n_heads, n_kv_heads, head_dim, half_rot_dim;
+    uint32_t embed_dtype, embed_stride, model_flags, lm_head_stride16;
+    float final_eps, embed_scale;
+} vk_fast_w8_model_info;
+
+typedef struct {
+    vk_fast_w8_model_info md;
+    vk_fast_w8_layer_info *layers; /* Caller frees via free() when match returns true. */
+    uint32_t n_layers;
+    uint32_t qkv_gx, o_gx, d_gx, g_gx, lm_gx;
+    size_t meta_slot_bytes;
+    size_t xi8_bytes;
+    size_t fast_buf_bytes;
+    size_t arg_slab_bytes;
+    size_t max_skv_bytes;
+    uint32_t long_kv_min;
+    bool kv_is_f16;
+    bool use_private_x;
+    bool use_gqa2_4slice;
+    bool any_split_sdpa;
+} vk_fast_w8_match;
+
+typedef struct {
+    const vk_fast_w8_match *match;
+    uint64_t step_bda;
+    uint64_t fast_meta_bda;
+    uint64_t splitkv_bda;
+    uint64_t layer_desc_bda;
+    VkBuffer indirect_buf;
+    uint64_t indirect_bda;
+    uint64_t qkv_ep_base_bda;
+    size_t qkv_ep_stride;
+    bool is_long;
+} vk_fast_w8_emit_ctx;
+
+bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
+                                     const velri_submit_item *items, uint32_t count,
+                                     vk_fast_w8_match *out);
+bool velri_vk_write_fast_w8_ep_slabs(const vk_fast_w8_match *wm, uint64_t step_bda,
+                                     vk_arg_writer *args_w, uint64_t *out_base_bda,
+                                     size_t *out_stride);
+void velri_vk_fill_fast_w8_layer_descs(const vk_fast_w8_match *wm, void *out_descs);
+velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
+                                            const vk_fast_w8_emit_ctx *emit,
+                                            vk_encoded_dispatch *out_enc, uint32_t out_cap,
+                                            uint32_t *out_num_enc);
+void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
+                                    const velri_lifetime_step *steps, uint32_t num_steps,
+                                    uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
+uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
+                                 uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
+                                 vk_encoded_dispatch *out);
+
+/* pipeline.c */
+static inline VkPipeline velri_vk_load_pipe(const velri_backend_device *dev, int id) {
+    if (!dev || id < 0 || id >= PIPE_COUNT) {
+        return VK_NULL_HANDLE;
+    }
+    return atomic_load_explicit(&dev->pipes[id], memory_order_acquire);
+}
+VkPipeline velri_vk_get_pipe(velri_backend_device *dev, int id);
+void velri_vk_precompile_pipes(velri_backend_device *dev, const int *ids, size_t count);
+VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spirv_shader *sh);
+void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spirv_caps *out);
+bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *out_part_stride,
+                            size_t *out_bytes);
+uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
+                                 uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
+bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
+                               uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
+int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_mode mode,
+                                 uint32_t rows, uint32_t m, uint32_t k, int *out_gemv_id,
+                                 int *out_cm64_id, int *out_cm_main_id, int *out_cm_128x64_id);
+bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
+                             uint32_t *out_part_stride, size_t *out_bytes);
+vk_splitkv_cfg velri_vk_splitkv_config(const velri_backend_device *dev,
+                                       const velri_resolved_region *reg);
 uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_resolved_region *reg);
-uint32_t velri_vk_choose_split_kv(uint32_t n_heads, uint32_t d_v, uint32_t kv_len,
-                                  uint32_t min_len, uint32_t split_limit, uint32_t base_target_wgs);
+void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_resolved_region *reg,
+                                  uint64_t bda_or, size_t budget_bytes, bool check_grouped_pipe,
+                                  vk_splitkv_policy *out);
+uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *pol, uint32_t eff_kv);
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan);
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
@@ -911,9 +912,6 @@ void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *
 /* dispatch.c */
 bool velri_vk_binding_bda(const velri_buffer_binding *b, uint64_t *out_bda);
 velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *cap, uint32_t count);
-uint32_t velri_vk_resolve_splitkv_group(velri_backend_device *dev, uint32_t n_heads,
-                                        uint32_t n_kv_heads, uint32_t d_k, bool f16,
-                                        uint32_t split_lim, uint64_t bda_or);
 void velri_vk_fill_sdpa_kv_append_stage(const velri_backend_device *dev, VkPipeline pipe,
                                         const velri_resolved_region *reg,
                                         const velri_sdpa_step_args *aa, const uint64_t ib[3],
@@ -936,17 +934,23 @@ void velri_vk_fill_splitkv_reduce_stage(VkPipeline pipe, uint64_t partials, uint
                                         uint32_t part_stride, uint32_t n_splits,
                                         uint32_t value_slices, VkBuffer ind_buf,
                                         VkDeviceSize ind_off, vk_dispatch_stage *out);
+void velri_vk_fill_sdpa_indirect_setup_stage(VkPipeline pipe_setup, uint64_t step_bda,
+                                             uint64_t layer_desc_bda, uint64_t indirect_bda,
+                                             uint32_t n_layers, bool indirect_barrier_after,
+                                             vk_dispatch_stage *out);
 void velri_vk_record_shared_host_barrier(velri_backend_device *dev, VkCommandBuffer cmd,
                                          const velri_submit_item *items, uint32_t count);
-velri_status velri_vk_encode_item(velri_backend_device *dev, const velri_submit_item *item,
-                                  uint64_t step_params_bda, bool allow_splitk, uint64_t splitk_bda,
-                                  size_t splitk_cap, bool skip_kv_append,
-                                  vk_encoded_dispatch *out);
+typedef velri_status (*vk_encode_item_override_fn)(void *ctx, uint32_t item_idx,
+                                                   const velri_submit_item *item,
+                                                   bool skip_kv_append, bool *out_handled,
+                                                   vk_encoded_dispatch *out_enc);
 velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
                                    uint32_t count, uint64_t step_params_bda, bool allow_splitk,
-                                   uint64_t splitk_bda, size_t splitk_cap, vk_arg_writer *args_w,
-                                   vk_encoded_dispatch *out_enc, uint32_t *out_num_enc,
-                                   size_t *out_max_splitk);
+                                   bool reject_wanted_splitk, uint64_t splitk_bda,
+                                   size_t splitk_cap, vk_arg_writer *args_w,
+                                   vk_encode_item_override_fn override_fn, void *override_ctx,
+                                   vk_encoded_dispatch *out_enc, uint32_t out_cap,
+                                   uint32_t *out_num_enc, size_t *out_max_splitk);
 void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,
                            const vk_dispatch_stage *ds);
 void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuffer cmd,

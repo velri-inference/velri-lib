@@ -1,4 +1,4 @@
-#include "backend.h"
+#include "velri_vk_abi.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -11,17 +11,15 @@
  * Capability Probing (including subgroupSizeControl & vendor CU count), and Lifecycle Management.
  */
 
-static atomic_flag g_vk_inst_lock = ATOMIC_FLAG_INIT;
 static vk_inst_loader g_vk_shared_inst;
 static uint32_t g_vk_shared_inst_refs = 0U;
 
 static void vk_inst_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&g_vk_inst_lock, memory_order_acquire)) {
-    }
+    velri_os_static_lock_acquire(VELRI_OS_STATIC_LOCK_LOADER);
 }
 
 static void vk_inst_unlock(void) {
-    atomic_flag_clear_explicit(&g_vk_inst_lock, memory_order_release);
+    velri_os_static_lock_release(VELRI_OS_STATIC_LOCK_LOADER);
 }
 
 static velri_os_lib *velri_vk_dlopen(void) {
@@ -412,9 +410,6 @@ static void populate_device_caps(velri_backend_device *dev,
         dev->caps.direct_host_budget_bytes =
             (host_budget > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)host_budget;
     }
-
-    snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info), "vulkan1.3-sg%u",
-             dev->subgroup_size);
 }
 
 static velri_status probe_features_and_coopmat(velri_backend_device *dev,
@@ -422,6 +417,7 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                                                const VkPhysicalDeviceVulkan13Properties *props13,
                                                vk_probed_feats *out_feats) {
     uint32_t max_smem = limits->maxComputeSharedMemorySize;
+    dev->max_shared_mem_bytes = max_smem;
     uint32_t nexts = 0U;
     dev->inst.vkEnumerateDeviceExtensionProperties(dev->phys, nullptr, &nexts, nullptr);
     VkExtensionProperties *exts =
@@ -476,7 +472,6 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_sm);
         if (smp.shaderSMCount > 0U && smp.shaderWarpsPerSM >= 16U) {
             dev->sm_count = smp.shaderSMCount;
-            dev->caps_mask |= VK_CAP_NV_SM_BUILTINS;
             uint64_t wgs = (uint64_t)smp.shaderSMCount * 4ULL;
             if (wgs < 64ULL) wgs = 64ULL;
             if (wgs > 512ULL) wgs = 512ULL;
@@ -522,13 +517,10 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         dev->inst.vkGetPhysicalDeviceProperties2(dev->phys, &p2_hp);
         if (hp.minImportedHostPointerAlignment > 0U &&
             hp.minImportedHostPointerAlignment <= (VkDeviceSize)SIZE_MAX &&
-            velri_is_pow2((size_t)hp.minImportedHostPointerAlignment)) {
-            dev->ext_external_memory_host = true;
-            dev->min_host_ptr_align = (size_t)hp.minImportedHostPointerAlignment;
-            if (dev->enable_uva && dev->caps.supports_direct_host_access) {
-                dev->caps.supports_host_ptr_import = true;
-                dev->caps.host_ptr_import_align = dev->min_host_ptr_align;
-            }
+            velri_is_pow2((size_t)hp.minImportedHostPointerAlignment) &&
+            dev->enable_uva && dev->caps.supports_direct_host_access) {
+            dev->caps.supports_host_ptr_import = true;
+            dev->caps.host_ptr_import_align = (size_t)hp.minImportedHostPointerAlignment;
         }
     }
 #else
@@ -617,17 +609,10 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         limits->maxComputeWorkGroupSize[0] >= 512U) {
         dev->caps_mask |= VK_CAP_SHARED_48K;
     }
-    if (max_smem >= VK_GEMM_F32_SMEM_BYTES) {
-        dev->caps_mask |= VK_CAP_F32_GEMM;
-    }
-#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-    if (ext_bf16 && f_bf16.shaderBFloat16Type) {
-        dev->caps_mask |= VK_CAP_BF16_EXT;
-    }
-#endif
 
     bool has_coopmat = (ext_coopmat && f_cm.cooperativeMatrix == VK_TRUE);
-    if (has_coopmat && dev->subgroup_size == 32U && max_smem >= VK_COOPMAT_128_SMEM_BYTES &&
+    if (has_coopmat && dev->subgroup_size == 32U &&
+        max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_f16_64 &&
         (dev->caps_mask & VK_CAP_F16_I8) &&
         dev->inst.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
         uint32_t ncm = 0U;
@@ -646,7 +631,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                     p->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
                     p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_f16) {
                     dev->caps_mask |= VK_CAP_CM_F16;
                 }
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
@@ -656,7 +642,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
                     p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && ext_bf16 &&
                     f_bf16.shaderBFloat16Type == VK_TRUE &&
-                    f_bf16.shaderBFloat16CooperativeMatrix == VK_TRUE) {
+                    f_bf16.shaderBFloat16CooperativeMatrix == VK_TRUE &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_bf16) {
                     dev->caps_mask |= VK_CAP_CM_BF16;
                 }
 #endif
@@ -664,7 +651,8 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
                     p->AType == VK_COMPONENT_TYPE_SINT8_KHR &&
                     p->BType == VK_COMPONENT_TYPE_SINT8_KHR &&
                     p->CType == VK_COMPONENT_TYPE_SINT32_KHR &&
-                    p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+                    p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    max_smem >= VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8) {
                     dev->caps_mask |= VK_CAP_CM_I8;
                 }
             }
@@ -695,14 +683,14 @@ static velri_status create_logical_device(velri_backend_device *dev,
     }
 #endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
-    bool enable_bf16 = (dev->caps_mask & (VK_CAP_BF16_EXT | VK_CAP_CM_BF16)) != 0U;
+    bool enable_bf16 = (dev->caps_mask & VK_CAP_CM_BF16) != 0U;
     if (enable_bf16) {
         en_exts[n_en_exts++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
     }
     VkPhysicalDeviceShaderBfloat16FeaturesKHR en_bf16 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-        .shaderBFloat16Type = (dev->caps_mask & VK_CAP_BF16_EXT) ? VK_TRUE : VK_FALSE,
-        .shaderBFloat16CooperativeMatrix = (dev->caps_mask & VK_CAP_CM_BF16) ? VK_TRUE : VK_FALSE,
+        .shaderBFloat16Type = enable_bf16 ? VK_TRUE : VK_FALSE,
+        .shaderBFloat16CooperativeMatrix = enable_bf16 ? VK_TRUE : VK_FALSE,
     };
     void *bf16_next = enable_bf16 ? (void *)&en_bf16 : nullptr;
 #else
@@ -1000,7 +988,13 @@ static void release_logical_device(velri_backend_device *dev) {
 
         velri_vk_free_all_mem_blocks_locked(dev);
 
-        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) VK_DESTROY(vkDestroyPipeline, dev->pipes[i]);
+        for (size_t i = 0U; i < (size_t)PIPE_COUNT; ++i) {
+            VkPipeline p = atomic_load_explicit(&dev->pipes[i], memory_order_relaxed);
+            if (p != VK_NULL_HANDLE) {
+                dev->vkDestroyPipeline(dev->device, p, nullptr);
+                atomic_store_explicit(&dev->pipes[i], VK_NULL_HANDLE, memory_order_relaxed);
+            }
+        }
         for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
             VK_DESTROY(vkDestroyPipeline, dev->ext_pipes[i].pipe);
         }
@@ -1076,6 +1070,15 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
         if (st != VELRI_OK) {
             return st;
         }
+    }
+    st = velri_vk_alloc_buf_locked(dev, (size_t)VK_ARGMAX_MAX_STAGE0_WGS * 16U, 64U,
+                                   &dev->argmax_part_buf);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
+    if (st != VELRI_OK) {
+        return st;
     }
 
     VkPushConstantRange pcr = {
@@ -1291,6 +1294,29 @@ static velri_status velri_vk_query_caps(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+static velri_status velri_vk_apply_program_options(const velri_backend_device *dev,
+                                                   const velri_backend_option *opts,
+                                                   uint32_t num_opts, velri_device_caps *io_caps) {
+    (void)dev;
+    if (!io_caps || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        velri_status vst = velri_vk_validate_option(opts[i].key, opts[i].value, nullptr, 0U);
+        if (vst != VELRI_OK) {
+            return vst;
+        }
+        const vk_opt_spec *sp = find_vk_opt(opts[i].key);
+        if (sp && sp->id == VK_OPT_PREFILL_CHUNK) {
+            uint32_t chunk = 0U;
+            if (parse_vk_u32(opts[i].value, &chunk) && chunk > 0U) {
+                io_caps->preferred_prefill_chunk = chunk;
+            }
+        }
+    }
+    return VELRI_OK;
+}
+
 static bool velri_vk_option_compatible(const char *key, const char *active_or_null,
                                        const char *requested) {
     const vk_opt_spec *sp = requested ? find_vk_opt(key) : nullptr;
@@ -1340,6 +1366,7 @@ static const velri_backend_vtable g_vk_vtable = {
     .copy_from_ram_async = velri_vk_copy_from_ram_async,
     .copy_uva_to_device_async = velri_vk_copy_uva_to_device_async,
     .argmax_f32 = velri_vk_argmax_f32,
+    .apply_program_options = velri_vk_apply_program_options,
 };
 
 const velri_backend_vtable *velri_backend_vulkan_vtable(void) { return &g_vk_vtable; }

@@ -214,30 +214,39 @@ static bool same_shape(const velri_tensor *a, const velri_tensor *b) {
 
 /* ---- Lifecycle & Sticky Error Handling ---- */
 
-void velri_b_init(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
-                  velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                  velri_placement_resolve_fn resolve_fn, void *resolve_user) {
-    if (!b) {
-        return;
+velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
+                            velri_device_id default_store_dev, velri_device_id default_compute_dev,
+                            velri_placement_resolve_fn resolve_fn, void *resolve_user,
+                            velri_builder **out_builder) {
+    if (!out_builder) {
+        return VELRI_ERR_INVALID;
     }
-    memset(b, 0, sizeof(*b));
+    *out_builder = nullptr;
+    if (!graph) {
+        return VELRI_ERR_INVALID;
+    }
+    velri_builder *b = (velri_builder *)calloc(1U, sizeof(*b));
+    if (!b) {
+        return VELRI_ERR_NOMEM;
+    }
     b->graph = graph;
     b->manifest = manifest;
-    b->err = graph ? VELRI_OK : VELRI_ERR_INVALID;
+    b->err = VELRI_OK;
     b->default_store_dev = default_store_dev;
     b->default_compute_dev = default_compute_dev;
     b->resolve_fn = resolve_fn;
     b->resolve_user = resolve_user;
     b->current_layer = -1;
+    *out_builder = b;
+    return VELRI_OK;
 }
 
-void velri_b_init_checked(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
-                          velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                          velri_placement_resolve_checked_fn resolve_fn, void *resolve_user) {
-    velri_b_init(b, graph, manifest, default_store_dev, default_compute_dev, nullptr, resolve_user);
-    if (b) {
-        b->resolve_checked_fn = resolve_fn;
-    }
+void velri_b_destroy(velri_builder *b) {
+    free(b);
+}
+
+bool velri_b_has_manifest(const velri_builder *b) {
+    return b && b->manifest != nullptr;
 }
 
 void velri_b_set_custom_linear(velri_builder *b, velri_custom_linear_fn fn, void *user) {
@@ -358,20 +367,15 @@ static velri_status current_devices(const velri_builder *b, velri_device_id *out
     velri_device_id compute = b ? b->default_compute_dev : 0U;
     velri_status st = velri_b_status(b);
 
-    if (st == VELRI_OK && (b->resolve_fn || b->resolve_checked_fn)) {
+    if (st == VELRI_OK && b->resolve_fn) {
         char path[VELRI_BUILDER_MAX_SCOPE_PATH];
         format_scope_path(b, path);
-        if (b->resolve_checked_fn) {
-            st = b->resolve_checked_fn(path, b->current_layer, b->resolve_user,
-                                       out_store ? &store : nullptr,
-                                       out_compute ? &compute : nullptr);
-            if (st != VELRI_OK) {
-                store = b->default_store_dev;
-                compute = b->default_compute_dev;
-            }
-        } else {
-            b->resolve_fn(path, b->current_layer, b->resolve_user, &store, &compute);
-            st = velri_b_status(b);
+        st = b->resolve_fn(path, b->current_layer, b->resolve_user,
+                           out_store ? &store : nullptr,
+                           out_compute ? &compute : nullptr);
+        if (st != VELRI_OK) {
+            store = b->default_store_dev;
+            compute = b->default_compute_dev;
         }
     }
     if (out_store) {

@@ -2,9 +2,9 @@
 
 [English](../EN/architecture.md)
 
-**Velri-lib** — вычислительная библиотека в каталоге `velri-lib/` репозитория Velri. Она предоставляет математические операции, единую систему кернелов, граф вычислений и бэкенды устройств за общим **C23 API** (`include/velri_lib/`). Реализация написана на **C23**; библиотека собирается и тестируется автономно через CMake без Python и PyTorch.
+**Velri-lib** — вычислительная библиотека в каталоге `velri-lib/` репозитория Velri. Она предоставляет математические операции, единую систему кернелов, граф вычислений и бэкенды устройств за общим **C23 API** (`include/velri_lib/`). Библиотека написана на **C23** (`LANGUAGES C`) и кернелах Khronos Slang, собирается и тестируется автономно через CMake без Python и PyTorch.
 
-**Статус:** реализована и протестирована единая библиотека `VelriLib::velri` (алиас `VelriLib::core`): `Storage`/`TensorView`, граф операций, планировщик памяти, общие веса уровня плана, резидентное состояние устройства, Backend Contract v2 с пакетным асинхронным запуском, обмен через RAM, встроенный Slang AOT CPU-бэкенд (`slangc` обязателен при сборке) и опциональный Vulkan 1.3 / SPIR-V 1.6 бэкенд ([kernels.md](kernels.md)). Прежний ручной C23/SIMD-код сохранён на ветке `archive/c23-cpu-legacy`.
+**Статус:** реализована и протестирована единая библиотека `VelriLib::velri`: `Storage`/`TensorView`, граф операций, планировщик памяти, общие веса уровня плана, резидентное состояние устройства, Backend Contract v4 с пакетным асинхронным запуском, обмен через RAM и модульные бэкенд-кирпичики, выбираемые через `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`, см. [kernels.md](kernels.md)). Прежний ручной C23/SIMD-код сохранён на ветке `archive/c23-cpu-legacy`.
 
 ---
 
@@ -22,7 +22,7 @@
 | Математическое декодирование квантованных форматов весов | Чтение файлов модели, контейнеров, метаданных, токенизация и CLI/HTTP |
 | Эталоны операций, контрактные тесты и бенчмарки кернелов | Фикстуры целых моделей, сверка логитов и end-to-end замеры |
 
-Движок подключает библиотеку только через публичные заголовки `include/velri_lib/` и экспортированную цель CMake `VelriLib::velri` (алиас `VelriLib::core`). Внутренние заголовки из `velri-lib/src/` наружу не экспортируются.
+Движок подключает библиотеку только через публичные заголовки `include/velri_lib/` и экспортированную цель CMake `VelriLib::velri`. Внутренние заголовки из `velri-lib/src/` наружу не экспортируются.
 
 ---
 
@@ -113,14 +113,14 @@ flowchart TD
 
 | Каталог | Статус | Назначение |
 | :--- | :--- | :--- |
-| `include/velri_lib/` | Есть (`types.h`, `backend.h`, `graph.h`, `blocks.h`, `velri_lib.h`) | Публичный C23 API библиотеки |
-| `src/backend/cpu/` | Есть (`cpu_backend.c`) | Встроенный Slang AOT CPU-бэкенд поверх внутреннего `velri_pool` |
-| `src/platform/` | Есть (`os.h`, `os_posix.c`, `os_win32.c`, `cpu_caps.c`, `pool.{h,c}`) | Граница OS-вызовов, определение ISA CPU, постоянный пул `velri_pool` |
-| `src/kernels/slang/` | Есть (`common/`, `ops/`, `entry_cpu.slang`, `vk/*.slang`) | Модульные исходники Slang (AOT → CPU LLVM IR / `.o` и Vulkan SPIR-V 1.6) |
+| `include/velri_lib/` | Есть (`types.h`, `backend.h`, `backend_util.h`, `ext_op.h`, `graph.h`, `blocks.h`, `velri_lib.h`) | Публичный C23 API библиотеки |
+| `src/backend/cpu/` | Есть (`cpu` в `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `pool.{h,c}`, `kernels/`) | Самодостаточный Slang AOT CPU-бэкенд + `velri_pool` + `backend_cpu_ext.h` |
+| `src/platform/` | Есть (`os.h`, `os_posix.c`, `os_win32.c`, `cpu_caps.c`) | Граница OS-вызовов и определение ISA CPU |
+| `src/math/slang/` | Есть (`numeric.slang`, `activations.slang`, `epilogue.slang`, `key_iter.slang`, `reductions.slang`, `fwht_constants.h`) | Переносимые аппаратно-независимые примитивы Slang для всех бэкендов |
 | `src/core/`, `src/ops/`, `src/graph/` | Есть (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`) | Тензоры, хранилища, валидатор операций, статический реестр бэкендов и граф |
 | `src/blocks/`, `src/layers/` | Есть (`builder.c`, `norm.c`, `embedding.c`, `attention.c`, `mlp.c`, `lm_head.c`, `pre_norm.c`) | Построитель графа, именованный манифест и конфиг-независимые блоки / общий pre-norm слой |
 | `src/plan/`, `src/runtime/` | Есть (`planner.c`, `executor.c`) | Планировщик `scratch`, RAM-пересылки, пакетные слоты исполнения и отмена |
-| `src/backend/vulkan/` | Есть (опционально `-DVELRI_ENABLE_VULKAN=ON`) | Встроенный Vulkan 1.3 / SPIR-V 1.6 бэкенд (`vk_internal.h`, `vk_{device,memory,pipeline,dispatch}.c`) с кольцом `VkFence` |
+| `src/backend/vulkan/` | Есть (`vulkan` в `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `capture.c`, `kernels/`) | Самодостаточный Vulkan 1.3 / SPIR-V 1.6 бэкенд с кольцом `VkFence` + `backend_vulkan_ext.h` |
 | `tests/`, `tools/`, `cmake/` | Есть | Эталоны (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), опциональные `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |
 
 Пустые каталоги заранее не заводятся; модули появляются вместе с проверяемой реализацией. Инструкции сборки библиотеки и её интеграции в Velri — в [velri-lib/README.md](../../README.md) и [архитектуре Velri](https://github.com/velri-inference/velri/blob/main/docs/RU/architecture.md).

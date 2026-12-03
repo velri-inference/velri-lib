@@ -57,16 +57,12 @@ static velri_status apply_backend_lifetime_extensions(const velri_plan *plan, ui
         const velri_device_entry *de = &plan->ctx->devices[dev];
         uint32_t run_len = run_end - s;
         if (de->vt->plan_extend_lifetimes && run_len > 1U) {
-            if (run_len > lcap) {
-                velri_lifetime_step *nb =
-                    (velri_lifetime_step *)realloc(lsteps, (size_t)run_len * sizeof(*nb));
-                if (!nb) {
-                    free(lsteps);
-                    return VELRI_ERR_NOMEM;
-                }
-                lsteps = nb;
-                lcap = run_len;
+            void *nb = nullptr;
+            if (!velri_vec_ensure(lsteps, &nb, &lcap, 0U, run_len, sizeof(*lsteps))) {
+                free(lsteps);
+                return VELRI_ERR_NOMEM;
             }
+            lsteps = (velri_lifetime_step *)nb;
             for (uint32_t k = 0U; k < run_len; ++k) {
                 const velri_launch_step *st = &plan->steps[s + k];
                 lsteps[k] = (velri_lifetime_step){
@@ -86,14 +82,14 @@ static velri_status apply_backend_lifetime_extensions(const velri_plan *plan, ui
     return VELRI_OK;
 }
 
-static velri_status compute_storage_lifetimes(const velri_plan *plan, uint32_t *first_use,
+static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_use,
                                               uint32_t *last_use) {
     for (uint32_t i = 0U; i < plan->num_storages; ++i) {
         first_use[i] = UINT32_MAX;
         last_use[i] = 0U;
     }
     for (uint32_t s = 0U; s < plan->num_steps; ++s) {
-        const velri_launch_step *step = &plan->steps[s];
+        velri_launch_step *step = &plan->steps[s];
         if (step->kind == VELRI_STEP_OP) {
             const uint32_t n_in = step->u.op.is_region ? step->u.op.region.num_inputs
                                                        : step->u.op.resolved.num_inputs;
@@ -138,7 +134,7 @@ static velri_status compute_storage_lifetimes(const velri_plan *plan, uint32_t *
                         uint32_t dst_idx = step->u.transfer.dst_plan_storage_idx;
                         if (plan->storages[dst_idx].kind == VELRI_STORAGE_SCRATCH) {
                             touch_lifetime(dst_idx, bstart, first_use, last_use);
-                            ((velri_launch_step *)step)->u.transfer.overlap_prev_batch = true;
+                            step->u.transfer.overlap_prev_batch = true;
                         }
                     }
                 }

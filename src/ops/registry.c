@@ -414,33 +414,45 @@ static velri_status validate_softmax(const velri_resolved_op *op) {
 static velri_status validate_fwht(const velri_resolved_op *op) {
     const velri_tensor_view *x = &op->inputs[0];
     const velri_tensor_view *y = &op->outputs[0];
-    size_t bs = op->raw.attr.fwht.block_size;
+    const size_t bs = op->raw.attr.fwht.block_size;
     if (!is_unit_inner_2d(x) || !is_unit_inner_2d(y) || x->dtype != VELRI_DTYPE_F32 ||
-        y->dtype != VELRI_DTYPE_F32 || x->dims[0] != y->dims[0] ||
-        (bs != 1U && y->dims[1] < x->dims[1])) {
-        return VELRI_ERR_INVALID;
-    }
-    if (x->dims[1] == y->dims[1] && bs != 0U) {
-        if (!velri_tensor_view_no_partial_overlap(x, y)) {
-            return VELRI_ERR_INVALID;
-        }
-    } else if (velri_tensor_view_overlaps(x, y)) {
+        y->dtype != VELRI_DTYPE_F32 || x->dims[0] != y->dims[0]) {
         return VELRI_ERR_INVALID;
     }
     if (bs == 0U) {
+        /* Full Kronecker Inner-DCT: out-of-place, y_cols >= x_cols, p2 >= 32, odd q <= 512. */
+        if (y->dims[1] < x->dims[1] || velri_tensor_view_overlaps(x, y)) {
+            return VELRI_ERR_INVALID;
+        }
         size_t k = y->dims[1];
         size_t p2 = k & (~k + 1U);
         size_t q = k / p2;
         if (p2 < 32U || q > (size_t)VELRI_FWHT_MAX_ODD_Q) {
             return VELRI_ERR_INVALID;
         }
-    } else {
-        if (bs != 1U && bs != 16U && bs != 32U && bs != 64U && bs != 128U && bs != 256U) {
-            return VELRI_ERR_UNSUPPORTED;
-        }
-        if ((y->dims[1] % bs) != 0U) {
+    } else if (bs == 1U) {
+        /* Elementwise sign-vector scaling + zero-pad/truncate: y_cols may be <, ==, or > x_cols. */
+        if (x->dims[1] == y->dims[1]) {
+            if (!velri_tensor_view_no_partial_overlap(x, y)) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (velri_tensor_view_overlaps(x, y)) {
             return VELRI_ERR_INVALID;
         }
+    } else if (bs == 16U || bs == 32U || bs == 64U || bs == 128U || bs == 256U) {
+        /* Block-wise FWHT: y_cols >= x_cols and y_cols divisible by block_size. */
+        if (y->dims[1] < x->dims[1] || (y->dims[1] % bs) != 0U) {
+            return VELRI_ERR_INVALID;
+        }
+        if (x->dims[1] == y->dims[1]) {
+            if (!velri_tensor_view_no_partial_overlap(x, y)) {
+                return VELRI_ERR_INVALID;
+            }
+        } else if (velri_tensor_view_overlaps(x, y)) {
+            return VELRI_ERR_INVALID;
+        }
+    } else {
+        return VELRI_ERR_UNSUPPORTED;
     }
     if (op->num_inputs > 1U && op->input_present[1]) {
         velri_dtype sdt = op->raw.attr.fwht.suh_dtype;
@@ -637,81 +649,6 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     }
 }
 
-velri_status velri_op_validate_step_params(const velri_resolved_op *op,
-                                           const velri_step_params *params) {
-    if (!op) {
-        return VELRI_ERR_INVALID;
-    }
-    if (!params) {
-        return VELRI_OK;
-    }
-    velri_status st = velri_validate_step_params_header(params);
-    if (st != VELRI_OK) {
-        return st;
-    }
-
-    uint32_t active_rows = 0U;
-    st = velri_op_active_rows(op, params, &active_rows);
-    if (st != VELRI_OK) {
-        return st;
-    }
-
-    switch (op->kind) {
-    case VELRI_OP_ROPE:
-        return velri_op_resolve_rope_step(op, params, nullptr, nullptr);
-
-    case VELRI_OP_GATHER: {
-        if (velri_op_gather_has_indices(op)) {
-            return VELRI_OK;
-        }
-        if (velri_step_is_paged_batch(params)) {
-            size_t max_end = 0U;
-            st = velri_step_paged_max_pos_end(params, &max_end);
-            if (st != VELRI_OK) {
-                return st;
-            }
-            return (max_end <= op->inputs[0].dims[0]) ? VELRI_OK : VELRI_ERR_INVALID;
-        }
-        uint32_t pos = 0U;
-        st = velri_op_resolve_pos_offset(op->raw.attr.gather.pos_offset, params, &pos);
-        if (st != VELRI_OK) {
-            return st;
-        }
-        return check_gather_pos_bounds(op, (size_t)active_rows, (size_t)pos);
-    }
-
-    case VELRI_OP_SLICE_READ:
-        return (op->raw.attr.slice_read.row_offset < (size_t)active_rows) ? VELRI_OK
-                                                                          : VELRI_ERR_INVALID;
-
-    case VELRI_OP_SLICE_WRITE:
-        return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
-                                          nullptr, nullptr);
-
-    case VELRI_OP_MASK:
-        return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
-                                          nullptr, nullptr);
-
-    case VELRI_OP_SOFTMAX:
-        if (op->inputs[0].rank == 3U && op->raw.attr.softmax.dynamic_kv) {
-            return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
-                                              nullptr, nullptr);
-        }
-        return VELRI_OK;
-
-    case VELRI_OP_BATCHED_MATMUL:
-        if (op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
-            op->raw.attr.batched_matmul.dynamic_kv) {
-            return velri_op_resolve_kv_window(op, params, velri_op_kv_logical_max_ctx(op), nullptr,
-                                              nullptr, nullptr);
-        }
-        return VELRI_OK;
-
-    default:
-        return VELRI_OK;
-    }
-}
-
 velri_status velri_region_validate(const velri_resolved_region *reg) {
     if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
         reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
@@ -806,23 +743,4 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         return VELRI_ERR_INVALID;
     }
     return VELRI_OK;
-}
-
-velri_status velri_region_validate_step_params(const velri_resolved_region *reg,
-                                               const velri_step_params *params) {
-    if (!reg) {
-        return VELRI_ERR_INVALID;
-    }
-    if (!params) {
-        return VELRI_OK;
-    }
-    velri_status st = velri_validate_step_params_header(params);
-    if (st != VELRI_OK) {
-        return st;
-    }
-    if (reg->kind == VELRI_REGION_SDPA) {
-        velri_sdpa_step_args sa;
-        return velri_region_resolve_sdpa_step(reg, params, &sa);
-    }
-    return VELRI_ERR_UNSUPPORTED;
 }

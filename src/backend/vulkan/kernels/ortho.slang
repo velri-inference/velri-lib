@@ -29,13 +29,13 @@ struct OrthoDctFwhtArgs {
 };
 
 groupshared float s_ortho[kOrthoMaxSmem];
-groupshared float s_dct_w[512];
+groupshared float s_dct_w[kFwhtMaxOddQ];
 
 float ortho_load_suh(Ptr<uint8_t, Access.Read> suh, uint suh_mode, uint idx) {
-    if (suh_mode == 1u) {
+    if (suh_mode == kFwhtSuhF32) {
         return Ptr<float, Access.Read>(suh)[idx];
     }
-    if (suh_mode == 2u) {
+    if (suh_mode == kFwhtSuhF16) {
         return float(Ptr<half, Access.Read>(suh)[idx]);
     }
     return 1.0f;
@@ -128,7 +128,7 @@ void vk_ortho_dct_fwht_f32(uniform OrthoDctFwhtArgs a, uint3 gtid : SV_GroupThre
         float pi_over_2q = kPi / (2.0f * float(q));
         uint period = 4u * q;
         // Stage the q-element DCT weight row once in groupshared (zero inner-loop cos() calls!).
-        bool cached_dct = (q <= 512u);
+        bool cached_dct = (q <= kFwhtMaxOddQ);
         if (cached_dct) {
             if (!inverse) {
                 float sc = (m == 0u) ? c0 : c1;

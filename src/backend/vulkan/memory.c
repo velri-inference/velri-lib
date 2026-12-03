@@ -458,18 +458,19 @@ void *velri_vk_arg_writer_alloc(vk_arg_writer *w, size_t bytes, uint64_t *out_bd
     return (uint8_t *)w->buf->host_map + off;
 }
 
+static velri_status wait_xfer_timeline(velri_backend_device *dev, uint64_t val);
+
 void velri_vk_free_buf_locked(velri_backend_device *dev, vk_buf *b) {
     if (!b) return;
-    /* Wait for any pending async uploads so no in-flight DMA references a destroyed VkBuffer. */
-    bool any_upload_active = false;
-    for (uint32_t i = 0U; i < VK_UPLOAD_RING_SLOTS; ++i) {
-        if (dev->upload_ring[i].recording || dev->upload_ring[i].pending) {
-            any_upload_active = true;
-            break;
+    /* Wait only for the last async upload that touched `b` (never stall behind unrelated DMA). */
+    if (b->last_upload_timeline > 0ULL && dev->device) {
+        if (b->last_upload_timeline > dev->xfer_timeline_val) {
+            (void)velri_vk_flush_uploads_locked(dev, false);
         }
-    }
-    if (any_upload_active) {
-        (void)velri_vk_flush_uploads_locked(dev, true);
+        if (dev->xfer_timeline != VK_NULL_HANDLE &&
+            b->last_upload_timeline <= dev->xfer_timeline_val) {
+            (void)wait_xfer_timeline(dev, b->last_upload_timeline);
+        }
     }
 
     if (b->sub_block) {
@@ -1207,10 +1208,10 @@ velri_status velri_vk_import_host_ptr(velri_backend_device *dev, const void *hos
     *out_mem_handle = nullptr;
     *out_base_offset = 0U;
 #ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
-    if (!dev->enable_uva || !dev->ext_external_memory_host || dev->min_host_ptr_align == 0U) {
+    if (!dev->caps.supports_host_ptr_import || dev->caps.host_ptr_import_align == 0U) {
         return VELRI_ERR_UNSUPPORTED;
     }
-    const size_t align = dev->min_host_ptr_align;
+    const size_t align = dev->caps.host_ptr_import_align;
     const uintptr_t raw = (uintptr_t)host_ptr;
     const uintptr_t base = raw & ~(uintptr_t)(align - 1U);
     const size_t lead = (size_t)(raw - base);
@@ -1377,7 +1378,7 @@ void velri_vk_record_readback(velri_backend_device *dev, VkCommandBuffer cmd, Vk
                               1U, &after, 0U, nullptr, 0U, nullptr);
 }
 
-static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const vk_buf *vb,
+static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, vk_buf *vb,
                                               size_t dst_offset, const void *src_ram,
                                               size_t bytes, uint64_t wait_compute_val) {
     velri_status st = ensure_upload_ring_locked(dev);
@@ -1450,6 +1451,7 @@ static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const v
             .size = (VkDeviceSize)chunk,
         };
         dev->vkCmdCopyBuffer(s->cmd, dev->upload_buf, vb->buffer, 1U, &region);
+        vb->last_upload_timeline = dev->xfer_timeline_val + 1ULL;
         s->used = slot_off + chunk;
         done += chunk;
 
@@ -1467,7 +1469,7 @@ static velri_status vk_upload_from_ram_locked(velri_backend_device *dev, const v
 static velri_status copy_from_ram_impl(velri_backend_device *dev, const velri_buffer_binding *dst,
                                        const void *src_ram, size_t bytes, bool async) {
     if (!dev || !dst || !dst->mem_handle || (bytes > 0U && !src_ram)) return VELRI_ERR_INVALID;
-    const vk_buf *vb = (const vk_buf *)dst->mem_handle;
+    vk_buf *vb = (vk_buf *)dst->mem_handle;
     if (dst->byte_offset > vb->size || bytes > vb->size - dst->byte_offset) return VELRI_ERR_INVALID;
     if (bytes == 0U) return VELRI_OK;
     if (vb->host_map) {
@@ -1500,8 +1502,8 @@ velri_status velri_vk_copy_uva_to_device_async(velri_backend_device *dev,
         src_uva->is_host_ptr) {
         return VELRI_ERR_INVALID;
     }
-    const vk_buf *dst_vb = (const vk_buf *)dst->mem_handle;
-    const vk_buf *src_vb = (const vk_buf *)src_uva->mem_handle;
+    vk_buf *dst_vb = (vk_buf *)dst->mem_handle;
+    vk_buf *src_vb = (vk_buf *)src_uva->mem_handle;
     if (dst->byte_offset > dst_vb->size || bytes > dst_vb->size - dst->byte_offset ||
         src_uva->byte_offset > src_vb->size || bytes > src_vb->size - src_uva->byte_offset) {
         return VELRI_ERR_INVALID;
@@ -1535,6 +1537,10 @@ velri_status velri_vk_copy_uva_to_device_async(velri_backend_device *dev,
             s->used = 1U;
             s->wait_compute_val = dev->prev_compute_timeline_val;
             st = submit_upload_slot_locked(dev, s);
+            if (st == VELRI_OK) {
+                dst_vb->last_upload_timeline = dev->xfer_timeline_val;
+                src_vb->last_upload_timeline = dev->xfer_timeline_val;
+            }
             dev->upload_cur = (dev->upload_cur + 1U) % VK_UPLOAD_RING_SLOTS;
         }
     }
@@ -1610,7 +1616,7 @@ velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size
     if (!dev || !mem_handle) {
         return VELRI_ERR_INVALID;
     }
-    const vk_buf *vb = (const vk_buf *)mem_handle;
+    vk_buf *vb = (vk_buf *)mem_handle;
     if (bytes > vb->size) {
         return VELRI_ERR_INVALID;
     }
@@ -1661,4 +1667,8 @@ velri_status velri_vk_zero_mem(velri_backend_device *dev, void *mem_handle, size
 uint64_t velri_vk_query_alloc_count(const velri_backend_device *dev) {
     (void)dev;
     return g_vk_tls_allocs;
+}
+
+void velri_vk_note_host_alloc(void) {
+    g_vk_tls_allocs++;
 }

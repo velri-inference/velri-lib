@@ -1,8 +1,11 @@
 #ifndef VELRI_BACKEND_CPU_H
 #define VELRI_BACKEND_CPU_H
 
-#include "core_internal.h"
+#include "../../math/slang/math_constants.h"
+#include "os.h"
 #include "pool.h"
+#include "velri_lib/backend_cpu_ext.h"
+#include "velri_lib/backend_util.h"
 #include "w8a8.h"
 
 #include <stddef.h>
@@ -16,12 +19,15 @@
 
 enum {
     CPU_MIN_ALIGN_BYTES     = 64U,
-    CPU_FALLBACK_SLOTS      = 4U,
     CPU_SPLITKV_SLOTS       = 4U,
     CPU_SPLITKV_SLOT_FLOATS = 131072U, /* 512 KiB per slot (0 hot-path allocs) */
     CPU_CORR_CACHE_MAX_ROWS = 4096U,
     CPU_CORR_SLOTS          = 4U
 };
+
+static inline bool cpu_attn_is_wide(uint32_t dk, uint32_t dv) {
+    return dk > VELRI_MATH_ATTN_FAST_HEAD_DIM || dv > VELRI_MATH_ATTN_FAST_HEAD_DIM;
+}
 
 typedef enum {
     CPU_ISA_AUTO = 0,
@@ -82,6 +88,7 @@ typedef struct {
      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float)
 
 #define SLANG_CPU_KERNELS(X)                                                                       \
+    X(tile_geometry, (uint32_t *, uint32_t *, uint32_t *))                                         \
     X(linear_f32, CPU_SIG_LINEAR(float, float, float))                                             \
     X(linear_f16_f32, CPU_SIG_LINEAR(uint16_t, uint16_t, float))                                   \
     X(linear_bf16_f32, CPU_SIG_LINEAR(uint16_t, uint16_t, float))                                  \
@@ -122,8 +129,8 @@ typedef struct {
     X(softmax_chunk_norm_f32, (const float *, float *, uint32_t, uint32_t, float, float))          \
     X(vec_axpby_f32, (float, const float *, float, const float *, float *, uint32_t, uint32_t))    \
     X(vec_mul_f32, (const float *, const float *, float *, uint32_t, uint32_t))                    \
-    X(fwht_f32, (const float *, uint32_t, const uint8_t *, uint32_t, float *, uint32_t, uint32_t,  \
-                 uint32_t, uint32_t, uint32_t))                                                    \
+    X(fwht_f32, (const float *, uint32_t, uint32_t, const uint8_t *, uint32_t, float *, uint32_t,  \
+                 uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const float *))                 \
     X(quantize_row_f32_i8, (const float *, uint32_t, int8_t *, uint32_t, float *, uint32_t,        \
                             uint32_t, uint32_t))                                                   \
     X(embedding_f32, CPU_SIG_EMBED(float))                                                         \
@@ -160,23 +167,51 @@ typedef struct {
 #undef FIELD_DEF
 } slang_cpu_vtable;
 
+typedef enum {
+    CPU_PREP_NONE = 0,
+    CPU_PREP_SDPA,
+    CPU_PREP_FWHT_DCT,
+    CPU_PREP_CUSTOM
+} cpu_prep_kind;
+
+struct velri_prepared_op {
+    cpu_prep_kind kind;
+    union {
+        struct {
+            uint32_t dk;
+            uint32_t dv;
+            uint32_t causal_flags;
+            uint32_t cache_cap;
+            uint32_t partial_stride;
+            bool wide;
+            bool f16_kv;
+        } sdpa;
+        struct {
+            uint32_t p2;
+            uint32_t q;
+            float *dct_table; /* Precomputed q*q orthogonal DCT-II matrix (64B-aligned). */
+        } fwht_dct;
+        struct {
+            const velri_ext_host_provider_v1 *prov;
+        } custom;
+    } u;
+};
+
 struct velri_backend_device {
     velri_pool *pool;
     size_t workers;
     uint32_t preferred_prefill_chunk;
-    velri_pool_affinity affinity;
     cpu_isa_variant resolved_variant;
     const slang_cpu_vtable *vt;
     const velri_w8a8_kernel *w8a8;
-    /* Pre-allocated 64B-aligned fallback scratch slots for single-thread / non-pool execution. */
-    void *fallback_scratch[CPU_FALLBACK_SLOTS];
-    atomic_flag fallback_busy[CPU_FALLBACK_SLOTS];
-    velri_os_mutex *fallback_mtx;
-    void *fallback_shared;
+    /* BLIS tile geometry queried directly from the active Slang AOT object. */
+    uint32_t gemm_mr;
+    uint32_t gemm_nr_f32;
+    uint32_t gemm_nr_f64;
     /* Pre-allocated FlashDecoding Split-KV partial accumulator slots (nw > 1 only). */
     float *splitkv_slots[CPU_SPLITKV_SLOTS];
     atomic_flag splitkv_busy[CPU_SPLITKV_SLOTS];
-    /* Pre-allocated W8A8 row-correction cache slots (keeps submit stack < 2 KiB). */
+    /* Pre-allocated W8A8 row-correction cache slots (VNNI + nw > 1 only). */
     uint32_t *corr_slots[CPU_CORR_SLOTS];
     atomic_flag corr_busy[CPU_CORR_SLOTS];
 };
@@ -226,6 +261,29 @@ static inline bool cpu_spans_independent(const cpu_span *reads, size_t nr, const
     return true;
 }
 
+/* Physical host bindings can overlap even when the graph uses separate storage IDs. */
+static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *item,
+                                                    size_t packed_bytes) {
+    const velri_resolved_op *op = item->op;
+    const cpu_span y_span = cpu_output_span(item, 0U);
+    if (!y_span.bytes) {
+        return true;
+    }
+    for (uint32_t i = 0U; i < op->num_inputs; ++i) {
+        if (!op->input_present[i]) {
+            continue;
+        }
+        const cpu_span x_span =
+            (i == 1U && packed_bytes)
+                ? (cpu_span){(uintptr_t)velri_binding_cptr(&item->inputs[i]), packed_bytes}
+                : cpu_input_span(item, i);
+        if (cpu_spans_overlap(y_span, x_span)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef enum {
     CPU_FUSED_ADD_RMS = 0,
     CPU_FUSED_RMS_QUANT,
@@ -260,6 +318,45 @@ typedef struct {
     float *scale_out;
 } cpu_fused_ctx;
 
+typedef struct {
+    velri_backend_device *dev;
+    const velri_w8a8_kernel *w8a8;
+    const int8_t *x;
+    const float *xsc;
+    const uint32_t *pre_corr;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t xs;
+    uint32_t n_ops;
+    uint32_t total_panels;
+    bool packed;
+    struct {
+        const int8_t *w;
+        const float *bias;
+        const float *wsc;
+        float *y;
+        uint32_t m;
+        uint32_t ws;
+        uint32_t ys;
+        uint32_t panel_start;
+        uint32_t n_panels;
+    } ops[3];
+} cpu_multi_w8a8_ctx;
+
+typedef enum {
+    CPU_FUSE_NONE = 0,
+    CPU_FUSE_NORM_ACT,
+    CPU_FUSE_MULTI_W8A8
+} cpu_fuse_kind;
+
+typedef struct {
+    cpu_fuse_kind kind;
+    union {
+        cpu_fused_ctx norm_act;
+        cpu_multi_w8a8_ctx multi_w8a8;
+    } u;
+} cpu_fused_plan;
+
 /* cpu_caps.c */
 const cpu_isa_info *velri_cpu_caps_info(void);
 bool velri_cpu_caps_variant_supported(cpu_isa_variant variant);
@@ -280,7 +377,6 @@ velri_status velri_cpu_copy_to_ram(velri_backend_device *dev, void *dst_ram,
 velri_status velri_cpu_copy_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
                                      const void *src_ram, size_t bytes);
 velri_status velri_cpu_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
-uint64_t velri_cpu_query_alloc_count(const velri_backend_device *dev);
 bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
                                     uint32_t input_idx, velri_weight_packing *out);
 void velri_cpu_pack_weight(const velri_backend_device *dev, const velri_weight_packing *packing,
@@ -289,6 +385,8 @@ void velri_cpu_pack_weight(const velri_backend_device *dev, const velri_weight_p
 /* lowering.c */
 velri_status velri_cpu_query_region(const velri_backend_device *dev,
                                     const velri_resolved_region *region);
+velri_status velri_cpu_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
+                                  velri_prepared_op **out_prepared);
 velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared);
@@ -296,15 +394,8 @@ void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op 
 void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
                                      const velri_lifetime_step *steps, uint32_t num_steps,
                                      uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
-void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw);
-uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit_item *items,
-                                  uint32_t rem, cpu_fused_ctx *out);
-
-/* ortho.c */
-void velri_cpu_ortho_fwht_f32(const float *x, uint32_t x_stride, uint32_t x_cols,
-                              const uint8_t *suh, uint32_t suh_mode, float *y, uint32_t y_stride,
-                              uint32_t y_cols, uint32_t r0, uint32_t r1, uint32_t block_size,
-                              bool inverse);
+uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                  uint32_t rem, cpu_fused_plan *out);
 
 /* dispatch.c */
 velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item *item,

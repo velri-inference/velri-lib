@@ -1,4 +1,9 @@
 #include "backend.h"
+#include "cpu_constants.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 /*
  * CPU Backend Region Lowering and Batch Operator Fusion:
@@ -9,8 +14,22 @@
  *       - LayerNorm + QuantizeRow -> layernorm_quant
  *       - Activation(SiLU|GeLU) [+ Activation(Identity, clamp)] + VecMul (+ optional QuantizeRow)
  *         -> gated_silu / gated_gelu / gated_silu_quant / gated_gelu_quant
+ *       - Multi-projection W8A8 Linear (Q+K+V, Gate+Up) -> single parallel panel dispatch
  * All intermediate observable outputs remain exact; physical span overlap is checked before fusing.
  */
+
+static void cpu_build_dct_table(uint32_t q, float *dct_tbl_buf) {
+    const double pi_over_2q = 3.14159265358979323846 / (2.0 * (double)q);
+    const double c0 = sqrt(1.0 / (double)q);
+    const double c1 = sqrt(2.0 / (double)q);
+    for (uint32_t m = 0U; m < q; ++m) {
+        const double sc = (m == 0U) ? c0 : c1;
+        for (uint32_t n = 0U; n < q; ++n) {
+            dct_tbl_buf[(size_t)m * q + n] =
+                (float)(sc * cos(pi_over_2q * (double)m * (double)(2U * n + 1U)));
+        }
+    }
+}
 
 velri_status velri_cpu_query_region(const velri_backend_device *dev,
                                     const velri_resolved_region *region) {
@@ -29,6 +48,59 @@ velri_status velri_cpu_query_region(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+velri_status velri_cpu_prepare_op(velri_backend_device *dev, const velri_resolved_op *op,
+                                  velri_prepared_op **out_prepared) {
+    if (!dev || !op || !out_prepared) {
+        return VELRI_ERR_INVALID;
+    }
+    *out_prepared = nullptr;
+    velri_status st = velri_cpu_query_operation(dev, op);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (op->kind == VELRI_OP_FWHT && op->raw.attr.fwht.block_size == 0U) {
+        const uint32_t y_cols = (uint32_t)op->outputs[0].dims[1];
+        const uint32_t p2 = y_cols & (~y_cols + 1U);
+        const uint32_t q = (p2 > 0U) ? (y_cols / p2) : 0U;
+        if (q > 1U) {
+            struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+            if (!p) {
+                return VELRI_ERR_NOMEM;
+            }
+            float *tbl = (float *)velri_os_aligned_alloc(
+                CPU_MIN_ALIGN_BYTES, (size_t)q * (size_t)q * sizeof(float));
+            if (!tbl) {
+                free(p);
+                return VELRI_ERR_NOMEM;
+            }
+            cpu_build_dct_table(q, tbl);
+            p->kind = CPU_PREP_FWHT_DCT;
+            p->u.fwht_dct.p2 = p2;
+            p->u.fwht_dct.q = q;
+            p->u.fwht_dct.dct_table = tbl;
+            *out_prepared = p;
+        }
+        return VELRI_OK;
+    }
+    if (op->kind == VELRI_OP_CUSTOM) {
+        size_t psize = 0U;
+        const velri_ext_host_provider_v1 *prov = (const velri_ext_host_provider_v1 *)
+            velri_ext_op_find_provider(op->ext_op, VELRI_EXT_ABI_HOST_V1, &psize);
+        if (!prov || psize != sizeof(*prov) || !prov->exec) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+        if (!p) {
+            return VELRI_ERR_NOMEM;
+        }
+        p->kind = CPU_PREP_CUSTOM;
+        p->u.custom.prov = prov;
+        *out_prepared = p;
+        return VELRI_OK;
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared) {
@@ -36,18 +108,79 @@ velri_status velri_cpu_prepare_region(velri_backend_device *dev,
         return VELRI_ERR_INVALID;
     }
     *out_prepared = nullptr;
-    return velri_cpu_query_region(dev, region);
+    velri_status st = velri_cpu_query_region(dev, region);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    struct velri_prepared_op *p = (struct velri_prepared_op *)calloc(1U, sizeof(*p));
+    if (!p) {
+        return VELRI_ERR_NOMEM;
+    }
+    const uint32_t dk = region->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(region);
+    p->kind = CPU_PREP_SDPA;
+    p->u.sdpa.dk = dk;
+    p->u.sdpa.dv = dv;
+    p->u.sdpa.causal_flags = (region->raw.attr.sdpa.causal ? 1U : 0U) |
+                             (region->raw.attr.sdpa.ring_kv ? 2U : 0U);
+    p->u.sdpa.cache_cap = (uint32_t)region->outputs[1].dims[0];
+    p->u.sdpa.partial_stride = (dv + 2U + 15U) & ~15U;
+    p->u.sdpa.wide = cpu_attn_is_wide(dk, dv);
+    p->u.sdpa.f16_kv = (region->outputs[1].dtype == VELRI_DTYPE_F16);
+    *out_prepared = p;
+    return VELRI_OK;
 }
 
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {
     (void)dev;
-    (void)prepared;
+    if (!prepared) {
+        return;
+    }
+    if (prepared->kind == CPU_PREP_FWHT_DCT) {
+        velri_os_aligned_free(prepared->u.fwht_dct.dct_table);
+    }
+    free(prepared);
 }
 
 static inline void cpu_touch_lifetime(uint32_t sid, uint32_t step, uint32_t *first_use,
                                       uint32_t *last_use) {
     if (step < first_use[sid]) first_use[sid] = step;
     if (step > last_use[sid]) last_use[sid] = step;
+}
+
+/* Single shared predicate for fusable gated activation chains (planner + submit-time matcher). */
+static bool cpu_gated_chain_fusable(const velri_resolved_op *op0, const velri_resolved_op *op_clamp,
+                                    const velri_resolved_op *op_mul,
+                                    const velri_resolved_op *op_q) {
+    if (!op0 || !op_mul) {
+        return false;
+    }
+    if (op0->kind != VELRI_OP_ACTIVATION ||
+        (op0->raw.attr.activation.kind != VELRI_ACT_SILU &&
+         op0->raw.attr.activation.kind != VELRI_ACT_GELU_TANH) ||
+        op0->inputs[0].dtype != VELRI_DTYPE_F32) {
+        return false;
+    }
+    const float clamp = op0->raw.attr.activation.clamp_limit;
+    if (op_clamp) {
+        if (!(clamp > 0.0f) || op_clamp->kind != VELRI_OP_ACTIVATION ||
+            op_clamp->raw.attr.activation.kind != VELRI_ACT_IDENTITY ||
+            op_clamp->raw.attr.activation.clamp_limit != clamp ||
+            op_clamp->inputs[0].dtype != VELRI_DTYPE_F32) {
+            return false;
+        }
+    } else if (clamp != 0.0f) {
+        return false;
+    }
+    if (op_mul->kind != VELRI_OP_VEC_MUL || op_mul->inputs[0].dtype != VELRI_DTYPE_F32) {
+        return false;
+    }
+    if (op_q && (op_q->kind != VELRI_OP_QUANTIZE_ROW ||
+                 op_q->inputs[0].dtype != VELRI_DTYPE_F32 ||
+                 op_q->outputs[0].dtype != VELRI_DTYPE_I8)) {
+        return false;
+    }
+    return true;
 }
 
 void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
@@ -64,8 +197,7 @@ void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
         const velri_lifetime_step *b = &steps[i + 1U];
         const velri_lifetime_step *q = &steps[i + 2U];
         if (!a->is_region && !b->is_region && !q->is_region &&
-            a->op->kind == VELRI_OP_ACTIVATION && b->op->kind == VELRI_OP_VEC_MUL &&
-            q->op->kind == VELRI_OP_QUANTIZE_ROW &&
+            cpu_gated_chain_fusable(a->op, nullptr, b->op, q->op) &&
             a->out_storage_idx[0] == b->in_storage_idx[0] &&
             b->out_storage_idx[0] == q->in_storage_idx[0] && b->op->input_present[1]) {
             cpu_touch_lifetime(b->in_storage_idx[1], step_base + i + 2U, first_use, last_use);
@@ -76,9 +208,7 @@ void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
             const velri_lifetime_step *m = &steps[i + 2U];
             const velri_lifetime_step *q4 = &steps[i + 3U];
             if (!a->is_region && !c->is_region && !m->is_region && !q4->is_region &&
-                a->op->kind == VELRI_OP_ACTIVATION && c->op->kind == VELRI_OP_ACTIVATION &&
-                c->op->raw.attr.activation.kind == VELRI_ACT_IDENTITY &&
-                m->op->kind == VELRI_OP_VEC_MUL && q4->op->kind == VELRI_OP_QUANTIZE_ROW &&
+                cpu_gated_chain_fusable(a->op, c->op, m->op, q4->op) &&
                 a->out_storage_idx[0] == m->in_storage_idx[0] &&
                 c->out_storage_idx[0] == m->in_storage_idx[1] &&
                 m->out_storage_idx[0] == q4->in_storage_idx[0]) {
@@ -86,49 +216,6 @@ void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
                 cpu_touch_lifetime(c->out_storage_idx[0], step_base + i + 3U, first_use, last_use);
             }
         }
-    }
-}
-
-void velri_cpu_fused_worker(void *vctx, size_t wid, size_t nw) {
-    const cpu_fused_ctx *c = (const cpu_fused_ctx *)vctx;
-    uint32_t r0 = 0U, r1 = 0U;
-    cpu_split_1d(c->rows, wid, nw, &r0, &r1);
-    if (r0 >= r1) return;
-    switch (c->kind) {
-    case CPU_FUSED_ADD_RMS:
-        c->vt->fused_add_rmsnorm_f32(c->res, c->r_stride, c->x, c->x_stride, c->w, c->has_weight,
-                                     c->y, c->y_stride, r0, r1, c->cols, c->eps_or_clamp,
-                                     c->unit_offset);
-        break;
-    case CPU_FUSED_RMS_QUANT:
-        c->vt->rms_quant_f32(c->x, c->x_stride, c->w, c->has_weight, c->y, c->y_stride, c->x_i8,
-                             c->xi8_stride, c->scale_out, r0, r1, c->cols, c->eps_or_clamp,
-                             c->unit_offset);
-        break;
-    case CPU_FUSED_ADD_RMS_QUANT:
-        c->vt->add_rms_quant_f32(c->res, c->r_stride, c->x, c->x_stride, c->w, c->has_weight, c->y,
-                                 c->y_stride, c->x_i8, c->xi8_stride, c->scale_out, r0, r1, c->cols,
-                                 c->eps_or_clamp, c->unit_offset);
-        break;
-    case CPU_FUSED_LAYERNORM_QUANT:
-        c->vt->layernorm_quant_f32(c->x, c->x_stride, c->w, c->has_weight, c->b, c->has_bias, c->y,
-                                   c->y_stride, c->x_i8, c->xi8_stride, c->scale_out, r0, r1,
-                                   c->cols, c->eps_or_clamp);
-        break;
-    case CPU_FUSED_GATED_SILU:
-        c->vt->gated_silu_f32(c->x, c->w, c->y, c->up_out, r0, r1, c->eps_or_clamp);
-        break;
-    case CPU_FUSED_GATED_GELU:
-        c->vt->gated_gelu_f32(c->x, c->w, c->y, c->up_out, r0, r1, c->eps_or_clamp);
-        break;
-    case CPU_FUSED_GATED_SILU_QUANT:
-        c->vt->gated_silu_quant_f32(c->x, c->w, c->y, c->up_out, c->x_i8, c->xi8_stride,
-                                    c->scale_out, r0, r1, c->cols, c->eps_or_clamp);
-        break;
-    case CPU_FUSED_GATED_GELU_QUANT:
-        c->vt->gated_gelu_quant_f32(c->x, c->w, c->y, c->up_out, c->x_i8, c->xi8_stride,
-                                    c->scale_out, r0, r1, c->cols, c->eps_or_clamp);
-        break;
     }
 }
 
@@ -317,40 +404,29 @@ static uint32_t try_fuse_gated_act_chain(const slang_cpu_vtable *vt, const velri
                                          uint32_t rem, cpu_fused_ctx *out) {
     if (!items[0].op || !items[1].op) return 0U;
     const velri_resolved_op *op0 = items[0].op;
-    if (op0->kind != VELRI_OP_ACTIVATION ||
-        (op0->raw.attr.activation.kind != VELRI_ACT_SILU &&
-         op0->raw.attr.activation.kind != VELRI_ACT_GELU_TANH) ||
-        op0->inputs[0].dtype != VELRI_DTYPE_F32) {
+    const float clamp =
+        (op0->kind == VELRI_OP_ACTIVATION) ? op0->raw.attr.activation.clamp_limit : 0.0f;
+    const velri_resolved_op *op_clamp = nullptr;
+    uint32_t mul_idx = 1U;
+    if (clamp > 0.0f) {
+        if (rem < 3U || !items[1].op || !items[2].op) return 0U;
+        op_clamp = items[1].op;
+        mul_idx = 2U;
+    }
+    const velri_resolved_op *op_mul = items[mul_idx].op;
+    if (!cpu_gated_chain_fusable(op0, op_clamp, op_mul, nullptr)) {
         return 0U;
     }
-    const float clamp = op0->raw.attr.activation.clamp_limit;
     const bool is_silu = (op0->raw.attr.activation.kind == VELRI_ACT_SILU);
-    uint32_t mul_idx = 1U;
     const float *up = nullptr;
     float *up_out = nullptr;
     cpu_span up_span = {0U, 0U};
     cpu_span up_out_span = {0U, 0U};
-    if (clamp > 0.0f) {
-        if (rem < 3U || !items[1].op || !items[2].op) return 0U;
-        const velri_resolved_op *opc = items[1].op;
-        if (opc->kind != VELRI_OP_ACTIVATION ||
-            opc->raw.attr.activation.kind != VELRI_ACT_IDENTITY ||
-            opc->raw.attr.activation.clamp_limit != clamp ||
-            opc->inputs[0].dtype != VELRI_DTYPE_F32) {
-            return 0U;
-        }
+    if (op_clamp) {
         up = (const float *)velri_binding_cptr(&items[1].inputs[0]);
         up_out = (float *)velri_binding_ptr(&items[1].outputs[0]);
         up_span = cpu_input_span(&items[1], 0U);
         up_out_span = cpu_output_span(&items[1], 0U);
-        mul_idx = 2U;
-    } else if (clamp != 0.0f) {
-        return 0U;
-    }
-
-    const velri_resolved_op *op_mul = items[mul_idx].op;
-    if (op_mul->kind != VELRI_OP_VEC_MUL || op_mul->inputs[0].dtype != VELRI_DTYPE_F32) {
-        return 0U;
     }
     const float *gate = (const float *)velri_binding_cptr(&items[0].inputs[0]);
     float *y = (float *)velri_binding_ptr(&items[0].outputs[0]);
@@ -441,12 +517,167 @@ static uint32_t try_fuse_gated_act_chain(const slang_cpu_vtable *vt, const velri
     return base_consumed;
 }
 
-uint32_t velri_cpu_try_fuse_batch(const slang_cpu_vtable *vt, const velri_submit_item *items,
-                                  uint32_t rem, cpu_fused_ctx *out) {
+/* Match 2..3 consecutive W8A8 Linear ops sharing activation X (Q+K+V, Gate+Up). */
+static uint32_t try_fuse_multi_w8a8(velri_backend_device *dev, const velri_submit_item *items,
+                                    uint32_t rem, cpu_multi_w8a8_ctx *out) {
+    if (rem < 2U || !dev->pool || dev->workers <= 1U || !dev->w8a8 || !items[0].op ||
+        items[0].region || items[0].op->kind != VELRI_OP_LINEAR ||
+        velri_linear_classify(&items[0].op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32) {
+        return 0U;
+    }
+    const velri_resolved_op *op0 = items[0].op;
+    uint32_t rows = 0U;
+    if (velri_op_active_rows(op0, items[0].params, &rows) != VELRI_OK || rows == 0U) {
+        return 0U;
+    }
+    const void *x_ptr = velri_binding_cptr(&items[0].inputs[0]);
+    const float *xsc_ptr = (op0->num_inputs > 3U && op0->input_present[3])
+                               ? (const float *)velri_binding_cptr(&items[0].inputs[3])
+                               : nullptr;
+    const uint32_t k = (uint32_t)op0->inputs[0].dims[1];
+    const uint32_t xs = (uint32_t)op0->inputs[0].strides[0];
+    const uint32_t nr = (uint32_t)dev->w8a8->nr;
+    if (k == 0U || nr == 0U) {
+        return 0U;
+    }
+
+    cpu_span y_spans[3];
+    cpu_span read_spans[14];
+    size_t n_reads = 0U;
+    read_spans[n_reads++] = cpu_input_span(&items[0], 0U);
+    if (xsc_ptr) {
+        read_spans[n_reads++] = cpu_input_span(&items[0], 3U);
+    }
+
+    cpu_multi_w8a8_ctx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.dev = dev;
+    mctx.w8a8 = dev->w8a8;
+    mctx.x = (const int8_t *)x_ptr;
+    mctx.xsc = xsc_ptr;
+    mctx.rows = rows;
+    mctx.k = k;
+    mctx.xs = xs;
+    mctx.packed = items[0].uses_packed_weight;
+
+    const uint32_t max_n = (rem < 3U) ? rem : 3U;
+    for (uint32_t j = 0U; j < max_n; ++j) {
+        const velri_submit_item *it = &items[j];
+        if (!it->op || it->region || it->op->kind != VELRI_OP_LINEAR ||
+            velri_linear_classify(&it->op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32 ||
+            it->uses_packed_weight != mctx.packed) {
+            break;
+        }
+        uint32_t r_j = 0U;
+        if (velri_op_active_rows(it->op, it->params, &r_j) != VELRI_OK || r_j != rows ||
+            (uint32_t)it->op->inputs[0].dims[1] != k ||
+            (uint32_t)it->op->inputs[0].strides[0] != xs ||
+            velri_binding_cptr(&it->inputs[0]) != x_ptr) {
+            break;
+        }
+        const float *xsc_j = (it->op->num_inputs > 3U && it->op->input_present[3])
+                                 ? (const float *)velri_binding_cptr(&it->inputs[3])
+                                 : nullptr;
+        if (xsc_j != xsc_ptr) {
+            break;
+        }
+        velri_weight_packing pack_j = {0};
+        if (mctx.packed && (!velri_cpu_describe_weight_pack(dev, it->op, 1U, &pack_j) ||
+                            !velri_binding_range_valid(&it->inputs[1], pack_j.bytes))) {
+            break;
+        }
+        if (cpu_linear_output_overlaps_input(it, pack_j.bytes)) {
+            break;
+        }
+        cpu_span yj = cpu_output_span(it, 0U);
+        if (!yj.bytes) {
+            break;
+        }
+        bool conflict = false;
+        for (uint32_t p = 0U; p < mctx.n_ops; ++p) {
+            if (cpu_spans_overlap(yj, y_spans[p])) {
+                conflict = true;
+                break;
+            }
+        }
+        if (conflict) {
+            break;
+        }
+        cpu_span wj =
+            mctx.packed
+                ? (cpu_span){(uintptr_t)velri_binding_cptr(&it->inputs[1]), pack_j.bytes}
+                : cpu_input_span(it, 1U);
+        cpu_span new_reads[3];
+        size_t nnr = 0U;
+        new_reads[nnr++] = wj;
+        if (it->op->num_inputs > 2U && it->op->input_present[2]) {
+            new_reads[nnr++] = cpu_input_span(it, 2U);
+        }
+        if (it->op->num_inputs > 4U && it->op->input_present[4]) {
+            new_reads[nnr++] = cpu_input_span(it, 4U);
+        }
+        for (size_t r = 0U; r < n_reads && !conflict; ++r) {
+            if (cpu_spans_overlap(yj, read_spans[r])) {
+                conflict = true;
+            }
+        }
+        for (size_t r = 0U; r < nnr && !conflict; ++r) {
+            for (uint32_t p = 0U; p < mctx.n_ops; ++p) {
+                if (cpu_spans_overlap(y_spans[p], new_reads[r])) {
+                    conflict = true;
+                    break;
+                }
+            }
+        }
+        if (conflict) {
+            break;
+        }
+        y_spans[mctx.n_ops] = yj;
+        for (size_t r = 0U; r < nnr; ++r) {
+            read_spans[n_reads++] = new_reads[r];
+        }
+        const uint32_t mj = (uint32_t)it->op->inputs[1].dims[0];
+        const uint32_t np = (mj + nr - 1U) / nr;
+        mctx.ops[mctx.n_ops].w = (const int8_t *)velri_binding_cptr(&it->inputs[1]);
+        mctx.ops[mctx.n_ops].bias = (it->op->num_inputs > 2U && it->op->input_present[2])
+                                        ? (const float *)velri_binding_cptr(&it->inputs[2])
+                                        : nullptr;
+        mctx.ops[mctx.n_ops].wsc = (it->op->num_inputs > 4U && it->op->input_present[4])
+                                       ? (const float *)velri_binding_cptr(&it->inputs[4])
+                                       : nullptr;
+        mctx.ops[mctx.n_ops].y = (float *)velri_binding_ptr(&it->outputs[0]);
+        mctx.ops[mctx.n_ops].m = mj;
+        mctx.ops[mctx.n_ops].ws = (uint32_t)it->op->inputs[1].strides[0];
+        mctx.ops[mctx.n_ops].ys = (uint32_t)it->op->outputs[0].strides[0];
+        mctx.ops[mctx.n_ops].panel_start = mctx.total_panels;
+        mctx.ops[mctx.n_ops].n_panels = np;
+        mctx.total_panels += np;
+        mctx.n_ops++;
+    }
+
+    if (mctx.n_ops < 2U || mctx.total_panels == 0U ||
+        (rows >= VELRI_CPU_GEMV_ROW_THRESHOLD && (size_t)mctx.total_panels < dev->workers)) {
+        return 0U;
+    }
+    *out = mctx;
+    return mctx.n_ops;
+}
+
+uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
+                                  uint32_t rem, cpu_fused_plan *out) {
+    out->kind = CPU_FUSE_NONE;
     if (rem < 2U) return 0U;
-    uint32_t n = try_fuse_add_rms_chain(vt, items, rem, out);
-    if (n > 0U) return n;
-    n = try_fuse_norm_quant(vt, items, out);
-    if (n > 0U) return n;
-    return try_fuse_gated_act_chain(vt, items, rem, out);
+    uint32_t n = try_fuse_add_rms_chain(dev->vt, items, rem, &out->u.norm_act);
+    if (n == 0U) n = try_fuse_norm_quant(dev->vt, items, &out->u.norm_act);
+    if (n == 0U) n = try_fuse_gated_act_chain(dev->vt, items, rem, &out->u.norm_act);
+    if (n > 0U) {
+        out->kind = CPU_FUSE_NORM_ACT;
+        return n;
+    }
+    n = try_fuse_multi_w8a8(dev, items, rem, &out->u.multi_w8a8);
+    if (n > 0U) {
+        out->kind = CPU_FUSE_MULTI_W8A8;
+        return n;
+    }
+    return 0U;
 }

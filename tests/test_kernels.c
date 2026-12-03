@@ -1,3 +1,4 @@
+#include "attention_splitkv_cases.h"
 #include "reference.h"
 #include "guard_buffer.h"
 #include "velri_lib/velri_lib.h"
@@ -512,6 +513,35 @@ static void verify_cpu_batch_preaccept_and_options(void) {
 
     velri_backend_device *dev = nullptr;
     CHECK_OK(cpu_vt->open_device(0U, nullptr, 0U, &dev), "cpu open_device");
+
+    /* CPU#9: use-physical-cores=false must use all logical threads minus reserve-cores
+     * (never halving >16-thread hosts or ignoring reserve-cores). */
+    {
+        velri_backend_option opt_log0[2] = {
+            {.backend_name = "cpu", .key = "use-physical-cores", .value = "false"},
+            {.backend_name = "cpu", .key = "reserve-cores", .value = "0"},
+        };
+        velri_backend_option opt_log2[2] = {
+            {.backend_name = "cpu", .key = "use-physical-cores", .value = "false"},
+            {.backend_name = "cpu", .key = "reserve-cores", .value = "2"},
+        };
+        velri_backend_device *d0 = nullptr, *d2 = nullptr;
+        velri_device_caps c0, c2;
+        CHECK_OK(cpu_vt->open_device(0U, opt_log0, 2U, &d0), "open logical reserve=0");
+        CHECK_OK(cpu_vt->open_device(0U, opt_log2, 2U, &d2), "open logical reserve=2");
+        CHECK_OK(cpu_vt->query_caps(d0, &c0), "caps logical reserve=0");
+        CHECK_OK(cpu_vt->query_caps(d2, &c2), "caps logical reserve=2");
+        if (c0.worker_count > 2U) {
+            CHECK(c2.worker_count == c0.worker_count - 2U,
+                  "use-physical-cores=false honors reserve-cores");
+        }
+        velri_device_caps c_phys;
+        CHECK_OK(cpu_vt->query_caps(dev, &c_phys), "caps default physical");
+        CHECK(c0.worker_count >= c_phys.worker_count,
+              "use-physical-cores=false reserve=0 yields >= physical worker count");
+        cpu_vt->close_device(d2);
+        cpu_vt->close_device(d0);
+    }
 
     /* Partial-batch pre-accept contract: invalid or unsupported item 1 must fail BEFORE item 0
      * mutates outputs or persistent state. */
@@ -2339,13 +2369,17 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         verify_attention_case(ctx, dev, tag, "attn_same_kv_hd128", 4U, 2U, 128U, 18U, 32U, 17U, 2U,
                               0U, true, true, 0U, false, 0xA77E0004ULL, VELRI_DTYPE_F32, false);
 
-        /* 15e. FlashDecoding Split-KV long-context decode (kv_len=321..324 >= 256, GQA 4Q/2KV) */
-        verify_attention_case(ctx, dev, tag, "attn_splitkv_long324_hd64", 4U, 2U, 64U, 320U, 384U,
-                              320U, 4U, 0U, true, false, 0U, false, 0xA77E0005ULL, VELRI_DTYPE_F32, false);
-
-        /* 15f. FlashDecoding Split-KV with sliding window = 280 (kv_len=301..303 > 280 >= 256) */
-        verify_attention_case(ctx, dev, tag, "attn_splitkv_win280_hd64", 4U, 2U, 64U, 300U, 400U,
-                              300U, 3U, 280U, true, false, 0U, false, 0xA77E0006ULL, VELRI_DTYPE_F32, false);
+        /* 15e-f & R4-1 Split-KV reference cases (shared with `test_vulkan_splitkv.c`, which
+         * asserts every decode step chooses `n_splits > 1` across policy, encoder & GPU indirect). */
+        for (size_t ci = 0U;
+             ci < sizeof(k_velri_test_attn_splitkv_cases) / sizeof(k_velri_test_attn_splitkv_cases[0]);
+             ++ci) {
+            const velri_test_attn_splitkv_case *c = &k_velri_test_attn_splitkv_cases[ci];
+            verify_attention_case(ctx, dev, tag, c->label, c->nh, c->nkvh, c->hd, c->max_t,
+                                  c->max_ctx, c->prefill_t, c->num_decode_steps, c->sliding_window,
+                                  c->causal, c->same_kv_cache, c->cache_pad, c->inplace_q, c->seed,
+                                  c->cache_type, c->allow_f16_matmul);
+        }
 
         /* Cross the short decode / Split-KV boundary while replaying the same slot. */
         verify_attention_case(ctx, dev, tag, "attn_splitkv_cross128_hd64", 4U, 2U, 64U, 125U,
@@ -2359,15 +2393,14 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                               128U, 136U, 128U, 1U, 0U, false, true, 4U, false, 0xA77E0011ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_flash_ragged_window", 6U, 2U, 64U,
                               259U, 264U, 259U, 1U, 129U, true, false, 4U, false, 0xA77E0012ULL, VELRI_DTYPE_F32, false);
-        verify_attention_case(ctx, dev, tag, "attn_flash_hd128", 4U, 2U, 128U,
-                              257U, 272U, 257U, 1U, 0U, true, false, 0U, false, 0xA77E0013ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_flash_unaligned_cache", 4U, 2U, 64U,
                               129U, 136U, 129U, 1U, 3U, true, false, 1U, false, 0xA77E0014ULL, VELRI_DTYPE_F32, false);
 
-        // Several short prompt chunks accumulate a long KV prefix. Exercise an odd-sized
-        // query tile, a 257-key sliding window, an output row with an unaligned stride, and Q == O.
-        verify_attention_case(ctx, dev, tag, "attn_prefill_split_window", 6U, 2U, 64U,
-                              33U, 521U, 519U, 2U, 257U, true, false, 4U, false, 0xA77E0015ULL, VELRI_DTYPE_F32, false);
+        // Several short prompt chunks accumulate a long KV prefix. Exercise an odd-sized query tile,
+        // a 257-key sliding window whose start masks whole leading key tiles, an unaligned output
+        // stride, and Q == O. (The split-KV variant lives in `attention_splitkv_cases.h`.)
+        verify_attention_case(ctx, dev, tag, "attn_prefill_window257", 6U, 2U, 64U,
+                              33U, 521U, 519U, 2U, 257U, true, false, 4U, false, 0xA77E0026ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_inplace", 3U, 1U, 64U,
                               63U, 533U, 532U, 0U, 0U, false, true, 0U, true, 0xA77E0016ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_unaligned", 4U, 2U, 64U,
@@ -2388,8 +2421,6 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                               128U, 523U, 517U, 2U, 0U, true, false, 0U, false, 0xA77E0025ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_cooperative_short_append", 3U, 1U, 64U,
                               64U, 523U, 517U, 2U, 0U, true, false, 0U, true, 0xA77E0025ULL, VELRI_DTYPE_F16, true);
-        verify_attention_case(ctx, dev, tag, "attn_half_cache_flash", 6U, 2U, 64U,
-                              257U, 312U, 257U, 3U, 0U, true, false, 0U, false, 0xA77E0020ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_half_cache_split_window", 3U, 1U, 64U,
                               33U, 521U, 519U, 2U, 257U, true, false, 4U, true, 0xA77E0021ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_half_cache_short_shared", 4U, 2U, 32U,
@@ -3316,18 +3347,18 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         CHECK_OK(velri_graph_create(&g_dec), "w3 k dec g");
         CHECK_OK(velri_graph_create(&g_ref), "w3 k ref g");
 
-        velri_builder bp, bd, br;
-        velri_b_init(&bp, g_pre, &m_pre, dev, dev, nullptr, nullptr);
-        velri_b_init(&bd, g_dec, &m_dec, dev, dev, nullptr, nullptr);
-        velri_b_init(&br, g_ref, &m_ref, dev, dev, nullptr, nullptr);
+        velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(g_pre, &m_pre, dev, dev, nullptr, nullptr, &bp), "w3 k bp create");
+        CHECK_OK(velri_b_create(g_dec, &m_dec, dev, dev, nullptr, nullptr, &bd), "w3 k bd create");
+        CHECK_OK(velri_b_create(g_ref, &m_ref, dev, dev, nullptr, nullptr, &br), "w3 k br create");
 
         const size_t xdims_p[2] = {chunk, dim};
         const size_t xdims_d[2] = {1U, dim};
-        velri_tensor xp = velri_b_input(&bp, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         xp.is_seq_dynamic = true;
-        velri_tensor xd = velri_b_input(&bd, VELRI_DTYPE_F32, 2U, xdims_d);
+        velri_tensor xd = velri_b_input(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         xd.is_seq_dynamic = true;
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims_p);
         xr.is_seq_dynamic = true;
 
         velri_attention_spec as = {
@@ -3336,8 +3367,8 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = chunk,
             .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = f16_kv,
         };
-        velri_tensor yp = velri_block_dense_attention(&bp, xp, "l0", &as);
-        velri_tensor op_out = velri_b_output(&bp, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor yp = velri_block_dense_attention(bp, xp, "l0", &as);
+        velri_tensor op_out = velri_b_output(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_p = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yp.view_id}, .outputs = {op_out.view_id}, .dynamic_seq = true,
@@ -3345,8 +3376,8 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         };
         CHECK_OK(velri_graph_add_op(g_pre, &cp_p, dev, nullptr), "w3 k pre out");
 
-        velri_tensor yd = velri_block_dense_attention(&bd, xd, "l0", &as);
-        velri_tensor od_out = velri_b_output(&bd, VELRI_DTYPE_F32, 2U, xdims_d);
+        velri_tensor yd = velri_block_dense_attention(bd, xd, "l0", &as);
+        velri_tensor od_out = velri_b_output(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         velri_op_desc cp_d = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yd.view_id}, .outputs = {od_out.view_id}, .dynamic_seq = true,
@@ -3356,17 +3387,20 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
 
         /* Unringed full max_ctx reference on the same device. */
         as.kv_ring_step_tokens = max_ctx;
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_out = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims_p);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_out.view_id}, .dynamic_seq = true,
             .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(g_ref, &cp_r, dev, nullptr), "w3 k ref out");
-        CHECK_OK(velri_b_status(&bp), "w3 k bp");
-        CHECK_OK(velri_b_status(&bd), "w3 k bd");
-        CHECK_OK(velri_b_status(&br), "w3 k br");
+        CHECK_OK(velri_b_status(bp), "w3 k bp");
+        CHECK_OK(velri_b_status(bd), "w3 k bd");
+        CHECK_OK(velri_b_status(br), "w3 k br");
+        velri_b_destroy(bp);
+        velri_b_destroy(bd);
+        velri_b_destroy(br);
 
         velri_plan *p_dec = nullptr, *p_pre = nullptr, *p_ref = nullptr;
         CHECK_OK(velri_plan_prepare(ctx, g_dec, nullptr, &p_dec), "w3 k dec plan");
@@ -3996,12 +4030,12 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
                           64U, 600U, 512U, 5U, 0U, true, false, 0U, false,
                           0xA77E6015ULL, VELRI_DTYPE_F16, true);
 
-    /* W6.4: ortho.slang groupshared DCT table round-trip at q=27 (cols=864=27*32 & 1728=27*64) */
+    /* W6.4: ortho DCT table round-trip at q=27 (864, 1728) & q=97 (3104 > 64) with 0 hot allocs */
     {
-        const size_t q27_cols[2] = {864U, 1728U};
+        const size_t ortho_cols[3] = {864U, 1728U, 3104U};
         uint64_t rng = 0x57617639ULL;
-        for (size_t bi = 0U; bi < 2U; ++bi) {
-            const size_t rows = 3U, cols = q27_cols[bi];
+        for (size_t bi = 0U; bi < 3U; ++bi) {
+            const size_t rows = 3U, cols = ortho_cols[bi];
             velri_graph *g = nullptr;
             CHECK_OK(velri_graph_create(&g), "w6 ortho g");
             velri_storage_id sx = add_store(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, rows * cols, dev);
@@ -4032,8 +4066,9 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
             CHECK_OK(velri_slot_bind_host(slot, sx, hx, rows * cols * sizeof(float)), "w6 ortho bx");
             CHECK_OK(velri_slot_bind_host(slot, sy, hy, rows * cols * sizeof(float)), "w6 ortho by");
             CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "w6 ortho run");
+            CHECK(velri_slot_last_run_allocs(slot) == 0U, "w6 ortho 0 hot allocs");
             CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, hx, hy, rows, cols, cols) <= 2e-4,
-                  "w6 ortho q=27 DCT round-trip");
+                  "w6 ortho DCT round-trip");
             free(hx); free(hy);
             velri_slot_destroy(slot); velri_plan_destroy(plan); velri_graph_destroy(g);
         }
@@ -4045,13 +4080,14 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
 
 int main(void) {
     printf("=== Velri-lib Unified Kernel Correctness Suite ===\n");
+    uint32_t devices_tested = 0U;
 
     if (velri_builtin_backend_exists("cpu")) {
         verify_cpu_batch_preaccept_and_options();
         const char *vars[3] = {"base", "avx2", "avx512"};
         const char *vnames[3] = {"cpu:base", "cpu:avx2", "cpu:avx512"};
         size_t nvars = 1U;
-#if VELRI_X86_VARIANTS
+#if defined(VELRI_X86_VARIANTS) && VELRI_X86_VARIANTS
         nvars = 3U;
 #endif
         const char *cpu_only[1] = {"cpu"};
@@ -4073,6 +4109,7 @@ int main(void) {
             CHECK_OK(velri_context_create(&cfg, &ctx), "cpu ctx");
             velri_device_id cpu_dev = 0U;
             CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &cpu_dev), "find cpu");
+            devices_tested++;
             velri_device_caps caps;
             CHECK_OK(velri_context_device_caps(ctx, cpu_dev, &caps), "cpu caps");
             verify_all_ops_on_device(ctx, cpu_dev, vnames[vi], false);
@@ -4150,6 +4187,7 @@ int main(void) {
         CHECK_OK(velri_context_create(&vcfg, &vctx), "vk ctx");
         velri_device_id vk_dev = 0U;
         if (velri_context_find_device(vctx, "vulkan", 0U, &vk_dev) == VELRI_OK) {
+            devices_tested++;
             velri_device_caps caps;
             CHECK_OK(velri_context_device_caps(vctx, vk_dev, &caps), "vk caps");
             printf("  Vulkan GPU: %s (UMA=%d, VRAM=%.1f GiB, align=%zu)\n", caps.device_name,
@@ -4161,10 +4199,16 @@ int main(void) {
             printf("  [SKIP] vulkan:0 (no Vulkan 1.3 GPU available at runtime).\n");
         }
         if (velri_context_find_device(vctx, "vulkan", 1U, &vk_dev) == VELRI_OK) {
+            devices_tested++;
             verify_linear_one(vctx, vk_dev, "vulkan:1", "first use of secondary device",
                               velri_desc_f32(), 1U, 4U, 8U, 0U, 0U, 0U, false, 1e-4, LINEAR_RANDOM);
         }
         velri_context_destroy(vctx);
+    }
+
+    if (devices_tested == 0U) {
+        printf("=== Unified Kernel Tests SKIPPED (no configured backend device available) ===\n");
+        return 77;
     }
 
     printf("=== All Unified Kernel Tests PASSED ===\n");

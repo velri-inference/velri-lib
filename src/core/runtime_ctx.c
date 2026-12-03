@@ -284,10 +284,6 @@ void velri_context_release(velri_context *ctx) {
 
 void velri_context_destroy(velri_context *ctx) { velri_context_release(ctx); }
 
-static thread_local uint64_t g_tls_device_allocs = 0U;
-
-uint64_t velri_thread_device_allocs(void) { return g_tls_device_allocs; }
-
 uint64_t velri_context_sum_backend_allocs(const velri_context *ctx) {
     if (!ctx) {
         return 0U;
@@ -295,7 +291,18 @@ uint64_t velri_context_sum_backend_allocs(const velri_context *ctx) {
     uint64_t total = 0U;
     for (uint32_t d = 0U; d < ctx->num_devices; ++d) {
         const velri_device_entry *de = &ctx->devices[d];
-        if (de->vt && de->vt->query_alloc_count && de->dev) {
+        if (!de->vt || !de->vt->query_alloc_count || !de->dev) {
+            continue;
+        }
+        /* query_alloc_count is per-backend thread-local: query each backend vtable once. */
+        bool seen = false;
+        for (uint32_t j = 0U; j < d; ++j) {
+            if (ctx->devices[j].vt == de->vt) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
             total += de->vt->query_alloc_count(de->dev);
         }
     }
@@ -305,11 +312,7 @@ uint64_t velri_context_sum_backend_allocs(const velri_context *ctx) {
 velri_status velri_device_alloc_tracked(velri_context *ctx, velri_device_id dev_id, size_t bytes,
                                         size_t align, velri_arena_kind kind, void **out_handle) {
     velri_device_entry *de = &ctx->devices[dev_id];
-    velri_status st = de->vt->alloc(de->dev, bytes, align, kind, out_handle);
-    if (st == VELRI_OK) {
-        g_tls_device_allocs++;
-    }
-    return st;
+    return de->vt->alloc(de->dev, bytes, align, kind, out_handle);
 }
 
 uint32_t velri_context_device_count(const velri_context *ctx) {
@@ -322,6 +325,36 @@ velri_status velri_context_device_caps(const velri_context *ctx, velri_device_id
         return VELRI_ERR_INVALID;
     }
     *out_caps = ctx->devices[device_id].caps;
+    return VELRI_OK;
+}
+
+velri_status velri_context_device_caps_with_options(const velri_context *ctx,
+                                                    velri_device_id device_id,
+                                                    const velri_backend_option *opts,
+                                                    uint32_t num_opts,
+                                                    velri_device_caps *out_caps) {
+    if (!ctx || !out_caps || device_id >= ctx->num_devices || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_device_entry *de = &ctx->devices[device_id];
+    velri_device_caps caps = de->caps;
+    if (num_opts > 0U && de->vt && de->vt->apply_program_options) {
+        velri_backend_option *filtered = nullptr;
+        uint32_t n_filtered = 0U;
+        velri_status st =
+            filter_backend_options(de->vt->name, opts, num_opts, &filtered, &n_filtered);
+        if (st != VELRI_OK) {
+            return st;
+        }
+        if (n_filtered > 0U) {
+            st = de->vt->apply_program_options(de->dev, filtered, n_filtered, &caps);
+        }
+        free(filtered);
+        if (st != VELRI_OK) {
+            return st;
+        }
+    }
+    *out_caps = caps;
     return VELRI_OK;
 }
 

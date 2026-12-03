@@ -318,10 +318,10 @@ void vk_fwht_f32(uniform FwhtArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : 
     bool active = (elem0 < a.cols);
     if (active) {
         v = load_f32x4_maybe_a16(xr + elem0);
-        if (a.suh_mode == 1u) {
+        if (a.suh_mode == kFwhtSuhF32) {
             Ptr<float, Access.Read> sf = Ptr<float, Access.Read>(a.suh);
             v *= load_f32x4_maybe_a16(sf + elem0);
-        } else if (a.suh_mode == 2u) {
+        } else if (a.suh_mode == kFwhtSuhF16) {
             Ptr<half, Access.Read> sh = Ptr<half, Access.Read>(a.suh);
             v *= float4(float(sh[elem0]), float(sh[elem0 + 1u]), float(sh[elem0 + 2u]), float(sh[elem0 + 3u]));
         }

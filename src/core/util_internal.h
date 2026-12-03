@@ -1,7 +1,7 @@
 #ifndef VELRI_CORE_UTIL_INTERNAL_H
 #define VELRI_CORE_UTIL_INTERNAL_H
 
-#include "velri_lib/types.h"
+#include "velri_lib/backend_util.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -9,78 +9,9 @@
 #include <stdlib.h>
 
 /*
- * Lightweight, dependency-free internal utilities shared across velri-lib modules
- * (overflow-checked arithmetic, alignment, strict-aliasing-safe dynamic vectors, refcounts).
+ * Private core/plan dynamic-vector and atomic-refcount utilities.
+ * Overflow-checked math, alignment, and alloc sizing live in `velri_lib/backend_util.h`.
  */
-
-velri_status velri_shape_byte_size(velri_dtype dtype, uint32_t rank, const size_t *dims,
-                                   size_t *out_bytes);
-
-static inline bool velri_is_pow2(size_t x) { return x != 0U && (x & (x - 1U)) == 0U; }
-
-static inline bool velri_mul_overflow_size(size_t a, size_t b, size_t *out) {
-    if (a != 0U && b > SIZE_MAX / a) {
-        return true;
-    }
-    *out = a * b;
-    return false;
-}
-
-static inline bool velri_add_overflow_size(size_t a, size_t b, size_t *out) {
-    if (a > SIZE_MAX - b) {
-        return true;
-    }
-    *out = a + b;
-    return false;
-}
-
-static inline size_t velri_sat_add_size(size_t a, size_t b) {
-    return (a > SIZE_MAX - b) ? SIZE_MAX : (a + b);
-}
-
-static inline bool velri_align_up_overflow(size_t n, size_t align, size_t *out) {
-    if (align <= 1U) {
-        *out = n;
-        return false;
-    }
-    if (!velri_is_pow2(align)) {
-        return true;
-    }
-    size_t mask = align - 1U;
-    if (n > SIZE_MAX - mask) {
-        return true;
-    }
-    *out = (n + mask) & ~mask;
-    return false;
-}
-
-static inline size_t velri_align_up(size_t n, size_t align) {
-    size_t out = 0U;
-    return velri_align_up_overflow(n, align, &out) ? SIZE_MAX : out;
-}
-
-static inline uint32_t velri_div_ceil_u32(uint32_t a, uint32_t b) {
-    return (a == 0U) ? 0U : (1U + (a - 1U) / b);
-}
-
-static inline velri_status velri_calc_alloc_bytes(size_t bytes, size_t align, size_t min_align,
-                                                  size_t *out_align, size_t *out_bytes) {
-    size_t eff_align = (align == 0U) ? min_align : align;
-    if (!velri_is_pow2(eff_align)) {
-        return VELRI_ERR_INVALID;
-    }
-    if (eff_align < min_align) {
-        eff_align = min_align;
-    }
-    size_t req = bytes ? bytes : eff_align;
-    size_t alloc_sz = 0U;
-    if (velri_align_up_overflow(req, eff_align, &alloc_sz)) {
-        return VELRI_ERR_OVERFLOW;
-    }
-    *out_align = eff_align;
-    *out_bytes = alloc_sz;
-    return VELRI_OK;
-}
 
 /* Strict-aliasing-safe dynamic array growth (never casts &typed_ptr to void **).
  * Returns the (possibly moved) buffer on success, or nullptr on failure (leaving `ptr` intact). */
@@ -119,21 +50,24 @@ static inline bool velri_vec_ensure(void *old_ptr, void **out_new_ptr, uint32_t 
         *out_new_ptr = old_ptr;
         return true;
     }
-    void *p = velri_vec_grow(old_ptr, cap, need, elem_size);
-    if (!p) {
+    void *next = velri_vec_grow(old_ptr, cap, need, elem_size);
+    if (!next) {
         return false;
     }
-    *out_new_ptr = p;
+    *out_new_ptr = next;
     return true;
 }
 
 static inline void velri_ref_inc(_Atomic uint32_t *rc) {
-    atomic_fetch_add_explicit(rc, 1U, memory_order_relaxed);
+    (void)atomic_fetch_add_explicit(rc, 1U, memory_order_relaxed);
 }
 
-/* Returns true when the caller decremented the final reference (count dropped 1 -> 0). */
 static inline bool velri_ref_dec(_Atomic uint32_t *rc) {
-    return atomic_fetch_sub_explicit(rc, 1U, memory_order_acq_rel) == 1U;
+    if (atomic_fetch_sub_explicit(rc, 1U, memory_order_release) == 1U) {
+        atomic_thread_fence(memory_order_acquire);
+        return true;
+    }
+    return false;
 }
 
 #endif /* VELRI_CORE_UTIL_INTERNAL_H */

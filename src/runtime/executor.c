@@ -209,6 +209,9 @@ static velri_status validate_dynamic_params(const velri_plan *plan,
             if (b->pos_tbl.has_dyn && max_pos > b->pos_tbl.min_dyn_limit) {
                 return VELRI_ERR_INVALID;
             }
+            if (b->pos_tbl.has_static && max_pos > b->pos_tbl.min_static_limit) {
+                return VELRI_ERR_INVALID;
+            }
         }
         return VELRI_OK;
     }
@@ -894,7 +897,6 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
     const velri_plan *plan = slot->plan;
-    uint64_t tls_allocs_before = velri_thread_device_allocs();
     uint64_t dev_allocs_before = velri_context_sum_backend_allocs(plan->ctx);
     slot->last_run_allocs = 0U;
     slot->last_run_graph_replays = 0U;
@@ -1050,7 +1052,11 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     if (!eff_params->skip_outputs) {
         bool argmax_done =
             (eff_params->output_argmax_out != nullptr && *eff_params->output_argmax_out >= 0);
-        if (!argmax_done && !velri_step_is_paged_batch(eff_params) &&
+        bool single_row_argmax_ok =
+            !velri_step_is_paged_batch(eff_params) ||
+            (eff_params->num_seqs == 1U && eff_params->has_seq_len &&
+             eff_params->seq_len_override == 1U);
+        if (!argmax_done && single_row_argmax_ok &&
             eff_params->output_argmax_out != nullptr && plan->num_output_sids == 1U) {
             uint32_t out_sid = plan->output_sids[0];
             const velri_plan_storage *ops = &plan->storages[out_sid];
@@ -1102,8 +1108,6 @@ finish:
             slot->state_group->state_clean = false;
         }
     }
-    uint64_t tls_delta = velri_thread_device_allocs() - tls_allocs_before;
-    uint64_t dev_delta = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
-    slot->last_run_allocs = (dev_delta > tls_delta) ? dev_delta : tls_delta;
+    slot->last_run_allocs = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
     return st;
 }

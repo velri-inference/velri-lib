@@ -1,7 +1,6 @@
 #include "minimal_matops_backend.h"
 #include "mock_async_backend.h"
 #include "os.h"
-#include "pool.h"
 #include "reference.h"
 #include "velri_lib/velri_lib.h"
 #include <math.h>
@@ -511,10 +510,10 @@ static void test_no_silent_cpu_fallback(velri_context *ctx, velri_device_id mock
     };
     CHECK_OK(velri_graph_add_op(g, &op, mock_dev, nullptr), "add unsupported");
     velri_plan *plan = nullptr;
-    velri_plan_options strict = {.allow_cpu_fallback = false};
+    velri_plan_options strict = {.allow_host_fallback = false};
     CHECK(velri_plan_prepare(ctx, g, &strict, &plan) == VELRI_ERR_UNSUPPORTED && !plan,
           "strict rejects without silent CPU fallback");
-    velri_plan_options fb = {.allow_cpu_fallback = true};
+    velri_plan_options fb = {.allow_host_fallback = true};
     CHECK_OK(velri_plan_prepare(ctx, g, &fb, &plan), "explicit fallback succeeds");
     velri_plan_destroy(plan);
     velri_graph_destroy(g);
@@ -1060,7 +1059,7 @@ static void test_shared_weights_and_shared_state_dual_plan(velri_context *ctx,
     CHECK_OK(velri_plan_prepare(ctx, g_dec, nullptr, &dec_plan), "prep dec");
     uint64_t allocs_after_dec_plan = atomic_load(&velri_mock_async_control()->total_allocs);
 
-    velri_plan_options share_opts = {.allow_cpu_fallback = false, .share_weights_from = dec_plan};
+    velri_plan_options share_opts = {.allow_host_fallback = false, .share_weights_from = dec_plan};
     CHECK_OK(velri_plan_prepare(ctx, g_pre, &share_opts, &pre_plan), "prep pre shared weights");
     uint64_t allocs_after_pre_plan = atomic_load(&velri_mock_async_control()->total_allocs);
     CHECK(allocs_after_pre_plan == allocs_after_dec_plan,
@@ -1356,8 +1355,8 @@ static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_devi
                                    const block_model_cfg *cfg, uint32_t max_t, uint32_t max_ctx,
                                    uint32_t vocab, uint32_t dim, uint32_t nh, uint32_t nkvh,
                                    uint32_t hd, uint32_t ff) {
-    velri_builder b;
-    velri_b_init(&b, g, m, dev, dev, nullptr, nullptr);
+    velri_builder *b = nullptr;
+    CHECK_OK(velri_b_create(g, m, dev, dev, nullptr, nullptr, &b), "tiny builder");
 
     velri_embedding_spec emb = {
         .scope = "embed",
@@ -1369,7 +1368,7 @@ static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_devi
         .max_seq_len = max_t,
         .dtype = VELRI_DTYPE_F32,
     };
-    velri_tensor h = velri_block_embedding(&b, &emb);
+    velri_tensor h = velri_block_embedding(b, &emb);
 
     velri_layer_spec layer = {
         .scope = "layer",
@@ -1427,7 +1426,7 @@ static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_devi
         },
         .last_row_only = false,
     };
-    h = velri_layer_pre_norm(&b, h, "layers.0", 0U, &layer);
+    h = velri_layer_pre_norm(b, h, "layers.0", 0U, &layer);
 
     velri_lm_head_spec lm = {
         .scope = "lm_head",
@@ -1441,8 +1440,9 @@ static void build_tiny_transformer(velri_graph *g, velri_manifest *m, velri_devi
         .full_seq_logits = false,
         .has_bias = false,
     };
-    (void)velri_block_lm_head(&b, h, &lm);
-    CHECK_OK(velri_b_status(&b), "build_tiny_transformer");
+    (void)velri_block_lm_head(b, h, &lm);
+    CHECK_OK(velri_b_status(b), "build_tiny_transformer");
+    velri_b_destroy(b);
     CHECK(velri_graph_region_count(g) == 1U, "attention emits 1 semantic region over pure MatOps");
 }
 
@@ -1879,6 +1879,150 @@ static const velri_backend_vtable g_audit_pack_vt = {
     .replay_graph = ap_replay,
 };
 
+typedef struct {
+    const void *reject_ptr;
+    size_t reject_bytes;
+    atomic_bool reject_all;
+    atomic_bool fail_shared_alloc;
+    atomic_uint import_calls;
+    atomic_uint shared_alloc_calls;
+    atomic_uint free_calls;
+    atomic_bool saw_promoted_import;
+} audit_uva_ctrl;
+
+static audit_uva_ctrl g_auva_ctrl;
+
+static void auva_reset_ctrl(void) {
+    g_auva_ctrl.reject_ptr = nullptr;
+    g_auva_ctrl.reject_bytes = 0U;
+    atomic_store(&g_auva_ctrl.reject_all, false);
+    atomic_store(&g_auva_ctrl.fail_shared_alloc, false);
+    atomic_store(&g_auva_ctrl.import_calls, 0U);
+    atomic_store(&g_auva_ctrl.shared_alloc_calls, 0U);
+    atomic_store(&g_auva_ctrl.free_calls, 0U);
+    atomic_store(&g_auva_ctrl.saw_promoted_import, false);
+}
+
+static velri_status auva_caps(const velri_backend_device *dev, velri_device_caps *out) {
+    (void)dev;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->backend_name, sizeof(out->backend_name), "audit_uva_acc");
+    snprintf(out->device_name, sizeof(out->device_name), "audit_uva_acc:0");
+    out->is_host_memory = false;
+    out->is_uma = false;
+    out->min_align_bytes = 64U;
+    out->supports_direct_host_access = true;
+    out->supports_host_ptr_import = true;
+    out->host_ptr_import_align = 4096U;
+    out->supports_async_transfer = true;
+    return VELRI_OK;
+}
+static velri_status auva_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                               velri_arena_kind arena, void **out) {
+    (void)dev;
+    (void)arena;
+    size_t a = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + a - 1U) & ~(a - 1U)) : a;
+    void *p = velri_os_aligned_alloc(a, sz);
+    if (!p) return VELRI_ERR_NOMEM;
+    memset(p, 0, sz);
+    *out = p;
+    return VELRI_OK;
+}
+static void auva_free(velri_backend_device *dev, void *h) {
+    (void)dev;
+    if (h) {
+        atomic_fetch_add(&g_auva_ctrl.free_calls, 1U);
+        velri_os_aligned_free(h);
+    }
+}
+static velri_status auva_query(const velri_backend_device *dev, const velri_resolved_op *op) {
+    (void)dev;
+    if (!op) return VELRI_ERR_UNSUPPORTED;
+    if (op->kind == VELRI_OP_LINEAR && op->inputs[0].dtype == VELRI_DTYPE_F32) return VELRI_OK;
+    if (op->kind == VELRI_OP_VEC_AXPBY && op->inputs[0].dtype == VELRI_DTYPE_F32) return VELRI_OK;
+    return VELRI_ERR_UNSUPPORTED;
+}
+static velri_status auva_import_host_ptr(velri_backend_device *dev, const void *host_ptr,
+                                         size_t bytes, bool read_only, void **out_handle,
+                                         size_t *out_base_offset) {
+    (void)dev;
+    (void)read_only;
+    atomic_fetch_add(&g_auva_ctrl.import_calls, 1U);
+    if (atomic_load(&g_auva_ctrl.reject_all) || host_ptr == g_auva_ctrl.reject_ptr ||
+        (g_auva_ctrl.reject_bytes != 0U && bytes == g_auva_ctrl.reject_bytes)) {
+        *out_handle = nullptr;
+        *out_base_offset = 0U;
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (g_auva_ctrl.reject_ptr != nullptr) {
+        atomic_store(&g_auva_ctrl.saw_promoted_import, true);
+    }
+    void *h = velri_os_aligned_alloc(64U, 64U);
+    if (!h) return VELRI_ERR_NOMEM;
+    *out_handle = h;
+    *out_base_offset = 0U;
+    return VELRI_OK;
+}
+static velri_status auva_alloc_shared_host(velri_backend_device *dev, size_t bytes, size_t align,
+                                           void **out_handle, void **out_host_ptr) {
+    (void)dev;
+    atomic_fetch_add(&g_auva_ctrl.shared_alloc_calls, 1U);
+    if (atomic_load(&g_auva_ctrl.fail_shared_alloc)) {
+        *out_handle = nullptr;
+        *out_host_ptr = nullptr;
+        return VELRI_ERR_NOMEM;
+    }
+    size_t a = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + a - 1U) & ~(a - 1U)) : a;
+    void *h = velri_os_aligned_alloc(a, sz);
+    if (!h) return VELRI_ERR_NOMEM;
+    memset(h, 0, sz);
+    *out_handle = h;
+    *out_host_ptr = h;
+    return VELRI_OK;
+}
+static velri_status auva_copy_uva_async(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                        const velri_buffer_binding *src_uva, size_t bytes) {
+    (void)dev;
+    (void)dst;
+    (void)src_uva;
+    (void)bytes;
+    return VELRI_OK;
+}
+static velri_status auva_apply_program_options(const velri_backend_device *dev,
+                                               const velri_backend_option *opts, uint32_t num_opts,
+                                               velri_device_caps *io_caps) {
+    (void)dev;
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        if (!opts[i].backend_name || strcmp(opts[i].backend_name, "audit_uva_acc") != 0) {
+            return VELRI_ERR_INVALID;
+        }
+        if (opts[i].key && strcmp(opts[i].key, "prefill-chunk-size") == 0 && opts[i].value) {
+            io_caps->preferred_prefill_chunk = (uint32_t)strtoul(opts[i].value, nullptr, 10);
+        }
+    }
+    return VELRI_OK;
+}
+static const velri_backend_vtable g_audit_uva_acc_vt = {
+    .name = "audit_uva_acc",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = af_enum,
+    .open_device = af_open,
+    .query_caps = auva_caps,
+    .close_device = af_close,
+    .alloc = auva_alloc,
+    .free = auva_free,
+    .copy_to_ram = ap_to_ram,
+    .copy_from_ram = ap_from_ram,
+    .query_operation = auva_query,
+    .submit = ap_submit,
+    .alloc_shared_host = auva_alloc_shared_host,
+    .import_host_ptr = auva_import_host_ptr,
+    .copy_uva_to_device_async = auva_copy_uva_async,
+    .apply_program_options = auva_apply_program_options,
+};
+
 static void test_core_audit_regressions(void) {
     const char *none_backends[1] = {"__none__"};
     velri_context_config empty_cfg = {
@@ -2194,8 +2338,8 @@ static void test_core_audit_regressions(void) {
         velri_manifest m;
         velri_manifest_init(&m);
         CHECK_OK(velri_graph_create(&g), "reg6 g");
-        velri_builder b;
-        velri_b_init(&b, g, &m, mm_dev, mm_dev, nullptr, nullptr);
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, &m, mm_dev, mm_dev, nullptr, nullptr, &b), "reg6 b1");
         velri_embedding_spec emb = {
             .token_weight = "tok.weight",
             .vocab_size = 8U,
@@ -2203,15 +2347,16 @@ static void test_core_audit_regressions(void) {
             .max_seq_len = 2U,
             .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor h = velri_block_embedding(&b, &emb);
-        CHECK_OK(velri_b_status(&b), "reg6 emb");
+        velri_tensor h = velri_block_embedding(b, &emb);
+        CHECK_OK(velri_b_status(b), "reg6 emb");
+        velri_b_destroy(b);
 
         /* Tie anonymously on a different store device: must synthesize tok.weight@devN and reuse. */
-        b.default_store_dev = mock_dev;
+        CHECK_OK(velri_b_create(g, &m, mock_dev, mm_dev, nullptr, nullptr, &b), "reg6 b2");
         const size_t wdims[2] = {8U, 4U};
-        velri_tensor r1 = velri_b_weight_tied(&b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
-        velri_tensor r2 = velri_b_weight_tied(&b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
-        CHECK_OK(velri_b_status(&b), "reg6 anon cross-device tie");
+        velri_tensor r1 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        velri_tensor r2 = velri_b_weight_tied(b, nullptr, "tok.weight", VELRI_DTYPE_F32, 2U, wdims);
+        CHECK_OK(velri_b_status(b), "reg6 anon cross-device tie");
         CHECK(r1.valid && r2.valid && r1.storage_id == r2.storage_id &&
                   r1.device_id == mock_dev && m.num_weights == 2U,
               "reg6 anon cross-device replica created once and reused");
@@ -2225,10 +2370,11 @@ static void test_core_audit_regressions(void) {
             .dim = 4U,
             .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor logits = velri_block_lm_head(&b, h, &lm);
-        CHECK_OK(velri_b_status(&b), "reg6 lm_head anon cross-device tie");
+        velri_tensor logits = velri_block_lm_head(b, h, &lm);
+        CHECK_OK(velri_b_status(b), "reg6 lm_head anon cross-device tie");
         CHECK(logits.valid && m.num_weights == 2U, "reg6 lm_head reuses anon replica");
 
+        velri_b_destroy(b);
         velri_manifest_destroy(&m);
         velri_graph_destroy(g);
     }
@@ -2439,8 +2585,303 @@ static void test_core_audit_regressions(void) {
         velri_graph_destroy(g);
     }
 
+    /* 12. (R2-C1) Backend Contract v4 ABI: apply_program_options at end & v3 vtables rejected. */
+    {
+        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 4U,
+                      "Backend contract version must be bumped to 4");
+        static_assert(offsetof(velri_backend_vtable, apply_program_options) >
+                          offsetof(velri_backend_vtable, argmax_f32),
+                      "apply_program_options must reside at the end of velri_backend_vtable");
+        velri_backend_vtable legacy_v3 = *velri_minimal_matops_backend_vtable();
+        legacy_v3.name = "legacy_v3_backend";
+        legacy_v3.contract_version = 3U;
+        CHECK(velri_context_register_backend(ctx, &legacy_v3) == VELRI_ERR_INVALID,
+              "vtable declaring contract_version=3 must be rejected");
+        velri_device_id missing_dev = 0U;
+        CHECK(velri_context_find_device(ctx, "legacy_v3_backend", 0U, &missing_dev) ==
+                  VELRI_ERR_NOT_FOUND,
+              "rejected v3 backend must not register any devices");
+    }
+
+    /* 13. (R2-C4 & R3-C1) UVA host-weight promotion, packed-weight UVA exclusivity, and
+     *     shared-weight UVA mask/import atomicity on failed peer prepare. */
+    {
+        CHECK_OK(velri_context_register_backend(ctx, &g_audit_uva_acc_vt), "reg audit_uva_acc");
+        velri_device_id uva_acc = 0U;
+        CHECK_OK(velri_context_find_device(ctx, "audit_uva_acc", 0U, &uva_acc), "find uva_acc");
+
+        float orig_w[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4};
+        float orig_b[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+
+        /* R2-C4 reachable invariant: even when VELRI_PLAN_PACK_WEIGHTS is requested, an
+         * accelerator consumer disables weight packing so the weight remains raw-layout and
+         * promotes once to a page-aligned RW host buffer on direct import failure (never
+         * duplicating packed + unpacked RAM). */
+        velri_graph *g_unpacked = nullptr;
+        CHECK_OK(velri_graph_create(&g_unpacked), "r2c4 g_unpacked");
+        velri_storage_id ux = add_f32_storage(g_unpacked, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id uw = add_f32_storage(g_unpacked, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id uy_cpu = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_storage_id uy_acc = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc uop_cpu = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_unpacked, ux, 1U, 4U), add_2d_view(g_unpacked, uw, 4U, 4U)},
+            .outputs = {add_2d_view(g_unpacked, uy_cpu, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        velri_op_desc uop_acc = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_unpacked, ux, 1U, 4U), add_2d_view(g_unpacked, uw, 4U, 4U)},
+            .outputs = {add_2d_view(g_unpacked, uy_acc, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_unpacked, &uop_cpu, pack_dev, nullptr), "r2c4 cpu op");
+        CHECK_OK(velri_graph_add_op(g_unpacked, &uop_acc, uva_acc, nullptr), "r2c4 acc op");
+        velri_plan *p_unpacked = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(ctx, g_unpacked, nullptr, VELRI_PLAN_PACK_WEIGHTS,
+                                       &p_unpacked),
+                 "r2c4 p_unpacked");
+        CHECK(!velri_plan_weight_is_packed(p_unpacked, uw),
+              "r2c4 accelerator consumer disables weight packing");
+
+        auva_reset_ctrl();
+        g_auva_ctrl.reject_ptr = orig_w;
+        CHECK_OK(velri_plan_bind_weight_host(p_unpacked, uw, orig_w, sizeof(orig_w)),
+                 "r2c4 bind unpacked");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 2U,
+              "r2c4 unpacked weight retries import with promoted RW copy");
+        CHECK(atomic_load(&g_auva_ctrl.saw_promoted_import),
+              "r2c4 unpacked weight promoted copy imported");
+        CHECK(velri_plan_weight_is_uva_imported(p_unpacked, uw),
+              "r2c4 unpacked weight marked UVA imported");
+        CHECK(!velri_plan_weight_is_borrowed(p_unpacked, uw),
+              "r2c4 promoted unpacked weight is not borrowed");
+        velri_plan_destroy(p_unpacked);
+        velri_graph_destroy(g_unpacked);
+
+        /* R3-C1 regression: bound packed CPU owner + failing direct-host accelerator peer MUST
+         * return VELRI_ERR_INVALID without leaking UVA/DMA masks or imports onto the owner,
+         * and the owner must remain bindable even if the accelerator cannot import/alloc. */
+        velri_graph *g_pack = nullptr, *g_peer_uva = nullptr, *g_peer_dma = nullptr,
+                    *g_peer_ok = nullptr;
+        CHECK_OK(velri_graph_create(&g_pack), "r3c1 g_pack");
+        velri_storage_id px = add_f32_storage(g_pack, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id pw = add_f32_storage(g_pack, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id pb = add_f32_storage(g_pack, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id py = add_f32_storage(g_pack, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_op_desc pop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_pack, px, 1U, 4U), add_2d_view(g_pack, pw, 4U, 4U),
+                       add_1d_view(g_pack, pb, 4U)},
+            .outputs = {add_2d_view(g_pack, py, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_pack, &pop, pack_dev, nullptr), "r3c1 pack op");
+        velri_plan *p_pack = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(ctx, g_pack, nullptr, VELRI_PLAN_PACK_WEIGHTS, &p_pack),
+                 "r3c1 p_pack");
+        CHECK(velri_plan_weight_is_packed(p_pack, pw), "r3c1 owner matrix weight is packed");
+        CHECK(!velri_plan_weight_is_packed(p_pack, pb), "r3c1 owner bias weight is unpacked");
+
+        auva_reset_ctrl();
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pw, orig_w, sizeof(orig_w)),
+                 "r3c1 bind owner packed w");
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pb, orig_b, sizeof(orig_b)),
+                 "r3c1 bind owner unpacked b");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 owner bind triggers zero accelerator UVA imports");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw) &&
+                  !velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 owner weights start non-UVA");
+        CHECK(velri_plan_weight_is_borrowed(p_pack, pb), "r3c1 owner bias starts borrowed");
+
+        /* Direct-host UVA peer (rows=1 -> uva_peer_mask on both aw and ab) fails INVALID. */
+        CHECK_OK(velri_graph_create(&g_peer_uva), "r3c1 g_peer_uva");
+        velri_storage_id ax = add_f32_storage(g_peer_uva, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id aw = add_f32_storage(g_peer_uva, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id ab = add_f32_storage(g_peer_uva, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ay = add_f32_storage(g_peer_uva, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc aop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_uva, ax, 1U, 4U), add_2d_view(g_peer_uva, aw, 4U, 4U),
+                       add_1d_view(g_peer_uva, ab, 4U)},
+            .outputs = {add_2d_view(g_peer_uva, ay, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_peer_uva, &aop, uva_acc, nullptr), "r3c1 peer uva op");
+        velri_plan_options share_opt = {.share_weights_from = p_pack};
+        velri_plan *p_peer = nullptr;
+        auva_reset_ctrl();
+        CHECK(velri_plan_prepare(ctx, g_peer_uva, &share_opt, &p_peer) == VELRI_ERR_INVALID,
+              "r3c1 direct-host accelerator peer sharing packed weight must fail INVALID");
+        CHECK(p_peer == nullptr, "r3c1 failed peer plan output is null");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 failed direct-host peer must not import/alloc UVA on owner");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw) &&
+                  !velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 owner UVA import flags unchanged after failed direct-host peer");
+        CHECK(velri_plan_weight_is_borrowed(p_pack, pb),
+              "r3c1 owner bias remains borrowed after failed direct-host peer");
+
+        /* Streamed DMA-UVA peer (rows=2 -> dma_uva_peer_mask on aw) also fails INVALID cleanly. */
+        CHECK_OK(velri_graph_create(&g_peer_dma), "r3c1 g_peer_dma");
+        velri_storage_id dx = add_f32_storage(g_peer_dma, VELRI_STORAGE_INPUT, 8U, uva_acc);
+        velri_storage_id dw = add_f32_storage(g_peer_dma, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id db = add_f32_storage(g_peer_dma, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id dy = add_f32_storage(g_peer_dma, VELRI_STORAGE_OUTPUT, 8U, uva_acc);
+        velri_op_desc dop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_dma, dx, 2U, 4U), add_2d_view(g_peer_dma, dw, 4U, 4U),
+                       add_1d_view(g_peer_dma, db, 4U)},
+            .outputs = {add_2d_view(g_peer_dma, dy, 2U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_peer_dma, &dop, uva_acc, nullptr), "r3c1 peer dma op");
+        auva_reset_ctrl();
+        CHECK(velri_plan_prepare(ctx, g_peer_dma, &share_opt, &p_peer) == VELRI_ERR_INVALID,
+              "r3c1 DMA-UVA peer sharing packed weight must fail INVALID");
+        CHECK(p_peer == nullptr, "r3c1 failed DMA peer plan output is null");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 failed DMA peer must not import/alloc UVA on owner");
+
+        /* Rebind owner while accelerator rejects all UVA attaches: proves no mask leaked. */
+        auva_reset_ctrl();
+        atomic_store(&g_auva_ctrl.reject_all, true);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pw, orig_w, sizeof(orig_w)),
+                 "r3c1 owner packed weight still binds after failed peers");
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pb, orig_b, sizeof(orig_b)),
+                 "r3c1 owner bias weight still binds after failed peers");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 owner rebind touches zero accelerator UVA hooks (masks unchanged)");
+
+        /* Valid peer sharing p_pack: packed pw stays on pack_dev; unpacked pb attaches UVA. */
+        CHECK_OK(velri_graph_create(&g_peer_ok), "r3c1 g_peer_ok");
+        velri_storage_id ox = add_f32_storage(g_peer_ok, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id ow = add_f32_storage(g_peer_ok, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id ob = add_f32_storage(g_peer_ok, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ot = add_f32_storage(g_peer_ok, VELRI_STORAGE_SCRATCH, 4U, pack_dev);
+        velri_storage_id oy = add_f32_storage(g_peer_ok, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc olin = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_ok, ox, 1U, 4U), add_2d_view(g_peer_ok, ow, 4U, 4U)},
+            .outputs = {add_2d_view(g_peer_ok, ot, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        velri_op_desc oadd = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_1d_view(g_peer_ok, ot, 4U), add_1d_view(g_peer_ok, ob, 4U)},
+            .outputs = {add_1d_view(g_peer_ok, oy, 4U)},
+            .attr.axpby = {.alpha = 1.0f, .beta = 1.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g_peer_ok, &olin, pack_dev, nullptr), "r3c1 ok lin");
+        CHECK_OK(velri_graph_add_op(g_peer_ok, &oadd, uva_acc, nullptr), "r3c1 ok add");
+        auva_reset_ctrl();
+        CHECK_OK(velri_plan_prepare(ctx, g_peer_ok, &share_opt, &p_peer), "r3c1 valid mixed peer");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 1U,
+              "r3c1 valid mixed peer imports only the unpacked accelerator-consumed weight");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw),
+              "r3c1 packed weight remains non-UVA under valid mixed peer");
+        CHECK(velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 unpacked weight gains UVA import under valid mixed peer");
+        velri_plan_destroy(p_peer);
+        velri_plan_destroy(p_pack);
+        velri_graph_destroy(g_peer_ok);
+        velri_graph_destroy(g_peer_dma);
+        velri_graph_destroy(g_peer_uva);
+        velri_graph_destroy(g_pack);
+
+        /* R3-C1 rollback: partial UVA attach failure across shared weights rolls back handles,
+         * promoted host copy, host_ptr, and leaves owner masks unchanged. */
+        velri_graph *g_rb_own = nullptr, *g_rb_peer = nullptr;
+        CHECK_OK(velri_graph_create(&g_rb_own), "r3c1 g_rb_own");
+        velri_storage_id rx = add_f32_storage(g_rb_own, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id rw = add_f32_storage(g_rb_own, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id rb = add_f32_storage(g_rb_own, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ry = add_f32_storage(g_rb_own, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_op_desc rop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_rb_own, rx, 1U, 4U), add_2d_view(g_rb_own, rw, 4U, 4U),
+                       add_1d_view(g_rb_own, rb, 4U)},
+            .outputs = {add_2d_view(g_rb_own, ry, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_rb_own, &rop, pack_dev, nullptr), "r3c1 rb own op");
+        velri_plan *p_rb_own = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g_rb_own, nullptr, &p_rb_own), "r3c1 p_rb_own");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rw, orig_w, sizeof(orig_w)), "r3c1 bind rw");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rb, orig_b, sizeof(orig_b)), "r3c1 bind rb");
+
+        CHECK_OK(velri_graph_create(&g_rb_peer), "r3c1 g_rb_peer");
+        velri_storage_id rpx = add_f32_storage(g_rb_peer, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id rpw = add_f32_storage(g_rb_peer, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id rpb = add_f32_storage(g_rb_peer, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id rpy = add_f32_storage(g_rb_peer, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc rpop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_rb_peer, rpx, 1U, 4U), add_2d_view(g_rb_peer, rpw, 4U, 4U),
+                       add_1d_view(g_rb_peer, rpb, 4U)},
+            .outputs = {add_2d_view(g_rb_peer, rpy, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_rb_peer, &rpop, uva_acc, nullptr), "r3c1 rb peer op");
+
+        /* rw promotes & imports OK; rb fails both import and alloc_shared_host -> NOMEM. */
+        auva_reset_ctrl();
+        g_auva_ctrl.reject_ptr = orig_w;
+        g_auva_ctrl.reject_bytes = sizeof(orig_b);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
+        velri_plan_options rb_share = {.share_weights_from = p_rb_own};
+        velri_plan *p_rb_peer = nullptr;
+        CHECK(velri_plan_prepare(ctx, g_rb_peer, &rb_share, &p_rb_peer) == VELRI_ERR_NOMEM,
+              "r3c1 partial UVA attach failure returns NOMEM");
+        CHECK(p_rb_peer == nullptr, "r3c1 failed rollback peer plan is null");
+        CHECK(atomic_load(&g_auva_ctrl.free_calls) == 1U,
+              "r3c1 rollback frees the UVA handle attached to rw before rb failed");
+        CHECK(!velri_plan_weight_is_uva_imported(p_rb_own, rw) &&
+                  !velri_plan_weight_is_uva_imported(p_rb_own, rb),
+              "r3c1 rollback leaves owner weights non-UVA");
+        CHECK(velri_plan_weight_is_borrowed(p_rb_own, rw),
+              "r3c1 rollback frees promoted host copy and restores borrowed host_ptr on rw");
+
+        auva_reset_ctrl();
+        atomic_store(&g_auva_ctrl.reject_all, true);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rw, orig_w, sizeof(orig_w)),
+                 "r3c1 rw rebinds after partial UVA rollback");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rb, orig_b, sizeof(orig_b)),
+                 "r3c1 rb rebinds after partial UVA rollback");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 rollback left zero UVA mask bits on owner");
+        velri_plan_destroy(p_rb_own);
+        velri_graph_destroy(g_rb_peer);
+        velri_graph_destroy(g_rb_own);
+
+        /* (R2-C5) velri_context_device_caps_with_options filters options by backend name. */
+        velri_backend_option mix_opts[3] = {
+            {.backend_name = "other_backend", .key = "prefill-chunk-size", .value = "999"},
+            {.backend_name = "audit_uva_acc", .key = "prefill-chunk-size", .value = "384"},
+            {.backend_name = "audit_pack", .key = "prefill-chunk-size", .value = "128"},
+        };
+        velri_device_caps caps_out;
+        memset(&caps_out, 0, sizeof(caps_out));
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 3U, &caps_out),
+                 "r2c5 device_caps_with_options mixed");
+        CHECK(caps_out.preferred_prefill_chunk == 384U,
+              "r2c5 only matching backend options reach apply_program_options");
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 1U, &caps_out),
+                 "r2c5 device_caps_with_options no match");
+        CHECK(caps_out.preferred_prefill_chunk == 0U,
+              "r2c5 unmatched backend options preserve base caps");
+    }
+
     velri_context_destroy(ctx);
-    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs).\n");
+    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs, v4 ABI).\n");
 }
 
 /* ---- Wave 3 Core, Slab, Logical-ID, Disjointness, Telemetry & Ring-KV Regressions ---- */
@@ -2589,12 +3030,9 @@ static velri_status w3_dummy_ext_validate(const velri_resolved_op *op, void *use
     (void)op; (void)user;
     return VELRI_OK;
 }
-static void w3_dummy_ext_exec_a(const velri_ext_host_exec_ctx *ctx, size_t wid, size_t nw) {
-    (void)ctx; (void)wid; (void)nw;
-}
-static void w3_dummy_ext_exec_b(const velri_ext_host_exec_ctx *ctx, size_t wid, size_t nw) {
-    (void)ctx; (void)wid; (void)nw;
-}
+typedef struct {
+    uint32_t tag;
+} w3_dummy_ext_provider;
 static bool w3_custom_linear_intercept(velri_builder *b, const char *w_name, const char *b_name,
                                        velri_tensor x_f32, velri_tensor out_or_none,
                                        size_t out_dim, bool is_tied, void *user,
@@ -2866,27 +3304,28 @@ static void test_wave3_core_and_slabs(void) {
         atomic_store(&g_w3_ctrl.saw_no_barrier_on_second_rope, false);
         velri_graph *g = nullptr;
         CHECK_OK(velri_graph_create(&g), "w3 rope g");
-        velri_builder b;
-        velri_b_init(&b, g, nullptr, w3_dev, w3_dev, nullptr, nullptr);
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, nullptr, w3_dev, w3_dev, nullptr, nullptr, &b), "w3 rope b");
         const size_t qkv_dims[2] = {2U, 8U};
         const size_t tbl_dims[2] = {4U, 1U};
-        velri_tensor qkv_in = velri_b_input(&b, VELRI_DTYPE_F32, 2U, qkv_dims);
-        velri_tensor qkv_out = velri_b_output(&b, VELRI_DTYPE_F32, 2U, qkv_dims);
-        velri_tensor cos_t = velri_b_weight(&b, "cos", VELRI_DTYPE_F32, 2U, tbl_dims);
-        velri_tensor sin_t = velri_b_weight(&b, "sin", VELRI_DTYPE_F32, 2U, tbl_dims);
-        velri_tensor qkv = velri_b_add(&b, qkv_in, qkv_in);
-        velri_tensor q2 = velri_b_subview_2d_cols(&b, qkv, 0U, 4U);
-        velri_tensor k2 = velri_b_subview_2d_cols(&b, qkv, 4U, 4U);
-        velri_tensor q3 = velri_b_reshape_2d_to_3d(&b, q2, 2U, 2U);
-        velri_tensor k3 = velri_b_reshape_2d_to_3d(&b, k2, 2U, 2U);
-        (void)velri_b_rope_inplace(&b, q3, cos_t, sin_t, 2U, 0U, VELRI_ROPE_HALF);
-        (void)velri_b_rope_inplace(&b, k3, cos_t, sin_t, 2U, 0U, VELRI_ROPE_HALF);
+        velri_tensor qkv_in = velri_b_input(b, VELRI_DTYPE_F32, 2U, qkv_dims);
+        velri_tensor qkv_out = velri_b_output(b, VELRI_DTYPE_F32, 2U, qkv_dims);
+        velri_tensor cos_t = velri_b_weight(b, "cos", VELRI_DTYPE_F32, 2U, tbl_dims);
+        velri_tensor sin_t = velri_b_weight(b, "sin", VELRI_DTYPE_F32, 2U, tbl_dims);
+        velri_tensor qkv = velri_b_add(b, qkv_in, qkv_in);
+        velri_tensor q2 = velri_b_subview_2d_cols(b, qkv, 0U, 4U);
+        velri_tensor k2 = velri_b_subview_2d_cols(b, qkv, 4U, 4U);
+        velri_tensor q3 = velri_b_reshape_2d_to_3d(b, q2, 2U, 2U);
+        velri_tensor k3 = velri_b_reshape_2d_to_3d(b, k2, 2U, 2U);
+        (void)velri_b_rope_inplace(b, q3, cos_t, sin_t, 2U, 0U, VELRI_ROPE_HALF);
+        (void)velri_b_rope_inplace(b, k3, cos_t, sin_t, 2U, 0U, VELRI_ROPE_HALF);
         velri_op_desc cp_out = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {qkv.view_id}, .outputs = {qkv_out.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(g, &cp_out, w3_dev, nullptr), "w3 rope cp_out");
-        CHECK_OK(velri_b_status(&b), "w3 rope build");
+        CHECK_OK(velri_b_status(b), "w3 rope build");
+        velri_b_destroy(b);
 
         velri_plan *plan = nullptr;
         velri_slot *slot = nullptr;
@@ -2930,20 +3369,18 @@ static void test_wave3_core_and_slabs(void) {
         /* 5b. push_scope / push_layer error balance preserves parent scope depth. */
         velri_graph *gb = nullptr;
         CHECK_OK(velri_graph_create(&gb), "w3 scope g");
-        velri_builder b;
-        velri_b_init(&b, gb, nullptr, mm_dev, mm_dev, nullptr, nullptr);
-        velri_b_push_scope(&b, "parent");
-        velri_b_push_layer(&b, 0);
-        velri_b_push_scope(&b, ""); /* sets error AND increments skipped_scope_pushes */
-        velri_b_push_layer(&b, -1); /* already errored -> skipped_layer_pushes */
-        velri_b_pop_layer(&b);
-        velri_b_pop_scope(&b);
-        CHECK(b.scope_depth == 1U && b.layer_depth == 1U && b.skipped_scope_pushes == 0U &&
-                  b.skipped_layer_pushes == 0U,
-              "w3 errored push_scope/push_layer keeps parent depth balanced");
-        velri_b_pop_layer(&b);
-        velri_b_pop_scope(&b);
-        CHECK(b.scope_depth == 0U && b.layer_depth == 0U, "w3 balanced unwind to root");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(gb, nullptr, mm_dev, mm_dev, nullptr, nullptr, &b), "w3 scope b");
+        velri_b_push_scope(b, "parent");
+        velri_b_push_layer(b, 0);
+        velri_b_push_scope(b, ""); /* sets error AND increments skipped_scope_pushes */
+        velri_b_push_layer(b, -1); /* already errored -> skipped_layer_pushes */
+        CHECK(velri_b_status(b) == VELRI_ERR_INVALID, "w3 errored push sets sticky error");
+        velri_b_pop_layer(b);
+        velri_b_pop_scope(b);
+        velri_b_pop_layer(b);
+        velri_b_pop_scope(b);
+        velri_b_destroy(b);
         velri_graph_destroy(gb);
 
         /* 5c. Lazy QUANTIZE_ROW: W8A8 block_linear intercepted by custom_linear_fn emits 0 ops! */
@@ -2951,16 +3388,17 @@ static void test_wave3_core_and_slabs(void) {
         CHECK_OK(velri_graph_create(&gq), "w3 lazy q g");
         velri_manifest mq;
         velri_manifest_init(&mq);
-        velri_builder bq;
-        velri_b_init(&bq, gq, &mq, mm_dev, mm_dev, nullptr, nullptr);
+        velri_builder *bq = nullptr;
+        CHECK_OK(velri_b_create(gq, &mq, mm_dev, mm_dev, nullptr, nullptr, &bq), "w3 lazy q b");
         uint32_t custom_calls = 0U;
-        velri_b_set_custom_linear(&bq, w3_custom_linear_intercept, &custom_calls);
+        velri_b_set_custom_linear(bq, w3_custom_linear_intercept, &custom_calls);
         const size_t xdims[2] = {2U, 8U};
-        velri_tensor x = velri_b_input(&bq, VELRI_DTYPE_F32, 2U, xdims);
-        velri_tensor y = velri_block_linear(&bq, x, "blk", "proj", VELRI_DTYPE_I8, 8U, false);
-        CHECK_OK(velri_b_status(&bq), "w3 lazy quant build");
+        velri_tensor x = velri_b_input(bq, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor y = velri_block_linear(bq, x, "blk", "proj", VELRI_DTYPE_I8, 8U, false);
+        CHECK_OK(velri_b_status(bq), "w3 lazy quant build");
         CHECK(y.valid && custom_calls == 1U && velri_graph_node_count(gq) == 0U,
               "w3 custom_linear_fn on I8 leaves 0 dead QUANTIZE_ROW ops");
+        velri_b_destroy(bq);
         velri_manifest_destroy(&mq);
         velri_graph_destroy(gq);
 
@@ -2968,13 +3406,13 @@ static void test_wave3_core_and_slabs(void) {
         velri_ext_op_desc ed = {.name = "w3.test.op", .validate_op = w3_dummy_ext_validate};
         velri_ext_op_id eid = VELRI_EXT_OP_INVALID_ID;
         CHECK_OK(velri_context_register_ext_op(ctx, &ed, &eid), "w3 ext reg");
-        velri_ext_host_provider_v1 pa = {.exec = w3_dummy_ext_exec_a};
-        velri_ext_host_provider_v1 pb = {.exec = w3_dummy_ext_exec_b};
-        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pa, sizeof(pa)),
+        w3_dummy_ext_provider pa = {.tag = 1U};
+        w3_dummy_ext_provider pb = {.tag = 2U};
+        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pa, sizeof(pa)),
                  "w3 ext prov register");
-        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pa, sizeof(pa)),
+        CHECK_OK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pa, sizeof(pa)),
                  "w3 ext prov idempotent");
-        CHECK(velri_context_register_ext_op_provider(ctx, eid, VELRI_EXT_ABI_HOST_V1, &pb, sizeof(pb)) ==
+        CHECK(velri_context_register_ext_op_provider(ctx, eid, "velri.test.dummy.v1", &pb, sizeof(pb)) ==
                   VELRI_ERR_BUSY,
               "w3 ext prov conflict rejected");
     }
@@ -2990,13 +3428,13 @@ static void test_wave3_core_and_slabs(void) {
         CHECK_OK(velri_graph_create(&g_ring), "w3 ring g");
         CHECK_OK(velri_graph_create(&g_full), "w3 full g");
 
-        velri_builder br, bf;
-        velri_b_init(&br, g_ring, &m_ring, mm_dev, mm_dev, nullptr, nullptr);
-        velri_b_init(&bf, g_full, &m_full, mm_dev, mm_dev, nullptr, nullptr);
+        velri_builder *br = nullptr, *bf = nullptr;
+        CHECK_OK(velri_b_create(g_ring, &m_ring, mm_dev, mm_dev, nullptr, nullptr, &br), "w3 br");
+        CHECK_OK(velri_b_create(g_full, &m_full, mm_dev, mm_dev, nullptr, nullptr, &bf), "w3 bf");
         const size_t xdims[2] = {chunk, dim};
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         xr.is_seq_dynamic = true;
-        velri_tensor xf = velri_b_input(&bf, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xf = velri_b_input(bf, VELRI_DTYPE_F32, 2U, xdims);
         xf.is_seq_dynamic = true;
         velri_attention_spec as = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
@@ -3004,8 +3442,8 @@ static void test_wave3_core_and_slabs(void) {
             .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = chunk,
             .causal = true, .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_out = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_out.view_id}, .dynamic_seq = true,
@@ -3014,16 +3452,18 @@ static void test_wave3_core_and_slabs(void) {
         CHECK_OK(velri_graph_add_op(g_ring, &cp_r, mm_dev, nullptr), "w3 ring out");
 
         as.kv_ring_step_tokens = max_ctx; /* Forces non-ring full max_ctx allocation for exact ref */
-        velri_tensor yf = velri_block_dense_attention(&bf, xf, "l0", &as);
-        velri_tensor of_out = velri_b_output(&bf, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yf = velri_block_dense_attention(bf, xf, "l0", &as);
+        velri_tensor of_out = velri_b_output(bf, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_f = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yf.view_id}, .outputs = {of_out.view_id}, .dynamic_seq = true,
             .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(g_full, &cp_f, mm_dev, nullptr), "w3 full out");
-        CHECK_OK(velri_b_status(&br), "w3 ring build");
-        CHECK_OK(velri_b_status(&bf), "w3 full build");
+        CHECK_OK(velri_b_status(br), "w3 ring build");
+        CHECK_OK(velri_b_status(bf), "w3 full build");
+        velri_b_destroy(br);
+        velri_b_destroy(bf);
 
         velri_plan *pr = nullptr, *pf = nullptr;
         CHECK_OK(velri_plan_prepare(ctx, g_ring, nullptr, &pr), "w3 ring plan");
@@ -3295,18 +3735,20 @@ typedef struct {
     velri_device_id default_compute_dev;
 } w4_kv_place_ctx;
 
-static void w4_kv_place_resolver(const char *scope_path, int32_t layer_idx, void *user,
-                                 velri_device_id *out_store, velri_device_id *out_compute) {
+static velri_status w4_kv_place_resolver(const char *scope_path, int32_t layer_idx, void *user,
+                                         velri_device_id *out_store,
+                                         velri_device_id *out_compute) {
     (void)layer_idx;
     const w4_kv_place_ctx *p = (const w4_kv_place_ctx *)user;
     if (scope_path && (strstr(scope_path, "kv_cache") || strstr(scope_path, "k_cache") ||
                        strstr(scope_path, "v_cache"))) {
-        *out_store = p->kv_store_dev;
-        *out_compute = p->default_compute_dev;
+        if (out_store) *out_store = p->kv_store_dev;
+        if (out_compute) *out_compute = p->default_compute_dev;
     } else {
-        *out_store = p->default_store_dev;
-        *out_compute = p->default_compute_dev;
+        if (out_store) *out_store = p->default_store_dev;
+        if (out_compute) *out_compute = p->default_compute_dev;
     }
+    return VELRI_OK;
 }
 
 static void test_wave4_slice_transfers(void) {
@@ -3339,13 +3781,14 @@ static void test_wave4_slice_transfers(void) {
             .default_store_dev = acc_dev,
             .default_compute_dev = acc_dev,
         };
-        velri_builder bo, br;
-        velri_b_init(&bo, g_off, &m_off, acc_dev, acc_dev, w4_kv_place_resolver, &pctx);
-        velri_b_init(&br, g_ref, &m_ref, host_dev, host_dev, nullptr, nullptr);
+        velri_builder *bo = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(g_off, &m_off, acc_dev, acc_dev, w4_kv_place_resolver, &pctx, &bo),
+                 "w4 bo");
+        CHECK_OK(velri_b_create(g_ref, &m_ref, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
         const size_t xdims[2] = {4U, dim};
-        velri_tensor xo = velri_b_input(&bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
         xo.is_seq_dynamic = true;
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         xr.is_seq_dynamic = true;
         velri_attention_spec as = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
@@ -3353,8 +3796,8 @@ static void test_wave4_slice_transfers(void) {
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
             .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor yo = velri_block_dense_attention(&bo, xo, "l0", &as);
-        velri_tensor out_o = velri_b_output(&bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_tensor out_o = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yo.view_id}, .outputs = {out_o.view_id}, .dynamic_seq = true,
@@ -3362,16 +3805,18 @@ static void test_wave4_slice_transfers(void) {
         };
         CHECK_OK(velri_graph_add_op(g_off, &cp_o, acc_dev, nullptr), "w4 off out");
 
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor out_r = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor out_r = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {out_r.view_id}, .dynamic_seq = true,
             .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(g_ref, &cp_r, host_dev, nullptr), "w4 ref out");
-        CHECK_OK(velri_b_status(&bo), "w4 off build");
-        CHECK_OK(velri_b_status(&br), "w4 ref build");
+        CHECK_OK(velri_b_status(bo), "w4 off build");
+        CHECK_OK(velri_b_status(br), "w4 ref build");
+        velri_b_destroy(bo);
+        velri_b_destroy(br);
 
         velri_plan *po = nullptr, *pr = nullptr;
         CHECK_OK(velri_plan_prepare(ctx, g_off, nullptr, &po), "w4 off plan");
@@ -3637,12 +4082,12 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         w4_kv_place_ctx pctx = {
             .kv_store_dev = nhost, .default_store_dev = nvk, .default_compute_dev = nvk,
         };
-        velri_builder bo, br;
-        velri_b_init(&bo, go, &mo, nvk, nvk, w4_kv_place_resolver, &pctx);
-        velri_b_init(&br, gr, &mr, nvk, nvk, nullptr, nullptr);
+        velri_builder *bo = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(go, &mo, nvk, nvk, w4_kv_place_resolver, &pctx, &bo), "w4 no-uva bo");
+        CHECK_OK(velri_b_create(gr, &mr, nvk, nvk, nullptr, nullptr, &br), "w4 no-uva br");
         const size_t xdims[2] = {1U, dim};
-        velri_tensor xo = velri_b_input(&bo, VELRI_DTYPE_F32, 2U, xdims);
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_attention_spec as = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
             .kv_cache_scope = "kv_cache",
@@ -3650,21 +4095,23 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
             .max_ctx = max_ctx, .sliding_window = sw, .kv_ring_step_tokens = 1U,
             .causal = true, .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor yo = velri_block_dense_attention(&bo, xo, "l0", &as);
-        velri_tensor oo = velri_b_output(&bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_tensor oo = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yo.view_id}, .outputs = {oo.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(go, &cp_o, nvk, nullptr), "w4 no-uva o");
 
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_t = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_t.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(gr, &cp_r, nvk, nullptr), "w4 no-uva r");
+        velri_b_destroy(bo);
+        velri_b_destroy(br);
 
         velri_plan *po = nullptr, *pr = nullptr;
         CHECK_OK(velri_plan_prepare(nctx, go, nullptr, &po), "w4 no-uva po");
@@ -3732,33 +4179,36 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         w4_kv_place_ctx pctx = {
             .kv_store_dev = host_dev, .default_store_dev = vk_dev, .default_compute_dev = vk_dev,
         };
-        velri_builder bo, br;
-        velri_b_init(&bo, go, &mo, vk_dev, vk_dev, w4_kv_place_resolver, &pctx);
-        velri_b_init(&br, gr, &mr, vk_dev, vk_dev, nullptr, nullptr);
+        velri_builder *bo = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(go, &mo, vk_dev, vk_dev, w4_kv_place_resolver, &pctx, &bo),
+                 "w4 uva bo");
+        CHECK_OK(velri_b_create(gr, &mr, vk_dev, vk_dev, nullptr, nullptr, &br), "w4 uva br");
         const size_t xdims[2] = {1U, dim};
-        velri_tensor xo = velri_b_input(&bo, VELRI_DTYPE_F32, 2U, xdims);
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xo = velri_b_input(bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_attention_spec as = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
             .kv_cache_scope = "kv_cache",
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
             .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor yo = velri_block_dense_attention(&bo, xo, "l0", &as);
-        velri_tensor oo = velri_b_output(&bo, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yo = velri_block_dense_attention(bo, xo, "l0", &as);
+        velri_tensor oo = velri_b_output(bo, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_o = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yo.view_id}, .outputs = {oo.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(go, &cp_o, vk_dev, nullptr), "w4 uva o");
 
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_t = velri_b_output(&br, VELRI_DTYPE_F32, 2U, xdims);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_t.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(gr, &cp_r, vk_dev, nullptr), "w4 uva r");
+        velri_b_destroy(bo);
+        velri_b_destroy(br);
 
         velri_plan *po = nullptr, *pr = nullptr;
         CHECK_OK(velri_plan_prepare(main_ctx, go, nullptr, &po), "w4 uva po");
@@ -3845,16 +4295,17 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         w4_kv_place_ctx pctx_d = {
             .kv_store_dev = host_dev, .default_store_dev = vk_dev, .default_compute_dev = vk_dev,
         };
-        velri_builder bp, bd, br;
-        velri_b_init(&bp, gp, &mp, host_dev, host_dev, nullptr, nullptr);
-        velri_b_init(&bd, gd, &md, vk_dev, vk_dev, w4_kv_place_resolver, &pctx_d);
-        velri_b_init(&br, gr, &mr, host_dev, host_dev, nullptr, nullptr);
+        velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
+        CHECK_OK(velri_b_create(gp, &mp, host_dev, host_dev, nullptr, nullptr, &bp), "w4 bp");
+        CHECK_OK(velri_b_create(gd, &md, vk_dev, vk_dev, w4_kv_place_resolver, &pctx_d, &bd),
+                 "w4 bd");
+        CHECK_OK(velri_b_create(gr, &mr, host_dev, host_dev, nullptr, nullptr, &br), "w4 br");
 
         const size_t pdims[2] = {4U, dim}, ddims[2] = {1U, dim};
-        velri_tensor xp = velri_b_input(&bp, VELRI_DTYPE_F32, 2U, pdims);
+        velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, pdims);
         xp.is_seq_dynamic = true;
-        velri_tensor xd = velri_b_input(&bd, VELRI_DTYPE_F32, 2U, ddims);
-        velri_tensor xr = velri_b_input(&br, VELRI_DTYPE_F32, 2U, pdims);
+        velri_tensor xd = velri_b_input(bd, VELRI_DTYPE_F32, 2U, ddims);
+        velri_tensor xr = velri_b_input(br, VELRI_DTYPE_F32, 2U, pdims);
         xr.is_seq_dynamic = true;
         velri_attention_spec as = {
             .q_name = "q", .k_name = "k", .v_name = "v", .o_name = "o",
@@ -3862,8 +4313,8 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
             .n_heads = nh, .n_kv_heads = nkvh, .head_dim = hd,
             .max_ctx = max_ctx, .sliding_window = 0U, .causal = true, .dtype = VELRI_DTYPE_F32,
         };
-        velri_tensor yp = velri_block_dense_attention(&bp, xp, "l0", &as);
-        velri_tensor op = velri_b_output(&bp, VELRI_DTYPE_F32, 2U, pdims);
+        velri_tensor yp = velri_block_dense_attention(bp, xp, "l0", &as);
+        velri_tensor op = velri_b_output(bp, VELRI_DTYPE_F32, 2U, pdims);
         velri_op_desc cpp = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yp.view_id}, .outputs = {op.view_id}, .dynamic_seq = true,
@@ -3871,22 +4322,25 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
         };
         CHECK_OK(velri_graph_add_op(gp, &cpp, host_dev, nullptr), "w4 split op");
 
-        velri_tensor yd = velri_block_dense_attention(&bd, xd, "l0", &as);
-        velri_tensor od = velri_b_output(&bd, VELRI_DTYPE_F32, 2U, ddims);
+        velri_tensor yd = velri_block_dense_attention(bd, xd, "l0", &as);
+        velri_tensor od = velri_b_output(bd, VELRI_DTYPE_F32, 2U, ddims);
         velri_op_desc cpd = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yd.view_id}, .outputs = {od.view_id}, .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(gd, &cpd, vk_dev, nullptr), "w4 split od");
 
-        velri_tensor yr = velri_block_dense_attention(&br, xr, "l0", &as);
-        velri_tensor or_t = velri_b_output(&br, VELRI_DTYPE_F32, 2U, pdims);
+        velri_tensor yr = velri_block_dense_attention(br, xr, "l0", &as);
+        velri_tensor or_t = velri_b_output(br, VELRI_DTYPE_F32, 2U, pdims);
         velri_op_desc cpr = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {yr.view_id}, .outputs = {or_t.view_id}, .dynamic_seq = true,
             .attr.axpby = {1.0f, 0.0f},
         };
         CHECK_OK(velri_graph_add_op(gr, &cpr, host_dev, nullptr), "w4 split or");
+        velri_b_destroy(bp);
+        velri_b_destroy(bd);
+        velri_b_destroy(br);
 
         velri_plan *pp = nullptr, *pd = nullptr, *pr = nullptr;
         CHECK_OK(velri_plan_prepare(main_ctx, gp, nullptr, &pp), "w4 split pp");
@@ -4151,67 +4605,6 @@ static void test_wave4_vulkan_uva_and_transfers(velri_context *main_ctx, velri_d
 }
 
 /* ---- Wave 5 Regression Tests: Multi-Tenant Pool, Affinity, F16 KV, Split-KV, Par-Softmax ---- */
-
-typedef struct {
-    atomic_uint *counts;
-    atomic_bool *scratch_ok;
-    uint32_t tag;
-} w5_pfor_ctx;
-
-static void w5_pfor_task(void *vctx, size_t task_id, size_t num_tasks) {
-    (void)num_tasks;
-    w5_pfor_ctx *c = (w5_pfor_ctx *)vctx;
-    uint8_t *sc = (uint8_t *)velri_pool_tls_scratch();
-    if (!sc || (((uintptr_t)sc) & 63U) != 0U) {
-        atomic_store_explicit(c->scratch_ok, false, memory_order_relaxed);
-    } else {
-        /* Write/read back a private pattern inside TLS scratch to catch cross-worker aliasing. */
-        uint32_t pat = (c->tag << 16U) ^ (uint32_t)task_id ^ 0xA5A5U;
-        uint32_t *w = (uint32_t *)sc;
-        w[0] = pat;
-        w[63] = ~pat;
-        if (w[0] != pat || w[63] != ~pat) {
-            atomic_store_explicit(c->scratch_ok, false, memory_order_relaxed);
-        }
-    }
-    atomic_fetch_add_explicit(&c->counts[task_id], 1U, memory_order_relaxed);
-}
-
-typedef struct {
-    velri_pool *pool;
-    uint32_t tid;
-    bool ok;
-} w5_mt_pool_arg;
-
-static void w5_mt_pool_thread(void *varg) {
-    w5_mt_pool_arg *a = (w5_mt_pool_arg *)varg;
-    enum { NTASKS = 37U };
-    atomic_uint counts[NTASKS];
-    atomic_bool scratch_ok = true;
-    a->ok = true;
-    velri_os_affinity_guard guard = {0};
-    velri_pool_batch_begin(a->pool, &guard);
-    for (uint32_t iter = 0U; iter < 25U; ++iter) {
-        for (uint32_t i = 0U; i < NTASKS; ++i) {
-            atomic_init(&counts[i], 0U);
-        }
-        w5_pfor_ctx pctx = {
-            .counts = counts,
-            .scratch_ok = &scratch_ok,
-            .tag = (a->tid << 8U) | iter,
-        };
-        velri_pool_parallel_for(a->pool, NTASKS, w5_pfor_task, &pctx);
-        for (uint32_t i = 0U; i < NTASKS; ++i) {
-            if (atomic_load_explicit(&counts[i], memory_order_relaxed) != 1U) {
-                a->ok = false;
-            }
-        }
-    }
-    velri_pool_batch_end(&guard);
-    if (!atomic_load_explicit(&scratch_ok, memory_order_relaxed)) {
-        a->ok = false;
-    }
-}
 
 /* Reference online softmax attention over token-major KV [cache_cap, n_kv_heads, head_dim]. */
 static void w5_ref_sdpa_f32(const float *q, const float *k_cache, const float *v_cache,
@@ -4505,43 +4898,8 @@ static void w5_mt_slot_thread(void *varg) {
 }
 
 static void test_wave5_pool_and_cpu(velri_context *ctx, velri_device_id cpu_dev, bool has_cpu) {
-    /* 1. Multi-tenant velri_pool affinity modes & concurrent work-stealing (runs even on zero-backend). */
-    {
-        velri_pool *p_none = nullptr;
-        CHECK_OK(velri_pool_create_ex(2U, VELRI_POOL_AFFINITY_NONE, &p_none), "w5 pool none");
-        CHECK(!velri_pool_is_pinned(p_none), "w5 affinity=none must not pin workers");
-        velri_pool_destroy(p_none);
-
-        velri_pool *p_bad = nullptr;
-        CHECK(velri_pool_create_ex(256U, VELRI_POOL_AFFINITY_REQUIRED, &p_bad) ==
-                  VELRI_ERR_UNSUPPORTED && !p_bad,
-              "w5 oversubscribed affinity=required rejected");
-
-        if (velri_os_pin_supported() && velri_os_available_physical_cores() >= 2U) {
-            velri_pool *p_req = nullptr;
-            CHECK_OK(velri_pool_create_ex(2U, VELRI_POOL_AFFINITY_REQUIRED, &p_req),
-                     "w5 affinity=required succeeds when physical cores >= 2");
-            CHECK(velri_pool_is_pinned(p_req), "w5 affinity=required pins workers");
-            velri_pool_destroy(p_req);
-        }
-
-        velri_pool *p_mt = nullptr;
-        CHECK_OK(velri_pool_create_ex(4U, VELRI_POOL_AFFINITY_AUTO, &p_mt), "w5 mt pool");
-        velri_os_thread *ths[4] = {0};
-        w5_mt_pool_arg args[4];
-        for (uint32_t i = 0U; i < 4U; ++i) {
-            args[i] = (w5_mt_pool_arg){.pool = p_mt, .tid = i, .ok = false};
-            CHECK(velri_os_thread_spawn(&ths[i], w5_mt_pool_thread, &args[i]), "w5 spawn pool th");
-        }
-        for (uint32_t i = 0U; i < 4U; ++i) {
-            velri_os_thread_join(ths[i]);
-            CHECK(args[i].ok, "w5 multi-tenant pool_parallel_for + TLS scratch exact");
-        }
-        velri_pool_destroy(p_mt);
-    }
-
+    /* Multi-tenant velri_pool contract lives in the CPU brick test (`tests/backend/test_cpu_pool.c`). */
     if (!has_cpu) {
-        printf("  [PASS] Wave 5A (multi-tenant velri_pool & affinity contract, zero-backend).\n");
         return;
     }
 
@@ -4791,8 +5149,8 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
 
         velri_storage_id vsx = add_f32_storage(vg, VELRI_STORAGE_INPUT, dim, vk_dev);
         velri_storage_id vsy = add_f32_storage(vg, VELRI_STORAGE_OUTPUT, dim, vk_dev);
-        velri_builder vb;
-        velri_b_init(&vb, vg, &vm, vk_dev, vk_dev, nullptr, nullptr);
+        velri_builder *vb = nullptr;
+        CHECK_OK(velri_b_create(vg, &vm, vk_dev, vk_dev, nullptr, nullptr, &vb), "w6 hyb vb");
         velri_tensor vx = {
             .storage_id = vsx,
             .view_id = add_2d_view(vg, vsx, 1U, dim),
@@ -4813,9 +5171,10 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
             .max_ctx = max_ctx, .sliding_window = 0U,
             .causal = true, .dtype = VELRI_DTYPE_F32, .f16_kv = true,
         };
-        velri_tensor vh1 = velri_block_attention(&vb, vx, "l0", &l0);
-        velri_tensor vh2 = velri_block_attention(&vb, vh1, "l1", &l1);
-        CHECK_OK(velri_b_status(&vb), "w6 hyb vk build");
+        velri_tensor vh1 = velri_block_attention(vb, vx, "l0", &l0);
+        velri_tensor vh2 = velri_block_attention(vb, vh1, "l1", &l1);
+        CHECK_OK(velri_b_status(vb), "w6 hyb vk build");
+        velri_b_destroy(vb);
         velri_op_desc vcp = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
             .inputs = {vh2.view_id}, .outputs = {add_2d_view(vg, vsy, 1U, dim)},
@@ -4831,17 +5190,18 @@ static void test_wave6_vulkan_scaleout(velri_context *ctx, velri_device_id vk_de
         if (has_cpu) {
             csx = add_f32_storage(cg, VELRI_STORAGE_INPUT, dim, cpu_dev);
             csy = add_f32_storage(cg, VELRI_STORAGE_OUTPUT, dim, cpu_dev);
-            velri_builder cb;
-            velri_b_init(&cb, cg, &cm, cpu_dev, cpu_dev, nullptr, nullptr);
+            velri_builder *cb = nullptr;
+            CHECK_OK(velri_b_create(cg, &cm, cpu_dev, cpu_dev, nullptr, nullptr, &cb), "w6 hyb cb");
             velri_tensor cx = {
                 .storage_id = csx,
                 .view_id = add_2d_view(cg, csx, 1U, dim),
                 .dtype = VELRI_DTYPE_F32,
                 .rank = 2U, .dims = {1U, dim}, .device_id = cpu_dev, .valid = true,
             };
-            velri_tensor ch1 = velri_block_attention(&cb, cx, "l0", &l0);
-            velri_tensor ch2 = velri_block_attention(&cb, ch1, "l1", &l1);
-            CHECK_OK(velri_b_status(&cb), "w6 hyb cpu build");
+            velri_tensor ch1 = velri_block_attention(cb, cx, "l0", &l0);
+            velri_tensor ch2 = velri_block_attention(cb, ch1, "l1", &l1);
+            CHECK_OK(velri_b_status(cb), "w6 hyb cpu build");
+            velri_b_destroy(cb);
             velri_op_desc ccp = {
                 .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
                 .inputs = {ch2.view_id}, .outputs = {add_2d_view(cg, csy, 1U, dim)},

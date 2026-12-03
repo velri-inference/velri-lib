@@ -257,6 +257,7 @@ static const velri_backend_vtable g_mock_vtable = {
     .submit_batch = nullptr,
     .wait = mock_wait,
     .destroy_completion = mock_destroy_completion,
+    .apply_program_options = nullptr,
 };
 
 const velri_backend_vtable *velri_mock_async_backend_vtable(void) { return &g_mock_vtable; }

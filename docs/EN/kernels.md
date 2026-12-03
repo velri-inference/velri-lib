@@ -4,7 +4,7 @@
 
 Rather than maintaining separate GLSL shaders, `#ifdef` matrices, and duplicated handwritten SIMD files for every CPU ISA, `Velri-lib`'s target kernel system is built around **Khronos Slang** (`Apache-2.0 WITH LLVM-exception`) with **pure build-time AOT compilation via `slangc`**.
 
-**Status:** active implementation in `velri-lib/src/kernels/slang/`. `slangc` is required at build time for `VelriLib::velri` (23 CPU MatOps kernels over `velri_pool`, including FP64 linear), while `-DVELRI_ENABLE_VULKAN=ON` adds 29 modular SPIR-V 1.6 shaders in `src/kernels/slang/vk/` (plus 6 benchmark-only ceiling shaders under `tools/vk_ceilings.slang` when `VELRI_BUILD_BENCHMARKS=ON`). The earlier handwritten C23/SIMD backend is preserved for historical reference on branch `archive/c23-cpu-legacy`.
+**Status:** active implementation across `velri-lib/src/math/slang/` (shared hardware-agnostic primitives) and each backend brick's `kernels/` directory (`src/backend/cpu/kernels/`, `src/backend/vulkan/kernels/`). Backends are toggled via `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`); `slangc` is required at build time only when a Slang-based backend is enabled, and `VELRI_BUILD_BENCHMARKS=ON` builds optional `bench_slang_cpu` / `bench_vulkan` (plus ceiling calibration shaders). The earlier handwritten C23/SIMD backend is preserved for historical reference on branch `archive/c23-cpu-legacy`.
 
 ---
 
@@ -17,9 +17,9 @@ Rather than maintaining separate GLSL shaders, `#ifdef` matrices, and duplicated
 3. **Pure AOT (`slangc` at build time) — zero compiler at runtime:** the shipped Velri binary has no runtime dependency on `libslang`, LLVM, `shaderc`, Python, or PyTorch.
 
 ```text
-src/kernels/slang/
-  ├── common/ (numeric, activations, epilogue, reductions)
-  └── ops/    (norm, rope, elementwise, linear, ...)
+src/math/slang/          (numeric, activations, epilogue, key_iter, reductions)
+src/backend/cpu/kernels/ (entry_cpu, linear, norm, rope, attention, elementwise, ...)
+src/backend/vulkan/kernels/ (SPIR-V 1.6 compute shaders)
         │
         ├──► slangc -target spirv      ──► .spv (+ spirv-val)       ──► Vulkan backend
         ├──► slangc -target llvm-ir/o  ──► .o (CPU ISA variants)     ──► CPU backend (velri_pool)
@@ -92,7 +92,7 @@ Slang supports CPU emission via LLVM (`slang-llvm`: LLVM IR / `.o`) and C++. We 
 4. Write CPU compute kernels in portable Slang. Express tiling, packing and arithmetic in the shared source. The compiler selects machine instructions for each target. Outside the temporary C23 W8A8 path, CPU kernels exclude handwritten assembly, embedded LLVM IR and ISA-specific intrinsics.
 
 ### Verified Slang `2026.22.1` findings and limits
-Slang CPU is always built into `VelriLib::velri` (`entry_cpu.slang`); Vulkan is opt-in via `-DVELRI_ENABLE_VULKAN=ON` (`vk/*.slang`), and both backends are verified end-to-end by `test_kernels` (with optional `bench_slang_cpu`/`bench_vulkan` under `-DVELRI_BUILD_BENCHMARKS=ON`). With `slangc 2026.22.1`, both targets are verified from shared `common/` modules:
+Each backend brick builds its own Slang kernels when included in `-DVELRI_BACKENDS` (`cpu` → `src/backend/cpu/kernels/entry_cpu.slang`; `vulkan` → `src/backend/vulkan/kernels/*.slang`), and both backends are verified end-to-end by `test_kernels` (with optional `bench_slang_cpu`/`bench_vulkan` under `-DVELRI_BUILD_BENCHMARKS=ON`). With `slangc 2026.22.1`, both targets are verified from shared `src/math/slang/` modules:
 - **CPU (`VELRI_SLANG_CPU_MODE=AUTO|LLVM_IR|OBJECT`):** zero-runtime C-ABI emission (`[DllExport] export __extern_cpp`); one parameterized `linear_cpu.slang` compiles across all OSes and CPU architectures with zero per-ISA source duplication.
   - **Primary path (`LLVM_IR`, default for compatible Clang):** `slangc -target llvm-ir -O0 -fp-mode fast` emits target-neutral LLVM IR, [strip_ll_target.cmake](../../cmake/strip_ll_target.cmake) removes host `target datalayout` / `target triple` metadata, and CMake's own `Clang` lowers `.ll` → `.o`/`.obj` with the active toolchain's target/ABI/PIC flags. This removes OS/CPU triple hardcoding and supports **Linux (x86-64, AArch64, RISC-V 64 / RVV 1.0)**, **Windows (x86-64, ARM64)**, **Android (`arm64-v8a`, `x86_64`)**, and **macOS** from one source.
   - **Automatic fallback (`OBJECT`, for GCC and older Clang):** CMake runs a quick `.ll` configure probe; if the C compiler cannot parse `slangc`'s LLVM IR version (e.g., GCC or Clang 18 against `slang-llvm` based on LLVM 21), `AUTO` seamlessly falls back to `slangc -target host-object-code -llvm-target-triple` (covering x86-64 and AArch64 in official prebuilt `libslang-llvm.so`).

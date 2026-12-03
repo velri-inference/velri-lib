@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v3.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v4.
  *
  * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
  *   1. Registration   (name, contract version, option validation, device enumeration)
@@ -18,13 +18,11 @@
  *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 3U
+#define VELRI_BACKEND_CONTRACT_VERSION 4U
 
 enum {
     VELRI_MAX_RANK = 4,
     VELRI_INVALID_ID = 0xFFFFFFFFU,
-    VELRI_OP_MAX_INPUTS = 6,
-    VELRI_OP_MAX_OUTPUTS = 3,
     VELRI_ATTN_MAX_HEAD_DIM = 2048
 };
 
@@ -174,7 +172,10 @@ typedef struct {
             float beta;
         } axpby;
         struct {
-            size_t block_size; /* >0 => block-wise FWHT (16..256); 0 => full Kronecker Inner-DCT */
+            /* 0                => full Kronecker Inner-DCT orthogonal transform (y_cols >= x_cols, p2 >= 32, q <= 512)
+             * 1                => elementwise sign-vector scaling + zero-pad/truncate (y_cols >= 1, y_cols may be < x_cols)
+             * 16|32|64|128|256 => block-wise FWHT (y_cols >= x_cols, y_cols % block_size == 0) */
+            size_t block_size;
             velri_dtype suh_dtype;
             bool inverse; /* false => forward R_K (activations); true => R_K^T (weights) */
         } fwht;
@@ -418,6 +419,7 @@ typedef struct velri_backend_vtable {
     velri_status (*copy_from_ram)(velri_backend_device *dev, const velri_buffer_binding *dst,
                                   const void *src_ram, size_t bytes);
     velri_status (*zero_mem)(velri_backend_device *dev, void *mem_handle, size_t bytes); /* opt */
+    /* Optional per-backend thread-local allocation counter (queried once per backend, not per device). */
     uint64_t (*query_alloc_count)(const velri_backend_device *dev);                      /* opt */
     bool (*describe_weight_pack)(const velri_backend_device *dev, const velri_resolved_op *op,
                                  uint32_t input_idx, velri_weight_packing *out); /* opt pair */
@@ -475,6 +477,11 @@ typedef struct velri_backend_vtable {
                                              size_t bytes); /* opt */
     velri_status (*argmax_f32)(velri_backend_device *dev, const velri_buffer_binding *src,
                                uint32_t count, int32_t *out_index); /* opt */
+
+    /* 9. Optional Program-Scoped Device Options (Contract v4) */
+    velri_status (*apply_program_options)(const velri_backend_device *dev,
+                                          const velri_backend_option *opts, uint32_t num_opts,
+                                          velri_device_caps *io_caps); /* opt */
 } velri_backend_vtable;
 
 /* Runtime context owning statically or dynamically registered backends and open devices. */
@@ -506,6 +513,11 @@ bool velri_backend_option_compatible(const char *backend_name, const char *key,
 uint32_t velri_context_device_count(const velri_context *ctx);
 velri_status velri_context_device_caps(const velri_context *ctx, velri_device_id device_id,
                                        velri_device_caps *out_caps);
+velri_status velri_context_device_caps_with_options(const velri_context *ctx,
+                                                    velri_device_id device_id,
+                                                    const velri_backend_option *opts,
+                                                    uint32_t num_opts,
+                                                    velri_device_caps *out_caps);
 velri_status velri_context_find_device(const velri_context *ctx, const char *backend_name,
                                        uint32_t local_index, velri_device_id *out_device_id);
 

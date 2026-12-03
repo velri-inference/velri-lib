@@ -10,7 +10,7 @@
  *
  * Supported `backends.cpu` options:
  *   - `threads`:            "0" (auto) .. "256"
- *   - `reserve-cores`:      "0" .. "UINT32_MAX" (default 1 when use-physical-cores=true)
+ *   - `reserve-cores`:      "0" .. "UINT32_MAX" (default 1)
  *   - `use-physical-cores`: "true" / "false" (default true)
  *   - `affinity`:           "auto" | "none" | "required"
  *   - `variant`:            "auto" | "base" | "avx2" | "avx512"
@@ -170,11 +170,6 @@ static void cpu_free_device_resources(velri_backend_device *dev) {
         return;
     }
     velri_pool_destroy(dev->pool);
-    for (uint32_t i = 0U; i < CPU_FALLBACK_SLOTS; ++i) {
-        velri_os_aligned_free(dev->fallback_scratch[i]);
-    }
-    velri_os_aligned_free(dev->fallback_shared);
-    velri_os_mutex_destroy(dev->fallback_mtx);
     for (uint32_t i = 0U; i < CPU_SPLITKV_SLOTS; ++i) {
         velri_os_aligned_free(dev->splitkv_slots[i]);
     }
@@ -216,36 +211,33 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
     if (!dev) {
         return VELRI_ERR_NOMEM;
     }
-    if (!velri_os_mutex_create(&dev->fallback_mtx)) {
-        free(dev);
-        return VELRI_ERR_NOMEM;
-    }
 
     size_t nw = cfg.req_workers;
     if (nw == 0U) {
         if (cfg.use_physical_cores) {
             uint32_t cores = velri_os_available_physical_cores();
             if (cores > 0U) {
-                nw = cores > cfg.reserve_cores ? cores - cfg.reserve_cores : 1U;
+                nw = cores;
+            } else {
+                const cpu_isa_info *ci = velri_cpu_caps_info();
+                int hw = ci->hardware_threads > 0 ? ci->hardware_threads : 1;
+                nw = (size_t)(hw > 16 ? hw / 2 : hw);
             }
-        }
-        if (nw == 0U) {
+        } else {
             const cpu_isa_info *ci = velri_cpu_caps_info();
             int hw = ci->hardware_threads > 0 ? ci->hardware_threads : 1;
-            nw = (size_t)(hw > 16 ? hw / 2 : hw);
-            if (cfg.use_physical_cores && cfg.reserve_cores > 0U) {
-                nw = nw > cfg.reserve_cores ? nw - cfg.reserve_cores : 1U;
-            }
+            nw = (size_t)hw;
         }
+        nw = (nw > cfg.reserve_cores) ? (nw - cfg.reserve_cores) : 1U;
         if (nw > (size_t)VELRI_POOL_MAX_WORKERS) {
             nw = (size_t)VELRI_POOL_MAX_WORKERS;
         }
     }
     dev->workers = nw;
     dev->preferred_prefill_chunk = cfg.prefill_chunk;
-    dev->affinity = cfg.affinity;
     dev->resolved_variant = velri_cpu_caps_resolve_variant(cfg.req_var);
     dev->vt = vt;
+    dev->vt->tile_geometry(&dev->gemm_mr, &dev->gemm_nr_f32, &dev->gemm_nr_f64);
     dev->w8a8 = &velri_w8a8_portable;
 #if VELRI_X86_VARIANTS
     if (dev->resolved_variant == CPU_ISA_AVX2 || dev->resolved_variant == CPU_ISA_AVX512) {
@@ -257,19 +249,13 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
 #endif
 
     velri_status st = VELRI_ERR_NOMEM;
-    for (uint32_t i = 0U; i < CPU_FALLBACK_SLOTS; ++i) {
-        atomic_flag_clear(&dev->fallback_busy[i]);
-        dev->fallback_scratch[i] =
-            velri_os_aligned_alloc(CPU_MIN_ALIGN_BYTES, VELRI_POOL_SCRATCH_BYTES);
-        if (!dev->fallback_scratch[i]) goto fail;
-    }
-    dev->fallback_shared = velri_os_aligned_alloc(CPU_MIN_ALIGN_BYTES, VELRI_POOL_SCRATCH_BYTES);
-    if (!dev->fallback_shared) goto fail;
     for (uint32_t i = 0U; i < CPU_CORR_SLOTS; ++i) {
         atomic_flag_clear(&dev->corr_busy[i]);
-        dev->corr_slots[i] = (uint32_t *)velri_os_aligned_alloc(
-            CPU_MIN_ALIGN_BYTES, (size_t)CPU_CORR_CACHE_MAX_ROWS * sizeof(uint32_t));
-        if (!dev->corr_slots[i]) goto fail;
+        if (dev->w8a8->row_corr && nw > 1U) {
+            dev->corr_slots[i] = (uint32_t *)velri_os_aligned_alloc(
+                CPU_MIN_ALIGN_BYTES, (size_t)CPU_CORR_CACHE_MAX_ROWS * sizeof(uint32_t));
+            if (!dev->corr_slots[i]) goto fail;
+        }
     }
     for (uint32_t i = 0U; i < CPU_SPLITKV_SLOTS; ++i) {
         atomic_flag_clear(&dev->splitkv_busy[i]);
@@ -280,10 +266,9 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         }
     }
 
-    if (nw > 1U) {
-        st = velri_pool_create_ex(nw, cfg.affinity, &dev->pool);
-        if (st != VELRI_OK) goto fail;
-    }
+    /* Always create a pool (even for nw == 1, which spawns 0 threads and owns caller_scratch). */
+    st = velri_pool_create_ex(nw, cfg.affinity, &dev->pool);
+    if (st != VELRI_OK) goto fail;
     *out_dev = dev;
     return VELRI_OK;
 
@@ -310,6 +295,26 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     out_caps->min_align_bytes = CPU_MIN_ALIGN_BYTES;
     out_caps->worker_count = (uint32_t)dev->workers;
     out_caps->preferred_prefill_chunk = dev->preferred_prefill_chunk;
+    return VELRI_OK;
+}
+
+static velri_status cpu_apply_program_options(const velri_backend_device *dev,
+                                              const velri_backend_option *opts, uint32_t num_opts,
+                                              velri_device_caps *io_caps) {
+    (void)dev;
+    if (!io_caps || (num_opts > 0U && !opts)) {
+        return VELRI_ERR_INVALID;
+    }
+    cpu_device_opts cfg = {.prefill_chunk = 0U};
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        velri_status st = cpu_parse_option(opts[i].key, opts[i].value, &cfg, nullptr, 0U);
+        if (st != VELRI_OK) {
+            return st;
+        }
+    }
+    if (cfg.prefill_chunk > 0U) {
+        io_caps->preferred_prefill_chunk = cfg.prefill_chunk;
+    }
     return VELRI_OK;
 }
 
@@ -364,12 +369,12 @@ static const velri_backend_vtable g_cpu_vtable = {
     .copy_to_ram = velri_cpu_copy_to_ram,
     .copy_from_ram = velri_cpu_copy_from_ram,
     .zero_mem = velri_cpu_zero_mem,
-    .query_alloc_count = velri_cpu_query_alloc_count,
+    .query_alloc_count = nullptr,
     .describe_weight_pack = velri_cpu_describe_weight_pack,
     .pack_weight = velri_cpu_pack_weight,
     .query_operation = velri_cpu_query_operation,
     .query_region = velri_cpu_query_region,
-    .prepare_op = nullptr,
+    .prepare_op = velri_cpu_prepare_op,
     .prepare_region = velri_cpu_prepare_region,
     .destroy_prepared_op = velri_cpu_destroy_prepared_op,
     .plan_extend_lifetimes = velri_cpu_plan_extend_lifetimes,
@@ -380,6 +385,7 @@ static const velri_backend_vtable g_cpu_vtable = {
     .capture_graph = nullptr,
     .destroy_captured_graph = nullptr,
     .replay_graph = nullptr,
+    .apply_program_options = cpu_apply_program_options,
 };
 
 const velri_backend_vtable *velri_backend_cpu_vtable(void) { return &g_cpu_vtable; }

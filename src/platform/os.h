@@ -31,6 +31,14 @@ static inline bool velri_os_aligned_size(size_t align, size_t bytes, size_t *out
     return true;
 }
 
+/* ---- Static Process-Global Blocking Locks (Zero Heap Allocation) ---- */
+typedef enum {
+    VELRI_OS_STATIC_LOCK_LOADER = 0,
+    VELRI_OS_STATIC_LOCK_COUNT
+} velri_os_static_lock_id;
+void velri_os_static_lock_acquire(velri_os_static_lock_id id);
+void velri_os_static_lock_release(velri_os_static_lock_id id);
+
 /* ---- Sleep ---- */
 void velri_os_sleep_ms(uint32_t ms);
 

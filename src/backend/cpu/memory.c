@@ -5,8 +5,6 @@
  * CPU Backend Memory Management and Native W8A8 Weight Packing.
  */
 
-static thread_local uint64_t g_cpu_tls_allocs = 0ULL;
-
 velri_status velri_cpu_alloc(velri_backend_device *dev, size_t bytes, size_t align,
                              velri_arena_kind arena_kind, void **out_mem_handle) {
     (void)dev;
@@ -24,14 +22,8 @@ velri_status velri_cpu_alloc(velri_backend_device *dev, size_t bytes, size_t ali
     if (!p) {
         return VELRI_ERR_NOMEM;
     }
-    g_cpu_tls_allocs++;
     *out_mem_handle = p;
     return VELRI_OK;
-}
-
-uint64_t velri_cpu_query_alloc_count(const velri_backend_device *dev) {
-    (void)dev;
-    return g_cpu_tls_allocs;
 }
 
 void velri_cpu_free(velri_backend_device *dev, void *mem_handle) {

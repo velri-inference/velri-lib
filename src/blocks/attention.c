@@ -114,7 +114,8 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
      *
      * Backends implementing `prepare_region` (e.g. FlashAttention / Split-KV) collapse
      * [first_node..last_node] BEFORE scratch packing, allocating 0 B for `scores`. Backends
-     * implementing only the 15 pure MatOps execute the graph directly with zero extra code. */
+     * implementing the 15 pure MatOps execute the graph directly with zero extra code
+     * (`VELRI_OP_CUSTOM` is only needed for registered extension ops). */
     const size_t max_t = q.dims[0];
     const float eff_scale = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim_k));
 
@@ -210,32 +211,6 @@ static velri_tensor emit_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_i
         return VELRI_TENSOR_NONE;
     }
     return out;
-}
-
-velri_tensor velri_b_attention_ex(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                  velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                                  uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim_k,
-                                  uint32_t head_dim_v, float scale, uint32_t sliding_window,
-                                  bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim_k,
-                     head_dim_v, scale, sliding_window, causal, 0U, false, false);
-}
-
-velri_tensor velri_b_attention_inplace(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                       velri_tensor v_in, velri_tensor k_cache,
-                                       velri_tensor v_cache, uint32_t n_heads, uint32_t n_kv_heads,
-                                       uint32_t head_dim, float scale, uint32_t sliding_window,
-                                       bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim, head_dim,
-                     scale, sliding_window, causal, 0U, false, true);
-}
-
-velri_tensor velri_b_attention(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                               uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-                               float scale, uint32_t sliding_window, bool causal) {
-    return emit_sdpa(b, q, k_in, v_in, k_cache, v_cache, n_heads, n_kv_heads, head_dim, head_dim,
-                     scale, sliding_window, causal, 0U, false, false);
 }
 
 /* ---- High-Level Attention Blocks ---- */

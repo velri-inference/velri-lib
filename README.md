@@ -28,10 +28,10 @@
 
 ## What Works Today
 
-- **`VelriLib::velri`** (compatibility alias `VelriLib::core`, umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, and reusable blocks:
+- **`VelriLib::velri`** (umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, and reusable blocks:
   - **Core runtime:** `Storage` / `TensorView` (zero-copy subviews), central operation validator, device-agnostic graph builder, liveness scratch arena packer, UMA-aware memory report, plan-level shared `WEIGHT` bindings (`velri_plan_bind_weight_host`), device-resident `STATE` with explicit host sync (`velri_slot_sync_state_{from,to}_host`), refcounted `ctx`/`plan` lifetimes, automatic `Device A -> RAM staging -> Device B` transfers with residence deduplication, and concurrent isolated `velri_slot` execution (`0 B` hot-path allocations).
-  - **Built-in CPU backend:** 23 Slang AOT kernels (`entry_cpu.slang` compiled via `slangc` into target-neutral LLVM IR → Clang or native `.o` variants `base`, `avx2`, `avx512`, including FP64 linear and 5-loop BLIS GEMM) dispatched over persistent 1-to-1 core-pinned `velri_pool`.
-  - **Built-in Vulkan backend (`-DVELRI_ENABLE_VULKAN=ON`):** 29 modular `spirv-val`-verified SPIR-V 1.6 compute shaders (`src/kernels/slang/vk/`) with `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2`, tiled FlashAttention, Split-KV decode, fused QKV+RoPE and gate/up+SiLU, DAG barrier elision, lazy pipeline creation, bounded chunked staging, and pre-allocated 8-slot async `VkFence` rings.
+  - **Built-in CPU backend (`cpu` in `VELRI_BACKENDS`):** Slang AOT kernels (`src/backend/cpu/kernels/entry_cpu.slang` compiled via `slangc` into target-neutral LLVM IR → Clang or native `.o` variants `base`, `avx2`, `avx512`, including FP64 linear and 5-loop BLIS GEMM) dispatched over persistent 1-to-1 core-pinned `velri_pool`.
+  - **Built-in Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** modular `spirv-val`-verified SPIR-V 1.6 compute shaders (`src/backend/vulkan/kernels/`) with `VK_KHR_cooperative_matrix`, `VK_NV_cooperative_matrix2`, tiled FlashAttention, Split-KV decode, fused QKV+RoPE and gate/up+SiLU, DAG barrier elision, precompiled prepared pipelines, bounded chunked staging, and pre-allocated 8-slot async `VkFence` rings.
   - **Operations & data types:** `Linear` (`F32`, `F64`, `F16`, `BF16`, `F32×BF16`, `W8A8` raw/packed), `RMSNorm`, `LayerNorm`, `RoPE`, `Attention` (causal / sliding-window / GQA / FlashAttention / Split-KV), `Embedding`, `GatedMLP` (`SiLU`, `GELU`, `ReLU2`), `Elementwise`, `Softmax`, `FWHT`, `QuantRow`, and `Copy`.
   - **Verification:** `test_kernels` (unified CPU ISAs + Vulkan correctness across all 12 ops + edge cases against independent C23 references) and `test_core_contract`.
 - The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are archived on branch `archive/c23-cpu-legacy` in [velri](https://github.com/velri-inference/velri). Public C headers are experimental and do not promise a stable binary ABI yet.
@@ -50,8 +50,8 @@ ctest --test-dir build --output-on-failure
 
 Standalone builds enable tests (`test_kernels` and `test_core_contract`) by default; as a subproject, tests are opt-in via `VELRI_LIB_BUILD_TESTS`. Key CMake options:
 
+- `VELRI_BACKENDS` (`"cpu"` or `"cpu;vulkan"`): semicolon-separated list of backend bricks to compile (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`).
 - `VELRI_CPU_MULTIVERSION` (`ON`): build x86-64 AVX2 and AVX-512 AOT variants alongside `base`.
-- `VELRI_ENABLE_VULKAN` (`OFF`): enable the built-in Vulkan 1.3 / SPIR-V 1.6 compute backend (`spirv-val` checked).
 - `VELRI_BUILD_BENCHMARKS` (`OFF`): build roofline tools `bench_slang_cpu` and (with Vulkan) `bench_vulkan` + ceiling calibration shaders.
 - `VELRI_SANITIZE` (`OFF`): enable ASan + UBSan on C23 host code.
 - `VELRI_SLANGC`: optional explicit path to `slangc` when not on `PATH` or `~/.local/bin`.
@@ -78,7 +78,7 @@ With a compatible **Clang** (`LLVM_IR` mode, automatic), `slangc` emits target-n
 # Android ARM64 (or -DANDROID_ABI=x86_64), CPU + Vulkan
 cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DVELRI_ENABLE_VULKAN=ON
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DVELRI_BACKENDS="cpu;vulkan"
 cmake --build build-android
 
 # Linux -> Windows x86-64 (llvm-mingw / MinGW-w64 GCC 14+)
@@ -119,7 +119,7 @@ find_package(VelriLib 0.7.0 EXACT CONFIG REQUIRED)
 target_link_libraries(my_application PRIVATE VelriLib::velri)
 ```
 
-Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri` (alias `VelriLib::core`). `slangc` is required only at build time; shipped binaries have zero Slang or LLVM runtime dependency, and CPU-only builds require no Vulkan SDK or network downloads.
+Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri`. `slangc` is required only at build time; shipped binaries have zero Slang or LLVM runtime dependency, and CPU-only builds require no Vulkan SDK or network downloads.
 
 ---
 

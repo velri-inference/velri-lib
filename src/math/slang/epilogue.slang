@@ -1,9 +1,11 @@
 // Shared output epilogue components for Linear (GEMV & GEMM) across backends.
 module epilogue;
 
-public static const uint kEpFlagBias = 1u;
-public static const uint kEpFlagXScale = 2u;
-public static const uint kEpFlagWScale = 4u;
+#include "math_constants.h"
+
+public static const uint kEpFlagBias = VELRI_MATH_EP_FLAG_BIAS;
+public static const uint kEpFlagXScale = VELRI_MATH_EP_FLAG_X_SCALE;
+public static const uint kEpFlagWScale = VELRI_MATH_EP_FLAG_W_SCALE;
 
 public struct EpilogueParams {
     public Ptr<float, Access.Read> bias;

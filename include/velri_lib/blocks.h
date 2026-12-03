@@ -86,15 +86,11 @@ void velri_manifest_destroy(velri_manifest *m);
 const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, const char *name);
 const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name);
 
-/* ---- Placement Callback & Graph Builder ---- */
+/* ---- Placement Callback & Opaque Graph Builder ---- */
 
-typedef void (*velri_placement_resolve_fn)(const char *scope_path, int32_t layer_idx, void *user,
-                                           velri_device_id *out_store,
-                                           velri_device_id *out_compute);
-
-/* In a checked resolver, only the requested placement outputs are non-null.
+/* Checked placement resolver: only the requested placement outputs are non-null.
  * A failing resolver aborts the tensor or operation being built and sets the builder error. */
-typedef velri_status (*velri_placement_resolve_checked_fn)(
+typedef velri_status (*velri_placement_resolve_fn)(
     const char *scope_path, int32_t layer_idx, void *user, velri_device_id *out_store,
     velri_device_id *out_compute);
 
@@ -118,36 +114,12 @@ typedef bool (*velri_custom_gather_fn)(velri_builder *b, const char *logical_wei
                                        velri_tensor ids, size_t max_seq_len, size_t vocab_size,
                                        size_t dim, void *user, velri_tensor *out_result);
 
-struct velri_builder {
-    velri_graph *graph;
-    velri_manifest *manifest; /* Optional; when non-null, named weights/states/IO are recorded */
-    velri_status err;
-
-    velri_device_id default_store_dev;
-    velri_device_id default_compute_dev;
-    velri_placement_resolve_fn resolve_fn;
-    void *resolve_user;
-
-    const char *scopes[VELRI_BUILDER_MAX_SCOPE_DEPTH];
-    uint32_t scope_depth;
-    uint32_t skipped_scope_pushes;
-    int32_t current_layer;
-    int32_t layer_stack[VELRI_BUILDER_MAX_SCOPE_DEPTH];
-    uint32_t layer_depth;
-    uint32_t skipped_layer_pushes;
-    velri_placement_resolve_checked_fn resolve_checked_fn;
-    velri_custom_linear_fn custom_linear_fn;
-    void *custom_linear_user;
-    velri_custom_gather_fn custom_gather_fn;
-    void *custom_gather_user;
-};
-
-void velri_b_init(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
-                  velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                  velri_placement_resolve_fn resolve_fn, void *resolve_user);
-void velri_b_init_checked(velri_builder *b, velri_graph *graph, velri_manifest *manifest,
-                          velri_device_id default_store_dev, velri_device_id default_compute_dev,
-                          velri_placement_resolve_checked_fn resolve_fn, void *resolve_user);
+velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
+                            velri_device_id default_store_dev, velri_device_id default_compute_dev,
+                            velri_placement_resolve_fn resolve_fn, void *resolve_user,
+                            velri_builder **out_builder);
+void velri_b_destroy(velri_builder *b);
+bool velri_b_has_manifest(const velri_builder *b);
 void velri_b_set_custom_linear(velri_builder *b, velri_custom_linear_fn fn, void *user);
 void velri_b_set_custom_gather(velri_builder *b, velri_custom_gather_fn fn, void *user);
 velri_status velri_b_status(const velri_builder *b);
@@ -227,20 +199,6 @@ velri_tensor velri_b_gated_mlp_act_inplace(velri_builder *b, velri_tensor gate, 
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
-velri_tensor velri_b_attention(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                               uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
-                               float scale, uint32_t sliding_window, bool causal);
-velri_tensor velri_b_attention_ex(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                  velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                                  uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim_k,
-                                  uint32_t head_dim_v, float scale, uint32_t sliding_window,
-                                  bool causal);
-velri_tensor velri_b_attention_inplace(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                                       velri_tensor v_in, velri_tensor k_cache,
-                                       velri_tensor v_cache, uint32_t n_heads, uint32_t n_kv_heads,
-                                       uint32_t head_dim, float scale, uint32_t sliding_window,
-                                       bool causal);
 velri_tensor velri_b_copy_last_row(velri_builder *b, velri_tensor x);
 
 /* ---- High-Level Reusable Blocks (model- & config-agnostic) ---- */
