@@ -15,6 +15,7 @@ typedef struct {
     const uint32_t *code;
     size_t bytes;
     uint32_t req_caps;
+    uint32_t req_sg;
     uint32_t smem_bytes;
 } vk_pipe_spec;
 
@@ -24,27 +25,31 @@ static_assert(VK_SPV_SMEM_BYTES_vk_gemm_short_f32 <= 16384U, "gemm_short_f32 exc
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8_128_k128 <= 40960U, "w8a8_128_k128 exceeds 40 KiB smem cap");
 
 static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
-#define VK_PIPE_SPEC(NAME, SPV, CAPS)                                                              \
-    [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS), VK_SPV_SMEM_BYTES_vk_##SPV},
+#define VK_PIPE_SPEC(NAME, SPV, CAPS, REQ_SG)                                                      \
+    [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS), (REQ_SG),                         \
+                     VK_SPV_SMEM_BYTES_vk_##SPV},
     VK_PIPELINES(VK_PIPE_SPEC)
 #undef VK_PIPE_SPEC
 };
 
 static bool has_pipe_caps(const velri_backend_device *dev, int id) {
-    return id >= 0 && id < PIPE_COUNT &&
-           (dev->caps_mask & k_pipes[id].req_caps) == k_pipes[id].req_caps &&
-           dev->max_shared_mem_bytes >= k_pipes[id].smem_bytes;
+    if (id < 0 || id >= PIPE_COUNT ||
+        (dev->caps_mask & k_pipes[id].req_caps) != k_pipes[id].req_caps ||
+        dev->max_shared_mem_bytes < k_pipes[id].smem_bytes) {
+        return false;
+    }
+    if (k_pipes[id].req_sg != 0U && !velri_vk_flash_supports_sg(dev, k_pipes[id].req_sg)) {
+        return false;
+    }
+    return true;
 }
 
 static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids, size_t count) {
     int todo[32];
     VkShaderModule mods[32];
     VkComputePipelineCreateInfo cis[32];
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_cis[32];
     VkPipeline out_pipes[32];
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg32 = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        .requiredSubgroupSize = 32U,
-    };
 
     size_t pos = 0U;
     while (pos < count) {
@@ -78,8 +83,26 @@ static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids,
             mods[batch] = sm;
             VkPipelineShaderStageCreateFlags sflags = 0U;
             const void *spnext = nullptr;
-            if (dev->force_subgroup_32) {
-                spnext = &sg32;
+            uint32_t pin_sg = k_pipes[id].req_sg;
+            if (pin_sg != 0U) {
+                if (dev->has_subgroup_size_control) {
+                    sg_cis[batch] = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){
+                        .sType =
+                            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                        .requiredSubgroupSize = pin_sg,
+                    };
+                    spnext = &sg_cis[batch];
+                    if (dev->compute_full_subgroups) {
+                        sflags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+                    }
+                }
+            } else if (dev->force_subgroup_32) {
+                sg_cis[batch] = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){
+                    .sType =
+                        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                    .requiredSubgroupSize = 32U,
+                };
+                spnext = &sg_cis[batch];
                 if (dev->compute_full_subgroups) {
                     sflags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
                 }
@@ -896,8 +919,10 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
         const size_t strides =
             q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
+        const int flash_pid = velri_vk_flash_pipe_id(dev, f16);
         out_plan->flash_prefill =
-            !reg->raw.attr.sdpa.ring_kv && q->dims[0] >= 128U && dev->subgroup_size == 32U &&
+            !reg->raw.attr.sdpa.ring_kv && q->dims[0] >= 128U &&
+            has_pipe_caps(dev, flash_pid) &&
             dk == dv && (dk == 32U || dk == 64U || dk == 128U || dk == 256U) &&
             (strides & 3U) == 0U;
         out_plan->stage2_splitkv_pipe_id =
@@ -1071,7 +1096,10 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
         }
     }
     if (plan->flash_prefill) {
-        out_ids[n++] = f16 ? PIPE_FLASH_ATTENTION_F16KV : PIPE_FLASH_ATTENTION_F32;
+        int flash_pid = velri_vk_flash_pipe_id(dev, f16);
+        if (flash_pid >= 0) {
+            out_ids[n++] = flash_pid;
+        }
     }
     const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
     if (rows >= 2U) {

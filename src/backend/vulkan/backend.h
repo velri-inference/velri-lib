@@ -96,7 +96,7 @@ enum {
 };
 
 enum {
-#define VK_PIPE_ENUM(NAME, SPV, CAPS) PIPE_##NAME,
+#define VK_PIPE_ENUM(NAME, SPV, CAPS, REQ_SG) PIPE_##NAME,
     VK_PIPELINES(VK_PIPE_ENUM)
 #undef VK_PIPE_ENUM
     PIPE_COUNT
@@ -390,6 +390,11 @@ struct velri_backend_device {
     bool has_dedicated_xfer_queue;
     uint32_t local_index;
     uint32_t subgroup_size;
+    uint32_t native_subgroup_size;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
+    uint32_t max_wg_subgroups;
+    bool has_subgroup_size_control;
     bool force_subgroup_32;
     bool compute_full_subgroups;
     uint32_t target_wgs;
@@ -485,6 +490,46 @@ static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uin
     return rows >= VK_MIXED_GEMM_MIN_ROWS &&
            velri_div_ceil_u32(cols, 64U) <= dev->max_wg_count[0] &&
            velri_div_ceil_u32(rows, 64U) <= dev->max_wg_count[1];
+}
+
+static inline bool velri_vk_flash_supports_sg(const velri_backend_device *dev, uint32_t sg) {
+    if (!dev || (sg != 16U && sg != 32U && sg != 64U)) {
+        return false;
+    }
+    if (dev->has_subgroup_size_control) {
+        return dev->compute_full_subgroups && sg >= dev->min_subgroup_size &&
+               sg <= dev->max_subgroup_size &&
+               (dev->max_wg_subgroups == 0U ||
+                (uint64_t)dev->max_wg_subgroups * (uint64_t)sg >= 128ULL);
+    }
+    return dev->native_subgroup_size == sg;
+}
+
+static inline uint32_t velri_vk_flash_subgroup_size(const velri_backend_device *dev) {
+    if (!dev) return 0U;
+    if (velri_vk_flash_supports_sg(dev, dev->subgroup_size)) {
+        return dev->subgroup_size;
+    }
+    static const uint32_t k_order[3] = {32U, 64U, 16U};
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (velri_vk_flash_supports_sg(dev, k_order[i])) {
+            return k_order[i];
+        }
+    }
+    return 0U;
+}
+
+static inline int velri_vk_flash_pipe_id_for_sg(uint32_t sg, bool f16) {
+    switch (sg) {
+    case 16U: return f16 ? PIPE_FLASH_ATTENTION_SG16_F16KV : PIPE_FLASH_ATTENTION_SG16_F32;
+    case 32U: return f16 ? PIPE_FLASH_ATTENTION_SG32_F16KV : PIPE_FLASH_ATTENTION_SG32_F32;
+    case 64U: return f16 ? PIPE_FLASH_ATTENTION_SG64_F16KV : PIPE_FLASH_ATTENTION_SG64_F32;
+    default:  return -1;
+    }
+}
+
+static inline int velri_vk_flash_pipe_id(const velri_backend_device *dev, bool f16) {
+    return velri_vk_flash_pipe_id_for_sg(velri_vk_flash_subgroup_size(dev), f16);
 }
 
 /* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */

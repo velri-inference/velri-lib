@@ -5,26 +5,37 @@ import sdpa_args;
 import key_iter;
 import vk_common;
 
-// --- 1. Subgroup Flash SDPA (d_k = 32/64/128/256) ---
+// --- 1. Subgroup Flash SDPA (d_k = 32/64/128/256, subgroup size SG in {16, 32, 64}) ---
 // Dense Flash SDPA prefill. A workgroup computes several query rows of one head
 // while streaming the K/V cache. Score tiles, normalization and values stay on-chip.
+// All lane/wave layout parameters derive from VELRI_FLASH_SG (pinned via Vulkan 1.3
+// subgroupSizeControl / REQUIRE_FULL_SUBGROUPS).
 
-groupshared float partial_high[4][4], partial_mass[4][4];
-groupshared float4 partial_values[256]; // 4 KiB: fits 4*4*16 (d=64), 2*4*32 (d=128), 1*4*64 (d=256)
+#ifndef VELRI_FLASH_SG
+#define VELRI_FLASH_SG 32
+#endif
 
-void update_flash_tile<let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint, let Masked : bool>(
+static const uint kFlashWg = 128u;
+static const uint kFlashSg = uint(VELRI_FLASH_SG);
+static const uint kFlashWaves = kFlashWg / kFlashSg;
+
+groupshared float partial_high[4][kFlashWaves], partial_mass[4][kFlashWaves];
+groupshared float4 partial_values[64u * kFlashWaves]; // 8/4/2 KiB for SG=16/32/64: fits 4*Waves*16 (d=64), 2*Waves*32 (d=128), 1*Waves*64 (d=256)
+
+void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint, let Masked : bool>(
     AttentionArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v, uint base, uint remaining,
     uint start[Rows], uint end[Rows], float4 q[Rows][D/(4u*Lanes)],
     inout float high[Rows], inout float mass[Rows], inout float4 values[Rows][D/(4u*Lanes)])
 {
-    static const uint keys_per_wave = 32u / Lanes;
+    static const uint waves = kFlashWg / SG;
+    static const uint keys_per_wave = SG / Lanes;
     static const uint vectors = D / (4u * Lanes);
     uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
     uint channel = lane % Lanes, key = lane / Lanes;
     float scores[Rows][Rounds], maxima[Rows];
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) maxima[r] = high[r];
     [ForceUnroll] for (uint i = 0u; i < Rounds; ++i) {
-        uint index = (4u * i + wave) * keys_per_wave + key;
+        uint index = (waves * i + wave) * keys_per_wave + key;
         uint t = base + (Masked ? min(index, remaining - 1u) : index);
         Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(k + uint64_t(t) * a.k_row_stride);
         float dots[Rows];
@@ -50,7 +61,7 @@ void update_flash_tile<let D : uint, let Rows : uint, let Lanes : uint, let Roun
         high[r] = next_high;
     }
     [ForceUnroll] for (uint i = 0u; i < Rounds; ++i) {
-        uint index = (4u * i + wave) * keys_per_wave + key;
+        uint index = (waves * i + wave) * keys_per_wave + key;
         uint t = base + (Masked ? min(index, remaining - 1u) : index);
         Ptr<CacheVector, Access.Read> row = Ptr<CacheVector, Access.Read>(v + uint64_t(t) * a.v_row_stride);
         float weights[Rows];
@@ -73,12 +84,13 @@ void update_flash_tile<let D : uint, let Rows : uint, let Lanes : uint, let Roun
     }
 }
 
-void flash_attention<let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint>(
-    AttentionArgs a, uint first_row, uint head)
+void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint>(
+    AttentionArgs a, uint first_row, uint head, uint tid)
 {
-    static const uint keys_per_wave = 32u / Lanes;
+    static const uint waves = kFlashWg / SG;
+    static const uint keys_per_wave = SG / Lanes;
     static const uint vectors = D / (4u * Lanes);
-    static const uint tile_keys = 4u * keys_per_wave * Rounds;
+    static const uint tile_keys = waves * keys_per_wave * Rounds;
     static const uint d4 = D / 4u;
     uint lane = WaveGetLaneIndex(), wave = WaveGetWaveIndex();
     uint channel = lane % Lanes, key = lane / Lanes;
@@ -109,9 +121,9 @@ void flash_attention<let D : uint, let Rows : uint, let Lanes : uint, let Rounds
     while (remaining != 0u) {
         bool interior = base >= start[Rows - 1u] && remaining >= tile_keys && end[0] - base >= tile_keys && base < end[0];
         if (interior) {
-            update_flash_tile<D, Rows, Lanes, Rounds, false>(a, k, v, base, remaining, start, end, q, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, false>(a, k, v, base, remaining, start, end, q, high, mass, values);
         } else {
-            update_flash_tile<D, Rows, Lanes, Rounds, true>(a, k, v, base, remaining, start, end, q, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, true>(a, k, v, base, remaining, start, end, q, high, mass, values);
         }
         if (remaining <= tile_keys) break;
         remaining -= tile_keys;
@@ -119,7 +131,7 @@ void flash_attention<let D : uint, let Rows : uint, let Lanes : uint, let Rounds
     }
 
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {
-        [ForceUnroll] for (uint mask = Lanes; mask < 32u; mask <<= 1u) {
+        [ForceUnroll] for (uint mask = Lanes; mask < SG; mask <<= 1u) {
             mass[r] += WaveReadLaneAt(mass[r], lane ^ mask);
             [ForceUnroll] for (uint j = 0u; j < vectors; ++j) {
                 values[r][j] += WaveReadLaneAt(values[r][j], lane ^ mask);
@@ -131,34 +143,35 @@ void flash_attention<let D : uint, let Rows : uint, let Lanes : uint, let Rounds
         }
         if (key == 0u) {
             [ForceUnroll] for (uint j = 0u; j < vectors; ++j) {
-                partial_values[(r * 4u + wave) * d4 + channel + j * Lanes] = values[r][j];
+                partial_values[(r * waves + wave) * d4 + channel + j * Lanes] = values[r][j];
             }
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    uint tid = wave * 32u + lane;
     uint r = tid / d4, vector = tid % d4;
     if (r < Rows && r < a.rows - first_row) {
-        float largest = max(max(partial_high[r][0], partial_high[r][1]),
-                            max(partial_high[r][2], partial_high[r][3]));
+        float largest = partial_high[r][0];
+        [ForceUnroll] for (uint w = 1u; w < waves; ++w) {
+            largest = max(largest, partial_high[r][w]);
+        }
         float total = 0.0f;
         float4 value = 0.0f;
-        [ForceUnroll] for (uint w = 0u; w < 4u; ++w) {
+        [ForceUnroll] for (uint w = 0u; w < waves; ++w) {
             float factor = partial_mass[r][w] == 0.0f ? 0.0f : exp(partial_high[r][w] - largest);
             total += partial_mass[r][w] * factor;
-            value += partial_values[(r * 4u + w) * d4 + vector] * factor;
+            value += partial_values[(r * waves + w) * d4 + vector] * factor;
         }
         Ptr<float> out_row = a.y + uint64_t(first_row + r) * a.o_stride + uint64_t(head) * D;
         store_f32x4_maybe_a16(out_row + vector * 4u, start[r] < end[r] ? value / total : float4(0.0f));
     }
 }
 
-[shader("compute")] [numthreads(128, 1, 1)]
-void vk_flash_attention_f32(uniform AttentionArgs a, uint3 gid : SV_GroupID) {
-    if (a.d_k == 32u) flash_attention<32u, 4u, 4u, 8u>(a, gid.x * 4u, gid.y);
-    else if (a.d_k == 64u) flash_attention<64u, 4u, 4u, 8u>(a, gid.x * 4u, gid.y);
-    else if (a.d_k == 128u) flash_attention<128u, 2u, 8u, 4u>(a, gid.x * 2u, gid.y);
-    else flash_attention<256u, 1u, 16u, 4u>(a, gid.x, gid.y);
+[shader("compute")] [numthreads(kFlashWg, 1, 1)]
+void vk_flash_attention_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
+    if (a.d_k == 32u) flash_attention<kFlashSg, 32u, 4u, 4u, 8u>(a, gid.x * 4u, gid.y, gtid.x);
+    else if (a.d_k == 64u) flash_attention<kFlashSg, 64u, 4u, 4u, 8u>(a, gid.x * 4u, gid.y, gtid.x);
+    else if (a.d_k == 128u) flash_attention<kFlashSg, 128u, 2u, 8u, 4u>(a, gid.x * 2u, gid.y, gtid.x);
+    else flash_attention<kFlashSg, 256u, 1u, 16u, 4u>(a, gid.x, gid.y, gtid.x);
 }
 
 // --- 2. Parameterized Q-tiled FlashAttention-2 (KHR CoopMat, D in {64, 128, 256}) ---
