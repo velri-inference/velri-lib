@@ -893,10 +893,9 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
     return VELRI_OK;
 }
 
-velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_device *dev,
-                                                          const velri_resolved_region *reg,
-                                                          uint32_t flash_min_rows,
-                                                          struct velri_prepared_op *out_plan) {
+velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
+                                           const velri_resolved_region *reg,
+                                           struct velri_prepared_op *out_plan) {
     vk_reset_prepared_op(out_plan);
 
     if (reg->kind != VELRI_REGION_SDPA) {
@@ -921,8 +920,7 @@ velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_de
         }
         const int flash_pid = velri_vk_flash_pipe_id(dev, f16);
         out_plan->flash_prefill =
-            max_q >= flash_min_rows && velri_vk_flash_fits(reg, max_q) &&
-            has_pipe_caps(dev, flash_pid);
+            velri_vk_flash_fits(reg, max_q) && has_pipe_caps(dev, flash_pid);
         out_plan->stage2_splitkv_pipe_id =
             f16 ? PIPE_ATTENTION_SPLITKV_F16KV : PIPE_ATTENTION_SPLITKV_F32;
         out_plan->stage3_splitkv_reduce_pipe_id = PIPE_ATTENTION_SPLITKV_REDUCE_F32;
@@ -957,13 +955,6 @@ velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_de
         }
     }
     return VELRI_OK;
-}
-
-velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
-                                           const velri_resolved_region *reg,
-                                           struct velri_prepared_op *out_plan) {
-    return velri_vk_resolve_region_pipes_with_flash_min(dev, reg, VK_FLASH_PREFILL_MIN_ROWS,
-                                                        out_plan);
 }
 
 static void collect_optional_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,

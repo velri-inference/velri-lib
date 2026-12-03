@@ -358,6 +358,25 @@ function(velri_backend_vulkan_register_targets)
             add_test(NAME vulkan_flash_sg${_sg} COMMAND test_vulkan_splitkv --flash-sg ${_sg})
             set_tests_properties(vulkan_flash_sg${_sg} PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
+        add_executable(test_vulkan_flash_threshold
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/test_vulkan_flash_threshold.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/pipeline.c"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/dispatch.c"
+            "${VELRI_VK_SHADER_HEADER}"
+            "${VELRI_VK_ABI_HEADER}")
+        target_compile_definitions(test_vulkan_flash_threshold PRIVATE VK_FLASH_PREFILL_MIN_ROWS=64U)
+        target_include_directories(test_vulkan_flash_threshold PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan/include"
+            "${VELRI_VK_GEN_DIR}"
+            "${VELRI_VULKAN_INCLUDE_DIR}")
+        target_compile_options(test_vulkan_flash_threshold PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(test_vulkan_flash_threshold)
+        target_link_libraries(test_vulkan_flash_threshold PRIVATE velri)
+        add_test(NAME vulkan_flash_threshold COMMAND test_vulkan_flash_threshold)
+        set_tests_properties(vulkan_flash_threshold PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"
