@@ -351,6 +351,7 @@ function(velri_backend_vulkan_register_targets)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/test_vulkan_splitkv.c"
             "${VELRI_VK_ABI_HEADER}")
         target_include_directories(test_vulkan_splitkv PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan"
             "${VELRI_VK_GEN_DIR}"

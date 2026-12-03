@@ -1,3 +1,4 @@
+#include "attention_splitkv_cases.h"
 #include "reference.h"
 #include "guard_buffer.h"
 #include "velri_lib/velri_lib.h"
@@ -2368,13 +2369,17 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         verify_attention_case(ctx, dev, tag, "attn_same_kv_hd128", 4U, 2U, 128U, 18U, 32U, 17U, 2U,
                               0U, true, true, 0U, false, 0xA77E0004ULL, VELRI_DTYPE_F32, false);
 
-        /* 15e. FlashDecoding Split-KV long-context decode (kv_len=321..324 >= 256, GQA 4Q/2KV) */
-        verify_attention_case(ctx, dev, tag, "attn_splitkv_long324_hd64", 4U, 2U, 64U, 320U, 384U,
-                              320U, 4U, 0U, true, false, 0U, false, 0xA77E0005ULL, VELRI_DTYPE_F32, false);
-
-        /* 15f. FlashDecoding Split-KV with sliding window = 280 (kv_len=301..303 > 280 >= 256) */
-        verify_attention_case(ctx, dev, tag, "attn_splitkv_win280_hd64", 4U, 2U, 64U, 300U, 400U,
-                              300U, 3U, 280U, true, false, 0U, false, 0xA77E0006ULL, VELRI_DTYPE_F32, false);
+        /* 15e-f & R4-1 Split-KV reference cases (shared with `test_vulkan_splitkv.c`, which
+         * asserts every decode step chooses `n_splits > 1` across policy, encoder & GPU indirect). */
+        for (size_t ci = 0U;
+             ci < sizeof(k_velri_test_attn_splitkv_cases) / sizeof(k_velri_test_attn_splitkv_cases[0]);
+             ++ci) {
+            const velri_test_attn_splitkv_case *c = &k_velri_test_attn_splitkv_cases[ci];
+            verify_attention_case(ctx, dev, tag, c->label, c->nh, c->nkvh, c->hd, c->max_t,
+                                  c->max_ctx, c->prefill_t, c->num_decode_steps, c->sliding_window,
+                                  c->causal, c->same_kv_cache, c->cache_pad, c->inplace_q, c->seed,
+                                  c->cache_type, c->allow_f16_matmul);
+        }
 
         /* Cross the short decode / Split-KV boundary while replaying the same slot. */
         verify_attention_case(ctx, dev, tag, "attn_splitkv_cross128_hd64", 4U, 2U, 64U, 125U,
@@ -2388,15 +2393,11 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                               128U, 136U, 128U, 1U, 0U, false, true, 4U, false, 0xA77E0011ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_flash_ragged_window", 6U, 2U, 64U,
                               259U, 264U, 259U, 1U, 129U, true, false, 4U, false, 0xA77E0012ULL, VELRI_DTYPE_F32, false);
-        verify_attention_case(ctx, dev, tag, "attn_flash_hd128", 4U, 2U, 128U,
-                              257U, 272U, 257U, 1U, 0U, true, false, 0U, false, 0xA77E0013ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_flash_unaligned_cache", 4U, 2U, 64U,
                               129U, 136U, 129U, 1U, 3U, true, false, 1U, false, 0xA77E0014ULL, VELRI_DTYPE_F32, false);
 
-        // Several short prompt chunks accumulate a long KV prefix. Exercise an odd-sized
-        // query tile, a 257-key sliding window, an output row with an unaligned stride, and Q == O.
-        verify_attention_case(ctx, dev, tag, "attn_prefill_split_window", 6U, 2U, 64U,
-                              33U, 521U, 519U, 2U, 257U, true, false, 4U, false, 0xA77E0015ULL, VELRI_DTYPE_F32, false);
+        // Several short prompt chunks accumulate a long KV prefix (see `attn_prefill_split_window`
+        // in `attention_splitkv_cases.h` for the F32 sliding-window case), exercising Q == O and unaligned strides.
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_inplace", 3U, 1U, 64U,
                               63U, 533U, 532U, 0U, 0U, false, true, 0U, true, 0xA77E0016ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_unaligned", 4U, 2U, 64U,
@@ -2417,8 +2418,6 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
                               128U, 523U, 517U, 2U, 0U, true, false, 0U, false, 0xA77E0025ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_cooperative_short_append", 3U, 1U, 64U,
                               64U, 523U, 517U, 2U, 0U, true, false, 0U, true, 0xA77E0025ULL, VELRI_DTYPE_F16, true);
-        verify_attention_case(ctx, dev, tag, "attn_half_cache_flash", 6U, 2U, 64U,
-                              257U, 312U, 257U, 3U, 0U, true, false, 0U, false, 0xA77E0020ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_half_cache_split_window", 3U, 1U, 64U,
                               33U, 521U, 519U, 2U, 257U, true, false, 4U, true, 0xA77E0021ULL, VELRI_DTYPE_F16, false);
         verify_attention_case(ctx, dev, tag, "attn_half_cache_short_shared", 4U, 2U, 32U,

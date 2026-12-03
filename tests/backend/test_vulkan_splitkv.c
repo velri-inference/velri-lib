@@ -1,3 +1,4 @@
+#include "attention_splitkv_cases.h"
 #include "velri_vk_abi.h"
 #include "velri_lib/velri_lib.h"
 
@@ -1269,6 +1270,273 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
     printf("  [PASS] vulkan_splitkv: first-run 0 hot-path allocs across 8 concurrent uncaptured 300-op + argmax slots\n");
 }
 
+/* Verify every Split-KV reference case in `attention_splitkv_cases.h` (run against the CPU
+ * reference in `test_kernels.c`) truly chooses `n_splits > 1` in policy (`velri_vk_choose_split_kv`),
+ * uncaptured encoder (`velri_vk_encode_batch` stage + push constants), and captured GPU indirect
+ * dispatch (`cg->indirect_buf`). */
+static void test_reference_splitkv_cases_actually_split(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(0U, nullptr, 0U, &dev), "vk open_device 0");
+    velri_os_mutex_lock(dev->mtx);
+    velri_status ast = velri_vk_activate_locked(dev);
+    velri_os_mutex_unlock(dev->mtx);
+    CHECK_OK(ast, "vk activate");
+
+    const size_t ncases = sizeof(k_velri_test_attn_splitkv_cases) /
+                          sizeof(k_velri_test_attn_splitkv_cases[0]);
+    for (size_t ci = 0U; ci < ncases; ++ci) {
+        const velri_test_attn_splitkv_case *c = &k_velri_test_attn_splitkv_cases[ci];
+        CHECK(c->num_decode_steps > 0U, "splitkv reference case must have decode steps");
+
+        const size_t q_dim = (size_t)c->nh * c->hd;
+        const size_t kv_dim = (size_t)c->nkvh * c->hd;
+        const size_t qkv_stride = c->same_kv_cache ? (q_dim + kv_dim) : (q_dim + 2U * kv_dim);
+        const size_t cache_stride = c->hd + c->cache_pad;
+        const size_t output_stride = c->inplace_q ? qkv_stride : q_dim + (c->cache_pad ? 1U : 0U);
+        const size_t cache_elems = (size_t)c->nkvh * c->max_ctx * cache_stride;
+        const size_t cache_bytes = cache_elems * velri_dtype_bytes(c->cache_type);
+
+        vk_test_buf b_qkv = alloc_dev_buf(dev, c->max_t * qkv_stride * sizeof(float), nullptr);
+        vk_test_buf b_out = alloc_dev_buf(dev, c->max_t * output_stride * sizeof(float), nullptr);
+        vk_test_buf b_kc = alloc_dev_buf(dev, cache_bytes, nullptr);
+        vk_test_buf b_vc = c->same_kv_cache ? b_kc : alloc_dev_buf(dev, cache_bytes, nullptr);
+
+        const velri_storage_id sid_qkv = 0U;
+        const velri_storage_id sid_out = 1U;
+        const velri_storage_id sid_kc = 2U;
+        const velri_storage_id sid_vc = c->same_kv_cache ? sid_kc : 3U;
+
+        velri_resolved_region reg;
+        memset(&reg, 0, sizeof(reg));
+        reg.kind = VELRI_REGION_SDPA;
+        reg.num_inputs = 3U;
+        reg.num_outputs = 3U;
+        reg.input_present[0] = true;
+        reg.input_present[1] = true;
+        reg.input_present[2] = true;
+        reg.raw.kind = VELRI_REGION_SDPA;
+        reg.raw.attr.sdpa.n_heads = c->nh;
+        reg.raw.attr.sdpa.n_kv_heads = c->nkvh;
+        reg.raw.attr.sdpa.head_dim_k = c->hd;
+        reg.raw.attr.sdpa.head_dim_v = c->hd;
+        reg.raw.attr.sdpa.sliding_window = c->sliding_window;
+        reg.raw.attr.sdpa.causal = c->causal;
+
+        reg.inputs[0] = (velri_tensor_view){
+            .storage_id = c->inplace_q ? sid_out : sid_qkv,
+            .dtype = VELRI_DTYPE_F32,
+            .rank = 2U,
+            .dims = {c->max_t, q_dim},
+            .strides = {c->inplace_q ? output_stride : qkv_stride, 1U},
+            .byte_offset = 0U,
+        };
+        const size_t k_off = q_dim * sizeof(float);
+        const size_t v_off = c->same_kv_cache ? k_off : (q_dim + kv_dim) * sizeof(float);
+        reg.inputs[1] = (velri_tensor_view){
+            .storage_id = sid_qkv,
+            .dtype = VELRI_DTYPE_F32,
+            .rank = 2U,
+            .dims = {c->max_t, kv_dim},
+            .strides = {qkv_stride, 1U},
+            .byte_offset = k_off,
+        };
+        reg.inputs[2] = (velri_tensor_view){
+            .storage_id = sid_qkv,
+            .dtype = VELRI_DTYPE_F32,
+            .rank = 2U,
+            .dims = {c->max_t, kv_dim},
+            .strides = {qkv_stride, 1U},
+            .byte_offset = v_off,
+        };
+        reg.outputs[0] = (velri_tensor_view){
+            .storage_id = sid_out,
+            .dtype = VELRI_DTYPE_F32,
+            .rank = 2U,
+            .dims = {c->max_t, q_dim},
+            .strides = {output_stride, 1U},
+            .byte_offset = 0U,
+        };
+        reg.outputs[1] = (velri_tensor_view){
+            .storage_id = sid_kc,
+            .dtype = c->cache_type,
+            .rank = 3U,
+            .dims = {c->max_ctx, c->nkvh, c->hd},
+            .strides = {(size_t)c->nkvh * cache_stride, cache_stride, 1U},
+            .byte_offset = 0U,
+        };
+        reg.outputs[2] = (velri_tensor_view){
+            .storage_id = sid_vc,
+            .dtype = c->cache_type,
+            .rank = 3U,
+            .dims = {c->max_ctx, c->nkvh, c->hd},
+            .strides = {(size_t)c->nkvh * cache_stride, cache_stride, 1U},
+            .byte_offset = 0U,
+        };
+
+        velri_prepared_op *prep = nullptr;
+        velri_status pst = velri_vk_prepare_region(dev, &reg, &prep);
+        if (c->cache_type == VELRI_DTYPE_F16 && pst == VELRI_ERR_UNSUPPORTED) {
+            if (!c->same_kv_cache) velri_vk_free(dev, b_vc.h);
+            velri_vk_free(dev, b_kc.h);
+            velri_vk_free(dev, b_out.h);
+            velri_vk_free(dev, b_qkv.h);
+            continue;
+        }
+        CHECK_OK(pst, c->label);
+
+        velri_buffer_binding in_b[3] = {
+            c->inplace_q ? bind_tb(b_out) : bind_tb(b_qkv),
+            {.mem_handle = b_qkv.h, .byte_offset = k_off, .byte_size = b_qkv.bytes - k_off},
+            {.mem_handle = b_qkv.h, .byte_offset = v_off, .byte_size = b_qkv.bytes - v_off},
+        };
+        velri_buffer_binding out_b[3] = {
+            bind_tb(b_out),
+            bind_tb(b_kc),
+            bind_tb(b_vc),
+        };
+        uint64_t ib0 = 0ULL, ob1 = 0ULL, ob2 = 0ULL;
+        CHECK(velri_vk_binding_bda(&in_b[0], &ib0) && velri_vk_binding_bda(&out_b[1], &ob1) &&
+                  velri_vk_binding_bda(&out_b[2], &ob2),
+              "reference case BDA");
+
+        CHECK(prep->splitk_bytes > 0U, "reference case must reserve split-KV scratch");
+        int sk_idx = -1;
+        vk_buf *sk_buf = nullptr;
+        velri_os_mutex_lock(dev->mtx);
+        CHECK_OK(velri_vk_splitk_acquire_locked(dev, prep->splitk_bytes, &sk_idx, &sk_buf),
+                 "acquire splitk");
+        CHECK_OK(velri_vk_ensure_arg_buf_locked(dev, &dev->ring[0].arg_buf, VK_ARG_BUF_INIT_BYTES),
+                 "ensure arg_buf");
+        vk_buf *arg_buf = dev->ring[0].arg_buf;
+        velri_os_mutex_unlock(dev->mtx);
+
+        vk_splitkv_policy pol;
+        velri_vk_init_splitkv_policy(dev, &reg, ib0 | ob1 | ob2, sk_buf->size, true, &pol);
+        const uint32_t eff_max_kv =
+            (c->sliding_window > 0U && c->sliding_window < (uint32_t)c->max_ctx)
+                ? c->sliding_window
+                : (uint32_t)c->max_ctx;
+        const uint32_t prep_sp = velri_vk_choose_split_kv(&pol, eff_max_kv);
+        CHECK(prep_sp > 1U, "prepare-time split count must be > 1");
+
+        velri_step_params cap_sp = {
+            .has_seq_len = true,
+            .seq_len_override = 1U,
+            .has_kv_len = true,
+            .kv_len_override = c->prefill_t,
+        };
+        velri_submit_item item = {
+            .region = &reg,
+            .prepared = prep,
+            .inputs = in_b,
+            .num_inputs = 3U,
+            .outputs = out_b,
+            .num_outputs = 3U,
+            .params = &cap_sp,
+        };
+        velri_captured_graph *cg = nullptr;
+        CHECK_OK(velri_vk_capture_graph(dev, &item, 1U, nullptr, nullptr, &cg), "capture ref sdpa");
+        CHECK(cg->num_sdpa_layers == 1U && cg->indirect_buf != nullptr && cg->splitkv_buf != nullptr,
+              "captured graph must prepare Split-KV indirect path");
+
+        uint32_t min_sp = UINT32_MAX, max_sp = 0U;
+        bool saw_le4096 = false, saw_gt4096 = false;
+        for (size_t ds = 0U; ds < c->num_decode_steps; ++ds) {
+            const uint32_t kv_pos = (uint32_t)(c->prefill_t + ds);
+            const uint32_t kv_len = kv_pos + 1U;
+            if (kv_len <= 4096U) saw_le4096 = true;
+            if (kv_len > 4096U) saw_gt4096 = true;
+            const uint32_t eff_kv =
+                velri_vk_effective_splitkv_len(kv_pos, (uint32_t)c->max_ctx, c->sliding_window);
+            const uint32_t pol_sp = velri_vk_choose_split_kv(&pol, eff_kv);
+            if (pol_sp <= 1U) {
+                fprintf(stderr, "FAIL [%s kv_pos=%u eff_kv=%u]: policy chose %u splits (need > 1)\n",
+                        c->label, kv_pos, eff_kv, pol_sp);
+                exit(1);
+            }
+
+            velri_step_params sp = {
+                .has_seq_len = true,
+                .seq_len_override = 1U,
+                .has_kv_len = true,
+                .kv_len_override = kv_pos,
+            };
+            item.params = &sp;
+            vk_arg_writer arg_w = {
+                .buf = arg_buf,
+                .used = 0U,
+                .cap = arg_buf ? arg_buf->size : 0U,
+                .failed = false,
+            };
+            vk_encoded_dispatch enc[2];
+            uint32_t num_enc = 0U;
+            CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, true, false,
+                                           (uint64_t)sk_buf->bda, sk_buf->size, &arg_w, nullptr,
+                                           nullptr, enc, 2U, &num_enc, nullptr),
+                     "encode ref sdpa");
+            CHECK(num_enc == 1U && enc[0].splitk_kind == VK_SPLITK_ATTN && enc[0].num_stages >= 2U,
+                  "uncaptured encoder must emit VK_SPLITK_ATTN stage");
+            const vk_dispatch_stage *skv_st = &enc[0].stages[enc[0].num_stages - 2U];
+            CHECK(!skv_st->is_indirect && skv_st->pc_size == sizeof(vk_split_kv_args),
+                  "encoded splitkv stage push constants");
+            vk_split_kv_args skv_pc;
+            memcpy(&skv_pc, skv_st->pc, sizeof(skv_pc));
+            CHECK(skv_st->gy == skv_pc.n_splits && skv_pc.n_splits == pol_sp &&
+                      skv_pc.n_splits > 1U,
+                  "encoded stage gy & n_splits must match policy and be > 1");
+            CHECK(skv_pc.group_heads == pol.group_heads &&
+                      skv_st->gx == c->nh / skv_pc.group_heads,
+                  "encoded group_heads & gx must match policy");
+
+            velri_completion *comp = nullptr;
+            CHECK_OK(velri_vk_replay_graph(dev, cg, &sp, &comp), "replay ref sdpa");
+            CHECK_OK(velri_vk_wait(dev, comp), "wait ref sdpa");
+            velri_vk_destroy_completion(dev, comp);
+            uint32_t ent[VK_SDPA_INDIRECT_ENTRY_UINTS] = {0};
+            velri_buffer_binding ind_bind = {
+                .mem_handle = cg->indirect_buf,
+                .byte_offset = 0U,
+                .byte_size = VK_SDPA_INDIRECT_ENTRY_BYTES,
+            };
+            CHECK_OK(velri_vk_copy_to_ram(dev, ent, &ind_bind, sizeof(ent)), "read indirect_buf");
+            const uint32_t gpu_sp = (ent[0] > 0U) ? ent[VELRI_VK_SDPA_IND_SPLITS_WORD] : 1U;
+            const uint32_t gpu_grp = ent[VELRI_VK_SDPA_IND_GROUP_WORD];
+            CHECK(gpu_sp == pol_sp && gpu_sp > 1U, "captured GPU split count must match policy > 1");
+            CHECK(gpu_grp == pol.group_heads, "captured GPU group_heads must match policy");
+
+            if (pol_sp < min_sp) min_sp = pol_sp;
+            if (pol_sp > max_sp) max_sp = pol_sp;
+        }
+
+        if (strcmp(c->label, "attn_half_grouped_split_d128_cross4096") == 0) {
+            CHECK(pol.group_heads == 2U, "d=128 GQA-2 F16KV case must use group_heads=2");
+            CHECK(saw_le4096 && saw_gt4096,
+                  "d=128 GQA-2 F16KV case must cross 4096 (grouped_decode_d128<2> -> grouped_decode_partition<2,128>)");
+        }
+
+        printf("  [PASS] vulkan_splitkv ref-case %-38s: nh=%u nkvh=%u d=%u %s sw=%u kv=%zu..%zu -> splits=%u..%u (group=%u, prep=%u)\n",
+               c->label, c->nh, c->nkvh, c->hd,
+               c->cache_type == VELRI_DTYPE_F16 ? "F16" : "F32", c->sliding_window,
+               c->prefill_t + 1U, c->prefill_t + c->num_decode_steps, min_sp, max_sp,
+               pol.group_heads, prep_sp);
+
+        velri_vk_destroy_captured_graph(dev, cg);
+        if (sk_idx >= 0) {
+            velri_os_mutex_lock(dev->mtx);
+            dev->splitk_pool[sk_idx].in_use = false;
+            velri_os_mutex_unlock(dev->mtx);
+        }
+        velri_vk_destroy_prepared_op(dev, prep);
+        if (!c->same_kv_cache) velri_vk_free(dev, b_vc.h);
+        velri_vk_free(dev, b_kc.h);
+        velri_vk_free(dev, b_out.h);
+        velri_vk_free(dev, b_qkv.h);
+    }
+
+    vt->close_device(dev);
+}
+
 int main(void) {
     printf("=== Vulkan Split-KV Capture vs Uncaptured Parity Suite ===\n");
     const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
@@ -1280,6 +1548,7 @@ int main(void) {
     }
 
     test_gpu_indirect_setup_matches_cpu_policy();
+    test_reference_splitkv_cases_actually_split();
     test_captured_vs_uncaptured_grouped_f16_decode();
     test_fast_w8_captured_vs_uncaptured_parity();
     test_fast_w8_public_slot_parity();
