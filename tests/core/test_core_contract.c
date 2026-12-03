@@ -1531,7 +1531,13 @@ static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
                                            VTEST_ROLE_GENERIC);
         velri_tensor g_t = velri_b_linear(b, n2, wg, VELRI_TENSOR_NONE);
         velri_tensor u_t = velri_b_linear(b, n2, wu, VELRI_TENSOR_NONE);
-        f_h = velri_b_gated_act_inplace(b, g_t, u_t, VELRI_ACT_SILU, cfg->clamp_limit);
+        const velri_gated_act_params gp = {
+            .act_kind = VELRI_ACT_SILU,
+            .clamp_limit = cfg->clamp_limit,
+            .inplace_gate = true,
+            .quantize_out = false,
+        };
+        f_h = velri_region_gated_act(b, g_t, u_t, &gp, nullptr, nullptr);
     } else {
         velri_tensor wu = vtest_add_weight(b, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_up_w,
                                            VTEST_ROLE_GENERIC);
@@ -1570,7 +1576,8 @@ static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
     velri_b_destroy(b);
     *out_tok_in = tok_ids.storage_id;
     *out_logits = logits.storage_id;
-    CHECK(velri_graph_region_count(g) == 1U, "sdpa emits 1 semantic region over pure MatOps");
+    CHECK(velri_graph_region_count(g) == (cfg->gated_mlp ? 2U : 1U),
+          "sdpa + optional gated_act emit semantic regions over pure MatOps");
 }
 
 static size_t run_tiny_transformer_on(velri_context *ctx, velri_device_id dev,

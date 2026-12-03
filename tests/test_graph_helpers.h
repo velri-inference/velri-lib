@@ -321,7 +321,13 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
             vtest_w8_proj_into(b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 20ULL);
         velri_tensor up =
             vtest_w8_proj_into(b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 22ULL);
-        velri_tensor act = velri_b_gated_act_inplace(b, gate, up, VELRI_ACT_SILU, 0.0f);
+        const velri_gated_act_params gp = {
+            .act_kind = VELRI_ACT_SILU,
+            .clamp_limit = 0.0f,
+            .inplace_gate = true,
+            .quantize_out = false,
+        };
+        velri_tensor act = velri_region_gated_act(b, gate, up, &gp, nullptr, nullptr);
 
         velri_tensor dq = VELRI_TENSOR_NONE, ds_q = VELRI_TENSOR_NONE;
         (void)velri_b_quantize_row(b, act, &dq, &ds_q);

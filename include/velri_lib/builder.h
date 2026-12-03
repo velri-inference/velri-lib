@@ -103,8 +103,6 @@ velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor
                                   velri_rope_mode mode);
 velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
-velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                       velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);

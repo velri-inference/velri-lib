@@ -690,54 +690,6 @@ velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_
     return emit_activation(b, x, act_kind, true);
 }
 
-velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                       velri_act_kind act_kind, float clamp_limit) {
-    if (!b || b->err != VELRI_OK) {
-        return VELRI_TENSOR_NONE;
-    }
-    if (!gate.valid || !up.valid || !same_shape(&gate, &up) || !isfinite(clamp_limit) ||
-        clamp_limit < 0.0f) {
-        velri_b_set_error(b, VELRI_ERR_INVALID);
-        return VELRI_TENSOR_NONE;
-    }
-
-    velri_device_id compute_dev = 0U;
-    velri_tensor out = VELRI_TENSOR_NONE;
-    if (!alloc_or_reuse_out(b, gate, true, &compute_dev, &out)) {
-        return VELRI_TENSOR_NONE;
-    }
-    bool dyn = gate.is_seq_dynamic || up.is_seq_dynamic;
-    out.is_seq_dynamic = dyn;
-
-    velri_op_desc act_op = velri_b_int_init_op_desc(VELRI_OP_ACTIVATION, 1U, 1U);
-    act_op.dynamic_seq = dyn;
-    act_op.inputs[0] = gate.view_id;
-    act_op.outputs[0] = out.view_id;
-    act_op.attr.activation.kind = act_kind;
-    act_op.attr.activation.clamp_limit = clamp_limit;
-    if (!velri_b_int_emit_op_on(b, &act_op, compute_dev)) {
-        return VELRI_TENSOR_NONE;
-    }
-
-    velri_tensor up_eff = up;
-    if (clamp_limit > 0.0f) {
-        velri_op_desc clamp_op = velri_b_int_init_op_desc(VELRI_OP_ACTIVATION, 1U, 1U);
-        clamp_op.attr.activation.kind = VELRI_ACT_IDENTITY;
-        clamp_op.attr.activation.clamp_limit = clamp_limit;
-        up_eff = emit_same_shape_op(b, up, false, dyn, &clamp_op);
-        if (!up_eff.valid) {
-            return VELRI_TENSOR_NONE;
-        }
-    }
-
-    velri_op_desc mul_op = velri_b_int_init_op_desc(VELRI_OP_VEC_MUL, 2U, 1U);
-    mul_op.dynamic_seq = dyn;
-    mul_op.inputs[0] = out.view_id;
-    mul_op.inputs[1] = up_eff.view_id;
-    mul_op.outputs[0] = out.view_id;
-    return velri_b_int_emit_op_on(b, &mul_op, compute_dev) ? out : VELRI_TENSOR_NONE;
-}
-
 static velri_tensor emit_add(velri_builder *b, velri_tensor a, velri_tensor b_in, bool inplace) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
