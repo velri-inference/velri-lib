@@ -14,9 +14,9 @@ Adding a new model architecture or engine layer descriptor built from supported 
 
 | Velri-lib | Velri (Engine) |
 | :--- | :--- |
-| Tensor views, storage descriptors, layouts, and numeric formats | Model metadata (`velri_model_params`), config parsing, weight-name mapping, and family adapters |
-| Unified kernel suite (**Slang AOT**) and independent C23 references | Placement JSON scopes (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), metadata-driven layer helpers (`src/model/layers.{h,c}`), and model architectures (`src/model/arch/`) |
-| Operation graph, `velri_builder` + `velri_manifest`, and config-agnostic reusable blocks (`norm`, `linear`, `embedding`, `attention_core`/`dense`/`latent`, `mlp`, `lm_head`, generic `pre_norm`) | Model graph assembly via the library's C API |
+| Tensor views, storage descriptors (`logical_id`), layouts, and numeric formats | Model metadata (`velri_model_params`), config parsing, weight-name mapping, and family adapters |
+| Unified kernel suite (**Slang AOT**) and independent C23 references | Placement JSON rules (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), metadata-driven layer helpers (`src/models/layers.{h,c}`), and model architectures (`src/models/arch/`) |
+| Operation graph, `velri_builder` (`builder.h`, explicit `velri_b_set_devices`), MatOp constructors, and region emitters (`velri_region_sdpa`) | Engine-internal reusable blocks & layers (`src/blocks/blocks.h`: named weight/state registry, placement builder `velri_model_builder`, KV-cache sizing, format hooks, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
 | Validation, kernel selection, memory planning, weight packing, RAM transfers, and launch plans | Placement policies, resource budgets, and workload limits |
 | Backend registry, devices, `velri_pool`, GPU queues, and completion | `Model`, `Program`, `Session`, request batching, generation, and sampling |
 | Mathematical decoding of quantized weight formats | Model file/container I/O, metadata, tokenization, and CLI/HTTP |
@@ -80,7 +80,7 @@ The allocator allocates only explicitly declared storages and never branches on 
 
 ## 5. Backend Registry and Shared Contract
 
-Backends are registered **statically at build time** through an explicit CMake registration list (disabled backends pull in no headers, SDKs, or build dependencies; CPU builds never require the Vulkan SDK). Dynamic `.so`/`.dll` plugin loading and a stable binary ABI are out of scope for the initial version.
+Backends are registered **statically at build time** through an explicit CMake registration list (disabled backends pull in no headers, SDKs, or build dependencies; CPU builds never require the Vulkan SDK). Dynamic `.so`/`.dll` plugin loading and a stable binary ABI are outside the goals of the initial version.
 
 Each backend implements six function groups in a plain C struct — without adding a separate function pointer per operation (`gemm`, `rope`, `qsa`, etc.):
 
@@ -113,12 +113,11 @@ Input storage, weight storage, accumulator, and output dtypes are specified inde
 
 | Directory | Status | Purpose |
 | :--- | :--- | :--- |
-| `include/velri_lib/` | Implemented (`types.h`, `backend.h`, `backend_util.h`, `ext_op.h`, `graph.h`, `blocks.h`, `velri_lib.h`) | Public C23 library API |
+| `include/velri_lib/` | Implemented (`types.h`, `backend.h`, `backend_util.h`, `ext_op.h`, `graph.h`, `builder.h`, `velri_lib.h`) | Public C23 library API (graph + backends only; zero model vocabulary) |
 | `src/backend/cpu/` | Implemented (`cpu` in `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `pool.{h,c}`, `kernels/`) | Self-contained Slang AOT CPU backend brick + `velri_pool` + `backend_cpu_ext.h` |
 | `src/platform/` | Implemented (`os.h`, `os_posix.c`, `os_win32.c`, `cpu_caps.c`) | OS abstraction boundary and CPU ISA detection |
 | `src/math/slang/` | Implemented (`numeric.slang`, `activations.slang`, `epilogue.slang`, `key_iter.slang`, `reductions.slang`, `fwht_constants.h`) | Portable hardware-agnostic Slang math primitives shared across backends |
-| `src/core/`, `src/ops/`, `src/graph/` | Implemented (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`) | Tensors, storage, op validator, static backend registry, and graph IR |
-| `src/blocks/`, `src/layers/` | Implemented (`builder.c`, `norm.c`, `embedding.c`, `attention.c`, `mlp.c`, `lm_head.c`, `pre_norm.c`) | Graph builder, named manifest, and config-agnostic reusable blocks & generic pre-norm layer |
+| `src/core/`, `src/ops/`, `src/graph/` | Implemented (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`, `builder.c`, `regions.c`) | Tensors, storage, op validator, static backend registry, graph IR, graph builder, and region emitters (`velri_region_sdpa`) |
 | `src/plan/`, `src/runtime/` | Implemented (`planner.c`, `executor.c`) | Liveness scratch planner, RAM transfers, batched execution slots, cancellation |
 | `src/backend/vulkan/` | Implemented (`vulkan` in `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `capture.c`, `kernels/`) | Self-contained Vulkan 1.3 / SPIR-V 1.6 backend brick with async `VkFence` ring + `backend_vulkan_ext.h` |
 | `tests/`, `tools/`, `cmake/` | Implemented | References (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), optional `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |

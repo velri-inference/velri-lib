@@ -1,6 +1,6 @@
 # Velri-lib
 
-> Velri-lib (`VelriLib::velri`, v0.7.0) is a standalone C23 neural-network computation library providing zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, reusable transformer blocks, and modular Khronos Slang (`slangc`) ahead-of-time (AOT) compute kernels for CPU and Vulkan 1.3 / SPIR-V 1.6.
+> Velri-lib (`VelriLib::velri`, v0.7.0) is a standalone C23 neural-network computation library providing zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, graph builder & region emitters, and modular Khronos Slang (`slangc`) ahead-of-time (AOT) compute kernels for CPU and Vulkan 1.3 / SPIR-V 1.6.
 
 ## Canonical Facts
 

@@ -2,7 +2,7 @@
 
 **[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[Slang AOT Kernels](docs/EN/kernels.md)** · **[Velri Engine](https://github.com/velri-inference/velri)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
 
-**Velri-lib** (`VelriLib::velri`, v0.7.0) is the standalone C23 neural-network computation library powering the [Velri](https://github.com/velri-inference/velri) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, reusable transformer blocks, and modular **Khronos Slang (`slangc` AOT)** compute kernels for **CPU** (x86-64 AVX2 / AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or Slang runtime dependencies**.
+**Velri-lib** (`VelriLib::velri`, v0.7.0) is the standalone C23 neural-network computation library powering the [Velri](https://github.com/velri-inference/velri) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, region emitters (`velri_region_sdpa`), and modular **Khronos Slang (`slangc` AOT)** compute kernels for **CPU** (x86-64 AVX2 / AVX-512 VNNI, ARM64, RISC-V 64) and **Vulkan 1.3 / SPIR-V 1.6** behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or Slang runtime dependencies**.
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## What Works Today
 
-- **`VelriLib::velri`** (umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, and reusable blocks:
+- **`VelriLib::velri`** (umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, and the graph builder + region emitters (`builder.h`):
   - **Core runtime:** `Storage` / `TensorView` (zero-copy subviews), central operation validator, device-agnostic graph builder, liveness scratch arena packer, UMA-aware memory report, plan-level shared `WEIGHT` bindings (`velri_plan_bind_weight_host`), device-resident `STATE` with explicit host sync (`velri_slot_sync_state_{from,to}_host`), refcounted `ctx`/`plan` lifetimes, automatic `Device A -> RAM staging -> Device B` transfers with residence deduplication, and concurrent isolated `velri_slot` execution (`0 B` hot-path allocations).
   - **Built-in CPU backend (`cpu` in `VELRI_BACKENDS`):** Slang AOT kernels (`src/backend/cpu/kernels/entry_cpu.slang` compiled via `slangc` into target-neutral LLVM IR → Clang or native `.o` variants `base`, `avx2`, `avx512`, including FP64 linear and 5-loop BLIS GEMM) dispatched over persistent 1-to-1 core-pinned `velri_pool`.
   - **Built-in Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** modular `spirv-val`-verified SPIR-V 1.6 compute shaders (`src/backend/vulkan/kernels/`) with `VK_KHR_cooperative_matrix`, tiled FlashAttention, Split-KV decode, fused QKV+RoPE and gate/up+SiLU, DAG barrier elision, precompiled prepared pipelines, bounded chunked staging, and pre-allocated 8-slot async `VkFence` rings.
