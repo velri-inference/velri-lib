@@ -47,6 +47,7 @@ enum {
     VK_SPLITKV_MIN_KV_LEN         = 256U,
     VK_SPLITKV_TILE_MIN_KV_LEN    = 128U,
     VK_SPLITKV_SLICED_MIN_KV_LEN  = 257U,
+    VK_SPLITKV_SLICED_GQA_MIN_KV_LEN = 512U,
     VK_SPLITKV_MAX_SPLITS         = 64U,
     VK_SDPA_INDIRECT_SPLIT_BYTES  = VELRI_VK_SDPA_IND_SPLIT_UINTS * 4U,
     VK_SDPA_INDIRECT_REDUCE_BYTES = VELRI_VK_SDPA_IND_REDUCE_UINTS * 4U,
@@ -948,7 +949,6 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
                                    bool reject_wanted_splitk, uint64_t splitk_bda,
                                    size_t splitk_cap, vk_arg_writer *args_w,
                                    vk_encode_item_override_fn override_fn, void *override_ctx,
-                                   const vk_fast_w8_emit_ctx *fast_w8,
                                    vk_encoded_dispatch *out_enc, uint32_t out_cap,
                                    uint32_t *out_num_enc, size_t *out_max_splitk);
 void velri_vk_record_stage(velri_backend_device *dev, VkCommandBuffer cmd,

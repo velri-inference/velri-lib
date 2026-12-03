@@ -413,6 +413,9 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     vk_capture_sdpa_layer *sdpa_layers = nullptr;
     uint32_t num_sdpa = 0U;
     size_t max_skv_bytes = 0U;
+    vk_fast_w8_match fast_match;
+    memset(&fast_match, 0, sizeof(fast_match));
+    vk_encoded_dispatch *enc_arr = nullptr;
 
     velri_os_mutex_lock(dev->mtx);
     st = velri_vk_init_cmd_slot(dev, &cg->pool, &cg->cmd, &cg->fence);
@@ -527,8 +530,6 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     }
 
     /* Fast whole-batch W8A8 decode fusion (matched & emitted in lowering.c) vs generic capture. */
-    vk_fast_w8_match fast_match;
-    memset(&fast_match, 0, sizeof(fast_match));
     uint64_t fast_ep_base = 0ULL;
     size_t fast_ep_stride = 0U;
     bool use_fast_w8 = false;
@@ -557,10 +558,10 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
         cg->num_sdpa_layers = num_sdpa;
     }
 
-    /* Encode via the canonical batch encoder (`velri_vk_encode_batch`) and record through the
-     * single recorder (`velri_vk_record_encoded_dispatches`) for both fast-W8 and generic paths. */
+    /* Emit dispatches (fast-W8 via lowering.c or generic via velri_vk_encode_batch) and record
+     * through the single recorder (`velri_vk_record_encoded_dispatches`). */
     const uint32_t enc_cap = count + 1U;
-    vk_encoded_dispatch *enc_arr = (vk_encoded_dispatch *)malloc((size_t)enc_cap * sizeof(*enc_arr));
+    enc_arr = (vk_encoded_dispatch *)malloc((size_t)enc_cap * sizeof(*enc_arr));
     if (!enc_arr) {
         st = VELRI_ERR_NOMEM;
         goto fail;
@@ -587,9 +588,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 .qkv_ep_stride = fast_ep_stride,
                 .is_long = is_long,
             };
-            st = velri_vk_encode_batch(dev, items, count, (uint64_t)cg->step_bda, false, true, 0ULL,
-                                       0U, nullptr, nullptr, nullptr, &emit, enc_arr, enc_cap,
-                                       &num_enc, nullptr);
+            st = velri_vk_fuse_fast_w8a8_decode(dev, &emit, enc_arr, enc_cap, &num_enc);
         } else {
             vk_arg_writer arg_w = {
                 .buf = cg->arg_buf,
@@ -620,30 +619,26 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             st = velri_vk_encode_batch(
                 dev, items, count, (uint64_t)cg->step_bda, false, true, 0ULL, 0U, &arg_w,
                 (cg->num_sdpa_layers > 0U) ? encode_indirect_sdpa_override : nullptr, &ind_ctx,
-                nullptr, enc_arr + enc_off, enc_cap - enc_off, &num_body, nullptr);
+                enc_arr + enc_off, enc_cap - enc_off, &num_body, nullptr);
             num_enc = enc_off + num_body;
         }
         if (st != VELRI_OK) {
-            free(enc_arr);
-            free(fast_match.layers);
             goto fail;
         }
         if (dev->vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
-            free(enc_arr);
-            free(fast_match.layers);
             st = VELRI_ERR_EXEC;
             goto fail;
         }
         velri_vk_record_encoded_dispatches(dev, cmd, items, count, enc_arr, num_enc, 0ULL, 0U);
         if (dev->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-            free(enc_arr);
-            free(fast_match.layers);
             st = VELRI_ERR_EXEC;
             goto fail;
         }
     }
     free(enc_arr);
+    enc_arr = nullptr;
     free(fast_match.layers);
+    fast_match.layers = nullptr;
 
     /* Record optional tiny tail command buffers: full logits readback (<= 4 MiB) & GPU argmax. */
     const vk_buf *source = (const vk_buf *)io_arena;
@@ -716,6 +711,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     return VELRI_OK;
 
 fail:
+    free(enc_arr);
+    free(fast_match.layers);
     free(sdpa_layers);
     free_captured_graph_locked(dev, cg);
     velri_os_mutex_unlock(dev->mtx);

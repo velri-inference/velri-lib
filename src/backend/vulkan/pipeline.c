@@ -376,7 +376,11 @@ vk_splitkv_cfg velri_vk_splitkv_config(const velri_backend_device *dev,
     size_t strides = k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
     if ((q->storage_id != y->storage_id || q->byte_offset != y->byte_offset) &&
         (offsets & 15U) == 0U && (strides & 3U) == 0U) {
-        return (vk_splitkv_cfg){VK_SPLITKV_SLICED_MIN_KV_LEN, VK_SPLITKV_MODE_SLICED};
+        const uint32_t gqa = reg->raw.attr.sdpa.n_heads / reg->raw.attr.sdpa.n_kv_heads;
+        const uint32_t min_len =
+            (gqa >= 2U && (d_k == 64U || d_k == 128U)) ? VK_SPLITKV_SLICED_GQA_MIN_KV_LEN
+                                                       : VK_SPLITKV_SLICED_MIN_KV_LEN;
+        return (vk_splitkv_cfg){min_len, VK_SPLITKV_MODE_SLICED};
     }
     return (d_k == 32U) ? (vk_splitkv_cfg){VK_SPLITKV_MIN_KV_LEN, VK_SPLITKV_MODE_STD}
                         : (vk_splitkv_cfg){VK_SPLITKV_TILE_MIN_KV_LEN, VK_SPLITKV_MODE_TILE};
@@ -472,8 +476,13 @@ uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
     }
     uint32_t target_wgs = (eff_kv >= 1024U) ? (p->target_wgs * 2U) : p->target_wgs;
     uint32_t lim = p->split_limit;
-    if (lim > 16U && eff_kv >= 1024U) target_wgs *= 2U;
-    else if (lim > 16U) lim = 16U;
+    if (lim > 16U && (eff_kv >= 2048U || (p->group_heads >= 2U && eff_kv >= 1024U) ||
+                      (p->group_heads >= 4U && eff_kv >= 512U))) {
+        target_wgs *= 2U;
+    }
+    if (lim > 16U && eff_kv < 1024U) {
+        lim = 16U;
+    }
     if (lim == 64U) {
         if (eff_kv >= 4096U) target_wgs *= 2U;
         else lim = 32U;

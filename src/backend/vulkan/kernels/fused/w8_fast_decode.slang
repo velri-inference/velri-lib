@@ -699,64 +699,18 @@ struct FastSdpaReduceArgs {
     uint pad;
 };
 
-// Reduces natural-exp Split-KV partials (up to 64 splits) produced by the canonical
-// `vk_attention_splitkv_*` / `vk_attention_grouped_f16kv` kernels and emits O-proj pre-meta.
-// When `vs = indirect_entry[SLICES] > 0` (`allow_reduce_slice == 2`, `vs = head_dim / 32`),
-// each 8-warp WG reduces one 8-vec4 (128 B cache-line) slice: 1 float4 per warp, 0 SMEM spill.
+// Coalesced 64-split natural-exp Pre-Meta Reduce consuming canonical Split-KV partials.
+// Each warp accumulates splits `wave, wave+8, ...` with 100%-coalesced LDG.128 across head_dim
+// (all 32 lanes active for WaveReadLaneAt), then wave 0 stores STG.128 attn_out and emits
+// meta_count = n_heads * 2 (<=64 for 0-barrier O-proj meta loads).
 [shader("compute")] [numthreads(256, 1, 1)]
 void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_GroupID) {
     uint h = gid.x;
     if (h >= a.n_heads) return;
     uint n_splits = min(a.indirect_entry[VELRI_VK_SDPA_IND_SPLITS_WORD], 64u);
-    uint vs = a.indirect_entry[VELRI_VK_SDPA_IND_SLICES_WORD];
     uint lane = WaveGetLaneIndex();
     uint wave = WaveGetWaveIndex();
-    uint d4 = a.head_dim >> 2u;
     Ptr<float, Access.Read> base_p = a.partials + uint64_t(h) * n_splits * a.part_stride;
-    Ptr<float4> dst4 = Ptr<float4>(a.attn_out + uint64_t(h) * a.head_dim);
-
-    if (vs > 0u) {
-        uint slice = gid.y;
-        if (slice >= vs) return;
-        uint vi = slice * 8u + wave;
-        float mh0 = kNegInf, lh0 = 0.0f;
-        float4 v0 = float4(0.0f);
-        if (lane < n_splits) {
-            Ptr<float, Access.Read> sp = base_p + uint64_t(lane) * a.part_stride;
-            lh0 = sp[1];
-            if (lh0 > 0.0f) {
-                mh0 = sp[0];
-                v0 = load_a16(Ptr<float4, Access.Read>(sp + 4u) + vi);
-            }
-        }
-        float mh1 = kNegInf, lh1 = 0.0f;
-        float4 v1 = float4(0.0f);
-        if (n_splits > 32u && (lane + 32u) < n_splits) {
-            Ptr<float, Access.Read> sp = base_p + uint64_t(lane + 32u) * a.part_stride;
-            lh1 = sp[1];
-            if (lh1 > 0.0f) {
-                mh1 = sp[0];
-                v1 = load_a16(Ptr<float4, Access.Read>(sp + 4u) + vi);
-            }
-        }
-        float max_m = WaveActiveMax(max(mh0, mh1));
-        bool valid_max = !is_neg_inf(max_m);
-        float w0 = (lh0 > 0.0f && valid_max) ? exp(mh0 - max_m) : 0.0f;
-        float w1 = (lh1 > 0.0f && valid_max) ? exp(mh1 - max_m) : 0.0f;
-        float total_l = WaveActiveSum(lh0 * w0 + lh1 * w1);
-        float4 sum_v = WaveActiveSum(fma(v1, float4(w1), v0 * float4(w0)));
-        float4 acc = (total_l > 0.0f) ? (sum_v * (1.0f / total_l)) : float4(0.0f);
-        if (lane == 0u) {
-            store_a16(dst4 + vi, acc);
-            s_m8_a[wave] = max4(abs(acc));
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (wave == 0u) {
-            float amax = WaveActiveMax((lane < kFastWarps8) ? s_m8_a[lane] : 0.0f);
-            if (lane == 0u) a.meta_out[h * vs + slice] = float2(amax, 0.0f);
-        }
-        return;
-    }
 
     float mh0 = kNegInf, lh0 = 0.0f;
     float mh1 = kNegInf, lh1 = 0.0f;
@@ -772,35 +726,42 @@ void vk_w8_fast_sdpa_reduce_f32(uniform FastSdpaReduceArgs a, uint3 gid : SV_Gro
     }
     float max_m = WaveActiveMax(max(mh0, mh1));
     bool valid_max = !is_neg_inf(max_m);
-    float w0 = (lh0 > 0.0f && valid_max) ? exp(mh0 - max_m) : 0.0f;
-    float w1 = (lh1 > 0.0f && valid_max) ? exp(mh1 - max_m) : 0.0f;
+    float w0 = (lh0 > 0.0f && valid_max) ? exp2((mh0 - max_m) * kLog2E) : 0.0f;
+    float w1 = (lh1 > 0.0f && valid_max) ? exp2((mh1 - max_m) * kLog2E) : 0.0f;
     float total_l = WaveActiveSum(lh0 * w0 + lh1 * w1);
     float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
     float rw0 = w0 * inv_l;
     float rw1 = w1 * inv_l;
 
-    float wave_amax = 0.0f;
-    for (uint vi = wave; vi < d4; vi += kFastWarps8) {
-        float4 v0 = float4(0.0f);
-        float4 v1 = float4(0.0f);
-        if (lh0 > 0.0f) {
-            Ptr<float4, Access.Read> p0 = Ptr<float4, Access.Read>(base_p + uint64_t(lane) * a.part_stride + 4u);
-            v0 = load_a16(p0 + vi);
+    uint d4 = a.head_dim >> 2u;
+    uint active_warps = min(n_splits, kFastWarps8);
+    if (wave < active_warps) {
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        for (uint s = wave; s < n_splits; s += kFastWarps8) {
+            float ws = (s < 32u) ? WaveReadLaneAt(rw0, s) : WaveReadLaneAt(rw1, s - 32u);
+            if (ws > 0.0f) {
+                Ptr<float4, Access.Read> p4 = Ptr<float4, Access.Read>(
+                    base_p + uint64_t(s) * a.part_stride + 4u);
+                if (lane < d4) acc0 = fma(load_a16(p4 + lane), float4(ws), acc0);
+                if (lane + 32u < d4) acc1 = fma(load_a16(p4 + lane + 32u), float4(ws), acc1);
+            }
         }
-        if (lh1 > 0.0f) {
-            Ptr<float4, Access.Read> p1 = Ptr<float4, Access.Read>(base_p + uint64_t(lane + 32u) * a.part_stride + 4u);
-            v1 = load_a16(p1 + vi);
-        }
-        float4 acc = WaveActiveSum(fma(v1, float4(rw1), v0 * float4(rw0)));
-        if (lane == 0u) {
-            store_a16(dst4 + vi, acc);
-            wave_amax = max(wave_amax, max4(abs(acc)));
-        }
+        if (lane < d4) s_sdpa_lval[wave * d4 + lane] = acc0;
+        if (lane + 32u < d4) s_sdpa_lval[wave * d4 + lane + 32u] = acc1;
     }
-    if (lane == 0u) s_m8_a[wave] = wave_amax;
     GroupMemoryBarrierWithGroupSync();
+
     if (wave == 0u) {
-        float hamax = WaveActiveMax((lane < kFastWarps8) ? s_m8_a[lane] : 0.0f);
+        Ptr<float4> dst4 = Ptr<float4>(a.attn_out + uint64_t(h) * a.head_dim);
+        float local_amax = 0.0f;
+        for (uint vi = lane; vi < d4; vi += 32u) {
+            float4 acc = float4(0.0f);
+            for (uint w = 0u; w < active_warps; ++w) acc += s_sdpa_lval[w * d4 + vi];
+            store_a16(dst4 + vi, acc);
+            local_amax = max(local_amax, max4(abs(acc)));
+        }
+        float hamax = WaveActiveMax(local_amax);
         if (lane == 0u) {
             a.meta_out[h * 2u] = float2(hamax, 0.0f);
             a.meta_out[h * 2u + 1u] = float2(0.0f, 0.0f);
