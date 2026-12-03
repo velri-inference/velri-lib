@@ -540,10 +540,11 @@ static inline uint32_t velri_vk_flash_rows_per_wg(uint32_t dk) {
     return (dk == 256U) ? 1U : ((dk == 128U) ? 2U : 4U);
 }
 
-/* Scalar flash builds one workgroup DenseRangeIter over up to `rows_per_wg` query rows
- * (span up to `sw + rows_per_wg - 1` keys). DenseRangeIter's single-subtract wrap requires
- * `span <= cache_cap`, so ring KV is provably in bounds iff `sw > 0` and
- * `sw + rows_per_wg - 1 <= cache_cap`. Shared by prepare (pipeline.c) and encode (dispatch.c). */
+/* Scalar flash builds one workgroup DenseRangeIter over up to `min(rows_per_wg, rows)`
+ * query rows (span up to `sw + min(rows_per_wg, rows) - 1` keys). DenseRangeIter's
+ * single-subtract wrap requires `span <= cache_cap`, so ring KV is provably in bounds iff
+ * `sw > 0` and `sw + min(rows_per_wg, rows) - 1 <= cache_cap`. Shared by prepare (pipeline.c)
+ * and encode (dispatch.c); encode stays safe because `active_t <= max_q`. */
 static inline bool velri_vk_flash_fits(const velri_resolved_region *reg, size_t rows) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
     const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
@@ -560,7 +561,8 @@ static inline bool velri_vk_flash_fits(const velri_resolved_region *reg, size_t 
     if (reg->raw.attr.sdpa.ring_kv) {
         const uint32_t sw = reg->raw.attr.sdpa.sliding_window;
         const uint32_t rows_per_wg = velri_vk_flash_rows_per_wg(dk);
-        if (sw == 0U || (uint64_t)sw + (uint64_t)(rows_per_wg - 1U) > (uint64_t)k->dims[0]) {
+        const uint64_t span_rows = rows < rows_per_wg ? (uint64_t)rows : (uint64_t)rows_per_wg;
+        if (sw == 0U || (uint64_t)sw + span_rows - 1U > (uint64_t)k->dims[0]) {
             return false;
         }
     }

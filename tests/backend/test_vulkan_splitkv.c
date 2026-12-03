@@ -2331,8 +2331,9 @@ static void test_flash_prefill_ring_kv_reference(void) {
 
 /* 9b. Tight ring-KV bounds gate + fallback reference check:
  *     Scalar flash builds a single workgroup DenseRangeIter spanning up to
- *     `sw + rows_per_wg - 1` keys. When `sw == 0` or `sw + rows_per_wg - 1 > cap`,
- *     both prepare and encode must reject flash and fall back to `attention_prefill`. */
+ *     `sw + min(rows_per_wg, rows) - 1` keys. In-bounds small-t rings keep flash;
+ *     when `sw == 0` or `sw + min(rows_per_wg, rows) - 1 > cap`, both prepare and
+ *     encode must reject flash and fall back to `attention_prefill`. */
 static void test_flash_prefill_ring_kv_tight_fallback(void) {
     const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
     velri_backend_device *dev = nullptr;
@@ -2343,42 +2344,50 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
     CHECK_OK(velri_vk_alloc_arg_buf_locked(dev, 4096U, &arg_buf), "tight ring arg buf");
     velri_os_mutex_unlock(dev->mtx);
 
-    /* Exact boundary check across D in {32, 64, 128, 256} (rows_per_wg in {4, 4, 2, 1}). */
+    /* Exact boundary check across D in {32, 64, 128, 256} (rows_per_wg in {4, 4, 2, 1})
+     * and rows in {2, 3, 4} so both `rows < rows_per_wg` and `rows >= rows_per_wg` are checked. */
     const uint32_t bound_ds[4] = {32U, 64U, 128U, 256U};
+    const uint32_t bound_rows[3] = {2U, 3U, 4U};
     const bool has_flash_f32 = (velri_vk_flash_pipe_id(dev, false) >= 0);
     for (size_t di = 0U; di < 4U; ++di) {
         const uint32_t d = bound_ds[di];
         const uint32_t cap = 64U;
         const uint32_t rwg = velri_vk_flash_rows_per_wg(d);
-        const uint32_t max_sw = cap - (rwg - 1U);
-        const uint32_t sws[3] = {0U, max_sw, max_sw + 1U};
-        const bool want[3] = {false, has_flash_f32, false};
-        for (size_t si = 0U; si < 3U; ++si) {
-            velri_resolved_region reg;
-            memset(&reg, 0, sizeof(reg));
-            reg.kind = VELRI_REGION_SDPA;
-            reg.num_inputs = 3U;
-            reg.num_outputs = 3U;
-            reg.input_present[0] = true;
-            reg.input_present[1] = true;
-            reg.input_present[2] = true;
-            reg.raw.kind = VELRI_REGION_SDPA;
-            reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
-                .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = d, .head_dim_v = d,
-                .sliding_window = sws[si], .max_ctx = 256U, .causal = true, .ring_kv = true,
-            };
-            make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, 4U, (size_t)4U * d);
-            make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, 4U, (size_t)2U * d);
-            make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, 4U, (size_t)2U * d);
-            make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, 4U, (size_t)4U * d);
-            make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, cap, 2U, d);
-            make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, cap, 2U, d);
+        for (size_t ri = 0U; ri < 3U; ++ri) {
+            const uint32_t r = bound_rows[ri];
+            const uint32_t span_rows = (r < rwg) ? r : rwg;
+            const uint32_t max_sw = cap - (span_rows - 1U);
+            const uint32_t sws[3] = {0U, max_sw, max_sw + 1U};
+            const bool want[3] = {false, has_flash_f32, false};
+            for (size_t si = 0U; si < 3U; ++si) {
+                velri_resolved_region reg;
+                memset(&reg, 0, sizeof(reg));
+                reg.kind = VELRI_REGION_SDPA;
+                reg.num_inputs = 3U;
+                reg.num_outputs = 3U;
+                reg.input_present[0] = true;
+                reg.input_present[1] = true;
+                reg.input_present[2] = true;
+                reg.raw.kind = VELRI_REGION_SDPA;
+                reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                    .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = d, .head_dim_v = d,
+                    .sliding_window = sws[si], .max_ctx = 256U, .causal = true, .ring_kv = true,
+                };
+                make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, r, (size_t)4U * d);
+                make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, r, (size_t)2U * d);
+                make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, r, (size_t)2U * d);
+                make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, r, (size_t)4U * d);
+                make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, cap, 2U, d);
+                make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, cap, 2U, d);
 
-            struct velri_prepared_op plan;
-            CHECK_OK(velri_vk_resolve_region_pipes(dev, &reg, &plan), "resolve tight ring bound");
-            CHECK(plan.flash_prefill == want[si], "ring_kv exact rows_per_wg bound mismatch");
-            CHECK(velri_vk_flash_fits(&reg, 4U) == (sws[si] > 0U && sws[si] <= max_sw),
-                  "velri_vk_flash_fits exact ring_kv bound mismatch");
+                struct velri_prepared_op plan;
+                CHECK_OK(velri_vk_resolve_region_pipes(dev, &reg, &plan),
+                         "resolve tight ring bound");
+                CHECK(plan.flash_prefill == want[si],
+                      "ring_kv exact min(rows_per_wg, rows) bound mismatch");
+                CHECK(velri_vk_flash_fits(&reg, r) == (sws[si] > 0U && sws[si] <= max_sw),
+                      "velri_vk_flash_fits exact ring_kv bound mismatch");
+            }
         }
     }
 
@@ -2386,17 +2395,18 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
         const char *label;
         uint32_t nh, nkvh, d, rows, sw, cache_cap, logical_max_ctx, kv_pos;
         bool use_prepare;
+        bool expect_flash;
     } k_tight[] = {
-        /* Valid velri_region_validate tight rings (sw + rows - 1 <= cap < sw + rows_per_wg - 1):
-         * go through full velri_vk_prepare_region + encode + submit. */
-        {"d64_t3_cap64_sw62",  4U, 2U,  64U, 3U, 62U, 64U, 256U, 125U, true},
-        {"d64_t2_cap64_sw63",  4U, 2U,  64U, 2U, 63U, 64U, 256U, 125U, true},
-        /* Tighter direct-API rings (sw + rows - 1 > cap, bypassing velri_region_validate via
-         * velri_vk_resolve_region_pipes): D=64 cap=64 sw=63 kv_pos=125 t=4 would read past
-         * slot 63 on flash, and D=128 cap=64 sw=64 t=3 exceeds sw+1<=cap. Both must select
-         * attention_prefill and match the FP64 reference cleanly. */
-        {"d64_t4_cap64_sw63",  4U, 2U,  64U, 4U, 63U, 64U, 256U, 125U, false},
-        {"d128_t3_cap64_sw64", 4U, 2U, 128U, 3U, 64U, 64U, 256U, 125U, false},
+        /* Valid velri_region_validate tight rings (sw + min(rows_per_wg, rows) - 1 == cap):
+         * in bounds for scalar flash; go through full velri_vk_prepare_region + encode + submit. */
+        {"d64_t3_cap64_sw62",  4U, 2U,  64U, 3U, 62U, 64U, 256U, 125U, true,  true},
+        {"d64_t2_cap64_sw63",  4U, 2U,  64U, 2U, 63U, 64U, 256U, 125U, true,  true},
+        /* Out-of-bounds direct-API rings (sw + min(rows_per_wg, rows) - 1 > cap, bypassing
+         * velri_region_validate via velri_vk_resolve_region_pipes): D=64 cap=64 sw=63 kv_pos=125
+         * t=4 would read past slot 63 on flash, and D=128 cap=64 sw=64 t=3 exceeds sw+1<=cap.
+         * Both must select attention_prefill and match the FP64 reference cleanly. */
+        {"d64_t4_cap64_sw63",  4U, 2U,  64U, 4U, 63U, 64U, 256U, 125U, false, false},
+        {"d128_t3_cap64_sw64", 4U, 2U, 128U, 3U, 64U, 64U, 256U, 125U, false, false},
     };
     double worst_err = 0.0;
     size_t ran = 0U;
@@ -2408,6 +2418,8 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
         const int fb_pid = f16 ? PIPE_ATTENTION_PREFILL_F16KV : PIPE_ATTENTION_PREFILL_F32;
         VkPipeline p_fb = velri_vk_get_pipe(dev, fb_pid);
         CHECK(p_fb != VK_NULL_HANDLE, "compile attention_prefill fallback pipe");
+        const int flash_pid = velri_vk_flash_pipe_id(dev, f16 != 0);
+        VkPipeline p_flash = (flash_pid >= 0) ? velri_vk_get_pipe(dev, flash_pid) : VK_NULL_HANDLE;
 
         for (size_t ci = 0U; ci < sizeof(k_tight) / sizeof(k_tight[0]); ++ci) {
             const uint32_t nh = k_tight[ci].nh, nkvh = k_tight[ci].nkvh;
@@ -2501,7 +2513,10 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
                 CHECK_OK(velri_vk_resolve_region_pipes(dev, &reg, &plan_stack), k_tight[ci].label);
                 plan_ptr = &plan_stack;
             }
-            CHECK(!plan_ptr->flash_prefill, "tight ring_kv must disable flash_prefill");
+            const bool want_flash = k_tight[ci].expect_flash && (p_flash != VK_NULL_HANDLE);
+            VkPipeline want_pipe = want_flash ? p_flash : p_fb;
+            CHECK(plan_ptr->flash_prefill == want_flash,
+                  "tight ring_kv flash_prefill expectation mismatch");
             CHECK(plan_ptr->stage2_prefill_pipe_id == fb_pid,
                   "tight ring_kv must keep attention_prefill fallback pipe");
 
@@ -2527,23 +2542,25 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
                                            0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc,
                                            nullptr),
                      "encode tight ring cap");
-            CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == p_fb &&
-                      enc_c[0].stages[1].pipe == p_fb,
-                  "tight ring_kv must select attention_prefill fallback in both modes");
+            CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == want_pipe &&
+                      enc_c[0].stages[1].pipe == want_pipe,
+                  "tight ring_kv must select expected prefill pipeline in both modes");
 
-            /* Confirm dispatch-time gate independently rejects flash even if plan.flash_prefill
-             * were forced true (prepare and encode share the same bounds check). */
-            struct velri_prepared_op forced = *plan_ptr;
-            forced.flash_prefill = true;
-            velri_submit_item forced_item = item;
-            forced_item.prepared = &forced;
-            vk_arg_writer aw2 = {.buf = arg_buf, .cap = arg_buf->size};
-            uint32_t nf = 0U;
-            CHECK_OK(velri_vk_encode_batch(dev, &forced_item, 1U, 0ULL, false, false, 0ULL, 0U,
-                                           &aw2, nullptr, nullptr, enc_u, 2U, &nf, nullptr),
-                     "encode tight ring forced");
-            CHECK(nf == 1U && enc_u[0].stages[1].pipe == p_fb,
-                  "dispatch-time gate must independently reject out-of-bounds ring_kv flash");
+            if (!k_tight[ci].expect_flash) {
+                /* Confirm dispatch-time gate independently rejects flash even if plan.flash_prefill
+                 * were forced true (prepare and encode share the same bounds check). */
+                struct velri_prepared_op forced = *plan_ptr;
+                forced.flash_prefill = true;
+                velri_submit_item forced_item = item;
+                forced_item.prepared = &forced;
+                vk_arg_writer aw2 = {.buf = arg_buf, .cap = arg_buf->size};
+                uint32_t nf = 0U;
+                CHECK_OK(velri_vk_encode_batch(dev, &forced_item, 1U, 0ULL, false, false, 0ULL, 0U,
+                                               &aw2, nullptr, nullptr, enc_u, 2U, &nf, nullptr),
+                         "encode tight ring forced");
+                CHECK(nf == 1U && enc_u[0].stages[1].pipe == p_fb,
+                      "dispatch-time gate must independently reject out-of-bounds ring_kv flash");
+            }
 
             velri_completion *comp = nullptr;
             CHECK_OK(velri_vk_submit_batch(dev, &item, 1U, &comp), "submit tight ring");
@@ -2578,7 +2595,7 @@ static void test_flash_prefill_ring_kv_tight_fallback(void) {
     velri_vk_free_buf_locked(dev, arg_buf);
     velri_os_mutex_unlock(dev->mtx);
     vt->close_device(dev);
-    printf("  [PASS] vulkan_splitkv: tight ring-KV bounds gate + attention_prefill fallback verified across %zu cases "
+    printf("  [PASS] vulkan_splitkv: tight ring-KV exact bounds gate (in-bounds flash + OOB fallback) verified across %zu cases "
            "(max_err=%.3e <= 5.0e-5)\n",
            ran, worst_err);
 }
