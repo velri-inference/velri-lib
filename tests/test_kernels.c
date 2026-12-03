@@ -3368,7 +3368,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
             .causal = true, .f16_kv = f16_kv,
             .store_dev = dev, .kv_store_dev = dev, .id_base = 100ULL,
         };
-        velri_tensor yp = vtest_emit_dense_sdpa(g_pre, bp, xp, &as, &w_pre, nullptr, nullptr, nullptr);
+        velri_tensor yp = vtest_emit_dense_sdpa(bp, xp, &as, &w_pre, nullptr, nullptr, nullptr);
         velri_tensor op_out = velri_b_output(bp, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_p = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3377,7 +3377,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         };
         CHECK_OK(velri_graph_add_op(g_pre, &cp_p, dev, nullptr), "w3 k pre out");
 
-        velri_tensor yd = vtest_emit_dense_sdpa(g_dec, bd, xd, &as, &w_dec, nullptr, nullptr, nullptr);
+        velri_tensor yd = vtest_emit_dense_sdpa(bd, xd, &as, &w_dec, nullptr, nullptr, nullptr);
         velri_tensor od_out = velri_b_output(bd, VELRI_DTYPE_F32, 2U, xdims_d);
         velri_op_desc cp_d = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
@@ -3388,7 +3388,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
 
         /* Unringed full max_ctx reference on the same device. */
         as.ring_step_tokens = max_ctx;
-        velri_tensor yr = vtest_emit_dense_sdpa(g_ref, br, xr, &as, &w_ref, nullptr, nullptr, nullptr);
+        velri_tensor yr = vtest_emit_dense_sdpa(br, xr, &as, &w_ref, nullptr, nullptr, nullptr);
         velri_tensor or_out = velri_b_output(br, VELRI_DTYPE_F32, 2U, xdims_p);
         velri_op_desc cp_r = {
             .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,

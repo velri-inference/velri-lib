@@ -265,10 +265,8 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     velri_tensor q = velri_b_input(b, VELRI_DTYPE_F32, 2U, dq);
     velri_tensor ki = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
     velri_tensor vi = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv_in);
-    velri_tensor kc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev, 1ULL,
-                                                 VELRI_DTYPE_F16, 3U, dkv_c, 0U);
-    velri_tensor vc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev, 2ULL,
-                                                 VELRI_DTYPE_F16, 3U, dkv_c, 0U);
+    velri_tensor kc = velri_b_state_ex(b, 1ULL, VELRI_DTYPE_F16, 3U, dkv_c, 0U);
+    velri_tensor vc = velri_b_state_ex(b, 2ULL, VELRI_DTYPE_F16, 3U, dkv_c, 0U);
     const velri_sdpa_params spec = {
         .n_heads = NH, .n_kv_heads = NKVH, .head_dim_k = D, .head_dim_v = D, .causal = true,
     };

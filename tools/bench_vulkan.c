@@ -544,12 +544,10 @@ static void bench_sdpa_case(velri_context *ctx, velri_device_id vk_dev, const ch
     if (!kc_sids || !vc_sids) { fprintf(stderr, "OOM\n"); exit(1); }
 
     for (uint32_t L = 0U; L < n_layers; ++L) {
-        velri_tensor kc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev,
-                                                     1000ULL + (uint64_t)L * 2ULL, kv_dt, 3U,
-                                                     dkv_c, 0U);
-        velri_tensor vc = vtest_alloc_storage_tensor(g, VELRI_STORAGE_STATE, vk_dev,
-                                                     1001ULL + (uint64_t)L * 2ULL, kv_dt, 3U,
-                                                     dkv_c, 0U);
+        velri_tensor kc =
+            velri_b_state_ex(b, 1000ULL + (uint64_t)L * 2ULL, kv_dt, 3U, dkv_c, 0U);
+        velri_tensor vc =
+            velri_b_state_ex(b, 1001ULL + (uint64_t)L * 2ULL, kv_dt, 3U, dkv_c, 0U);
         kc_sids[L] = kc.storage_id;
         vc_sids[L] = vc.storage_id;
         cur_q = velri_region_sdpa(b, cur_q, ki, vi, kc, vc, &spec);
