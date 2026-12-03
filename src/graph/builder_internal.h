@@ -21,15 +21,9 @@ struct velri_builder {
 };
 
 /* Shared builder primitives across `builder.c` and `regions.c`. */
-velri_tensor velri_b_int_tensor_from_view(const velri_tensor_view *v, velri_view_id vid,
-                                          velri_device_id device_id, bool is_seq_dynamic);
 velri_tensor velri_b_int_alloc_tensor(velri_builder *b, velri_storage_kind kind,
                                       velri_device_id device_id, velri_dtype dtype, uint32_t rank,
                                       const size_t *dims);
-velri_tensor velri_b_int_alloc_tensor_ex(velri_builder *b, velri_storage_kind kind,
-                                         velri_device_id device_id, velri_dtype dtype,
-                                         uint32_t rank, const size_t *dims, uint32_t flags,
-                                         uint64_t logical_id);
 bool velri_b_int_emit_op_on(velri_builder *b, const velri_op_desc *op, velri_device_id dev);
 
 static inline velri_op_desc velri_b_int_init_op_desc(velri_op_kind kind, uint32_t num_inputs,
@@ -46,12 +40,6 @@ static inline velri_op_desc velri_b_int_init_op_desc(velri_op_kind kind, uint32_
         op.outputs[i] = VELRI_INVALID_ID;
     }
     return op;
-}
-
-/* Central activation/output dtype promotion contract for Linear projections. */
-static inline velri_dtype velri_b_int_linear_out_dtype(velri_dtype x_dtype, velri_dtype w_dtype) {
-    return (x_dtype == VELRI_DTYPE_F64 && w_dtype == VELRI_DTYPE_F64) ? VELRI_DTYPE_F64
-                                                                      : VELRI_DTYPE_F32;
 }
 
 #endif /* VELRI_GRAPH_BUILDER_INTERNAL_H */

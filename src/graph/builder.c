@@ -18,8 +18,8 @@ static velri_tensor_view view_from_tensor(const velri_tensor *t) {
     return v;
 }
 
-velri_tensor velri_b_int_tensor_from_view(const velri_tensor_view *v, velri_view_id vid,
-                                           velri_device_id device_id, bool is_seq_dynamic) {
+static velri_tensor tensor_from_view(const velri_tensor_view *v, velri_view_id vid,
+                                     velri_device_id device_id, bool is_seq_dynamic) {
     velri_tensor t = VELRI_TENSOR_NONE;
     t.storage_id = v->storage_id;
     t.view_id = vid;
@@ -36,10 +36,9 @@ velri_tensor velri_b_int_tensor_from_view(const velri_tensor_view *v, velri_view
     return t;
 }
 
-velri_tensor velri_b_int_alloc_tensor_ex(velri_builder *b, velri_storage_kind kind,
-                                          velri_device_id device_id, velri_dtype dtype,
-                                          uint32_t rank, const size_t *dims, uint32_t flags,
-                                          uint64_t logical_id) {
+static velri_tensor alloc_tensor_ex(velri_builder *b, velri_storage_kind kind,
+                                    velri_device_id device_id, velri_dtype dtype, uint32_t rank,
+                                    const size_t *dims, uint32_t flags, uint64_t logical_id) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
@@ -80,13 +79,19 @@ velri_tensor velri_b_int_alloc_tensor_ex(velri_builder *b, velri_storage_kind ki
         return VELRI_TENSOR_NONE;
     }
 
-    return velri_b_int_tensor_from_view(&tv, vid, device_id, false);
+    return tensor_from_view(&tv, vid, device_id, false);
 }
 
 velri_tensor velri_b_int_alloc_tensor(velri_builder *b, velri_storage_kind kind,
                                        velri_device_id device_id, velri_dtype dtype, uint32_t rank,
                                        const size_t *dims) {
-    return velri_b_int_alloc_tensor_ex(b, kind, device_id, dtype, rank, dims, 0U, 0ULL);
+    return alloc_tensor_ex(b, kind, device_id, dtype, rank, dims, 0U, 0ULL);
+}
+
+/* Central activation/output dtype promotion contract for Linear projections. */
+static velri_dtype linear_out_dtype(velri_dtype x_dtype, velri_dtype w_dtype) {
+    return (x_dtype == VELRI_DTYPE_F64 && w_dtype == VELRI_DTYPE_F64) ? VELRI_DTYPE_F64
+                                                                      : VELRI_DTYPE_F32;
 }
 
 static velri_tensor alloc_compute_tensor(velri_builder *b, velri_storage_kind kind,
@@ -127,7 +132,7 @@ static velri_tensor make_subview(velri_builder *b, velri_tensor base, uint32_t r
         return VELRI_TENSOR_NONE;
     }
 
-    return velri_b_int_tensor_from_view(&sub_view, vid, base.device_id, is_seq_dynamic);
+    return tensor_from_view(&sub_view, vid, base.device_id, is_seq_dynamic);
 }
 
 bool velri_b_int_emit_op_on(velri_builder *b, const velri_op_desc *op, velri_device_id dev) {
@@ -233,8 +238,8 @@ velri_tensor velri_b_weight(velri_builder *b, uint64_t logical_id, velri_dtype d
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    return velri_b_int_alloc_tensor_ex(b, VELRI_STORAGE_WEIGHT, b->store_dev, dtype, rank, dims,
-                                        0U, logical_id);
+    return alloc_tensor_ex(b, VELRI_STORAGE_WEIGHT, b->store_dev, dtype, rank, dims, 0U,
+                           logical_id);
 }
 
 velri_tensor velri_b_input(velri_builder *b, velri_dtype dtype, uint32_t rank, const size_t *dims) {
@@ -256,8 +261,8 @@ velri_tensor velri_b_state_ex(velri_builder *b, uint64_t logical_id, velri_dtype
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    return velri_b_int_alloc_tensor_ex(b, VELRI_STORAGE_STATE, b->store_dev, dtype, rank, dims,
-                                        storage_flags, logical_id);
+    return alloc_tensor_ex(b, VELRI_STORAGE_STATE, b->store_dev, dtype, rank, dims, storage_flags,
+                           logical_id);
 }
 
 velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,
@@ -498,7 +503,7 @@ velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
         return VELRI_TENSOR_NONE;
     }
 
-    velri_dtype y_dtype = velri_b_int_linear_out_dtype(x.dtype, w.dtype);
+    velri_dtype y_dtype = linear_out_dtype(x.dtype, w.dtype);
     const size_t out_dims[2] = {x.dims[0], w.dims[0]};
     velri_tensor out = velri_b_scratch(b, y_dtype, 2U, out_dims);
     if (!out.valid) {
