@@ -534,6 +534,37 @@ static inline int velri_vk_flash_pipe_id(const velri_backend_device *dev, bool f
     return velri_vk_flash_pipe_id_for_sg(velri_vk_flash_subgroup_size(dev), f16);
 }
 
+static inline uint32_t velri_vk_flash_rows_per_wg(uint32_t dk) {
+    return (dk == 256U) ? 1U : ((dk == 128U) ? 2U : 4U);
+}
+
+/* Scalar flash builds one workgroup DenseRangeIter over up to `rows_per_wg` query rows
+ * (span up to `sw + rows_per_wg - 1` keys). DenseRangeIter's single-subtract wrap requires
+ * `span <= cache_cap`, so ring KV is provably in bounds iff `sw > 0` and
+ * `sw + rows_per_wg - 1 <= cache_cap`. Shared by prepare (pipeline.c) and encode (dispatch.c). */
+static inline bool velri_vk_flash_fits(const velri_resolved_region *reg, size_t rows) {
+    const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
+    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(reg);
+    if (rows < VK_FLASH_PREFILL_MIN_ROWS || dk != dv ||
+        (dk != 32U && dk != 64U && dk != 128U && dk != 256U)) {
+        return false;
+    }
+    const size_t strides =
+        q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
+    if ((strides & 3U) != 0U) {
+        return false;
+    }
+    if (reg->raw.attr.sdpa.ring_kv) {
+        const uint32_t sw = reg->raw.attr.sdpa.sliding_window;
+        const uint32_t rows_per_wg = velri_vk_flash_rows_per_wg(dk);
+        if (sw == 0U || (uint64_t)sw + (uint64_t)(rows_per_wg - 1U) > (uint64_t)k->dims[0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */
 static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
                                      const velri_resolved_region *reg, uint32_t rows) {

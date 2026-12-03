@@ -379,12 +379,11 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
                 gx2 = velri_div_ceil_u32(aa.active_t, 64U);
             }
         }
-        if (!pipe2 && plan.flash_prefill &&
-            aa.active_t >= VK_FLASH_PREFILL_MIN_ROWS && ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL) {
+        if (!pipe2 && plan.flash_prefill && velri_vk_flash_fits(reg, aa.active_t) &&
+            ((ib[0] | ob[1] | ob[2]) & 15ULL) == 0ULL) {
             pipe2 = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, f16));
             if (pipe2) {
-                uint32_t rows_per_wg = (aa.d_k == 256U) ? 1U : ((aa.d_k == 128U) ? 2U : 4U);
-                gx2 = velri_div_ceil_u32(aa.active_t, rows_per_wg);
+                gx2 = velri_div_ceil_u32(aa.active_t, velri_vk_flash_rows_per_wg(aa.d_k));
             }
         }
     }

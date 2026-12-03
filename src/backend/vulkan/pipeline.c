@@ -919,15 +919,10 @@ velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_de
             out_plan->stage2_prefill_pipe_id =
                 f16 ? PIPE_ATTENTION_PREFILL_F16KV : PIPE_ATTENTION_PREFILL_F32;
         }
-        const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
-        const size_t strides =
-            q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
         const int flash_pid = velri_vk_flash_pipe_id(dev, f16);
         out_plan->flash_prefill =
-            q->dims[0] >= flash_min_rows &&
-            has_pipe_caps(dev, flash_pid) &&
-            dk == dv && (dk == 32U || dk == 64U || dk == 128U || dk == 256U) &&
-            (strides & 3U) == 0U;
+            max_q >= flash_min_rows && velri_vk_flash_fits(reg, max_q) &&
+            has_pipe_caps(dev, flash_pid);
         out_plan->stage2_splitkv_pipe_id =
             f16 ? PIPE_ATTENTION_SPLITKV_F16KV : PIPE_ATTENTION_SPLITKV_F32;
         out_plan->stage3_splitkv_reduce_pipe_id = PIPE_ATTENTION_SPLITKV_REDUCE_F32;
