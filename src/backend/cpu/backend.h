@@ -1,6 +1,7 @@
 #ifndef VELRI_BACKEND_CPU_H
 #define VELRI_BACKEND_CPU_H
 
+#include "../../math/slang/math_constants.h"
 #include "os.h"
 #include "pool.h"
 #include "velri_lib/backend_cpu_ext.h"
@@ -18,7 +19,6 @@
 
 enum {
     CPU_MIN_ALIGN_BYTES     = 64U,
-    CPU_ATTN_FAST_HEAD_DIM  = 256U,
     CPU_SPLITKV_SLOTS       = 4U,
     CPU_SPLITKV_SLOT_FLOATS = 131072U, /* 512 KiB per slot (0 hot-path allocs) */
     CPU_CORR_CACHE_MAX_ROWS = 4096U,
@@ -26,7 +26,7 @@ enum {
 };
 
 static inline bool cpu_attn_is_wide(uint32_t dk, uint32_t dv) {
-    return dk > CPU_ATTN_FAST_HEAD_DIM || dv > CPU_ATTN_FAST_HEAD_DIM;
+    return dk > VELRI_MATH_ATTN_FAST_HEAD_DIM || dv > VELRI_MATH_ATTN_FAST_HEAD_DIM;
 }
 
 typedef enum {

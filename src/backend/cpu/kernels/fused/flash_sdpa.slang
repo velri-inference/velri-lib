@@ -582,7 +582,7 @@ public void attention_rows_cpu_impl<let MAX_DK : uint, let MAX_DV : uint,
         uint64_t o_h_off = uint64_t(h) * dv64;
 
         uint t = t_lo;
-        if (!ring_wrapped && MAX_DK == 256u && d_k == d_v) {
+        if (!ring_wrapped && MAX_DK == kAttnFastHeadDim && d_k == d_v) {
             static const uint kBk32 = (BK >= 32u) ? 32u : BK;
             if (d_k == 64u) {
                 attention_run_fixed_d<64u, BK, 32u, 16u, 4u, 2u, 2u, BK, TKV>(

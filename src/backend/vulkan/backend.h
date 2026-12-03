@@ -5,6 +5,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#include "../../math/slang/math_constants.h"
 #include "os.h"
 #include "velri_lib/backend_util.h"
 #include "velri_lib/backend_vulkan_ext.h"
@@ -37,7 +38,7 @@ enum {
     VK_MAX_PC_BYTES               = 128U,
     VK_MAX_DISPATCH_STAGES        = 4U,
     VK_MIN_BUF_ALIGN_BYTES        = 16U,
-    VK_ATTN_FAST_HEAD_DIM         = 256U,
+    VK_ATTN_FAST_HEAD_DIM         = VELRI_MATH_ATTN_FAST_HEAD_DIM,
     VK_DEFAULT_TARGET_WGS         = 140U,
     VK_SHORT_GEMM_TARGET_WGS      = 512U,
     VK_MIXED_GEMM_MIN_ROWS        = 64U,
