@@ -217,8 +217,9 @@ velri_status velri_plan_attach_weight_uva(velri_plan *owner, uint32_t storage_id
                 continue;
             }
             /* Some host-import backends reject read-only file-backed mmaps or unaligned buffers.
-             * Promote once to a page-aligned anonymous RW host buffer and retry zero-copy import. */
-            if (!wb->promoted_host_mem) {
+             * Promote once to a page-aligned anonymous RW host buffer and retry zero-copy import,
+             * except for host-packed weights (never duplicate packed + unpacked RAM). */
+            if (!wb->promoted_host_mem && !wb->packed_mem) {
                 size_t align = 4096U;
                 if (de->caps.host_ptr_import_align > align &&
                     velri_is_pow2(de->caps.host_ptr_import_align)) {
