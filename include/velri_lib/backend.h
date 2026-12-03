@@ -212,7 +212,10 @@ typedef struct velri_resolved_op {
 /* ---- Semantic Graph Regions (Optional Backend Lowering Hints over Pure MatOps) ---- */
 
 typedef enum {
-    VELRI_REGION_SDPA = 0
+    VELRI_REGION_SDPA = 0,
+    VELRI_REGION_ADD_RMSNORM = 1,
+    VELRI_REGION_NORM_QUANT = 2,
+    VELRI_REGION_GATED_ACT = 3
 } velri_region_kind;
 
 typedef struct {
@@ -236,6 +239,21 @@ typedef struct {
             uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
             bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
         } sdpa;
+        struct {
+            float eps;
+            bool unit_offset;
+            bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
+        } add_rmsnorm;
+        struct {
+            bool is_layernorm;       /* False => RMSNORM, true => LAYERNORM */
+            float eps;
+            bool unit_offset;        /* RMSNORM only (must be false for LAYERNORM) */
+        } norm_quant;
+        struct {
+            velri_act_kind act_kind;
+            float clamp_limit;       /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] */
+            bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
+        } gated_act;
     } attr;
 } velri_graph_region;
 
