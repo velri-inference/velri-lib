@@ -2396,8 +2396,11 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         verify_attention_case(ctx, dev, tag, "attn_flash_unaligned_cache", 4U, 2U, 64U,
                               129U, 136U, 129U, 1U, 3U, true, false, 1U, false, 0xA77E0014ULL, VELRI_DTYPE_F32, false);
 
-        // Several short prompt chunks accumulate a long KV prefix (see `attn_prefill_split_window`
-        // in `attention_splitkv_cases.h` for the F32 sliding-window case), exercising Q == O and unaligned strides.
+        // Several short prompt chunks accumulate a long KV prefix. Exercise an odd-sized query tile,
+        // a 257-key sliding window whose start masks whole leading key tiles, an unaligned output
+        // stride, and Q == O. (The split-KV variant lives in `attention_splitkv_cases.h`.)
+        verify_attention_case(ctx, dev, tag, "attn_prefill_window257", 6U, 2U, 64U,
+                              33U, 521U, 519U, 2U, 257U, true, false, 4U, false, 0xA77E0026ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_inplace", 3U, 1U, 64U,
                               63U, 533U, 532U, 0U, 0U, false, true, 0U, true, 0xA77E0016ULL, VELRI_DTYPE_F32, false);
         verify_attention_case(ctx, dev, tag, "attn_prefill_split_unaligned", 4U, 2U, 64U,
