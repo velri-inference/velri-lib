@@ -339,27 +339,17 @@ velri_status velri_context_device_caps_with_options(const velri_context *ctx,
     const velri_device_entry *de = &ctx->devices[device_id];
     velri_device_caps caps = de->caps;
     if (num_opts > 0U && de->vt && de->vt->apply_program_options) {
-        velri_backend_option stack_opts[32];
-        velri_backend_option *filtered = stack_opts;
-        if (num_opts > 32U) {
-            filtered = (velri_backend_option *)malloc((size_t)num_opts * sizeof(*filtered));
-            if (!filtered) {
-                return VELRI_ERR_NOMEM;
-            }
-        }
+        velri_backend_option *filtered = nullptr;
         uint32_t n_filtered = 0U;
-        for (uint32_t i = 0U; i < num_opts; ++i) {
-            if (opts[i].backend_name && strcmp(opts[i].backend_name, de->vt->name) == 0) {
-                filtered[n_filtered++] = opts[i];
-            }
+        velri_status st =
+            filter_backend_options(de->vt->name, opts, num_opts, &filtered, &n_filtered);
+        if (st != VELRI_OK) {
+            return st;
         }
-        velri_status st = VELRI_OK;
         if (n_filtered > 0U) {
             st = de->vt->apply_program_options(de->dev, filtered, n_filtered, &caps);
         }
-        if (filtered != stack_opts) {
-            free(filtered);
-        }
+        free(filtered);
         if (st != VELRI_OK) {
             return st;
         }

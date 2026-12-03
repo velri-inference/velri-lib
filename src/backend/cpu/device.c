@@ -363,7 +363,6 @@ static const velri_backend_vtable g_cpu_vtable = {
     .enumerate_devices = cpu_enumerate_devices,
     .open_device = cpu_open_device,
     .query_caps = cpu_query_caps,
-    .apply_program_options = cpu_apply_program_options,
     .close_device = cpu_close_device,
     .alloc = velri_cpu_alloc,
     .free = velri_cpu_free,
@@ -386,6 +385,7 @@ static const velri_backend_vtable g_cpu_vtable = {
     .capture_graph = nullptr,
     .destroy_captured_graph = nullptr,
     .replay_graph = nullptr,
+    .apply_program_options = cpu_apply_program_options,
 };
 
 const velri_backend_vtable *velri_backend_cpu_vtable(void) { return &g_cpu_vtable; }

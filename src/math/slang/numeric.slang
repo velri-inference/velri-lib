@@ -164,7 +164,7 @@ public static const uint kFwhtSuhF16 = VELRI_MATH_FWHT_SUH_F16;
 public static const uint kFwhtMaxOddQ = VELRI_MATH_FWHT_MAX_ODD_Q;
 
 // Supported attention head-dimension tiers (fast partition-parallel vs. wide path).
-public static const uint kAttnFastHeadDim = 256u;
+public static const uint kAttnFastHeadDim = VELRI_MATH_ATTN_FAST_HEAD_DIM;
 public static const uint kAttnMaxHeadDim = 2048u;
 
 // Symmetric per-row INT8 quantization constants.

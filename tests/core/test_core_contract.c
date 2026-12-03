@@ -1879,6 +1879,87 @@ static const velri_backend_vtable g_audit_pack_vt = {
     .replay_graph = ap_replay,
 };
 
+typedef struct {
+    const void *reject_ptr;
+    atomic_uint import_calls;
+    atomic_bool saw_promoted_import;
+} audit_uva_ctrl;
+
+static audit_uva_ctrl g_auva_ctrl;
+
+static velri_status auva_caps(const velri_backend_device *dev, velri_device_caps *out) {
+    (void)dev;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->backend_name, sizeof(out->backend_name), "audit_uva_acc");
+    snprintf(out->device_name, sizeof(out->device_name), "audit_uva_acc:0");
+    out->is_host_memory = false;
+    out->is_uma = false;
+    out->min_align_bytes = 64U;
+    out->supports_direct_host_access = false;
+    out->supports_host_ptr_import = true;
+    out->host_ptr_import_align = 4096U;
+    out->supports_async_transfer = true;
+    return VELRI_OK;
+}
+static velri_status auva_import_host_ptr(velri_backend_device *dev, const void *host_ptr,
+                                         size_t bytes, bool read_only, void **out_handle,
+                                         size_t *out_base_offset) {
+    (void)dev;
+    (void)bytes;
+    (void)read_only;
+    atomic_fetch_add(&g_auva_ctrl.import_calls, 1U);
+    if (host_ptr == g_auva_ctrl.reject_ptr) {
+        *out_handle = nullptr;
+        *out_base_offset = 0U;
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    atomic_store(&g_auva_ctrl.saw_promoted_import, true);
+    void *h = velri_os_aligned_alloc(64U, 64U);
+    if (!h) return VELRI_ERR_NOMEM;
+    *out_handle = h;
+    *out_base_offset = 0U;
+    return VELRI_OK;
+}
+static velri_status auva_copy_uva_async(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                        const velri_buffer_binding *src_uva, size_t bytes) {
+    (void)dev;
+    (void)dst;
+    (void)src_uva;
+    (void)bytes;
+    return VELRI_OK;
+}
+static velri_status auva_apply_program_options(const velri_backend_device *dev,
+                                               const velri_backend_option *opts, uint32_t num_opts,
+                                               velri_device_caps *io_caps) {
+    (void)dev;
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        if (!opts[i].backend_name || strcmp(opts[i].backend_name, "audit_uva_acc") != 0) {
+            return VELRI_ERR_INVALID;
+        }
+        if (opts[i].key && strcmp(opts[i].key, "prefill-chunk-size") == 0 && opts[i].value) {
+            io_caps->preferred_prefill_chunk = (uint32_t)strtoul(opts[i].value, nullptr, 10);
+        }
+    }
+    return VELRI_OK;
+}
+static const velri_backend_vtable g_audit_uva_acc_vt = {
+    .name = "audit_uva_acc",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = af_enum,
+    .open_device = af_open,
+    .query_caps = auva_caps,
+    .close_device = af_close,
+    .alloc = ap_alloc,
+    .free = ap_free,
+    .copy_to_ram = ap_to_ram,
+    .copy_from_ram = ap_from_ram,
+    .query_operation = ap_query,
+    .submit = ap_submit,
+    .import_host_ptr = auva_import_host_ptr,
+    .copy_uva_to_device_async = auva_copy_uva_async,
+    .apply_program_options = auva_apply_program_options,
+};
+
 static void test_core_audit_regressions(void) {
     const char *none_backends[1] = {"__none__"};
     velri_context_config empty_cfg = {
@@ -2441,8 +2522,137 @@ static void test_core_audit_regressions(void) {
         velri_graph_destroy(g);
     }
 
+    /* 12. (R2-C1) Backend Contract v4 ABI: apply_program_options at end & v3 vtables rejected. */
+    {
+        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 4U,
+                      "Backend contract version must be bumped to 4");
+        static_assert(offsetof(velri_backend_vtable, apply_program_options) >
+                          offsetof(velri_backend_vtable, argmax_f32),
+                      "apply_program_options must reside at the end of velri_backend_vtable");
+        velri_backend_vtable legacy_v3 = *velri_minimal_matops_backend_vtable();
+        legacy_v3.name = "legacy_v3_backend";
+        legacy_v3.contract_version = 3U;
+        CHECK(velri_context_register_backend(ctx, &legacy_v3) == VELRI_ERR_INVALID,
+              "vtable declaring contract_version=3 must be rejected");
+        velri_device_id missing_dev = 0U;
+        CHECK(velri_context_find_device(ctx, "legacy_v3_backend", 0U, &missing_dev) ==
+                  VELRI_ERR_NOT_FOUND,
+              "rejected v3 backend must not register any devices");
+    }
+
+    /* 13. (R2-C4) UVA promotion copies unpacked weights on import failure, but skips packed ones. */
+    {
+        CHECK_OK(velri_context_register_backend(ctx, &g_audit_uva_acc_vt), "reg audit_uva_acc");
+        velri_device_id uva_acc = 0U;
+        CHECK_OK(velri_context_find_device(ctx, "audit_uva_acc", 0U, &uva_acc), "find uva_acc");
+
+        float orig_w[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4};
+
+        /* Control: unpacked host weight with failing direct import DOES promote once. */
+        velri_graph *g_unpacked = nullptr;
+        CHECK_OK(velri_graph_create(&g_unpacked), "r2c4 g_unpacked");
+        velri_storage_id ux = add_f32_storage(g_unpacked, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id uw = add_f32_storage(g_unpacked, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id uy = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc uop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_unpacked, ux, 1U, 4U), add_2d_view(g_unpacked, uw, 4U, 4U)},
+            .outputs = {add_2d_view(g_unpacked, uy, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_unpacked, &uop, uva_acc, nullptr), "r2c4 unpacked op");
+        velri_plan *p_unpacked = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g_unpacked, nullptr, &p_unpacked), "r2c4 p_unpacked");
+        CHECK(!velri_plan_weight_is_packed(p_unpacked, uw), "r2c4 control weight is unpacked");
+
+        g_auva_ctrl.reject_ptr = orig_w;
+        atomic_store(&g_auva_ctrl.import_calls, 0U);
+        atomic_store(&g_auva_ctrl.saw_promoted_import, false);
+        CHECK_OK(velri_plan_bind_weight_host(p_unpacked, uw, orig_w, sizeof(orig_w)),
+                 "r2c4 bind unpacked");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 2U,
+              "r2c4 unpacked weight retries import with promoted RW copy");
+        CHECK(atomic_load(&g_auva_ctrl.saw_promoted_import),
+              "r2c4 unpacked weight promoted copy imported");
+        CHECK(velri_plan_weight_is_uva_imported(p_unpacked, uw),
+              "r2c4 unpacked weight marked UVA imported");
+        CHECK(!velri_plan_weight_is_borrowed(p_unpacked, uw),
+              "r2c4 promoted unpacked weight is not borrowed");
+        velri_plan_destroy(p_unpacked);
+        velri_graph_destroy(g_unpacked);
+
+        /* Regression: host-packed weight with failing direct import MUST skip promotion copy. */
+        velri_graph *g_pack = nullptr, *g_peer = nullptr;
+        CHECK_OK(velri_graph_create(&g_pack), "r2c4 g_pack");
+        CHECK_OK(velri_graph_create(&g_peer), "r2c4 g_peer");
+        velri_storage_id px = add_f32_storage(g_pack, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id pw = add_f32_storage(g_pack, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id py = add_f32_storage(g_pack, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_op_desc pop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_pack, px, 1U, 4U), add_2d_view(g_pack, pw, 4U, 4U)},
+            .outputs = {add_2d_view(g_pack, py, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_pack, &pop, pack_dev, nullptr), "r2c4 pack op");
+        velri_plan *p_pack = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(ctx, g_pack, nullptr, VELRI_PLAN_PACK_WEIGHTS, &p_pack),
+                 "r2c4 p_pack");
+        CHECK(velri_plan_weight_is_packed(p_pack, pw), "r2c4 owner weight is packed");
+
+        velri_storage_id ax = add_f32_storage(g_peer, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id aw = add_f32_storage(g_peer, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id ay = add_f32_storage(g_peer, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc aop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer, ax, 1U, 4U), add_2d_view(g_peer, aw, 4U, 4U)},
+            .outputs = {add_2d_view(g_peer, ay, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_peer, &aop, uva_acc, nullptr), "r2c4 peer op");
+        velri_plan_options share_opt = {.share_weights_from = p_pack};
+        velri_plan *p_peer = nullptr;
+        (void)velri_plan_prepare(ctx, g_peer, &share_opt, &p_peer);
+        if (p_peer) {
+            velri_plan_destroy(p_peer);
+        }
+
+        g_auva_ctrl.reject_ptr = orig_w;
+        atomic_store(&g_auva_ctrl.import_calls, 0U);
+        atomic_store(&g_auva_ctrl.saw_promoted_import, false);
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pw, orig_w, sizeof(orig_w)),
+                 "r2c4 bind packed");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 1U,
+              "r2c4 packed weight attempts direct import once and never retries promotion");
+        CHECK(!atomic_load(&g_auva_ctrl.saw_promoted_import),
+              "r2c4 packed weight must not allocate/copy promoted host buffer");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw),
+              "r2c4 packed weight stays non-UVA after failed direct import");
+
+        velri_plan_destroy(p_pack);
+        velri_graph_destroy(g_peer);
+        velri_graph_destroy(g_pack);
+
+        /* (R2-C5) velri_context_device_caps_with_options filters options by backend name. */
+        velri_backend_option mix_opts[3] = {
+            {.backend_name = "other_backend", .key = "prefill-chunk-size", .value = "999"},
+            {.backend_name = "audit_uva_acc", .key = "prefill-chunk-size", .value = "384"},
+            {.backend_name = "audit_pack", .key = "prefill-chunk-size", .value = "128"},
+        };
+        velri_device_caps caps_out;
+        memset(&caps_out, 0, sizeof(caps_out));
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 3U, &caps_out),
+                 "r2c5 device_caps_with_options mixed");
+        CHECK(caps_out.preferred_prefill_chunk == 384U,
+              "r2c5 only matching backend options reach apply_program_options");
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 1U, &caps_out),
+                 "r2c5 device_caps_with_options no match");
+        CHECK(caps_out.preferred_prefill_chunk == 0U,
+              "r2c5 unmatched backend options preserve base caps");
+    }
+
     velri_context_destroy(ctx);
-    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs).\n");
+    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs, v4 ABI).\n");
 }
 
 /* ---- Wave 3 Core, Slab, Logical-ID, Disjointness, Telemetry & Ring-KV Regressions ---- */

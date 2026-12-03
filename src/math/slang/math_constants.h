@@ -18,4 +18,7 @@
 #define VELRI_MATH_NEG_INF_SENTINEL (-3.4028234e38f)
 #define VELRI_MATH_NEG_INF_CUTOFF   (-3.4e38f)
 
+/* Attention fast-path head dimension ceiling (shared across C dispatch and Slang kernels). */
+#define VELRI_MATH_ATTN_FAST_HEAD_DIM 256u
+
 #endif /* VELRI_MATH_CONSTANTS_H */

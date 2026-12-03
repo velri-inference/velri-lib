@@ -1120,10 +1120,26 @@ static size_t cpu_linear_work_units(const velri_backend_device *dev, velri_linea
     return col_tiles > 1ULL ? (size_t)(col_tiles > dev->workers ? dev->workers : col_tiles) : 1U;
 }
 
-/* Cheap pre-pass validator for `submit_batch` (verifies every item before any output mutation,
- * without doing overlap scans, work-unit sizing, or context assembly). */
+typedef struct {
+    velri_linear_mode linear_mode;
+    size_t pack_bytes;
+    uint32_t active_rows;
+    uint32_t pos_offset;
+    uint32_t kv_pos;
+    uint32_t kv_end;
+    uint32_t elem_count;
+    uint32_t attn_work;
+    float attn_scale;
+    const float *dct_table;
+    const velri_ext_host_provider_v1 *custom_prov;
+} cpu_validated_step;
+
+/* Single source of truth for step validation across `submit_batch` pre-pass and
+ * `prepare_dispatch_ctx`. Populates `*out` when non-null so context assembly never
+ * duplicates failure checks or re-resolves step metadata. */
 static velri_status validate_submit_item_step(const velri_backend_device *dev,
-                                              const velri_submit_item *item) {
+                                              const velri_submit_item *item,
+                                              cpu_validated_step *out) {
     if (!validate_submit_item(item)) {
         return VELRI_ERR_INVALID;
     }
@@ -1145,6 +1161,12 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             attn_work > (size_t)UINT32_MAX) {
             return VELRI_ERR_OVERFLOW;
         }
+        if (out) {
+            out->active_rows = aa.active_t;
+            out->kv_pos = aa.kv_pos;
+            out->attn_work = (uint32_t)attn_work;
+            out->attn_scale = aa.scale;
+        }
         return VELRI_OK;
     }
 
@@ -1152,99 +1174,181 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
     uint32_t active_rows = 0U, pos_off = 0U, kv_pos = 0U, kv_end = 0U, elem_cnt = 0U;
     velri_status st = VELRI_OK;
     switch (op->kind) {
-    case VELRI_OP_LINEAR:
-        if (velri_linear_classify(&op->raw.attr.linear.desc) == VELRI_LIN_UNSUPPORTED) {
+    case VELRI_OP_LINEAR: {
+        velri_linear_mode mode = velri_linear_classify(&op->raw.attr.linear.desc);
+        if (mode == VELRI_LIN_UNSUPPORTED) {
             return VELRI_ERR_UNSUPPORTED;
         }
         st = velri_op_active_rows(op, item->params, &active_rows);
         if (st != VELRI_OK) return st;
-        if (item->uses_packed_weight) {
-            velri_weight_packing packing = {0};
-            if (!velri_cpu_describe_weight_pack(dev, op, 1U, &packing) ||
-                !velri_binding_range_valid(&item->inputs[1], packing.bytes)) {
-                return VELRI_ERR_INVALID;
-            }
+        velri_weight_packing packing = {0};
+        if (item->uses_packed_weight &&
+            (!velri_cpu_describe_weight_pack(dev, op, 1U, &packing) ||
+             !velri_binding_range_valid(&item->inputs[1], packing.bytes))) {
+            return VELRI_ERR_INVALID;
+        }
+        if (out) {
+            out->linear_mode = mode;
+            out->active_rows = active_rows;
+            out->pack_bytes = packing.bytes;
         }
         return VELRI_OK;
+    }
     case VELRI_OP_ROPE:
-        return velri_op_resolve_rope_step(op, item->params, &active_rows, &pos_off);
+        st = velri_op_resolve_rope_step(op, item->params, &active_rows, &pos_off);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+            out->pos_offset = pos_off;
+        }
+        return VELRI_OK;
     case VELRI_OP_ACTIVATION:
     case VELRI_OP_VEC_AXPBY:
     case VELRI_OP_VEC_MUL:
-        return velri_op_effective_elemwise_count(op, &op->inputs[0], item->params, &elem_cnt);
+        st = velri_op_effective_elemwise_count(op, &op->inputs[0], item->params, &elem_cnt);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->elem_count = elem_cnt;
+        }
+        return VELRI_OK;
     case VELRI_OP_RMSNORM:
         st = velri_op_active_rows(op, item->params, &active_rows);
         if (st != VELRI_OK) return st;
-        if (op->inputs[0].rank == 3U &&
-            (uint64_t)active_rows * (uint64_t)op->inputs[0].dims[1] > UINT32_MAX) {
-            return VELRI_ERR_OVERFLOW;
+        if (op->inputs[0].rank == 3U) {
+            uint64_t total = (uint64_t)active_rows * (uint64_t)op->inputs[0].dims[1];
+            if (total > UINT32_MAX) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            active_rows = (uint32_t)total;
+        }
+        if (out) {
+            out->active_rows = active_rows;
         }
         return VELRI_OK;
-    case VELRI_OP_FWHT:
+    case VELRI_OP_FWHT: {
         st = velri_op_active_rows(op, item->params, &active_rows);
         if (st != VELRI_OK) return st;
+        const float *dct_table = nullptr;
         if (op->raw.attr.fwht.block_size == 0U) {
             const uint32_t y_cols = (uint32_t)op->outputs[0].dims[1];
             const uint32_t p2 = y_cols & (~y_cols + 1U);
             const uint32_t q = (p2 > 0U) ? (y_cols / p2) : 0U;
-            if (q > 1U && (!item->prepared || item->prepared->kind != CPU_PREP_FWHT_DCT ||
-                           !item->prepared->u.fwht_dct.dct_table)) {
-                return VELRI_ERR_INVALID;
+            if (q > 1U) {
+                if (!item->prepared || item->prepared->kind != CPU_PREP_FWHT_DCT ||
+                    !item->prepared->u.fwht_dct.dct_table) {
+                    return VELRI_ERR_INVALID;
+                }
+                dct_table = item->prepared->u.fwht_dct.dct_table;
             }
         }
+        if (out) {
+            out->active_rows = active_rows;
+            out->dct_table = dct_table;
+        }
         return VELRI_OK;
+    }
     case VELRI_OP_LAYERNORM:
     case VELRI_OP_QUANTIZE_ROW:
-        return velri_op_active_rows(op, item->params, &active_rows);
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
     case VELRI_OP_SOFTMAX:
         if (op->inputs[0].rank == 3U) {
-            st = op->raw.attr.softmax.dynamic_kv
-                     ? velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2],
-                                                  &active_rows, &kv_pos, &kv_end)
-                     : velri_op_active_rows(op, item->params, &active_rows);
+            if (op->raw.attr.softmax.dynamic_kv) {
+                st = velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2],
+                                                &active_rows, &kv_pos, &kv_end);
+            } else {
+                st = velri_op_active_rows(op, item->params, &active_rows);
+                kv_end = (uint32_t)op->inputs[0].dims[2];
+            }
             if (st != VELRI_OK) return st;
             size_t work = 0U;
             if (velri_mul_overflow_size((size_t)active_rows, op->inputs[0].dims[1], &work) ||
                 work > (size_t)UINT32_MAX) {
                 return VELRI_ERR_OVERFLOW;
             }
+            if (out) {
+                out->active_rows = active_rows;
+                out->kv_pos = kv_pos;
+                out->kv_end = kv_end;
+                out->attn_work = (uint32_t)work;
+            }
             return VELRI_OK;
         }
-        return velri_op_active_rows(op, item->params, &active_rows);
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
     case VELRI_OP_MASK:
         if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
-        return velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2], &active_rows,
-                                          &kv_pos, &kv_end);
+        st = velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2], &active_rows,
+                                        &kv_pos, &kv_end);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+            out->kv_pos = kv_pos;
+            out->kv_end = kv_end;
+        }
+        return VELRI_OK;
     case VELRI_OP_GATHER:
         st = velri_op_active_rows(op, item->params, &active_rows);
         if (st != VELRI_OK) return st;
         if (!velri_op_gather_has_indices(op) && !velri_step_is_paged_batch(item->params)) {
-            return velri_op_resolve_pos_offset(op->raw.attr.gather.pos_offset, item->params,
-                                               &pos_off);
+            st = velri_op_resolve_pos_offset(op->raw.attr.gather.pos_offset, item->params,
+                                             &pos_off);
+            if (st != VELRI_OK) return st;
+        }
+        if (out) {
+            out->active_rows = active_rows;
+            out->pos_offset = pos_off;
         }
         return VELRI_OK;
     case VELRI_OP_SLICE_READ:
         st = velri_op_active_rows(op, item->params, &active_rows);
         if (st != VELRI_OK) return st;
-        return (op->raw.attr.slice_read.row_offset >= (size_t)active_rows) ? VELRI_ERR_INVALID
-                                                                           : VELRI_OK;
+        if (op->raw.attr.slice_read.row_offset >= (size_t)active_rows) {
+            return VELRI_ERR_INVALID;
+        }
+        if (out) {
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
     case VELRI_OP_SLICE_WRITE:
         if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
         if (op->outputs[0].dtype != VELRI_DTYPE_F32 && op->outputs[0].dtype != VELRI_DTYPE_F16) {
             return VELRI_ERR_UNSUPPORTED;
         }
-        return velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
-                                          &active_rows, &kv_pos, &kv_end);
+        st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
+                                        &active_rows, &kv_pos, &kv_end);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+            out->kv_pos = kv_pos;
+            out->kv_end = kv_end;
+        }
+        return VELRI_OK;
     case VELRI_OP_BATCHED_MATMUL:
         if (op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D) {
             if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
             if (op->inputs[1].dtype != VELRI_DTYPE_F32 && op->inputs[1].dtype != VELRI_DTYPE_F16) {
                 return VELRI_ERR_UNSUPPORTED;
             }
-            st = op->raw.attr.batched_matmul.dynamic_kv
-                     ? velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
-                                                  &active_rows, &kv_pos, &kv_end)
-                     : velri_op_active_rows(op, item->params, &active_rows);
+            if (op->raw.attr.batched_matmul.dynamic_kv) {
+                st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
+                                                &active_rows, &kv_pos, &kv_end);
+                if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
+                    kv_end > (uint32_t)op->inputs[1].dims[0]) {
+                    kv_end = (uint32_t)op->inputs[1].dims[0];
+                }
+            } else {
+                st = velri_op_active_rows(op, item->params, &active_rows);
+                kv_end = (uint32_t)op->inputs[1].dims[0];
+            }
         } else {
             st = velri_op_active_rows(op, item->params, &active_rows);
         }
@@ -1256,19 +1360,35 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
                 work > (size_t)UINT32_MAX) {
                 return VELRI_ERR_OVERFLOW;
             }
+            if (out) {
+                out->active_rows = active_rows;
+                out->kv_pos = kv_pos;
+                out->kv_end = kv_end;
+                out->attn_work = (uint32_t)work;
+            }
         }
         return VELRI_OK;
-    case VELRI_OP_CUSTOM:
-        if (!(item->prepared && item->prepared->kind == CPU_PREP_CUSTOM &&
-              item->prepared->u.custom.prov)) {
+    case VELRI_OP_CUSTOM: {
+        const velri_ext_host_provider_v1 *prov = nullptr;
+        if (item->prepared && item->prepared->kind == CPU_PREP_CUSTOM &&
+            item->prepared->u.custom.prov) {
+            prov = item->prepared->u.custom.prov;
+        } else {
             size_t psize = 0U;
-            const velri_ext_host_provider_v1 *prov = (const velri_ext_host_provider_v1 *)
-                velri_ext_op_find_provider(op->ext_op, VELRI_EXT_ABI_HOST_V1, &psize);
+            prov = (const velri_ext_host_provider_v1 *)velri_ext_op_find_provider(
+                op->ext_op, VELRI_EXT_ABI_HOST_V1, &psize);
             if (!prov || psize != sizeof(*prov) || !prov->exec) {
                 return VELRI_ERR_UNSUPPORTED;
             }
         }
-        return velri_op_active_rows(op, item->params, &active_rows);
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->custom_prov = prov;
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
+    }
     default:
         return VELRI_ERR_UNSUPPORTED;
     }
@@ -1276,6 +1396,12 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
 
 static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_submit_item *item,
                                          cpu_dispatch_ctx *ctx, size_t *out_work_units) {
+    cpu_validated_step vs = {.linear_mode = VELRI_LIN_UNSUPPORTED};
+    velri_status st = validate_submit_item_step(dev, item, &vs);
+    if (st != VELRI_OK) {
+        return st;
+    }
+
     const velri_resolved_op *op = item->op;
     const velri_resolved_region *reg = item->region;
     *ctx = (cpu_dispatch_ctx){
@@ -1287,11 +1413,18 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
         .params = item->params,
         .in_b = item->inputs,
         .out_b = item->outputs,
-        .linear_mode = VELRI_LIN_UNSUPPORTED,
+        .linear_mode = vs.linear_mode,
+        .active_rows = vs.active_rows,
+        .pos_offset = vs.pos_offset,
+        .kv_pos = vs.kv_pos,
+        .kv_end = vs.kv_end,
+        .elem_count = vs.elem_count,
+        .attn_work = vs.attn_work,
+        .attn_scale = vs.attn_scale,
+        .dct_table = vs.dct_table,
+        .custom_prov = vs.custom_prov,
     };
 
-    size_t work_units = 1U;
-    velri_status st = VELRI_OK;
     if (reg) {
         if (item->prepared && item->prepared->kind == CPU_PREP_SDPA) {
             ctx->sdpa_dk = item->prepared->u.sdpa.dk;
@@ -1302,11 +1435,6 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             ctx->sdpa_wide = item->prepared->u.sdpa.wide;
             ctx->sdpa_f16_kv = item->prepared->u.sdpa.f16_kv;
         } else {
-            if (reg->kind != VELRI_REGION_SDPA ||
-                (reg->outputs[1].dtype != VELRI_DTYPE_F32 &&
-                 reg->outputs[1].dtype != VELRI_DTYPE_F16)) {
-                return VELRI_ERR_UNSUPPORTED;
-            }
             const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
             const uint32_t dv = velri_region_sdpa_dv(reg);
             ctx->sdpa_dk = dk;
@@ -1318,46 +1446,19 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             ctx->sdpa_wide = cpu_attn_is_wide(dk, dv);
             ctx->sdpa_f16_kv = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
         }
-        velri_sdpa_step_args aa;
-        st = velri_region_resolve_sdpa_step(reg, item->params, &aa);
-        if (st != VELRI_OK) {
-            return st;
-        }
-        size_t attn_work = 0U;
-        if (velri_mul_overflow_size((size_t)aa.active_t, (size_t)reg->raw.attr.sdpa.n_heads,
-                                    &attn_work) ||
-            attn_work > (size_t)UINT32_MAX) {
-            return VELRI_ERR_OVERFLOW;
-        }
-        ctx->active_rows = aa.active_t;
-        ctx->kv_pos = aa.kv_pos;
-        ctx->attn_work = (uint32_t)attn_work;
-        ctx->attn_scale = aa.scale;
         ctx->same_kv_cache = (item->outputs[1].mem_handle == item->outputs[2].mem_handle &&
                               item->outputs[1].byte_offset == item->outputs[2].byte_offset)
                                  ? 1U
                                  : 0U;
-        *out_work_units = attn_work;
+        *out_work_units = (size_t)vs.attn_work;
         return VELRI_OK;
     }
 
+    size_t work_units = 1U;
     switch (op->kind) {
     case VELRI_OP_LINEAR: {
-        ctx->linear_mode = velri_linear_classify(&op->raw.attr.linear.desc);
-        if (ctx->linear_mode == VELRI_LIN_UNSUPPORTED) {
-            return VELRI_ERR_UNSUPPORTED;
-        }
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) {
-            return st;
-        }
         ctx->packed_w8a8 = item->uses_packed_weight;
-        velri_weight_packing packing = {0};
-        if (ctx->packed_w8a8 && (!velri_cpu_describe_weight_pack(dev, op, 1U, &packing) ||
-                                 !velri_binding_range_valid(&item->inputs[1], packing.bytes))) {
-            return VELRI_ERR_INVALID;
-        }
-        const bool overlaps = cpu_linear_output_overlaps_input(item, packing.bytes);
+        const bool overlaps = cpu_linear_output_overlaps_input(item, vs.pack_bytes);
         ctx->linear_flags = velri_op_linear_epilogue_flags(op);
 #if VELRI_X86_VARIANTS
         if (ctx->linear_mode != VELRI_LIN_W8A8_F32 && ctx->active_rows == 1U &&
@@ -1382,177 +1483,50 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
                                            ctx->packed_w8a8);
         break;
     }
-    case VELRI_OP_ROPE:
-        st = velri_op_resolve_rope_step(op, item->params, &ctx->active_rows, &ctx->pos_offset);
-        if (st != VELRI_OK) return st;
-        work_units = ctx->active_rows;
-        break;
     case VELRI_OP_ACTIVATION:
     case VELRI_OP_VEC_AXPBY:
     case VELRI_OP_VEC_MUL:
-        st = velri_op_effective_elemwise_count(op, &op->inputs[0], item->params, &ctx->elem_count);
-        if (st != VELRI_OK) return st;
         work_units = (ctx->elem_count >= CPU_ELEMWISE_PARALLEL_MIN)
                          ? ((size_t)ctx->elem_count / CPU_ELEMWISE_CHUNK_ELEMS)
                          : 1U;
         break;
-    case VELRI_OP_RMSNORM: {
-        uint32_t t_rows = 0U;
-        st = velri_op_active_rows(op, item->params, &t_rows);
-        if (st != VELRI_OK) return st;
-        if (op->inputs[0].rank == 3U) {
-            uint64_t total = (uint64_t)t_rows * (uint64_t)op->inputs[0].dims[1];
-            if (total > UINT32_MAX) return VELRI_ERR_OVERFLOW;
-            ctx->active_rows = (uint32_t)total;
-        } else {
-            ctx->active_rows = t_rows;
-        }
-        work_units = ctx->active_rows;
-        break;
-    }
-    case VELRI_OP_FWHT: {
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) return st;
-        if (op->raw.attr.fwht.block_size == 0U) {
-            const uint32_t y_cols = (uint32_t)op->outputs[0].dims[1];
-            const uint32_t p2 = y_cols & (~y_cols + 1U);
-            const uint32_t q = (p2 > 0U) ? (y_cols / p2) : 0U;
-            if (q > 1U) {
-                if (!item->prepared || item->prepared->kind != CPU_PREP_FWHT_DCT ||
-                    !item->prepared->u.fwht_dct.dct_table) {
-                    return VELRI_ERR_INVALID;
-                }
-                ctx->dct_table = item->prepared->u.fwht_dct.dct_table;
-            }
-        }
-        work_units = ctx->active_rows;
-        break;
-    }
+    case VELRI_OP_ROPE:
+    case VELRI_OP_RMSNORM:
+    case VELRI_OP_FWHT:
     case VELRI_OP_LAYERNORM:
     case VELRI_OP_QUANTIZE_ROW:
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) return st;
+    case VELRI_OP_MASK:
+    case VELRI_OP_GATHER:
         work_units = ctx->active_rows;
         break;
     case VELRI_OP_SOFTMAX:
         if (op->inputs[0].rank == 3U) {
-            if (op->raw.attr.softmax.dynamic_kv) {
-                st = velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2],
-                                                &ctx->active_rows, &ctx->kv_pos, &ctx->kv_end);
-            } else {
-                st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-                ctx->kv_end = (uint32_t)op->inputs[0].dims[2];
-            }
-            if (st != VELRI_OK) return st;
-            size_t work = 0U;
-            if (velri_mul_overflow_size((size_t)ctx->active_rows, op->inputs[0].dims[1], &work) ||
-                work > (size_t)UINT32_MAX) {
-                return VELRI_ERR_OVERFLOW;
-            }
-            ctx->attn_work = (uint32_t)work;
-            work_units = work;
+            work_units = (size_t)ctx->attn_work;
+        } else if (ctx->active_rows == 1U &&
+                   op->inputs[0].dims[1] >= CPU_SOFTMAX_PAR_MIN_COLS) {
+            work_units = op->inputs[0].dims[1] / CPU_SOFTMAX_PAR_CHUNK_COLS;
         } else {
-            st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-            if (st != VELRI_OK) return st;
-            if (ctx->active_rows == 1U && op->inputs[0].dims[1] >= CPU_SOFTMAX_PAR_MIN_COLS) {
-                work_units = op->inputs[0].dims[1] / CPU_SOFTMAX_PAR_CHUNK_COLS;
-            } else {
-                work_units = ctx->active_rows;
-            }
+            work_units = ctx->active_rows;
         }
-        break;
-    case VELRI_OP_MASK:
-        if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
-        st = velri_op_resolve_kv_window(op, item->params, op->inputs[0].dims[2], &ctx->active_rows,
-                                        &ctx->kv_pos, &ctx->kv_end);
-        if (st != VELRI_OK) return st;
-        work_units = ctx->active_rows;
-        break;
-    case VELRI_OP_GATHER:
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) return st;
-        if (!velri_op_gather_has_indices(op) && !velri_step_is_paged_batch(item->params)) {
-            st = velri_op_resolve_pos_offset(op->raw.attr.gather.pos_offset, item->params,
-                                             &ctx->pos_offset);
-            if (st != VELRI_OK) return st;
-        }
-        work_units = ctx->active_rows;
         break;
     case VELRI_OP_SLICE_READ:
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) return st;
-        if (op->raw.attr.slice_read.row_offset >= (size_t)ctx->active_rows) {
-            return VELRI_ERR_INVALID;
-        }
         work_units = 1U;
         break;
-    case VELRI_OP_SLICE_WRITE:
-        if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
-        if (op->outputs[0].dtype != VELRI_DTYPE_F32 && op->outputs[0].dtype != VELRI_DTYPE_F16) {
-            return VELRI_ERR_UNSUPPORTED;
-        }
-        st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
-                                        &ctx->active_rows, &ctx->kv_pos, &ctx->kv_end);
-        if (st != VELRI_OK) return st;
-        {
-            uint32_t nkvh = (uint32_t)op->outputs[0].dims[1];
-            uint64_t elems = (uint64_t)ctx->active_rows * (uint64_t)nkvh *
-                             (uint64_t)op->outputs[0].dims[2];
-            if (elems >= (uint64_t)CPU_KV_APPEND_PARALLEL_MIN) {
-                work_units = (ctx->active_rows > nkvh) ? (size_t)ctx->active_rows : (size_t)nkvh;
-            } else {
-                work_units = 1U;
-            }
-        }
-        break;
-    case VELRI_OP_BATCHED_MATMUL: {
-        if (op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D) {
-            if (velri_step_is_paged_batch(item->params)) return VELRI_ERR_UNSUPPORTED;
-            if (op->inputs[1].dtype != VELRI_DTYPE_F32 && op->inputs[1].dtype != VELRI_DTYPE_F16) {
-                return VELRI_ERR_UNSUPPORTED;
-            }
-            if (op->raw.attr.batched_matmul.dynamic_kv) {
-                st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
-                                                &ctx->active_rows, &ctx->kv_pos, &ctx->kv_end);
-                if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
-                    ctx->kv_end > (uint32_t)op->inputs[1].dims[0]) {
-                    ctx->kv_end = (uint32_t)op->inputs[1].dims[0];
-                }
-            } else {
-                st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-                ctx->kv_end = (uint32_t)op->inputs[1].dims[0];
-            }
+    case VELRI_OP_SLICE_WRITE: {
+        uint32_t nkvh = (uint32_t)op->outputs[0].dims[1];
+        uint64_t elems = (uint64_t)ctx->active_rows * (uint64_t)nkvh *
+                         (uint64_t)op->outputs[0].dims[2];
+        if (elems >= (uint64_t)CPU_KV_APPEND_PARALLEL_MIN) {
+            work_units = (ctx->active_rows > nkvh) ? (size_t)ctx->active_rows : (size_t)nkvh;
         } else {
-            st = velri_op_active_rows(op, item->params, &ctx->active_rows);
+            work_units = 1U;
         }
-        if (st != VELRI_OK) return st;
-        size_t work = 0U;
-        if (velri_mul_overflow_size((size_t)ctx->active_rows,
-                                    (size_t)op->raw.attr.batched_matmul.n_heads, &work) ||
-            work > (size_t)UINT32_MAX) {
-            return VELRI_ERR_OVERFLOW;
-        }
-        ctx->attn_work = (uint32_t)work;
-        work_units = work;
         break;
     }
-    case VELRI_OP_CUSTOM: {
-        const velri_ext_host_provider_v1 *prov = nullptr;
-        if (item->prepared && item->prepared->kind == CPU_PREP_CUSTOM) {
-            prov = item->prepared->u.custom.prov;
-        } else {
-            size_t psize = 0U;
-            prov = (const velri_ext_host_provider_v1 *)velri_ext_op_find_provider(
-                op->ext_op, VELRI_EXT_ABI_HOST_V1, &psize);
-            if (!prov || psize != sizeof(*prov) || !prov->exec) {
-                return VELRI_ERR_UNSUPPORTED;
-            }
-        }
-        ctx->custom_prov = prov;
-        st = velri_op_active_rows(op, item->params, &ctx->active_rows);
-        if (st != VELRI_OK) {
-            return st;
-        }
+    case VELRI_OP_BATCHED_MATMUL:
+        work_units = (size_t)ctx->attn_work;
+        break;
+    case VELRI_OP_CUSTOM:
         ctx->host_isa_mask = 0U;
         if (dev->resolved_variant == CPU_ISA_AVX2) {
             ctx->host_isa_mask = VELRI_EXT_HOST_ISA_AVX2;
@@ -1561,9 +1535,8 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
         }
         work_units = cpu_custom_outputs_overlap(item) ? 1U : dev->workers;
         break;
-    }
     default:
-        return VELRI_ERR_UNSUPPORTED;
+        break;
     }
 
     *out_work_units = work_units;
@@ -1734,7 +1707,7 @@ velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item
         return VELRI_ERR_INVALID;
     }
     *out_completion = nullptr;
-    if (!dev || !validate_submit_item(item)) {
+    if (!dev) {
         return VELRI_ERR_INVALID;
     }
     cpu_dispatch_ctx ctx;
@@ -1872,10 +1845,10 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
         return VELRI_ERR_INVALID;
     }
 
-    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v3),
+    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v4),
      * then assemble full `cpu_dispatch_ctx` at most ONCE lazily for non-fused items. */
     for (uint32_t k = 0U; k < count; ++k) {
-        velri_status vst = validate_submit_item_step(dev, &items[k]);
+        velri_status vst = validate_submit_item_step(dev, &items[k], nullptr);
         if (vst != VELRI_OK) {
             return vst;
         }

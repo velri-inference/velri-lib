@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v3.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v4.
  *
  * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
  *   1. Registration   (name, contract version, option validation, device enumeration)
@@ -18,7 +18,7 @@
  *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 3U
+#define VELRI_BACKEND_CONTRACT_VERSION 4U
 
 enum {
     VELRI_MAX_RANK = 4,
@@ -408,9 +408,6 @@ typedef struct velri_backend_vtable {
     velri_status (*open_device)(uint32_t local_index, const velri_backend_option *opts,
                                 uint32_t num_opts, velri_backend_device **out_dev);
     velri_status (*query_caps)(const velri_backend_device *dev, velri_device_caps *out_caps);
-    velri_status (*apply_program_options)(const velri_backend_device *dev,
-                                          const velri_backend_option *opts, uint32_t num_opts,
-                                          velri_device_caps *io_caps); /* opt */
     void (*close_device)(velri_backend_device *dev);
 
     /* 3. Memory & Optional Native Weight Packing */
@@ -480,6 +477,11 @@ typedef struct velri_backend_vtable {
                                              size_t bytes); /* opt */
     velri_status (*argmax_f32)(velri_backend_device *dev, const velri_buffer_binding *src,
                                uint32_t count, int32_t *out_index); /* opt */
+
+    /* 9. Optional Program-Scoped Device Options (Contract v4) */
+    velri_status (*apply_program_options)(const velri_backend_device *dev,
+                                          const velri_backend_option *opts, uint32_t num_opts,
+                                          velri_device_caps *io_caps); /* opt */
 } velri_backend_vtable;
 
 /* Runtime context owning statically or dynamically registered backends and open devices. */
