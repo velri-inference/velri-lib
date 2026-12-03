@@ -39,6 +39,7 @@ enum {
     VK_MAX_DISPATCH_STAGES        = 4U,
     VK_MIN_BUF_ALIGN_BYTES        = 16U,
     VK_ATTN_FAST_HEAD_DIM         = VELRI_MATH_ATTN_FAST_HEAD_DIM,
+    VK_FLASH_PREFILL_MIN_ROWS     = 2U,
     VK_DEFAULT_TARGET_WGS         = 140U,
     VK_SHORT_GEMM_TARGET_WGS      = 512U,
     VK_MIXED_GEMM_MIN_ROWS        = 64U,
@@ -333,7 +334,7 @@ struct velri_prepared_op {
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
     bool is_custom;
     uint32_t custom_builtin_mask;
-    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_PREFILL_F32 */
+    int stage2_prefill_pipe_id;        /* SDPA: PIPE_ATTENTION_WIDE_* fallback for non-flash prefill */
     int stage2_splitkv_pipe_id;        /* SDPA: PIPE_ATTENTION_SPLITKV_F32 */
     int stage3_splitkv_reduce_pipe_id; /* SDPA: PIPE_ATTENTION_SPLITKV_REDUCE_F32 */
     uint32_t split_k;

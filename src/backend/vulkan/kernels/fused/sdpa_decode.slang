@@ -431,12 +431,13 @@ void attention_wide_impl<TIter : IKeyIter>(
         if (cnt > 2u) m_tile = max(m_tile, s2);
         if (cnt > 3u) m_tile = max(m_tile, s3);
 
-        float m_new = (l > 0.0f) ? max(m, m_tile) : m_tile;
-        float alpha = (l > 0.0f) ? exp(m - m_new) : 0.0f;
-        float p0 = exp(s0 - m_new);
-        float p1 = (cnt > 1u) ? exp(s1 - m_new) : 0.0f;
-        float p2 = (cnt > 2u) ? exp(s2 - m_new) : 0.0f;
-        float p3 = (cnt > 3u) ? exp(s3 - m_new) : 0.0f;
+        float m_new = (l != 0.0f) ? max(m, m_tile) : m_tile;
+        bool m_neginf = is_neg_inf(m_new);
+        float alpha = (l != 0.0f && !m_neginf) ? exp(m - m_new) : 0.0f;
+        float p0 = !m_neginf ? exp(s0 - m_new) : ((s0 != s0) ? s0 : 0.0f);
+        float p1 = (cnt > 1u) ? (!m_neginf ? exp(s1 - m_new) : ((s1 != s1) ? s1 : 0.0f)) : 0.0f;
+        float p2 = (cnt > 2u) ? (!m_neginf ? exp(s2 - m_new) : ((s2 != s2) ? s2 : 0.0f)) : 0.0f;
+        float p3 = (cnt > 3u) ? (!m_neginf ? exp(s3 - m_new) : ((s3 != s3) ? s3 : 0.0f)) : 0.0f;
         l = l * alpha + (p0 + p1 + p2 + p3);
         m = m_new;
 
@@ -460,7 +461,7 @@ void attention_wide_impl<TIter : IKeyIter>(
         j += cnt;
     }
 
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float inv_l = (l == 0.0f) ? 0.0f : (1.0f / l);
     [ForceUnroll] for (uint u = 0u; u < 8u; ++u) {
         if ((u << 8u) < a.d_v) {
             uint d = tid + (u << 8u);
@@ -513,13 +514,6 @@ void vk_attention_decode_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThrea
     }
     if (gid.y != 0u) return;
     attention_online_impl<8u, DenseRangeIter>(a, 0u, gid.x, gtid.x, iter);
-}
-
-[shader("compute")] [numthreads(128, 1, 1)]
-void vk_attention_prefill_f32(uniform AttentionArgs a, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
-    uint eff_kv_pos = attention_kv_pos(a);
-    DenseRangeIter iter = make_dense_range_iter(eff_kv_pos, gid.x, a.rows, a.max_ctx, a.sliding_window, a.causal);
-    attention_online_impl<4u, DenseRangeIter>(a, gid.x, gid.y, gtid.x, iter);
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]

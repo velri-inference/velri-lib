@@ -223,7 +223,6 @@ velri_vk_pipe_f16kv_pair(KV_APPEND      "${_vk_kernels}/gather_copy.slang" kv_ap
 
 # SDPA Decode, Prefill, FlashAttention-2, Split-KV, Paged
 velri_vk_pipe_f16kv_pair(ATTENTION_DECODE  "${_vk_kernels}/fused/sdpa_decode.slang"  attention_decode  "VK_CAP_NONE" "VK_CAP_F16_KV")
-velri_vk_pipe_f16kv_pair(ATTENTION_PREFILL "${_vk_kernels}/fused/sdpa_decode.slang"  attention_prefill "VK_CAP_NONE" "VK_CAP_F16_KV")
 foreach(_sg 16 32 64)
     velri_vk_pipe(FLASH_ATTENTION_SG${_sg}_F32 "${_vk_kernels}/fused/sdpa_prefill.slang"
         flash_attention_sg${_sg}_f32 "VK_CAP_NONE"

@@ -24,7 +24,7 @@ groupshared float4 partial_values[64u * kFlashWaves]; // 8/4/2 KiB for SG=16/32/
 
 void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes : uint, let Rounds : uint, let Masked : bool>(
     AttentionArgs a, Ptr<CacheScalar, Access.Read> k, Ptr<CacheScalar, Access.Read> v, uint base, uint remaining,
-    uint start[Rows], uint end[Rows], float4 q[Rows][D/(4u*Lanes)],
+    uint start[Rows], uint end[Rows], float4 q[Rows][D/(4u*Lanes)], float scale_log2,
     inout float high[Rows], inout float mass[Rows], inout float4 values[Rows][D/(4u*Lanes)])
 {
     static const uint waves = kFlashWg / SG;
@@ -49,16 +49,18 @@ void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes :
                 dots[r] += WaveReadLaneAt(dots[r], lane ^ mask);
             }
             bool valid = !Masked || (index < remaining && t >= start[r] && t < end[r]);
-            scores[r][i] = valid ? dots[r] * a.scale : kNegInf;
+            scores[r][i] = valid ? dots[r] * scale_log2 : kNegInf;
             maxima[r] = max(maxima[r], scores[r][i]);
         }
     }
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {
         float next_high = WaveActiveMax(maxima[r]);
-        float factor = !is_neg_inf(high[r]) ? exp(high[r] - next_high) : 0.0f;
-        mass[r] *= factor;
-        [ForceUnroll] for (uint j = 0u; j < vectors; ++j) values[r][j] *= factor;
-        high[r] = next_high;
+        if (next_high > high[r]) {
+            float factor = !is_neg_inf(high[r]) ? exp2(high[r] - next_high) : 0.0f;
+            mass[r] *= factor;
+            [ForceUnroll] for (uint j = 0u; j < vectors; ++j) values[r][j] *= factor;
+            high[r] = next_high;
+        }
     }
     [ForceUnroll] for (uint i = 0u; i < Rounds; ++i) {
         uint index = (waves * i + wave) * keys_per_wave + key;
@@ -69,7 +71,7 @@ void update_flash_tile<let SG : uint, let D : uint, let Rows : uint, let Lanes :
             bool valid = !Masked || (index < remaining && t >= start[r] && t < end[r]);
             bool h_neginf = is_neg_inf(high[r]);
             weights[r] = (valid && !h_neginf)
-                             ? exp(scores[r][i] - high[r])
+                             ? exp2(scores[r][i] - high[r])
                              : ((valid && (scores[r][i] != scores[r][i])) ? scores[r][i] : 0.0f);
             mass[r] += weights[r];
         }
@@ -101,6 +103,7 @@ void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : u
     float high[Rows], mass[Rows];
     uint start[Rows], end[Rows];
     uint pos = attention_kv_pos(a);
+    float scale_log2 = a.scale * kLog2E;
     [ForceUnroll] for (uint r = 0u; r < Rows; ++r) {
         uint row = first_row + min(r, a.rows - 1u - first_row);
         DenseRangeIter range = make_dense_range_iter(pos, row, a.rows, a.max_ctx, a.sliding_window, a.causal);
@@ -121,9 +124,9 @@ void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : u
     while (remaining != 0u) {
         bool interior = base >= start[Rows - 1u] && remaining >= tile_keys && end[0] - base >= tile_keys && base < end[0];
         if (interior) {
-            update_flash_tile<SG, D, Rows, Lanes, Rounds, false>(a, k, v, base, remaining, start, end, q, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, false>(a, k, v, base, remaining, start, end, q, scale_log2, high, mass, values);
         } else {
-            update_flash_tile<SG, D, Rows, Lanes, Rounds, true>(a, k, v, base, remaining, start, end, q, high, mass, values);
+            update_flash_tile<SG, D, Rows, Lanes, Rounds, true>(a, k, v, base, remaining, start, end, q, scale_log2, high, mass, values);
         }
         if (remaining <= tile_keys) break;
         remaining -= tile_keys;
@@ -157,7 +160,7 @@ void flash_attention<let SG : uint, let D : uint, let Rows : uint, let Lanes : u
         float total = 0.0f;
         float4 value = 0.0f;
         [ForceUnroll] for (uint w = 0u; w < waves; ++w) {
-            float factor = partial_mass[r][w] == 0.0f ? 0.0f : exp(partial_high[r][w] - largest);
+            float factor = partial_mass[r][w] == 0.0f ? 0.0f : exp2(partial_high[r][w] - largest);
             total += partial_mass[r][w] * factor;
             value += partial_values[(r * waves + w) * d4 + vector] * factor;
         }

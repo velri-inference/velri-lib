@@ -1782,6 +1782,9 @@ static void test_flash_sg_selection_policy(void) {
     reg.kind = VELRI_REGION_SDPA;
     reg.num_inputs = 3U;
     reg.num_outputs = 3U;
+    reg.input_present[0] = true;
+    reg.input_present[1] = true;
+    reg.input_present[2] = true;
     reg.raw.kind = VELRI_REGION_SDPA;
     reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
         .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = 64U, .head_dim_v = 64U, .causal = true,
@@ -1828,6 +1831,196 @@ static void test_flash_sg_selection_policy(void) {
     printf("  [PASS] vulkan_splitkv: flash subgroup-size gating (16/32/64 supported, 8/128 gracefully unsupported)\n");
 }
 
+/* 8. Verify prefill (t >= 2) kernel selection (scalar flash for t >= 2, KHR FA2 for t >= 32
+ *    when available, wide fallback for odd-D/unaligned/ring-KV) and exact captured vs uncaptured
+ *    kernel-selection parity across t in {2, 4, 8, 16, 31, 32, 64, 127}. */
+static void test_prefill_kernel_selection_and_capture_parity(void) {
+    const velri_backend_vtable *vt = velri_backend_vulkan_vtable();
+    velri_backend_device *dev = nullptr;
+    CHECK_OK(vt->open_device(0U, nullptr, 0U, &dev), "open vk 0 for prefill parity");
+    velri_os_mutex_lock(dev->mtx);
+    CHECK_OK(velri_vk_activate_locked(dev), "activate vk 0 for prefill parity");
+    vk_buf *arg_buf = nullptr;
+    CHECK_OK(velri_vk_alloc_arg_buf_locked(dev, 4096U, &arg_buf), "arg buf");
+    velri_os_mutex_unlock(dev->mtx);
+
+    const uint32_t ts[] = {2U, 4U, 8U, 16U, 31U, 32U, 64U, 127U};
+    const uint32_t ds[] = {64U, 128U};
+    const uint32_t max_t = 128U, max_ctx = 256U, nh = 8U, nkvh = 2U;
+    size_t cases_checked = 0U;
+
+    for (size_t di = 0U; di < 2U; ++di) {
+        uint32_t d = ds[di];
+        for (int f16 = 0; f16 < 2; ++f16) {
+            if (f16 && !(dev->caps_mask & VK_CAP_F16_KV)) continue;
+            velri_dtype kv_dt = f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+            size_t kv_elem_sz = f16 ? sizeof(uint16_t) : sizeof(float);
+
+            vk_test_buf bq = alloc_dev_buf(dev, (size_t)max_t * nh * d * sizeof(float), nullptr);
+            vk_test_buf bki = alloc_dev_buf(dev, (size_t)max_t * nkvh * d * sizeof(float), nullptr);
+            vk_test_buf bvi = alloc_dev_buf(dev, (size_t)max_t * nkvh * d * sizeof(float), nullptr);
+            vk_test_buf bo = alloc_dev_buf(dev, (size_t)max_t * nh * d * sizeof(float), nullptr);
+            vk_test_buf bkc = alloc_dev_buf(dev, (size_t)max_ctx * nkvh * d * kv_elem_sz, nullptr);
+            vk_test_buf bvc = alloc_dev_buf(dev, (size_t)max_ctx * nkvh * d * kv_elem_sz, nullptr);
+
+            velri_resolved_region reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.kind = VELRI_REGION_SDPA;
+            reg.num_inputs = 3U;
+            reg.num_outputs = 3U;
+            reg.input_present[0] = true;
+            reg.input_present[1] = true;
+            reg.input_present[2] = true;
+            reg.raw.kind = VELRI_REGION_SDPA;
+            reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+                .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = d, .head_dim_v = d, .causal = true,
+            };
+            make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, max_t, (size_t)nh * d);
+            make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, max_t, (size_t)nkvh * d);
+            make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, max_t, (size_t)nkvh * d);
+            make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, max_t, (size_t)nh * d);
+            make_view_3d(&reg.outputs[1], 4U, kv_dt, max_ctx, nkvh, d);
+            make_view_3d(&reg.outputs[2], 5U, kv_dt, max_ctx, nkvh, d);
+
+            velri_prepared_op *prep = nullptr;
+            CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep), "prepare prefill sdpa");
+            CHECK(prep->flash_prefill == (velri_vk_flash_pipe_id(dev, f16 != 0) >= 0),
+                  "flash_prefill must be enabled for aligned prefill on supported SG");
+
+            velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+            velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+            VkPipeline p_flash = velri_vk_get_pipe(dev, velri_vk_flash_pipe_id(dev, f16 != 0));
+            VkPipeline p_fa2 = velri_vk_get_pipe(dev, velri_vk_fa2_pipe_id(dev, d, f16 != 0));
+
+            for (size_t ti = 0U; ti < sizeof(ts) / sizeof(ts[0]); ++ti) {
+                uint32_t t = ts[ti];
+                velri_step_params sp = {
+                    .has_seq_len = true, .seq_len_override = t,
+                    .has_kv_len = true, .kv_len_override = 32U,
+                };
+                velri_submit_item item = {
+                    .region = &reg, .prepared = prep, .inputs = ins, .num_inputs = 3U,
+                    .outputs = outs, .num_outputs = 3U, .params = &sp,
+                };
+                vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+                vk_encoded_dispatch enc_u[2], enc_c[2];
+                uint32_t nu = 0U, nc = 0U;
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                               nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                         "encode uncaptured prefill");
+                CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                               0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc,
+                                               nullptr),
+                         "encode captured prefill");
+                CHECK(nu == 1U && nc == 1U && enc_u[0].num_stages == 2U && enc_c[0].num_stages == 2U,
+                      "prefill stage count parity");
+                const vk_dispatch_stage *su = &enc_u[0].stages[1];
+                const vk_dispatch_stage *sc = &enc_c[0].stages[1];
+                CHECK(su->pipe == sc->pipe && su->gx == sc->gx && su->gy == sc->gy &&
+                          su->gz == sc->gz,
+                      "captured and uncaptured prefill must select identical pipeline & grid");
+
+                if (t < 32U) {
+                    if (p_flash != VK_NULL_HANDLE) {
+                        uint32_t rpw = (d == 128U) ? 2U : 4U;
+                        CHECK(su->pipe == p_flash && su->gx == velri_div_ceil_u32(t, rpw) &&
+                                  su->gy == nh,
+                              "t in [2..31] must select scalar flash pipeline");
+                    }
+                } else if (velri_vk_fa2_fits(dev, &reg, t) && p_fa2 != VK_NULL_HANDLE) {
+                    CHECK(su->pipe == p_fa2 && su->gx == velri_div_ceil_u32(t, 64U) && su->gy == nh,
+                          "t >= 32 with CoopMat must select KHR FA2 pipeline");
+                } else if (p_flash != VK_NULL_HANDLE) {
+                    uint32_t rpw = (d == 128U) ? 2U : 4U;
+                    CHECK(su->pipe == p_flash && su->gx == velri_div_ceil_u32(t, rpw),
+                          "t >= 32 without CoopMat must select scalar flash pipeline");
+                }
+                cases_checked++;
+            }
+
+            velri_vk_destroy_prepared_op(dev, prep);
+            velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+            velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+            velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+        }
+    }
+
+    /* Also verify non-flash fallback (d=80 and ring_kv=true) picks PIPE_ATTENTION_WIDE_F32
+     * consistently in both captured and uncaptured paths. */
+    for (int mode = 0; mode < 2; ++mode) {
+        const uint32_t d = (mode == 0) ? 80U : 64U;
+        const bool ring = (mode == 1);
+        vk_test_buf bq = alloc_dev_buf(dev, (size_t)16U * nh * d * sizeof(float), nullptr);
+        vk_test_buf bki = alloc_dev_buf(dev, (size_t)16U * nkvh * d * sizeof(float), nullptr);
+        vk_test_buf bvi = alloc_dev_buf(dev, (size_t)16U * nkvh * d * sizeof(float), nullptr);
+        vk_test_buf bo = alloc_dev_buf(dev, (size_t)16U * nh * d * sizeof(float), nullptr);
+        vk_test_buf bkc = alloc_dev_buf(dev, (size_t)64U * nkvh * d * sizeof(float), nullptr);
+        vk_test_buf bvc = alloc_dev_buf(dev, (size_t)64U * nkvh * d * sizeof(float), nullptr);
+
+        velri_resolved_region reg;
+        memset(&reg, 0, sizeof(reg));
+        reg.kind = VELRI_REGION_SDPA;
+        reg.num_inputs = 3U;
+        reg.num_outputs = 3U;
+        reg.input_present[0] = true;
+        reg.input_present[1] = true;
+        reg.input_present[2] = true;
+        reg.raw.kind = VELRI_REGION_SDPA;
+        reg.raw.attr.sdpa = (typeof(reg.raw.attr.sdpa)){
+            .n_heads = nh, .n_kv_heads = nkvh, .head_dim_k = d, .head_dim_v = d,
+            .causal = true, .ring_kv = ring, .sliding_window = ring ? 48U : 0U,
+            .max_ctx = ring ? 256U : 0U,
+        };
+        make_view_2d(&reg.inputs[0], 0U, VELRI_DTYPE_F32, 16U, (size_t)nh * d);
+        make_view_2d(&reg.inputs[1], 1U, VELRI_DTYPE_F32, 16U, (size_t)nkvh * d);
+        make_view_2d(&reg.inputs[2], 2U, VELRI_DTYPE_F32, 16U, (size_t)nkvh * d);
+        make_view_2d(&reg.outputs[0], 3U, VELRI_DTYPE_F32, 16U, (size_t)nh * d);
+        make_view_3d(&reg.outputs[1], 4U, VELRI_DTYPE_F32, 64U, nkvh, d);
+        make_view_3d(&reg.outputs[2], 5U, VELRI_DTYPE_F32, 64U, nkvh, d);
+
+        velri_prepared_op *prep = nullptr;
+        CHECK_OK(velri_vk_prepare_region(dev, &reg, &prep), "prepare fallback prefill");
+        CHECK(!prep->flash_prefill, "odd-D / ring_kv must not enable flash_prefill");
+        velri_buffer_binding ins[3] = {bind_tb(bq), bind_tb(bki), bind_tb(bvi)};
+        velri_buffer_binding outs[3] = {bind_tb(bo), bind_tb(bkc), bind_tb(bvc)};
+        velri_step_params sp = {.has_seq_len = true, .seq_len_override = 8U,
+                                .has_kv_len = true, .kv_len_override = 16U};
+        velri_submit_item item = {
+            .region = &reg, .prepared = prep, .inputs = ins, .num_inputs = 3U,
+            .outputs = outs, .num_outputs = 3U, .params = &sp,
+        };
+        vk_arg_writer aw0 = {.buf = arg_buf, .cap = arg_buf->size};
+        vk_arg_writer aw1 = {.buf = arg_buf, .cap = arg_buf->size};
+        vk_encoded_dispatch enc_u[2], enc_c[2];
+        uint32_t nu = 0U, nc = 0U;
+        CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, 0ULL, false, false, 0ULL, 0U, &aw0,
+                                       nullptr, nullptr, enc_u, 2U, &nu, nullptr),
+                 "encode uncaptured fallback");
+        CHECK_OK(velri_vk_encode_batch(dev, &item, 1U, (uint64_t)arg_buf->bda, false, true,
+                                       0ULL, 0U, &aw1, nullptr, nullptr, enc_c, 2U, &nc, nullptr),
+                 "encode captured fallback");
+        VkPipeline p_wide = velri_vk_get_pipe(dev, PIPE_ATTENTION_WIDE_F32);
+        CHECK(nu == 1U && nc == 1U && enc_u[0].stages[1].pipe == p_wide &&
+                  enc_c[0].stages[1].pipe == p_wide &&
+                  enc_u[0].stages[1].gx == enc_c[0].stages[1].gx &&
+                  enc_u[0].stages[1].gy == enc_c[0].stages[1].gy,
+              "non-flash fallback must pick PIPE_ATTENTION_WIDE_F32 in both captured & uncaptured");
+        cases_checked++;
+        velri_vk_destroy_prepared_op(dev, prep);
+        velri_vk_free(dev, bvc.h); velri_vk_free(dev, bkc.h);
+        velri_vk_free(dev, bo.h); velri_vk_free(dev, bvi.h);
+        velri_vk_free(dev, bki.h); velri_vk_free(dev, bq.h);
+    }
+
+    velri_os_mutex_lock(dev->mtx);
+    velri_vk_free_buf_locked(dev, arg_buf);
+    velri_os_mutex_unlock(dev->mtx);
+    vt->close_device(dev);
+    printf("  [PASS] vulkan_splitkv: prefill selection & captured/uncaptured parity across %zu cases (t=2..127 + fallbacks)\n",
+           cases_checked);
+}
+
 int main(int argc, char **argv) {
     uint32_t dev_idx = 0U;
     uint32_t flash_sg = 0U;
@@ -1855,6 +2048,7 @@ int main(int argc, char **argv) {
     }
 
     test_flash_sg_selection_policy();
+    test_prefill_kernel_selection_and_capture_parity();
     test_gpu_indirect_setup_matches_cpu_policy();
     test_reference_splitkv_cases_actually_split();
     test_captured_vs_uncaptured_grouped_f16_decode();
