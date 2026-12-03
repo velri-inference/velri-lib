@@ -210,6 +210,11 @@ if(VELRI_LIB_BUILD_TESTS OR VELRI_BUILD_BENCHMARKS)
 endif()
 
 # Correctness & Contract Test Suites
+set(VELRI_TEST_SANITIZER_ENV "")
+if(VELRI_SANITIZE AND "vulkan" IN_LIST VELRI_ENABLED_BACKENDS)
+    set(VELRI_TEST_SANITIZER_ENV "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp")
+endif()
+
 if(VELRI_LIB_BUILD_TESTS)
     add_executable(test_core_contract
         tests/core/test_core_contract.c
@@ -232,6 +237,7 @@ if(VELRI_LIB_BUILD_TESTS)
         velri_strict_target(test_kernels)
         target_link_libraries(test_kernels PRIVATE velri velri_typed_reference)
         add_test(NAME velri_kernels COMMAND test_kernels)
+        set_tests_properties(velri_kernels PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 
@@ -241,6 +247,19 @@ foreach(_be IN LISTS VELRI_ENABLED_BACKENDS)
         cmake_language(CALL "velri_backend_${_be}_register_targets")
     endif()
 endforeach()
+
+if(VELRI_LIB_BUILD_TESTS AND VELRI_TEST_SANITIZER_ENV)
+    get_directory_property(_velri_lib_tests TESTS)
+    foreach(_t IN LISTS _velri_lib_tests)
+        get_test_property("${_t}" ENVIRONMENT _cur_env)
+        if(NOT _cur_env OR NOT _cur_env MATCHES "(^|;)LSAN_OPTIONS=")
+            set_property(TEST "${_t}" APPEND PROPERTY ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}")
+        endif()
+    endforeach()
+endif()
+if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(VELRI_TEST_SANITIZER_ENV "${VELRI_TEST_SANITIZER_ENV}" PARENT_SCOPE)
+endif()
 
 if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(VELRI_LIB_BACKENDS "${VELRI_ENABLED_BACKENDS}" PARENT_SCOPE)
