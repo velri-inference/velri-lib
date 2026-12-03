@@ -519,6 +519,7 @@ static const velri_backend_vtable g_minimal_matops_vt = {
     .capture_graph = nullptr,
     .destroy_captured_graph = nullptr,
     .replay_graph = nullptr,
+    .apply_program_options = nullptr,
 };
 
 const velri_backend_vtable *velri_minimal_matops_backend_vtable(void) {

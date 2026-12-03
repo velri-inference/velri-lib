@@ -4,7 +4,7 @@
 #include "velri_lib/backend.h"
 
 /*
- * Minimal Pure-MatOps Reference Backend (Contract v3) for architectural verification:
+ * Minimal Pure-MatOps Reference Backend (Contract v4) for architectural verification:
  *   - Implements ONLY the 15 pure mathematical operations (`velri_op_kind`).
  *   - Sets `prepare_region = nullptr`, `prepare_op = nullptr`, `submit_batch = nullptr`,
  *     `capture_graph = nullptr`, `describe_weight_pack = nullptr`, `pack_weight = nullptr`.
