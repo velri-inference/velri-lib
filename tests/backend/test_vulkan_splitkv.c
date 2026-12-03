@@ -1538,10 +1538,15 @@ static void test_reference_splitkv_cases_actually_split(void) {
     vt->close_device(dev);
 }
 
+static void ref_attention_ring_f32(uint32_t rows, uint32_t nh, uint32_t nkvh, uint32_t d,
+                                   uint32_t kv_pos, uint32_t cache_cap, uint32_t sw, bool causal,
+                                   const float *q, const float *k_in, const float *v_in,
+                                   float *kc, float *vc, float *out);
+
 static void run_flash_sg_case(velri_backend_device *dev, VkCommandPool pool, VkCommandBuffer cmd,
                               VkFence fence, VkPipeline pipe, const char *label, uint32_t nh,
                               uint32_t nkvh, uint32_t d, uint32_t rows, uint32_t kv_pos,
-                              uint32_t max_ctx, uint32_t sw, bool causal, bool f16_kv,
+                              uint32_t max_ctx, uint32_t sw, bool causal, bool ring_kv, bool f16_kv,
                               uint64_t seed, double *out_max_err) {
     const size_t q_elems = (size_t)rows * nh * d;
     const size_t kv_elems = (size_t)max_ctx * nkvh * d;
@@ -1576,15 +1581,20 @@ static void run_flash_sg_case(velri_backend_device *dev, VkCommandPool pool, VkC
         }
     }
 
-    /* Reference expects K/V cache as [max_ctx, nkvh, d] and appends rows starting at kv_pos.
-     * Pass k_in/v_in pointing directly at the already-populated slice at kv_pos so ref and GPU
-     * read identical cached K/V values. */
-    const float *k_in_ref = hk_ref + (size_t)kv_pos * nkvh * d;
-    const float *v_in_ref = hv_ref + (size_t)kv_pos * nkvh * d;
-    velri_ref_attention_ex_f32(rows, nh, nkvh, d, d, kv_pos, max_ctx, 0.0f, sw, causal,
-                               hq, (size_t)nh * d, k_in_ref, (size_t)nkvh * d, v_in_ref,
-                               (size_t)nkvh * d, hk_ref, d, (size_t)nkvh * d,
-                               hv_ref, d, (size_t)nkvh * d, ho_ref, (size_t)nh * d);
+    if (ring_kv) {
+        ref_attention_ring_f32(rows, nh, nkvh, d, kv_pos, max_ctx, sw, causal, hq, nullptr,
+                               nullptr, hk_ref, hv_ref, ho_ref);
+    } else {
+        /* Reference expects K/V cache as [max_ctx, nkvh, d] and appends rows starting at kv_pos.
+         * Pass k_in/v_in pointing directly at the already-populated slice at kv_pos so ref and GPU
+         * read identical cached K/V values. */
+        const float *k_in_ref = hk_ref + (size_t)kv_pos * nkvh * d;
+        const float *v_in_ref = hv_ref + (size_t)kv_pos * nkvh * d;
+        velri_ref_attention_ex_f32(rows, nh, nkvh, d, d, kv_pos, max_ctx, 0.0f, sw, causal,
+                                   hq, (size_t)nh * d, k_in_ref, (size_t)nkvh * d, v_in_ref,
+                                   (size_t)nkvh * d, hk_ref, d, (size_t)nkvh * d,
+                                   hv_ref, d, (size_t)nkvh * d, ho_ref, (size_t)nh * d);
+    }
 
     vk_test_buf bq = alloc_dev_buf(dev, q_elems * sizeof(float), hq);
     vk_test_buf bkc = alloc_dev_buf(dev, kv_elems * kv_elem_sz, hk_dev);
@@ -1613,7 +1623,7 @@ static void run_flash_sg_case(velri_backend_device *dev, VkCommandPool pool, VkC
         .v_head_stride = d,
         .v_row_stride = nkvh * d,
         .sliding_window = sw,
-        .causal = causal ? 1U : 0U,
+        .causal = (causal ? 1U : 0U) | (ring_kv ? 2U : 0U),
         .scale = 1.0f / sqrtf((float)d),
         .value_slices = 0U,
         .k_new = 0ULL,
@@ -1650,10 +1660,11 @@ static void run_flash_sg_case(velri_backend_device *dev, VkCommandPool pool, VkC
     }
     if (err > *out_max_err) *out_max_err = err;
 
-    /* Masked-NaN isolation check on causal F32 cases with rows >= 8:
+    /* Masked-NaN isolation check on causal F32 cases (including small-t and ring-KV):
      * poison future K/V at row = rows - 1 and verify rows 0..rows-2 are untouched while rows-1 is NaN. */
-    if (causal && !f16_kv && rows >= 8U) {
-        const size_t poison_pos = (size_t)kv_pos + (size_t)(rows - 1U);
+    if (causal && !f16_kv && rows >= 2U && (!ring_kv || (sw + rows - 1U <= max_ctx))) {
+        const size_t logical_poison = (size_t)kv_pos + (size_t)(rows - 1U);
+        const size_t poison_pos = ring_kv ? (logical_poison % max_ctx) : logical_poison;
         const size_t poison_idx = poison_pos * nkvh * d;
         float saved_k = ((float *)hk_dev)[poison_idx];
         ((float *)hk_dev)[poison_idx] = NAN;
@@ -1736,14 +1747,25 @@ static int test_flash_prefill_forced_sg(uint32_t dev_idx, uint32_t forced_sg) {
     static const struct {
         const char *label;
         uint32_t nh, nkvh, d, rows, kv_pos, max_ctx, sw;
-        bool causal;
+        bool causal, ring_kv;
     } k_cases[] = {
-        {"d32_causal",      4U, 2U,  32U, 131U,  19U, 256U,   0U, true},
-        {"d64_causal",      8U, 2U,  64U, 133U, 270U, 512U,   0U, true},
-        {"d64_win192",      4U, 2U,  64U, 130U, 270U, 512U, 192U, true},
-        {"d64_short_bidir", 4U, 2U,  64U,   9U,   0U,  64U,   0U, false},
-        {"d128_causal",     4U, 2U, 128U, 129U,  73U, 256U,   0U, true},
-        {"d256_causal",     4U, 2U, 256U,  67U,  41U, 128U,   0U, true},
+        {"d32_causal",          4U, 2U,  32U, 131U,  19U, 256U,   0U, true,  false},
+        {"d64_causal",          8U, 2U,  64U, 133U, 270U, 512U,   0U, true,  false},
+        {"d64_win192",          4U, 2U,  64U, 130U, 270U, 512U, 192U, true,  false},
+        {"d64_short_bidir",     4U, 2U,  64U,   9U,   0U,  64U,   0U, false, false},
+        {"d128_causal",         4U, 2U, 128U, 129U,  73U, 256U,   0U, true,  false},
+        {"d256_causal",         4U, 2U, 256U,  67U,  41U, 128U,   0U, true,  false},
+        /* Small-t causal (t in {2, 3, 5}), kv_pos > 0, with & without sliding window and ring KV. */
+        {"d64_t2_causal",       4U, 2U,  64U,   2U,  37U, 128U,   0U, true,  false},
+        {"d64_t3_causal",       4U, 2U,  64U,   3U,  85U, 128U,   0U, true,  false},
+        {"d128_t5_causal",      4U, 2U, 128U,   5U,  71U, 128U,   0U, true,  false},
+        {"d64_t2_win48",        4U, 2U,  64U,   2U,  90U, 128U,  48U, true,  false},
+        {"d64_t3_win48",        4U, 2U,  64U,   3U,  85U, 128U,  48U, true,  false},
+        {"d128_t5_win64",       4U, 2U, 128U,   5U,  95U, 128U,  64U, true,  false},
+        {"d64_t2_ring_win48",   4U, 2U,  64U,   2U, 110U,  64U,  48U, true,  true},
+        {"d64_t3_ring_win48",   4U, 2U,  64U,   3U, 110U,  64U,  48U, true,  true},
+        {"d128_t5_ring_win96",  4U, 2U, 128U,   5U, 200U, 128U,  96U, true,  true},
+        {"d64_t33_ring_win192", 4U, 2U,  64U,  33U, 400U, 240U, 192U, true,  true},
     };
     double max_err = 0.0;
     size_t ran = 0U;
@@ -1752,13 +1774,14 @@ static int test_flash_prefill_forced_sg(uint32_t dev_idx, uint32_t forced_sg) {
         run_flash_sg_case(dev, pool, cmd, fence, pipe_f32, k_cases[i].label,
                           k_cases[i].nh, k_cases[i].nkvh, k_cases[i].d, k_cases[i].rows,
                           k_cases[i].kv_pos, k_cases[i].max_ctx, k_cases[i].sw, k_cases[i].causal,
-                          false, base_seed, &max_err);
+                          k_cases[i].ring_kv, false, base_seed, &max_err);
         ran++;
         if (pipe_f16 != VK_NULL_HANDLE) {
             run_flash_sg_case(dev, pool, cmd, fence, pipe_f16, k_cases[i].label,
                               k_cases[i].nh, k_cases[i].nkvh, k_cases[i].d, k_cases[i].rows,
                               k_cases[i].kv_pos, k_cases[i].max_ctx, k_cases[i].sw,
-                              k_cases[i].causal, true, base_seed ^ 0x55AAULL, &max_err);
+                              k_cases[i].causal, k_cases[i].ring_kv, true,
+                              base_seed ^ 0x55AAULL, &max_err);
             ran++;
         }
     }
