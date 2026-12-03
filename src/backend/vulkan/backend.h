@@ -68,6 +68,7 @@ enum {
 static inline bool vk_attn_is_wide(uint32_t dk, uint32_t dv) {
     return dk > VK_ATTN_FAST_HEAD_DIM || dv > VK_ATTN_FAST_HEAD_DIM;
 }
+static_assert(VK_FLASH_PREFILL_MIN_ROWS >= 2U, "flash prefill threshold must be >= 2");
 
 #define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
 
@@ -900,6 +901,10 @@ void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_r
 uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *pol, uint32_t eff_kv);
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan);
+velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_device *dev,
+                                                          const velri_resolved_region *reg,
+                                                          uint32_t flash_min_rows,
+                                                          struct velri_prepared_op *out_plan);
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            const velri_resolved_region *reg,
                                            struct velri_prepared_op *out_plan);

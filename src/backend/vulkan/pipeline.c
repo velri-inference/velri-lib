@@ -893,9 +893,10 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
     return VELRI_OK;
 }
 
-velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
-                                           const velri_resolved_region *reg,
-                                           struct velri_prepared_op *out_plan) {
+velri_status velri_vk_resolve_region_pipes_with_flash_min(const velri_backend_device *dev,
+                                                          const velri_resolved_region *reg,
+                                                          uint32_t flash_min_rows,
+                                                          struct velri_prepared_op *out_plan) {
     vk_reset_prepared_op(out_plan);
 
     if (reg->kind != VELRI_REGION_SDPA) {
@@ -914,7 +915,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     if (!vk_attn_is_wide(dk, dv)) {
         out_plan->stage2_decode_pipe_id =
             f16 ? PIPE_ATTENTION_DECODE_F16KV : PIPE_ATTENTION_DECODE_F32;
-        if (max_q >= VK_FLASH_PREFILL_MIN_ROWS) {
+        if (max_q >= 2U) {
             out_plan->stage2_prefill_pipe_id =
                 f16 ? PIPE_ATTENTION_PREFILL_F16KV : PIPE_ATTENTION_PREFILL_F32;
         }
@@ -923,7 +924,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
             q->strides[0] | k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1];
         const int flash_pid = velri_vk_flash_pipe_id(dev, f16);
         out_plan->flash_prefill =
-            q->dims[0] >= VK_FLASH_PREFILL_MIN_ROWS &&
+            q->dims[0] >= flash_min_rows &&
             has_pipe_caps(dev, flash_pid) &&
             dk == dv && (dk == 32U || dk == 64U || dk == 128U || dk == 256U) &&
             (strides & 3U) == 0U;
@@ -961,6 +962,13 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         }
     }
     return VELRI_OK;
+}
+
+velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
+                                           const velri_resolved_region *reg,
+                                           struct velri_prepared_op *out_plan) {
+    return velri_vk_resolve_region_pipes_with_flash_min(dev, reg, VK_FLASH_PREFILL_MIN_ROWS,
+                                                        out_plan);
 }
 
 static void collect_optional_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
