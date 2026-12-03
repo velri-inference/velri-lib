@@ -4078,6 +4078,7 @@ static void verify_vulkan_wave6_kernels(velri_context *ctx, velri_device_id dev,
 
 int main(void) {
     printf("=== Velri-lib Unified Kernel Correctness Suite ===\n");
+    uint32_t devices_tested = 0U;
 
     if (velri_builtin_backend_exists("cpu")) {
         verify_cpu_batch_preaccept_and_options();
@@ -4106,6 +4107,7 @@ int main(void) {
             CHECK_OK(velri_context_create(&cfg, &ctx), "cpu ctx");
             velri_device_id cpu_dev = 0U;
             CHECK_OK(velri_context_find_device(ctx, "cpu", 0U, &cpu_dev), "find cpu");
+            devices_tested++;
             velri_device_caps caps;
             CHECK_OK(velri_context_device_caps(ctx, cpu_dev, &caps), "cpu caps");
             verify_all_ops_on_device(ctx, cpu_dev, vnames[vi], false);
@@ -4183,6 +4185,7 @@ int main(void) {
         CHECK_OK(velri_context_create(&vcfg, &vctx), "vk ctx");
         velri_device_id vk_dev = 0U;
         if (velri_context_find_device(vctx, "vulkan", 0U, &vk_dev) == VELRI_OK) {
+            devices_tested++;
             velri_device_caps caps;
             CHECK_OK(velri_context_device_caps(vctx, vk_dev, &caps), "vk caps");
             printf("  Vulkan GPU: %s (UMA=%d, VRAM=%.1f GiB, align=%zu)\n", caps.device_name,
@@ -4194,10 +4197,16 @@ int main(void) {
             printf("  [SKIP] vulkan:0 (no Vulkan 1.3 GPU available at runtime).\n");
         }
         if (velri_context_find_device(vctx, "vulkan", 1U, &vk_dev) == VELRI_OK) {
+            devices_tested++;
             verify_linear_one(vctx, vk_dev, "vulkan:1", "first use of secondary device",
                               velri_desc_f32(), 1U, 4U, 8U, 0U, 0U, 0U, false, 1e-4, LINEAR_RANDOM);
         }
         velri_context_destroy(vctx);
+    }
+
+    if (devices_tested == 0U) {
+        printf("=== Unified Kernel Tests SKIPPED (no configured backend device available) ===\n");
+        return 77;
     }
 
     printf("=== All Unified Kernel Tests PASSED ===\n");

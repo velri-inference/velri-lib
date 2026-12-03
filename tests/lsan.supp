@@ -1,0 +1,3 @@
+# Suppress one-time allocations inside libdbus-1.so loaded indirectly by the
+# proprietary NVIDIA Vulkan ICD during Vulkan instance/device enumeration.
+leak:libdbus-1.so
