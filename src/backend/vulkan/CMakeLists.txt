@@ -8,15 +8,7 @@ file(MAKE_DIRECTORY "${_vk_gen}")
 
 velri_require_slangc()
 
-set(VELRI_EMBED_SPV_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake")
-set(VELRI_SPIRV_SLANGC_FLAGS -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3)
-
-macro(velri_find_spirv_val)
-    if(NOT VELRI_SPIRV_VAL)
-        find_program(VELRI_SPIRV_VAL NAMES spirv-val NO_CMAKE_FIND_ROOT_PATH)
-    endif()
-endmacro()
-
+include("${_vk_dir}/cmake/spirv_helpers.cmake")
 if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(VELRI_EMBED_SPV_SCRIPT "${VELRI_EMBED_SPV_SCRIPT}" PARENT_SCOPE)
     set(VELRI_SPIRV_SLANGC_FLAGS "${VELRI_SPIRV_SLANGC_FLAGS}" PARENT_SCOPE)
@@ -347,6 +339,10 @@ list(APPEND VELRI_BACKEND_SOURCES
 )
 list(APPEND VELRI_BACKEND_PUBLIC_INCLUDES "${_vk_dir}/include")
 install(DIRECTORY "${_vk_dir}/include/velri_lib" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES
+    "${_vk_dir}/cmake/spirv_helpers.cmake"
+    "${_vk_dir}/cmake/embed_spv.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)
 set(VELRI_VK_GEN_DIR "${_vk_gen}")
 
 function(velri_backend_vulkan_register_targets)

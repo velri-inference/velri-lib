@@ -1339,7 +1339,6 @@ static const velri_backend_vtable g_vk_vtable = {
     .enumerate_devices = velri_vk_enumerate_devices,
     .open_device = velri_vk_open_device,
     .query_caps = velri_vk_query_caps,
-    .apply_program_options = velri_vk_apply_program_options,
     .close_device = velri_vk_close_device,
     .alloc = velri_vk_alloc,
     .free = velri_vk_free,
@@ -1367,6 +1366,7 @@ static const velri_backend_vtable g_vk_vtable = {
     .copy_from_ram_async = velri_vk_copy_from_ram_async,
     .copy_uva_to_device_async = velri_vk_copy_uva_to_device_async,
     .argmax_f32 = velri_vk_argmax_f32,
+    .apply_program_options = velri_vk_apply_program_options,
 };
 
 const velri_backend_vtable *velri_backend_vulkan_vtable(void) { return &g_vk_vtable; }

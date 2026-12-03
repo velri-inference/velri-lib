@@ -1583,9 +1583,7 @@ bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
     const uint32_t lm_gx =
         (md.model_flags & 1U) ? velri_vk_clamp_gx(dev, velri_div_ceil_u32(md.vocab_size, 8U)) : 0U;
 
-    const uint32_t fast_red_slices =
-        (md.head_dim >= 32U && (md.head_dim % 32U) == 0U) ? (md.head_dim / 32U) : 1U;
-    uint32_t max_meta_wgs = md.n_heads * (fast_red_slices > 2U ? fast_red_slices : 2U);
+    uint32_t max_meta_wgs = md.n_heads * 2U;
     if (o_gx > max_meta_wgs) max_meta_wgs = o_gx;
     if (g_gx > max_meta_wgs) max_meta_wgs = g_gx;
     if (d_gx > max_meta_wgs) max_meta_wgs = d_gx;
@@ -1648,10 +1646,6 @@ void velri_vk_fill_fast_w8_layer_descs(const vk_fast_w8_match *wm, void *out_des
     for (uint32_t L = 0U; L < wm->n_layers; ++L) {
         const vk_fast_w8_layer_info *ld = &wm->layers[L];
         const vk_splitkv_policy *pol = &ld->splitkv_pol;
-        const bool split_guaranteed =
-            (ld->max_splits >= 2U && velri_vk_choose_split_kv(pol, wm->long_kv_min) >= 2U);
-        const bool use_sliced_reduce =
-            (split_guaranteed && wm->md.head_dim >= 32U && (wm->md.head_dim % 32U) == 0U);
         desc_map[L] = (vk_sdpa_layer_desc){
             .n_heads = pol->n_heads,
             .n_kv_heads = pol->n_kv_heads,
@@ -1666,7 +1660,7 @@ void velri_vk_fill_fast_w8_layer_descs(const vk_fast_w8_match *wm, void *out_des
             .keys_per_split = pol->keys_per_split,
             .max_splits_cap = ld->max_splits,
             .can_slice_decode = wm->use_gqa2_4slice ? 2U : 1U,
-            .allow_reduce_slice = use_sliced_reduce ? 2U : 0U,
+            .allow_reduce_slice = 0U,
             .causal = ld->causal_flags,
             .pad = 0U,
         };
@@ -1835,7 +1829,6 @@ velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
         };
         memset(&out_enc[n], 0, sizeof(out_enc[n]));
         out_enc[n].fused = true;
-        uint32_t layer_sdpa_meta_cnt = sdpa_meta_cnt;
         if (!layer_split) {
             uint32_t sgx = wm->use_gqa2_4slice ? (md.n_heads / 2U) : md.n_heads;
             uint32_t sgy = wm->use_gqa2_4slice ? 4U : 2U;
@@ -1849,9 +1842,6 @@ velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
             }
             const bool layer_split_guaranteed =
                 (velri_vk_choose_split_kv(pol, wm->long_kv_min) >= 2U);
-            if (layer_split_guaranteed && md.head_dim >= 32U && (md.head_dim % 32U) == 0U) {
-                layer_sdpa_meta_cnt = md.n_heads * (md.head_dim / 32U);
-            }
             uint32_t ns = 0U;
             if (!layer_split_guaranteed) {
                 set_indirect_dispatch_stage(
@@ -1913,7 +1903,7 @@ velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
             ((ld->layer_flags & 2U) ? 1U : 0U) | ((ld->layer_flags & 8U) ? 2U : 0U) | 4U;
         emit_fast_gemv_res(&out_enc[n++], pipe_o, ld->attn_out, meta_b, ld->ow, ld->o_scale,
                            ld->o_bias, x_work, ld->post_norm_w, meta_a, md.dim, md.q_dim,
-                           layer_sdpa_meta_cnt, post_nf, wm->o_gx);
+                           sdpa_meta_cnt, post_nf, wm->o_gx);
 
         /* 2d. Pre-Meta Gate/Up + SiLU/GeGLU + Amax Meta. */
         vk_fast_gated_direct_args ga = {

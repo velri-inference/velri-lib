@@ -1338,26 +1338,15 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
     return VELRI_OK;
 }
 
-/* Encode an entire batch with typed fusion first (whole-batch fast-W8 fusion when matched,
- * otherwise per-item fusions in lowering.c), assigning disjoint Split-K wave offsets upfront
- * so command recording NEVER touches or mutates push-constant bytes. */
+/* Encode a batch with per-item typed fusions in lowering.c, assigning disjoint Split-K wave
+ * offsets upfront so command recording NEVER touches or mutates push-constant bytes. */
 velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
                                    uint32_t count, uint64_t step_params_bda, bool allow_splitk,
                                    bool reject_wanted_splitk, uint64_t splitk_bda,
                                    size_t splitk_cap, vk_arg_writer *args_w,
                                    vk_encode_item_override_fn override_fn, void *override_ctx,
-                                   const vk_fast_w8_emit_ctx *fast_w8,
                                    vk_encoded_dispatch *out_enc, uint32_t out_cap,
                                    uint32_t *out_num_enc, size_t *out_max_splitk) {
-    if (fast_w8 && fast_w8->match) {
-        velri_status fst =
-            velri_vk_fuse_fast_w8a8_decode(dev, fast_w8, out_enc, out_cap, out_num_enc);
-        if (fst == VELRI_OK && out_max_splitk) {
-            *out_max_splitk = 0U;
-        }
-        return fst;
-    }
-
     uint32_t n = 0U;
     size_t max_sk = 0U;
     bool skip_next_append = false;
@@ -1874,8 +1863,8 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
     const size_t sk_cap = sk_buf ? sk_buf->size : 0U;
     uint32_t num_enc = 0U;
     st = velri_vk_encode_batch(dev, items, count, 0ULL, sk_bda != 0ULL, false, sk_bda, sk_cap,
-                               &arg_w, nullptr, nullptr, nullptr, slot->enc_scratch,
-                               slot->enc_scratch_cap, &num_enc, nullptr);
+                               &arg_w, nullptr, nullptr, slot->enc_scratch, slot->enc_scratch_cap,
+                               &num_enc, nullptr);
 
     if (st == VELRI_OK) {
         VkCommandBufferBeginInfo bi = {

@@ -363,11 +363,12 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
 }
 
 /* 3. White-box fast-W8 captured vs uncaptured split-count AND numeric parity across
- *    GQA-1/2/4, F16KV & F32KV, kv in {200, 600, 2048, 8192}.
+ *    GQA-1/2/4, d=64 & d=128, F16KV & F32KV, kv in {200, 600, 2048, 8192}.
  *    Directly constructs the 20-item W8A8 Pre-Norm decode layer, verifies `cg->fast_meta_buf != nullptr`
  *    (proving the fast-W8 batch fusion ran through lowering.c -> single recorder), reads back
  *    `cg->indirect_buf` after replay to assert exact runtime GPU split-count & group parity against
- *    uncaptured `velri_vk_choose_split_kv`, and compares output vectors against `velri_vk_submit_batch`. */
+ *    the real uncaptured `velri_vk_encode_batch` output on the same items, and compares output
+ *    vectors against `velri_vk_submit_batch`. */
 
 static void make_view_1d(velri_tensor_view *v, velri_storage_id sid, velri_dtype dt, size_t n) {
     CHECK_OK(velri_tensor_view_contiguous(sid, dt, 1U, &n, 0U, v), "view1d");
@@ -779,26 +780,10 @@ static void verify_fast_w8_direct_case(velri_backend_device *dev, const char *la
               cg->indirect_buf != nullptr,
           "fast-W8 long Split-KV path MUST be prepared for max_ctx=8192");
 
-    uint64_t q_bda = 0ULL, kc_bda = 0ULL, vc_bda = 0ULL;
-    CHECK(velri_vk_binding_bda(&in_b[7][0], &q_bda) &&
-              velri_vk_binding_bda(&out_b[7][1], &kc_bda) &&
-              velri_vk_binding_bda(&out_b[7][2], &vc_bda),
-          "sdpa bdas");
-    vk_splitkv_policy uncap_pol;
-    velri_vk_init_splitkv_policy(dev, &sdpa_reg, q_bda | kc_bda | vc_bda,
-                                 (size_t)VK_SPLITK_MAX_BYTES, true, &uncap_pol);
-    const vk_sdpa_layer_desc *ld = (const vk_sdpa_layer_desc *)cg->layer_desc_buf->host_map;
-    CHECK(cg->long_kv_min == uncap_pol.min_len, "fast-W8 long_kv_min == canonical min_len");
-    CHECK(ld->min_len == uncap_pol.min_len, "fast-W8 desc.min_len == canonical");
-    CHECK(ld->split_limit == uncap_pol.split_limit, "fast-W8 desc.split_limit == canonical");
-    CHECK(ld->group_heads == uncap_pol.group_heads, "fast-W8 desc.group_heads == canonical");
-    CHECK(ld->keys_per_split == uncap_pol.keys_per_split, "fast-W8 desc.keys_per_split == canonical");
-
-    const uint32_t kv_lens[] = {200U, 600U, 2048U, 8192U};
+    const uint32_t kv_lens[] = {200U, 600U, 1024U, 2048U, 8192U};
     for (size_t ki = 0U; ki < sizeof(kv_lens) / sizeof(kv_lens[0]); ++ki) {
         const uint32_t kv_len = kv_lens[ki];
         const uint32_t kv_pos = kv_len - 1U;
-        const uint32_t expected_sp = velri_vk_choose_split_kv(&uncap_pol, kv_len);
 
         velri_step_params sp = {
             .pos_offset_override = kv_pos, .has_pos_offset = true,
@@ -837,16 +822,6 @@ static void verify_fast_w8_direct_case(velri_backend_device *dev, const char *la
             fast_sp = (ent[0] > 0U) ? ent[VELRI_VK_SDPA_IND_SPLITS_WORD] : 1U;
             fast_grp = ent[VELRI_VK_SDPA_IND_GROUP_WORD];
         }
-        if (fast_sp != expected_sp) {
-            fprintf(stderr, "FAIL [%s kv=%u]: fast-W8 chose %u splits, uncaptured chose %u\n",
-                    label, kv_len, fast_sp, expected_sp);
-            exit(1);
-        }
-        if (expected_sp >= 2U && fast_grp != uncap_pol.group_heads) {
-            fprintf(stderr, "FAIL [%s kv=%u]: fast-W8 group_heads=%u, uncaptured=%u\n",
-                    label, kv_len, fast_grp, uncap_pol.group_heads);
-            exit(1);
-        }
 
         /* Run uncaptured W8A8 decode on the exact same 20 items and initial X. */
         CHECK_OK(velri_vk_copy_from_ram(dev, &x_bind, h_x_init, (size_t)dim * sizeof(float)),
@@ -856,7 +831,84 @@ static void verify_fast_w8_direct_case(velri_backend_device *dev, const char *la
         CHECK_OK(velri_vk_submit_batch(dev, items, 20U, &ucomp), "submit uncap");
         CHECK_OK(velri_vk_wait(dev, ucomp), "wait uncap");
         velri_vk_destroy_completion(dev, ucomp);
+
+        /* Read the ACTUAL uncaptured split count & group_heads from `velri_vk_encode_batch`
+         * using the real pooled split-K buffer on the exact same 20 items. */
+        size_t need_sk = 0U;
+        for (uint32_t i = 0U; i < 20U; ++i) {
+            if (preps[i] && preps[i]->splitk_bytes > need_sk) need_sk = preps[i]->splitk_bytes;
+        }
+        int sk_idx = -1;
+        vk_buf *sk_buf = nullptr;
+        velri_os_mutex_lock(dev->mtx);
+        if (need_sk > 0U) {
+            CHECK_OK(velri_vk_splitk_acquire_locked(dev, need_sk, &sk_idx, &sk_buf),
+                     "acquire splitk for uncap encode");
+        }
+        CHECK_OK(velri_vk_ensure_arg_buf_locked(dev, &dev->ring[0].arg_buf, VK_ARG_BUF_INIT_BYTES),
+                 "ensure arg_buf for uncap encode");
+        vk_buf *arg_buf = dev->ring[0].arg_buf;
+        velri_os_mutex_unlock(dev->mtx);
+
+        vk_arg_writer arg_w = {
+            .buf = arg_buf,
+            .used = 0U,
+            .cap = arg_buf ? arg_buf->size : 0U,
+            .failed = false,
+        };
+        vk_encoded_dispatch enc[20];
+        uint32_t num_enc = 0U;
+        CHECK_OK(velri_vk_encode_batch(dev, items, 20U, 0ULL, sk_buf != nullptr, false,
+                                       sk_buf ? (uint64_t)sk_buf->bda : 0ULL,
+                                       sk_buf ? sk_buf->size : 0U, &arg_w, nullptr, nullptr,
+                                       enc, 20U, &num_enc, nullptr),
+                 "encode uncap inspect");
+        if (sk_idx >= 0) {
+            velri_os_mutex_lock(dev->mtx);
+            dev->splitk_pool[sk_idx].in_use = false;
+            velri_os_mutex_unlock(dev->mtx);
+        }
         for (uint32_t i = 0U; i < 20U; ++i) items[i].params = nullptr;
+
+        uint32_t uncap_sp = 0U;
+        uint32_t uncap_grp = 1U;
+        bool found_sdpa = false;
+        uint32_t cur_item = 0U;
+        for (uint32_t e = 0U; e < num_enc; ++e) {
+            uint32_t cons = enc[e].consumed ? enc[e].consumed : 1U;
+            if (cur_item <= 7U && 7U < cur_item + cons) {
+                found_sdpa = true;
+                if (enc[e].splitk_kind == VK_SPLITK_ATTN) {
+                    CHECK(enc[e].num_stages >= 2U, "uncap splitkv has split + reduce stages");
+                    const vk_dispatch_stage *skv_st = &enc[e].stages[enc[e].num_stages - 2U];
+                    CHECK(!skv_st->is_indirect && skv_st->pc_size == sizeof(vk_split_kv_args),
+                          "uncap splitkv stage push constants");
+                    vk_split_kv_args skv_pc;
+                    memcpy(&skv_pc, skv_st->pc, sizeof(skv_pc));
+                    CHECK(skv_st->gy == skv_pc.n_splits, "uncap stage gy == n_splits");
+                    CHECK(skv_st->gx == nh / skv_pc.group_heads, "uncap stage gx == nh/group");
+                    uncap_sp = skv_pc.n_splits;
+                    uncap_grp = skv_pc.group_heads;
+                } else {
+                    uncap_sp = 1U;
+                    uncap_grp = 1U;
+                }
+                break;
+            }
+            cur_item += cons;
+        }
+        CHECK(found_sdpa, "found SDPA item in uncaptured encoder output");
+        if (fast_sp != uncap_sp) {
+            fprintf(stderr, "FAIL [%s kv=%u]: fast-W8 GPU chose %u splits, uncaptured encoder chose %u\n",
+                    label, kv_len, fast_sp, uncap_sp);
+            exit(1);
+        }
+        if (uncap_sp >= 2U && fast_grp != uncap_grp) {
+            fprintf(stderr, "FAIL [%s kv=%u]: fast-W8 GPU group_heads=%u, uncaptured encoder=%u\n",
+                    label, kv_len, fast_grp, uncap_grp);
+            exit(1);
+        }
+
         CHECK_OK(velri_vk_copy_to_ram(dev, out_uncap, &x_bind, (size_t)dim * sizeof(float)),
                  "read X uncap");
         CHECK_OK(velri_vk_copy_to_ram(dev, attn_uncap, &attn_bind, (size_t)q_dim * sizeof(float)),
@@ -914,7 +966,7 @@ static void test_fast_w8_captured_vs_uncaptured_parity(void) {
     velri_os_mutex_unlock(dev->mtx);
     CHECK_OK(ast, "vk activate");
 
-    /* Matrix: GQA-1, GQA-2, GQA-4 across both F16KV and F32KV, plus d=128 GQA-4 F16KV,
+    /* Matrix: GQA-1, GQA-2, GQA-4 across both d=64 & d=128 and both F16KV & F32KV,
      * each verified at kv in {200, 600, 2048, 8192}. */
     const struct {
         const char *label;
@@ -924,10 +976,15 @@ static void test_fast_w8_captured_vs_uncaptured_parity(void) {
         {"fast-w8-gqa1-d64-f16kv",  16U, 16U,  64U, true},
         {"fast-w8-gqa2-d64-f16kv",  16U,  8U,  64U, true},
         {"fast-w8-gqa4-d64-f16kv",  16U,  4U,  64U, true},
+        {"fast-w8-gqa1-d128-f16kv", 16U, 16U, 128U, true},
+        {"fast-w8-gqa2-d128-f16kv", 16U,  8U, 128U, true},
         {"fast-w8-gqa4-d128-f16kv", 16U,  4U, 128U, true},
         {"fast-w8-gqa1-d64-f32kv",  16U, 16U,  64U, false},
         {"fast-w8-gqa2-d64-f32kv",  16U,  8U,  64U, false},
         {"fast-w8-gqa4-d64-f32kv",  16U,  4U,  64U, false},
+        {"fast-w8-gqa1-d128-f32kv", 16U, 16U, 128U, false},
+        {"fast-w8-gqa2-d128-f32kv", 16U,  8U, 128U, false},
+        {"fast-w8-gqa4-d128-f32kv", 16U,  4U, 128U, false},
     };
     for (size_t i = 0U; i < sizeof(matrix) / sizeof(matrix[0]); ++i) {
         verify_fast_w8_direct_case(dev, matrix[i].label, matrix[i].nh, matrix[i].nkvh,
@@ -936,7 +993,7 @@ static void test_fast_w8_captured_vs_uncaptured_parity(void) {
 
     vt->close_device(dev);
     printf("  [PASS] vulkan_splitkv: fast-W8 captured vs uncaptured W8A8 parity across %zu configs "
-           "(GQA-1/2/4, F16KV+F32KV, kv=200,600,2048,8192)\n",
+           "(GQA-1/2/4, d=64+128, F16KV+F32KV, kv=200,600,1024,2048,8192)\n",
            sizeof(matrix) / sizeof(matrix[0]));
 }
 

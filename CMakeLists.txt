@@ -251,17 +251,11 @@ endforeach()
 if(VELRI_LIB_BUILD_TESTS AND VELRI_TEST_SANITIZER_ENV)
     get_directory_property(_velri_lib_tests TESTS)
     foreach(_t IN LISTS _velri_lib_tests)
-        get_test_property("${_t}" ENVIRONMENT _cur_env)
-        if(NOT _cur_env OR NOT _cur_env MATCHES "(^|;)LSAN_OPTIONS=")
-            set_property(TEST "${_t}" APPEND PROPERTY ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}")
-        endif()
+        set_property(TEST "${_t}" APPEND PROPERTY ENVIRONMENT "${VELRI_TEST_SANITIZER_ENV}")
     endforeach()
 endif()
 if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(VELRI_TEST_SANITIZER_ENV "${VELRI_TEST_SANITIZER_ENV}" PARENT_SCOPE)
-endif()
-
-if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(VELRI_LIB_BACKENDS "${VELRI_ENABLED_BACKENDS}" PARENT_SCOPE)
 endif()
 
@@ -281,5 +275,4 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfigVersion.cmake"
               cmake/velri_strict.cmake
               cmake/slang_common.cmake
-              cmake/embed_spv.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)
