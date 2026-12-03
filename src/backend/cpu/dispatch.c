@@ -1134,15 +1134,13 @@ typedef struct {
     const velri_ext_host_provider_v1 *custom_prov;
 } cpu_validated_step;
 
-/* Single source of truth for step validation across `submit_batch` pre-pass and
- * `prepare_dispatch_ctx`. Populates `*out` when non-null so context assembly never
- * duplicates failure checks or re-resolves step metadata. */
+/* Single source of truth for step resolution/validation across `submit_batch` pre-pass and
+ * `prepare_dispatch_ctx`. Callers validate the item header/bindings via `validate_submit_item`
+ * once at entry (`velri_cpu_submit` or `velri_cpu_submit_batch` pre-pass). Populates `*out`
+ * when non-null so context assembly never duplicates failure checks or re-resolves metadata. */
 static velri_status validate_submit_item_step(const velri_backend_device *dev,
                                               const velri_submit_item *item,
                                               cpu_validated_step *out) {
-    if (!validate_submit_item(item)) {
-        return VELRI_ERR_INVALID;
-    }
     const velri_resolved_region *reg = item->region;
     if (reg) {
         if (!(item->prepared && item->prepared->kind == CPU_PREP_SDPA)) {
@@ -1707,7 +1705,7 @@ velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item
         return VELRI_ERR_INVALID;
     }
     *out_completion = nullptr;
-    if (!dev) {
+    if (!dev || !validate_submit_item(item)) {
         return VELRI_ERR_INVALID;
     }
     cpu_dispatch_ctx ctx;
@@ -1848,6 +1846,9 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
     /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v4),
      * then assemble full `cpu_dispatch_ctx` at most ONCE lazily for non-fused items. */
     for (uint32_t k = 0U; k < count; ++k) {
+        if (!validate_submit_item(&items[k])) {
+            return VELRI_ERR_INVALID;
+        }
         velri_status vst = validate_submit_item_step(dev, &items[k], nullptr);
         if (vst != VELRI_OK) {
             return vst;

@@ -1881,11 +1881,27 @@ static const velri_backend_vtable g_audit_pack_vt = {
 
 typedef struct {
     const void *reject_ptr;
+    size_t reject_bytes;
+    atomic_bool reject_all;
+    atomic_bool fail_shared_alloc;
     atomic_uint import_calls;
+    atomic_uint shared_alloc_calls;
+    atomic_uint free_calls;
     atomic_bool saw_promoted_import;
 } audit_uva_ctrl;
 
 static audit_uva_ctrl g_auva_ctrl;
+
+static void auva_reset_ctrl(void) {
+    g_auva_ctrl.reject_ptr = nullptr;
+    g_auva_ctrl.reject_bytes = 0U;
+    atomic_store(&g_auva_ctrl.reject_all, false);
+    atomic_store(&g_auva_ctrl.fail_shared_alloc, false);
+    atomic_store(&g_auva_ctrl.import_calls, 0U);
+    atomic_store(&g_auva_ctrl.shared_alloc_calls, 0U);
+    atomic_store(&g_auva_ctrl.free_calls, 0U);
+    atomic_store(&g_auva_ctrl.saw_promoted_import, false);
+}
 
 static velri_status auva_caps(const velri_backend_device *dev, velri_device_caps *out) {
     (void)dev;
@@ -1895,29 +1911,75 @@ static velri_status auva_caps(const velri_backend_device *dev, velri_device_caps
     out->is_host_memory = false;
     out->is_uma = false;
     out->min_align_bytes = 64U;
-    out->supports_direct_host_access = false;
+    out->supports_direct_host_access = true;
     out->supports_host_ptr_import = true;
     out->host_ptr_import_align = 4096U;
     out->supports_async_transfer = true;
     return VELRI_OK;
 }
+static velri_status auva_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                               velri_arena_kind arena, void **out) {
+    (void)dev;
+    (void)arena;
+    size_t a = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + a - 1U) & ~(a - 1U)) : a;
+    void *p = velri_os_aligned_alloc(a, sz);
+    if (!p) return VELRI_ERR_NOMEM;
+    memset(p, 0, sz);
+    *out = p;
+    return VELRI_OK;
+}
+static void auva_free(velri_backend_device *dev, void *h) {
+    (void)dev;
+    if (h) {
+        atomic_fetch_add(&g_auva_ctrl.free_calls, 1U);
+        velri_os_aligned_free(h);
+    }
+}
+static velri_status auva_query(const velri_backend_device *dev, const velri_resolved_op *op) {
+    (void)dev;
+    if (!op) return VELRI_ERR_UNSUPPORTED;
+    if (op->kind == VELRI_OP_LINEAR && op->inputs[0].dtype == VELRI_DTYPE_F32) return VELRI_OK;
+    if (op->kind == VELRI_OP_VEC_AXPBY && op->inputs[0].dtype == VELRI_DTYPE_F32) return VELRI_OK;
+    return VELRI_ERR_UNSUPPORTED;
+}
 static velri_status auva_import_host_ptr(velri_backend_device *dev, const void *host_ptr,
                                          size_t bytes, bool read_only, void **out_handle,
                                          size_t *out_base_offset) {
     (void)dev;
-    (void)bytes;
     (void)read_only;
     atomic_fetch_add(&g_auva_ctrl.import_calls, 1U);
-    if (host_ptr == g_auva_ctrl.reject_ptr) {
+    if (atomic_load(&g_auva_ctrl.reject_all) || host_ptr == g_auva_ctrl.reject_ptr ||
+        (g_auva_ctrl.reject_bytes != 0U && bytes == g_auva_ctrl.reject_bytes)) {
         *out_handle = nullptr;
         *out_base_offset = 0U;
         return VELRI_ERR_UNSUPPORTED;
     }
-    atomic_store(&g_auva_ctrl.saw_promoted_import, true);
+    if (g_auva_ctrl.reject_ptr != nullptr) {
+        atomic_store(&g_auva_ctrl.saw_promoted_import, true);
+    }
     void *h = velri_os_aligned_alloc(64U, 64U);
     if (!h) return VELRI_ERR_NOMEM;
     *out_handle = h;
     *out_base_offset = 0U;
+    return VELRI_OK;
+}
+static velri_status auva_alloc_shared_host(velri_backend_device *dev, size_t bytes, size_t align,
+                                           void **out_handle, void **out_host_ptr) {
+    (void)dev;
+    atomic_fetch_add(&g_auva_ctrl.shared_alloc_calls, 1U);
+    if (atomic_load(&g_auva_ctrl.fail_shared_alloc)) {
+        *out_handle = nullptr;
+        *out_host_ptr = nullptr;
+        return VELRI_ERR_NOMEM;
+    }
+    size_t a = align < 64U ? 64U : align;
+    size_t sz = bytes ? ((bytes + a - 1U) & ~(a - 1U)) : a;
+    void *h = velri_os_aligned_alloc(a, sz);
+    if (!h) return VELRI_ERR_NOMEM;
+    memset(h, 0, sz);
+    *out_handle = h;
+    *out_host_ptr = h;
     return VELRI_OK;
 }
 static velri_status auva_copy_uva_async(velri_backend_device *dev, const velri_buffer_binding *dst,
@@ -1949,12 +2011,13 @@ static const velri_backend_vtable g_audit_uva_acc_vt = {
     .open_device = af_open,
     .query_caps = auva_caps,
     .close_device = af_close,
-    .alloc = ap_alloc,
-    .free = ap_free,
+    .alloc = auva_alloc,
+    .free = auva_free,
     .copy_to_ram = ap_to_ram,
     .copy_from_ram = ap_from_ram,
-    .query_operation = ap_query,
+    .query_operation = auva_query,
     .submit = ap_submit,
+    .alloc_shared_host = auva_alloc_shared_host,
     .import_host_ptr = auva_import_host_ptr,
     .copy_uva_to_device_async = auva_copy_uva_async,
     .apply_program_options = auva_apply_program_options,
@@ -2540,34 +2603,49 @@ static void test_core_audit_regressions(void) {
               "rejected v3 backend must not register any devices");
     }
 
-    /* 13. (R2-C4) UVA promotion copies unpacked weights on import failure, but skips packed ones. */
+    /* 13. (R2-C4 & R3-C1) UVA host-weight promotion, packed-weight UVA exclusivity, and
+     *     shared-weight UVA mask/import atomicity on failed peer prepare. */
     {
         CHECK_OK(velri_context_register_backend(ctx, &g_audit_uva_acc_vt), "reg audit_uva_acc");
         velri_device_id uva_acc = 0U;
         CHECK_OK(velri_context_find_device(ctx, "audit_uva_acc", 0U, &uva_acc), "find uva_acc");
 
         float orig_w[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4};
+        float orig_b[4] = {0.25f, 0.5f, 0.75f, 1.0f};
 
-        /* Control: unpacked host weight with failing direct import DOES promote once. */
+        /* R2-C4 reachable invariant: even when VELRI_PLAN_PACK_WEIGHTS is requested, an
+         * accelerator consumer disables weight packing so the weight remains raw-layout and
+         * promotes once to a page-aligned RW host buffer on direct import failure (never
+         * duplicating packed + unpacked RAM). */
         velri_graph *g_unpacked = nullptr;
         CHECK_OK(velri_graph_create(&g_unpacked), "r2c4 g_unpacked");
-        velri_storage_id ux = add_f32_storage(g_unpacked, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id ux = add_f32_storage(g_unpacked, VELRI_STORAGE_INPUT, 4U, pack_dev);
         velri_storage_id uw = add_f32_storage(g_unpacked, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
-        velri_storage_id uy = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
-        velri_op_desc uop = {
+        velri_storage_id uy_cpu = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_storage_id uy_acc = add_f32_storage(g_unpacked, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc uop_cpu = {
             .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
             .inputs = {add_2d_view(g_unpacked, ux, 1U, 4U), add_2d_view(g_unpacked, uw, 4U, 4U)},
-            .outputs = {add_2d_view(g_unpacked, uy, 1U, 4U)},
+            .outputs = {add_2d_view(g_unpacked, uy_cpu, 1U, 4U)},
             .attr.linear.desc = velri_desc_f32(),
         };
-        CHECK_OK(velri_graph_add_op(g_unpacked, &uop, uva_acc, nullptr), "r2c4 unpacked op");
+        velri_op_desc uop_acc = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_unpacked, ux, 1U, 4U), add_2d_view(g_unpacked, uw, 4U, 4U)},
+            .outputs = {add_2d_view(g_unpacked, uy_acc, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_unpacked, &uop_cpu, pack_dev, nullptr), "r2c4 cpu op");
+        CHECK_OK(velri_graph_add_op(g_unpacked, &uop_acc, uva_acc, nullptr), "r2c4 acc op");
         velri_plan *p_unpacked = nullptr;
-        CHECK_OK(velri_plan_prepare(ctx, g_unpacked, nullptr, &p_unpacked), "r2c4 p_unpacked");
-        CHECK(!velri_plan_weight_is_packed(p_unpacked, uw), "r2c4 control weight is unpacked");
+        CHECK_OK(velri_plan_prepare_ex(ctx, g_unpacked, nullptr, VELRI_PLAN_PACK_WEIGHTS,
+                                       &p_unpacked),
+                 "r2c4 p_unpacked");
+        CHECK(!velri_plan_weight_is_packed(p_unpacked, uw),
+              "r2c4 accelerator consumer disables weight packing");
 
+        auva_reset_ctrl();
         g_auva_ctrl.reject_ptr = orig_w;
-        atomic_store(&g_auva_ctrl.import_calls, 0U);
-        atomic_store(&g_auva_ctrl.saw_promoted_import, false);
         CHECK_OK(velri_plan_bind_weight_host(p_unpacked, uw, orig_w, sizeof(orig_w)),
                  "r2c4 bind unpacked");
         CHECK(atomic_load(&g_auva_ctrl.import_calls) == 2U,
@@ -2581,57 +2659,208 @@ static void test_core_audit_regressions(void) {
         velri_plan_destroy(p_unpacked);
         velri_graph_destroy(g_unpacked);
 
-        /* Regression: host-packed weight with failing direct import MUST skip promotion copy. */
-        velri_graph *g_pack = nullptr, *g_peer = nullptr;
-        CHECK_OK(velri_graph_create(&g_pack), "r2c4 g_pack");
-        CHECK_OK(velri_graph_create(&g_peer), "r2c4 g_peer");
+        /* R3-C1 regression: bound packed CPU owner + failing direct-host accelerator peer MUST
+         * return VELRI_ERR_INVALID without leaking UVA/DMA masks or imports onto the owner,
+         * and the owner must remain bindable even if the accelerator cannot import/alloc. */
+        velri_graph *g_pack = nullptr, *g_peer_uva = nullptr, *g_peer_dma = nullptr,
+                    *g_peer_ok = nullptr;
+        CHECK_OK(velri_graph_create(&g_pack), "r3c1 g_pack");
         velri_storage_id px = add_f32_storage(g_pack, VELRI_STORAGE_INPUT, 4U, pack_dev);
         velri_storage_id pw = add_f32_storage(g_pack, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id pb = add_f32_storage(g_pack, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
         velri_storage_id py = add_f32_storage(g_pack, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
         velri_op_desc pop = {
-            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
-            .inputs = {add_2d_view(g_pack, px, 1U, 4U), add_2d_view(g_pack, pw, 4U, 4U)},
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_pack, px, 1U, 4U), add_2d_view(g_pack, pw, 4U, 4U),
+                       add_1d_view(g_pack, pb, 4U)},
             .outputs = {add_2d_view(g_pack, py, 1U, 4U)},
             .attr.linear.desc = velri_desc_f32(),
         };
-        CHECK_OK(velri_graph_add_op(g_pack, &pop, pack_dev, nullptr), "r2c4 pack op");
+        CHECK_OK(velri_graph_add_op(g_pack, &pop, pack_dev, nullptr), "r3c1 pack op");
         velri_plan *p_pack = nullptr;
         CHECK_OK(velri_plan_prepare_ex(ctx, g_pack, nullptr, VELRI_PLAN_PACK_WEIGHTS, &p_pack),
-                 "r2c4 p_pack");
-        CHECK(velri_plan_weight_is_packed(p_pack, pw), "r2c4 owner weight is packed");
+                 "r3c1 p_pack");
+        CHECK(velri_plan_weight_is_packed(p_pack, pw), "r3c1 owner matrix weight is packed");
+        CHECK(!velri_plan_weight_is_packed(p_pack, pb), "r3c1 owner bias weight is unpacked");
 
-        velri_storage_id ax = add_f32_storage(g_peer, VELRI_STORAGE_INPUT, 4U, uva_acc);
-        velri_storage_id aw = add_f32_storage(g_peer, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
-        velri_storage_id ay = add_f32_storage(g_peer, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        auva_reset_ctrl();
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pw, orig_w, sizeof(orig_w)),
+                 "r3c1 bind owner packed w");
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pb, orig_b, sizeof(orig_b)),
+                 "r3c1 bind owner unpacked b");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 owner bind triggers zero accelerator UVA imports");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw) &&
+                  !velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 owner weights start non-UVA");
+        CHECK(velri_plan_weight_is_borrowed(p_pack, pb), "r3c1 owner bias starts borrowed");
+
+        /* Direct-host UVA peer (rows=1 -> uva_peer_mask on both aw and ab) fails INVALID. */
+        CHECK_OK(velri_graph_create(&g_peer_uva), "r3c1 g_peer_uva");
+        velri_storage_id ax = add_f32_storage(g_peer_uva, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id aw = add_f32_storage(g_peer_uva, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id ab = add_f32_storage(g_peer_uva, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ay = add_f32_storage(g_peer_uva, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
         velri_op_desc aop = {
-            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
-            .inputs = {add_2d_view(g_peer, ax, 1U, 4U), add_2d_view(g_peer, aw, 4U, 4U)},
-            .outputs = {add_2d_view(g_peer, ay, 1U, 4U)},
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_uva, ax, 1U, 4U), add_2d_view(g_peer_uva, aw, 4U, 4U),
+                       add_1d_view(g_peer_uva, ab, 4U)},
+            .outputs = {add_2d_view(g_peer_uva, ay, 1U, 4U)},
             .attr.linear.desc = velri_desc_f32(),
         };
-        CHECK_OK(velri_graph_add_op(g_peer, &aop, uva_acc, nullptr), "r2c4 peer op");
+        CHECK_OK(velri_graph_add_op(g_peer_uva, &aop, uva_acc, nullptr), "r3c1 peer uva op");
         velri_plan_options share_opt = {.share_weights_from = p_pack};
         velri_plan *p_peer = nullptr;
-        (void)velri_plan_prepare(ctx, g_peer, &share_opt, &p_peer);
-        if (p_peer) {
-            velri_plan_destroy(p_peer);
-        }
+        auva_reset_ctrl();
+        CHECK(velri_plan_prepare(ctx, g_peer_uva, &share_opt, &p_peer) == VELRI_ERR_INVALID,
+              "r3c1 direct-host accelerator peer sharing packed weight must fail INVALID");
+        CHECK(p_peer == nullptr, "r3c1 failed peer plan output is null");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 failed direct-host peer must not import/alloc UVA on owner");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw) &&
+                  !velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 owner UVA import flags unchanged after failed direct-host peer");
+        CHECK(velri_plan_weight_is_borrowed(p_pack, pb),
+              "r3c1 owner bias remains borrowed after failed direct-host peer");
 
-        g_auva_ctrl.reject_ptr = orig_w;
-        atomic_store(&g_auva_ctrl.import_calls, 0U);
-        atomic_store(&g_auva_ctrl.saw_promoted_import, false);
+        /* Streamed DMA-UVA peer (rows=2 -> dma_uva_peer_mask on aw) also fails INVALID cleanly. */
+        CHECK_OK(velri_graph_create(&g_peer_dma), "r3c1 g_peer_dma");
+        velri_storage_id dx = add_f32_storage(g_peer_dma, VELRI_STORAGE_INPUT, 8U, uva_acc);
+        velri_storage_id dw = add_f32_storage(g_peer_dma, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id db = add_f32_storage(g_peer_dma, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id dy = add_f32_storage(g_peer_dma, VELRI_STORAGE_OUTPUT, 8U, uva_acc);
+        velri_op_desc dop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_dma, dx, 2U, 4U), add_2d_view(g_peer_dma, dw, 4U, 4U),
+                       add_1d_view(g_peer_dma, db, 4U)},
+            .outputs = {add_2d_view(g_peer_dma, dy, 2U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_peer_dma, &dop, uva_acc, nullptr), "r3c1 peer dma op");
+        auva_reset_ctrl();
+        CHECK(velri_plan_prepare(ctx, g_peer_dma, &share_opt, &p_peer) == VELRI_ERR_INVALID,
+              "r3c1 DMA-UVA peer sharing packed weight must fail INVALID");
+        CHECK(p_peer == nullptr, "r3c1 failed DMA peer plan output is null");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 failed DMA peer must not import/alloc UVA on owner");
+
+        /* Rebind owner while accelerator rejects all UVA attaches: proves no mask leaked. */
+        auva_reset_ctrl();
+        atomic_store(&g_auva_ctrl.reject_all, true);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
         CHECK_OK(velri_plan_bind_weight_host(p_pack, pw, orig_w, sizeof(orig_w)),
-                 "r2c4 bind packed");
-        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 1U,
-              "r2c4 packed weight attempts direct import once and never retries promotion");
-        CHECK(!atomic_load(&g_auva_ctrl.saw_promoted_import),
-              "r2c4 packed weight must not allocate/copy promoted host buffer");
-        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw),
-              "r2c4 packed weight stays non-UVA after failed direct import");
+                 "r3c1 owner packed weight still binds after failed peers");
+        CHECK_OK(velri_plan_bind_weight_host(p_pack, pb, orig_b, sizeof(orig_b)),
+                 "r3c1 owner bias weight still binds after failed peers");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 owner rebind touches zero accelerator UVA hooks (masks unchanged)");
 
+        /* Valid peer sharing p_pack: packed pw stays on pack_dev; unpacked pb attaches UVA. */
+        CHECK_OK(velri_graph_create(&g_peer_ok), "r3c1 g_peer_ok");
+        velri_storage_id ox = add_f32_storage(g_peer_ok, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id ow = add_f32_storage(g_peer_ok, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id ob = add_f32_storage(g_peer_ok, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ot = add_f32_storage(g_peer_ok, VELRI_STORAGE_SCRATCH, 4U, pack_dev);
+        velri_storage_id oy = add_f32_storage(g_peer_ok, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc olin = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_peer_ok, ox, 1U, 4U), add_2d_view(g_peer_ok, ow, 4U, 4U)},
+            .outputs = {add_2d_view(g_peer_ok, ot, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        velri_op_desc oadd = {
+            .kind = VELRI_OP_VEC_AXPBY, .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {add_1d_view(g_peer_ok, ot, 4U), add_1d_view(g_peer_ok, ob, 4U)},
+            .outputs = {add_1d_view(g_peer_ok, oy, 4U)},
+            .attr.axpby = {.alpha = 1.0f, .beta = 1.0f},
+        };
+        CHECK_OK(velri_graph_add_op(g_peer_ok, &olin, pack_dev, nullptr), "r3c1 ok lin");
+        CHECK_OK(velri_graph_add_op(g_peer_ok, &oadd, uva_acc, nullptr), "r3c1 ok add");
+        auva_reset_ctrl();
+        CHECK_OK(velri_plan_prepare(ctx, g_peer_ok, &share_opt, &p_peer), "r3c1 valid mixed peer");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 1U,
+              "r3c1 valid mixed peer imports only the unpacked accelerator-consumed weight");
+        CHECK(!velri_plan_weight_is_uva_imported(p_pack, pw),
+              "r3c1 packed weight remains non-UVA under valid mixed peer");
+        CHECK(velri_plan_weight_is_uva_imported(p_pack, pb),
+              "r3c1 unpacked weight gains UVA import under valid mixed peer");
+        velri_plan_destroy(p_peer);
         velri_plan_destroy(p_pack);
-        velri_graph_destroy(g_peer);
+        velri_graph_destroy(g_peer_ok);
+        velri_graph_destroy(g_peer_dma);
+        velri_graph_destroy(g_peer_uva);
         velri_graph_destroy(g_pack);
+
+        /* R3-C1 rollback: partial UVA attach failure across shared weights rolls back handles,
+         * promoted host copy, host_ptr, and leaves owner masks unchanged. */
+        velri_graph *g_rb_own = nullptr, *g_rb_peer = nullptr;
+        CHECK_OK(velri_graph_create(&g_rb_own), "r3c1 g_rb_own");
+        velri_storage_id rx = add_f32_storage(g_rb_own, VELRI_STORAGE_INPUT, 4U, pack_dev);
+        velri_storage_id rw = add_f32_storage(g_rb_own, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id rb = add_f32_storage(g_rb_own, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id ry = add_f32_storage(g_rb_own, VELRI_STORAGE_OUTPUT, 4U, pack_dev);
+        velri_op_desc rop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_rb_own, rx, 1U, 4U), add_2d_view(g_rb_own, rw, 4U, 4U),
+                       add_1d_view(g_rb_own, rb, 4U)},
+            .outputs = {add_2d_view(g_rb_own, ry, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_rb_own, &rop, pack_dev, nullptr), "r3c1 rb own op");
+        velri_plan *p_rb_own = nullptr;
+        CHECK_OK(velri_plan_prepare(ctx, g_rb_own, nullptr, &p_rb_own), "r3c1 p_rb_own");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rw, orig_w, sizeof(orig_w)), "r3c1 bind rw");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rb, orig_b, sizeof(orig_b)), "r3c1 bind rb");
+
+        CHECK_OK(velri_graph_create(&g_rb_peer), "r3c1 g_rb_peer");
+        velri_storage_id rpx = add_f32_storage(g_rb_peer, VELRI_STORAGE_INPUT, 4U, uva_acc);
+        velri_storage_id rpw = add_f32_storage(g_rb_peer, VELRI_STORAGE_WEIGHT, 16U, pack_dev);
+        velri_storage_id rpb = add_f32_storage(g_rb_peer, VELRI_STORAGE_WEIGHT, 4U, pack_dev);
+        velri_storage_id rpy = add_f32_storage(g_rb_peer, VELRI_STORAGE_OUTPUT, 4U, uva_acc);
+        velri_op_desc rpop = {
+            .kind = VELRI_OP_LINEAR, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_2d_view(g_rb_peer, rpx, 1U, 4U), add_2d_view(g_rb_peer, rpw, 4U, 4U),
+                       add_1d_view(g_rb_peer, rpb, 4U)},
+            .outputs = {add_2d_view(g_rb_peer, rpy, 1U, 4U)},
+            .attr.linear.desc = velri_desc_f32(),
+        };
+        CHECK_OK(velri_graph_add_op(g_rb_peer, &rpop, uva_acc, nullptr), "r3c1 rb peer op");
+
+        /* rw promotes & imports OK; rb fails both import and alloc_shared_host -> NOMEM. */
+        auva_reset_ctrl();
+        g_auva_ctrl.reject_ptr = orig_w;
+        g_auva_ctrl.reject_bytes = sizeof(orig_b);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
+        velri_plan_options rb_share = {.share_weights_from = p_rb_own};
+        velri_plan *p_rb_peer = nullptr;
+        CHECK(velri_plan_prepare(ctx, g_rb_peer, &rb_share, &p_rb_peer) == VELRI_ERR_NOMEM,
+              "r3c1 partial UVA attach failure returns NOMEM");
+        CHECK(p_rb_peer == nullptr, "r3c1 failed rollback peer plan is null");
+        CHECK(atomic_load(&g_auva_ctrl.free_calls) == 1U,
+              "r3c1 rollback frees the UVA handle attached to rw before rb failed");
+        CHECK(!velri_plan_weight_is_uva_imported(p_rb_own, rw) &&
+                  !velri_plan_weight_is_uva_imported(p_rb_own, rb),
+              "r3c1 rollback leaves owner weights non-UVA");
+        CHECK(velri_plan_weight_is_borrowed(p_rb_own, rw),
+              "r3c1 rollback frees promoted host copy and restores borrowed host_ptr on rw");
+
+        auva_reset_ctrl();
+        atomic_store(&g_auva_ctrl.reject_all, true);
+        atomic_store(&g_auva_ctrl.fail_shared_alloc, true);
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rw, orig_w, sizeof(orig_w)),
+                 "r3c1 rw rebinds after partial UVA rollback");
+        CHECK_OK(velri_plan_bind_weight_host(p_rb_own, rb, orig_b, sizeof(orig_b)),
+                 "r3c1 rb rebinds after partial UVA rollback");
+        CHECK(atomic_load(&g_auva_ctrl.import_calls) == 0U &&
+                  atomic_load(&g_auva_ctrl.shared_alloc_calls) == 0U,
+              "r3c1 rollback left zero UVA mask bits on owner");
+        velri_plan_destroy(p_rb_own);
+        velri_graph_destroy(g_rb_peer);
+        velri_graph_destroy(g_rb_own);
 
         /* (R2-C5) velri_context_device_caps_with_options filters options by backend name. */
         velri_backend_option mix_opts[3] = {

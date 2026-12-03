@@ -123,6 +123,9 @@ velri_status velri_plan_prepare_ex(velri_context *ctx, const velri_graph *graph,
     if (st == VELRI_OK) {
         st = velri_plan_build_hot_tables(plan);
     }
+    if (st == VELRI_OK && share_owner != nullptr) {
+        st = velri_plan_propagate_shared_weight_uva(plan, share_owner);
+    }
     if (st != VELRI_OK) {
         velri_plan_release(plan);
         return st;
