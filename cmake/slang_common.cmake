@@ -1,9 +1,6 @@
 # Shared Khronos Slang AOT build helpers and portable math dependencies.
-# Only invokes `find_program(slangc)` when a selected backend brick or SPIR-V plugin requests Slang AOT
+# Only invokes `find_program(slangc)` when a selected backend brick requests Slang AOT
 # (so `-DVELRI_BACKENDS=""` builds zero-backend core without requiring `slangc`).
-
-set(VELRI_EMBED_SPV_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/embed_spv.cmake")
-set(VELRI_SPIRV_SLANGC_FLAGS -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3)
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/math/slang")
     get_filename_component(VELRI_SLANG_MATH_DIR "${CMAKE_CURRENT_LIST_DIR}/../src/math/slang" ABSOLUTE)
@@ -29,11 +26,5 @@ macro(velri_require_slangc)
     endif()
     if(DEFINED VELRI_SLANG_GEN_DIR AND VELRI_SLANG_GEN_DIR)
         file(MAKE_DIRECTORY "${VELRI_SLANG_GEN_DIR}")
-    endif()
-endmacro()
-
-macro(velri_find_spirv_val)
-    if(NOT VELRI_SPIRV_VAL)
-        find_program(VELRI_SPIRV_VAL NAMES spirv-val NO_CMAKE_FIND_ROOT_PATH)
     endif()
 endmacro()

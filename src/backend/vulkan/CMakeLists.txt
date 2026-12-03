@@ -8,6 +8,20 @@ file(MAKE_DIRECTORY "${_vk_gen}")
 
 velri_require_slangc()
 
+set(VELRI_EMBED_SPV_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spv.cmake")
+set(VELRI_SPIRV_SLANGC_FLAGS -target spirv -profile spirv_1_6 -Wno-41012 -fvk-use-c-layout -O3)
+
+macro(velri_find_spirv_val)
+    if(NOT VELRI_SPIRV_VAL)
+        find_program(VELRI_SPIRV_VAL NAMES spirv-val NO_CMAKE_FIND_ROOT_PATH)
+    endif()
+endmacro()
+
+if(NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(VELRI_EMBED_SPV_SCRIPT "${VELRI_EMBED_SPV_SCRIPT}" PARENT_SCOPE)
+    set(VELRI_SPIRV_SLANGC_FLAGS "${VELRI_SPIRV_SLANGC_FLAGS}" PARENT_SCOPE)
+endif()
+
 find_path(VELRI_VULKAN_INCLUDE_DIR vulkan/vulkan.h
     HINTS "$ENV{HOME}/.local/opt/vulkan-headers/include" "$ENV{VULKAN_SDK}/Include"
           /usr/include /usr/local/include)
@@ -270,7 +284,6 @@ velri_vk_pipe_f16kv_pair(W8_FAST_QKV    "${_vk_kernels}/fused/w8_fast_decode.sla
     "VK_CAP_F16_I8 | VK_CAP_INT_DOT" "VK_CAP_F16_I8 | VK_CAP_INT_DOT | VK_CAP_F16_KV")
 velri_vk_pipe_f16kv_pair(W8_FAST_SDPA_GQA2  "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_sdpa_gqa2  "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe_f16kv_pair(W8_FAST_SDPA_SHORT "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_sdpa_short "VK_CAP_NONE" "VK_CAP_F16_KV")
-velri_vk_pipe_f16kv_pair(W8_FAST_SDPA       "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_sdpa       "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(W8_FAST_SDPA_REDUCE_F32   "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_sdpa_reduce_f32   "VK_CAP_NONE")
 velri_vk_pipe(W8_FAST_GEMV_RES_S        "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_gemv_res_s        "VK_CAP_F16_I8 | VK_CAP_INT_DOT")
 velri_vk_pipe(W8_FAST_GEMV_RES          "${_vk_kernels}/fused/w8_fast_decode.slang" w8_fast_gemv_res          "VK_CAP_F16_I8 | VK_CAP_INT_DOT")
@@ -350,6 +363,7 @@ function(velri_backend_vulkan_register_targets)
         velri_strict_target(test_vulkan_splitkv)
         target_link_libraries(test_vulkan_splitkv PRIVATE velri)
         add_test(NAME vulkan_splitkv COMMAND test_vulkan_splitkv)
+        set_tests_properties(vulkan_splitkv PROPERTIES SKIP_RETURN_CODE 77)
     endif()
     if(VELRI_BUILD_BENCHMARKS)
         add_executable(bench_vulkan "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_vulkan.c"

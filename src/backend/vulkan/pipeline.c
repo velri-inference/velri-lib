@@ -463,33 +463,9 @@ void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_r
     };
 }
 
-void velri_vk_init_fast_w8_splitkv_policy(const velri_backend_device *dev, uint32_t n_heads,
-                                          uint32_t n_kv_heads, uint32_t head_dim,
-                                          bool use_gqa2_4slice, vk_splitkv_policy *out) {
-    /* 2-key unrolled GQA-2 4-slice (1 direct dispatch) <= 1024; 2-key GQA-2 Split-KV > 1024. */
-    const uint32_t min_len = use_gqa2_4slice ? 1025U : 257U;
-    const uint32_t split_lim = use_gqa2_4slice ? 16U : 32U;
-    const uint32_t group_heads = use_gqa2_4slice ? 2U : 1U;
-    uint32_t max_cap = 1U, part_stride = 0U;
-    size_t max_bytes = 0U;
-    splitkv_cap_for_budget(n_heads, head_dim, split_lim, (size_t)VK_SPLITK_MAX_BYTES, &max_cap,
-                           &part_stride, &max_bytes);
-    *out = (vk_splitkv_policy){
-        .n_heads = n_heads,
-        .n_kv_heads = n_kv_heads,
-        .d_v = head_dim,
-        .min_len = min_len,
-        .split_limit = split_lim,
-        .group_heads = group_heads,
-        .target_wgs = dev->target_wgs,
-        .keys_per_split = 64U,
-        .max_splits_cap = max_cap,
-        .part_stride = part_stride,
-        .max_bytes = max_bytes,
-    };
-}
-
-/* Canonical Split-KV split-count selector — must stay identical to `vk_sdpa_indirect_setup`. */
+/* Canonical Split-KV split-count selector — must stay identical to `vk_sdpa_indirect_setup`.
+ * `target_wgs` already scales 2x/4x/8x for higher `split_limit` (grouped F16KV), so divide by
+ * `n_heads` rather than `n_groups` to avoid 4x oversplitting on wide GQA-4 models. */
 uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
     if (!p || p->n_heads == 0U || p->d_v == 0U || p->max_splits_cap < 2U || eff_kv < p->min_len) {
         return 1U;
@@ -502,9 +478,7 @@ uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
         if (eff_kv >= 4096U) target_wgs *= 2U;
         else lim = 32U;
     }
-    uint32_t g_est = p->group_heads > 0U ? p->group_heads : 1U;
-    uint32_t n_groups = (p->n_heads >= g_est) ? (p->n_heads / g_est) : 1U;
-    uint32_t cand = velri_div_ceil_u32(target_wgs, n_groups);
+    uint32_t cand = velri_div_ceil_u32(target_wgs, p->n_heads);
     uint32_t kps = p->keys_per_split > 0U ? p->keys_per_split : 1U;
     uint32_t by_len = eff_kv / kps;
     if (cand > by_len) cand = by_len;
@@ -1072,6 +1046,7 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
     if (!vk_attn_is_wide(reg->raw.attr.sdpa.head_dim_k, velri_region_sdpa_dv(reg))) {
         out_ids[n++] = f16 ? PIPE_ATTENTION_PAGED_F16KV : PIPE_ATTENTION_PAGED_F32;
     }
+    out_ids[n++] = PIPE_ARGMAX_F32;
     if (velri_vk_splitkv_limit(dev, reg) == 64U) {
         out_ids[n++] = PIPE_ATTENTION_GROUPED_F16KV;
     }
@@ -1080,7 +1055,6 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
         out_ids[n++] = f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32;
         out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_GQA2_F16KV : PIPE_W8_FAST_SDPA_GQA2_F32;
         out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_SHORT_F16KV : PIPE_W8_FAST_SDPA_SHORT_F32;
-        out_ids[n++] = f16 ? PIPE_W8_FAST_SDPA_F16KV : PIPE_W8_FAST_SDPA_F32;
         out_ids[n++] = PIPE_W8_FAST_SDPA_REDUCE_F32;
         if (dev->subgroup_size == 32U) {
             out_ids[n++] = f16 ? PIPE_RMS_QKV_F16KV : PIPE_RMS_QKV_F32;

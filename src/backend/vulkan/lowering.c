@@ -1033,7 +1033,22 @@ void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
     }
 }
 
-/* ---- Whole-Model W8A8 Pre-Norm Decode Fusion Matcher (Used by capture.c) ---- */
+/* ---- Whole-Model W8A8 Pre-Norm Decode Batch Fusion (Matched & Emitted in lowering.c) ---- */
+
+static inline uint32_t fast_w8_sm_balanced_gx(const velri_backend_device *dev, uint32_t raw_gx,
+                                              uint32_t cap) {
+    if (dev->sm_count > 0U) {
+        uint32_t a = velri_div_ceil_u32(raw_gx, dev->sm_count) * dev->sm_count;
+        if (a <= cap && a <= raw_gx + raw_gx / 2U) raw_gx = a;
+    }
+    return velri_vk_clamp_gx(dev, raw_gx);
+}
+
+static inline size_t fast_w8_align256(size_t v) { return (v + 255U) & ~(size_t)255U; }
+
+static inline size_t fast_w8_ep_stride(void) {
+    return (sizeof(vk_fast_qkv_ep_slab) + 15U) & ~(size_t)15U;
+}
 
 static inline bool fast_w8_bda_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) {
     if (a == 0ULL || b == 0ULL || a_bytes == 0ULL || b_bytes == 0ULL) {
@@ -1294,6 +1309,13 @@ bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
                           (reg->raw.attr.sdpa.ring_kv ? 2U : 0U);
         ld.max_ctx = aa.max_ctx;
         ld.attn_scale = aa.scale;
+        /* Derive per-layer Split-KV policy from the single canonical selector. */
+        velri_vk_init_splitkv_policy(dev, reg, qr_y | kc | vc, (size_t)VK_SPLITK_MAX_BYTES, true,
+                                     &ld.splitkv_pol);
+        uint32_t eff_max_kv =
+            (ld.sliding_window > 0U && ld.sliding_window < ld.max_ctx) ? ld.sliding_window
+                                                                       : ld.max_ctx;
+        ld.max_splits = velri_vk_choose_split_kv(&ld.splitkv_pol, eff_max_kv);
 
         if (n_layers == 0U) {
             md.q_dim = qm;
@@ -1499,10 +1521,465 @@ bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
         return false;
     }
 
+    const uint32_t gqa_group = md.n_heads / md.n_kv_heads;
+    const bool use_gqa2_4slice =
+        (gqa_group >= 2U && (gqa_group & 1U) == 0U && (md.head_dim == 64U || md.head_dim == 128U));
+    const bool use_private_x = elided_slice || x_aliases;
+
+    uint32_t long_kv_min = UINT32_MAX;
+    size_t max_skv_bytes = 0U;
+    bool any_split_sdpa = false;
+    bool need_grouped_pipe = false;
+    bool need_splitkv_pipe = false;
+    for (uint32_t L = 0U; L < n_layers; ++L) {
+        if (ld_arr[L].max_splits >= 2U) {
+            size_t lbytes = 0U;
+            if (velri_vk_splitkv_layout(ld_arr[L].max_splits, ld_arr[L].splitkv_pol.n_heads,
+                                        ld_arr[L].splitkv_pol.d_v, nullptr, &lbytes)) {
+                any_split_sdpa = true;
+                if (lbytes > max_skv_bytes) max_skv_bytes = lbytes;
+                if (ld_arr[L].splitkv_pol.min_len < long_kv_min) {
+                    long_kv_min = ld_arr[L].splitkv_pol.min_len;
+                }
+                if (ld_arr[L].splitkv_pol.group_heads > 1U) need_grouped_pipe = true;
+                else need_splitkv_pipe = true;
+            }
+        }
+    }
+    if (!any_split_sdpa) {
+        long_kv_min = 0U;
+    }
+
+    const int qkv_pid = kv_is_f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32;
+    const int short_pid = use_gqa2_4slice
+                              ? (kv_is_f16 ? PIPE_W8_FAST_SDPA_GQA2_F16KV : PIPE_W8_FAST_SDPA_GQA2_F32)
+                              : (kv_is_f16 ? PIPE_W8_FAST_SDPA_SHORT_F16KV : PIPE_W8_FAST_SDPA_SHORT_F32);
+    const int split_pid = kv_is_f16 ? PIPE_ATTENTION_SPLITKV_F16KV : PIPE_ATTENTION_SPLITKV_F32;
+    if (!velri_vk_load_pipe(dev, PIPE_W8_FAST_EMBED) ||
+        !velri_vk_load_pipe(dev, PIPE_W8_FAST_PREMETA_RMS_QUANT) ||
+        !velri_vk_load_pipe(dev, qkv_pid) || !velri_vk_load_pipe(dev, short_pid) ||
+        !velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES_S) ||
+        !velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES) ||
+        !velri_vk_load_pipe(dev, PIPE_W8_FAST_GATED) ||
+        ((md.model_flags & 1U) != 0U && !velri_vk_load_pipe(dev, PIPE_GEMV_W8A8)) ||
+        (any_split_sdpa && (!velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP) ||
+                            !velri_vk_load_pipe(dev, PIPE_W8_FAST_SDPA_REDUCE_F32) ||
+                            (need_grouped_pipe &&
+                             !velri_vk_load_pipe(dev, PIPE_ATTENTION_GROUPED_F16KV)) ||
+                            (need_splitkv_pipe && !velri_vk_load_pipe(dev, split_pid))))) {
+        free(ld_arr);
+        return false;
+    }
+
+    /* SM-balanced grid sizing: rounds up to exact sm_count multiples to avoid wave-tail stragglers. */
+    const uint32_t q_pairs = md.q_dim / 2U;
+    const uint32_t kv_pairs = md.kv_dim / 2U;
+    const uint32_t total_qkv_pairs = q_pairs + 2U * kv_pairs;
+    const uint32_t qkv_gx =
+        fast_w8_sm_balanced_gx(dev, velri_div_ceil_u32(total_qkv_pairs, 8U), total_qkv_pairs);
+    const uint32_t o_gx = fast_w8_sm_balanced_gx(dev, velri_div_ceil_u32(md.dim, 16U), md.dim);
+    const uint32_t d_gx = o_gx;
+    const uint32_t g_gx = fast_w8_sm_balanced_gx(dev, velri_div_ceil_u32(md.ff, 8U), md.ff);
+    const uint32_t lm_gx =
+        (md.model_flags & 1U) ? velri_vk_clamp_gx(dev, velri_div_ceil_u32(md.vocab_size, 8U)) : 0U;
+
+    const uint32_t fast_red_slices =
+        (md.head_dim >= 32U && (md.head_dim % 32U) == 0U) ? (md.head_dim / 32U) : 1U;
+    uint32_t max_meta_wgs = md.n_heads * (fast_red_slices > 2U ? fast_red_slices : 2U);
+    if (o_gx > max_meta_wgs) max_meta_wgs = o_gx;
+    if (g_gx > max_meta_wgs) max_meta_wgs = g_gx;
+    if (d_gx > max_meta_wgs) max_meta_wgs = d_gx;
+    if (max_meta_wgs < 1U) max_meta_wgs = 1U;
+    const size_t meta_slot_bytes = fast_w8_align256((size_t)max_meta_wgs * 8U);
+    const size_t xi8_bytes = fast_w8_align256((size_t)md.dim);
+    const size_t x_work_bytes = use_private_x ? fast_w8_align256((size_t)md.dim * sizeof(float)) : 0U;
+
     out->md = md;
     out->layers = ld_arr;
     out->n_layers = n_layers;
+    out->qkv_gx = qkv_gx;
+    out->o_gx = o_gx;
+    out->d_gx = d_gx;
+    out->g_gx = g_gx;
+    out->lm_gx = lm_gx;
+    out->meta_slot_bytes = meta_slot_bytes;
+    out->xi8_bytes = xi8_bytes;
+    out->fast_buf_bytes = meta_slot_bytes * 2U + xi8_bytes + 256U + x_work_bytes;
+    out->arg_slab_bytes = (size_t)n_layers * fast_w8_ep_stride() + 256U;
+    out->max_skv_bytes = max_skv_bytes;
+    out->long_kv_min = long_kv_min;
     out->kv_is_f16 = kv_is_f16;
-    out->use_private_x = elided_slice || x_aliases;
+    out->use_private_x = use_private_x;
+    out->use_gqa2_4slice = use_gqa2_4slice;
+    out->any_split_sdpa = any_split_sdpa;
     return true;
+}
+
+bool velri_vk_write_fast_w8_ep_slabs(const vk_fast_w8_match *wm, uint64_t step_bda,
+                                     vk_arg_writer *args_w, uint64_t *out_base_bda,
+                                     size_t *out_stride) {
+    const size_t stride = fast_w8_ep_stride();
+    uint64_t base_bda = 0ULL;
+    uint8_t *raw = (uint8_t *)velri_vk_arg_writer_alloc(args_w, (size_t)wm->n_layers * stride,
+                                                        &base_bda);
+    if (!raw) {
+        return false;
+    }
+    for (uint32_t L = 0U; L < wm->n_layers; ++L) {
+        const vk_fast_w8_layer_info *ld = &wm->layers[L];
+        vk_fast_qkv_ep_slab slab = {
+            .q_scale = ld->q_scale, .k_scale = ld->k_scale, .v_scale = ld->v_scale,
+            .q_bias = ld->q_bias, .k_bias = ld->k_bias, .v_bias = ld->v_bias,
+            .q_out = ld->q_buf, .k_cache = ld->k_cache, .v_cache = ld->v_cache,
+            .cos_tbl = ld->cos_tbl, .sin_tbl = ld->sin_tbl, .step = step_bda,
+            .k_head_stride = ld->k_head_stride, .k_row_stride = ld->k_row_stride,
+            .v_head_stride = ld->v_head_stride, .v_row_stride = ld->v_row_stride,
+            .max_ctx = ld->max_ctx, .pad = 0U,
+        };
+        memcpy(raw + (size_t)L * stride, &slab, sizeof(slab));
+    }
+    *out_base_bda = base_bda;
+    *out_stride = stride;
+    return true;
+}
+
+void velri_vk_fill_fast_w8_layer_descs(const vk_fast_w8_match *wm, void *out_descs) {
+    vk_sdpa_layer_desc *desc_map = (vk_sdpa_layer_desc *)out_descs;
+    for (uint32_t L = 0U; L < wm->n_layers; ++L) {
+        const vk_fast_w8_layer_info *ld = &wm->layers[L];
+        const vk_splitkv_policy *pol = &ld->splitkv_pol;
+        const bool split_guaranteed =
+            (ld->max_splits >= 2U && velri_vk_choose_split_kv(pol, wm->long_kv_min) >= 2U);
+        const bool use_sliced_reduce =
+            (split_guaranteed && wm->md.head_dim >= 32U && (wm->md.head_dim % 32U) == 0U);
+        desc_map[L] = (vk_sdpa_layer_desc){
+            .n_heads = pol->n_heads,
+            .n_kv_heads = pol->n_kv_heads,
+            .d_k = wm->md.head_dim,
+            .d_v = pol->d_v,
+            .max_ctx = ld->max_ctx,
+            .sliding_window = ld->sliding_window,
+            .min_len = pol->min_len,
+            .split_limit = pol->split_limit,
+            .group_heads = pol->group_heads,
+            .target_wgs = pol->target_wgs,
+            .keys_per_split = pol->keys_per_split,
+            .max_splits_cap = ld->max_splits,
+            .can_slice_decode = wm->use_gqa2_4slice ? 2U : 1U,
+            .allow_reduce_slice = use_sliced_reduce ? 2U : 0U,
+            .causal = ld->causal_flags,
+            .pad = 0U,
+        };
+    }
+}
+
+static inline void emit_fast_gemv_res(vk_encoded_dispatch *dst, VkPipeline pipe, uint64_t x,
+                                      uint64_t meta_in, uint64_t w, uint64_t w_scale,
+                                      uint64_t bias, uint64_t residual, uint64_t next_norm_w,
+                                      uint64_t meta_out, uint32_t channels, uint32_t k,
+                                      uint32_t meta_count, uint32_t next_norm_flags, uint32_t gx) {
+    vk_fast_gemv_res_direct_args ga = {
+        .x = x, .meta_in = meta_in, .w = w, .w_scale = w_scale, .bias = bias,
+        .residual = residual, .next_norm_w = next_norm_w, .meta_out = meta_out,
+        .channels = channels, .k16 = k / 16U, .stride16 = k / 16U, .meta_count = meta_count,
+        .next_norm_flags = next_norm_flags, .grid_x = gx,
+    };
+    memset(dst, 0, sizeof(*dst));
+    set_dispatch_stage(&dst->stages[0], pipe, &ga, sizeof(ga), gx, 1U, 1U);
+    dst->num_stages = 1U;
+    dst->fused = true;
+}
+
+velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
+                                            const vk_fast_w8_emit_ctx *emit,
+                                            vk_encoded_dispatch *out_enc, uint32_t out_cap,
+                                            uint32_t *out_num_enc) {
+    const vk_fast_w8_match *wm = emit->match;
+    const vk_fast_w8_model_info md = wm->md;
+    const vk_fast_w8_layer_info *ld_arr = wm->layers;
+    const uint32_t n_layers = wm->n_layers;
+    const bool is_long = emit->is_long;
+    const uint32_t need_enc = 1U + 5U * n_layers + ((md.model_flags & 1U) ? 2U : 0U);
+    if (need_enc > out_cap) {
+        return VELRI_ERR_OVERFLOW;
+    }
+
+    VkPipeline pipe_setup = is_long ? velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP) : VK_NULL_HANDLE;
+    VkPipeline pipe_embed = velri_vk_load_pipe(dev, PIPE_W8_FAST_EMBED);
+    VkPipeline pipe_prmsq = velri_vk_load_pipe(dev, PIPE_W8_FAST_PREMETA_RMS_QUANT);
+    VkPipeline pipe_qkv =
+        velri_vk_load_pipe(dev, wm->kv_is_f16 ? PIPE_W8_FAST_QKV_F16KV : PIPE_W8_FAST_QKV_F32);
+    VkPipeline pipe_sdpa_short = velri_vk_load_pipe(
+        dev, wm->use_gqa2_4slice
+                 ? (wm->kv_is_f16 ? PIPE_W8_FAST_SDPA_GQA2_F16KV : PIPE_W8_FAST_SDPA_GQA2_F32)
+                 : (wm->kv_is_f16 ? PIPE_W8_FAST_SDPA_SHORT_F16KV : PIPE_W8_FAST_SDPA_SHORT_F32));
+    VkPipeline pipe_splitkv_std = velri_vk_load_pipe(
+        dev, wm->kv_is_f16 ? PIPE_ATTENTION_SPLITKV_F16KV : PIPE_ATTENTION_SPLITKV_F32);
+    VkPipeline pipe_splitkv_grp = velri_vk_load_pipe(dev, PIPE_ATTENTION_GROUPED_F16KV);
+    VkPipeline pipe_sred =
+        is_long ? velri_vk_load_pipe(dev, PIPE_W8_FAST_SDPA_REDUCE_F32) : VK_NULL_HANDLE;
+    VkPipeline pipe_gemv_s = velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES_S);
+    VkPipeline pipe_gemv = velri_vk_load_pipe(dev, PIPE_W8_FAST_GEMV_RES);
+    VkPipeline pipe_gated = velri_vk_load_pipe(dev, PIPE_W8_FAST_GATED);
+    VkPipeline pipe_lm =
+        (md.model_flags & 1U) ? velri_vk_load_pipe(dev, PIPE_GEMV_W8A8) : VK_NULL_HANDLE;
+    if (!pipe_embed || !pipe_prmsq || !pipe_qkv || !pipe_sdpa_short || !pipe_gemv_s || !pipe_gemv ||
+        !pipe_gated || ((md.model_flags & 1U) && !pipe_lm) ||
+        (is_long && (!pipe_setup || !pipe_sred))) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+
+    const uint32_t q_pairs = md.q_dim / 2U;
+    const uint32_t kv_pairs = md.kv_dim / 2U;
+    const uint32_t gqa_group = md.n_heads / md.n_kv_heads;
+    VkPipeline pipe_o =
+        (md.q_dim <= 4096U && wm->o_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
+    VkPipeline pipe_d =
+        (md.ff <= 4096U && wm->d_gx * 16U >= md.dim) ? pipe_gemv_s : pipe_gemv;
+
+    const uint64_t meta_a = emit->fast_meta_bda;
+    const uint64_t meta_b = meta_a + (uint64_t)wm->meta_slot_bytes;
+    const uint64_t xi8_bda = meta_b + (uint64_t)wm->meta_slot_bytes;
+    const uint64_t xsc_bda = xi8_bda + (uint64_t)wm->xi8_bytes;
+    const uint64_t x_work = wm->use_private_x ? (xsc_bda + 256ULL) : md.x;
+
+    uint32_t n = 0U;
+
+    /* 1. Prologue: concurrent Indirect SDPA setup (long cmd only) + Embed/Meta0. */
+    vk_fast_embed_args ea = {
+        .token_ids = md.token_ids,
+        .embed_w = (md.embed_dtype == 0U && wm->use_private_x) ? md.x : md.embed_w,
+        .next_norm_w = ld_arr[0].in_norm_w,
+        .x_out = x_work,
+        .meta_out = meta_a,
+        .dim4 = md.dim / 4U,
+        .vocab_size = md.vocab_size,
+        .embed_stride = md.embed_stride,
+        .embed_dtype = md.embed_dtype,
+        .norm_flags = ((ld_arr[0].layer_flags & 1U) ? 1U : 0U) |
+                      ((ld_arr[0].layer_flags & 4U) ? 2U : 0U),
+        .embed_scale = md.embed_scale,
+    };
+    memset(&out_enc[n], 0, sizeof(out_enc[n]));
+    if (is_long) {
+        velri_vk_fill_sdpa_indirect_setup_stage(pipe_setup, emit->step_bda, emit->layer_desc_bda,
+                                                emit->indirect_bda, n_layers, false,
+                                                &out_enc[n].stages[0]);
+        set_dispatch_stage(&out_enc[n].stages[1], pipe_embed, &ea, sizeof(ea), 1U, 1U, 1U);
+        out_enc[n].stages[1].no_barrier_before = true;
+        out_enc[n].stages[1].indirect_barrier_after = true;
+        out_enc[n].num_stages = 2U;
+    } else {
+        set_dispatch_stage(&out_enc[n].stages[0], pipe_embed, &ea, sizeof(ea), 1U, 1U, 1U);
+        out_enc[n].num_stages = 1U;
+    }
+    out_enc[n].fused = true;
+    n++;
+
+    uint32_t cur_meta_cnt = 1U;
+    const uint32_t sdpa_meta_cnt = md.n_heads * 2U;
+
+    /* 2. Emit all L pre-norm layers using the unified Split-KV policy and canonical Split-KV kernels. */
+    for (uint32_t L = 0U; L < n_layers; ++L) {
+        const vk_fast_w8_layer_info *ld = &ld_arr[L];
+        const vk_splitkv_policy *pol = &ld->splitkv_pol;
+        const VkDeviceSize ind_off = (VkDeviceSize)L * (VkDeviceSize)VK_SDPA_INDIRECT_ENTRY_BYTES;
+        const uint64_t ind_entry_bda = emit->indirect_bda + (uint64_t)ind_off;
+        const bool layer_split = is_long && ld->max_splits >= 2U;
+
+        /* 2a. Pre-Meta QKV + RoPE + Direct KV-Cache Write. */
+        vk_fast_qkv_direct_args qa = {
+            .x = x_work,
+            .norm_w = ld->in_norm_w,
+            .meta_in = meta_a,
+            .qw = ld->qw,
+            .kw = ld->kw,
+            .vw = ld->vw,
+            .ep = emit->qkv_ep_base_bda + (uint64_t)L * (uint64_t)emit->qkv_ep_stride,
+            .q_pairs = q_pairs,
+            .kv_pairs = kv_pairs,
+            .k16 = md.dim / 16U,
+            .half_dim = md.half_rot_dim,
+            .meta_count = cur_meta_cnt,
+            .flags = ((ld->layer_flags & 1U) ? 1U : 0U) | ((ld->layer_flags & 4U) ? 2U : 0U) |
+                     ((ld->causal_flags & 2U) ? 4U : 0U),
+            .eps = ld->in_eps,
+            .grid_x = wm->qkv_gx,
+        };
+        memset(&out_enc[n], 0, sizeof(out_enc[n]));
+        set_dispatch_stage(&out_enc[n].stages[0], pipe_qkv, &qa, sizeof(qa), wm->qkv_gx, 1U, 1U);
+        out_enc[n].num_stages = 1U;
+        out_enc[n].fused = true;
+        n++;
+
+        /* 2b. Single-dispatch fast SDPA (short) OR canonical Split-KV + pre-meta reduce (long). */
+        vk_fast_sdpa_args s0 = {
+            .q = ld->q_buf,
+            .k_cache = ld->k_cache,
+            .v_cache = ld->v_cache,
+            .out_buf = ld->attn_out,
+            .meta_out = meta_b,
+            .step = emit->step_bda,
+            .n_heads = md.n_heads,
+            .gqa_group = gqa_group,
+            .head_dim = md.head_dim,
+            .k_head_stride = ld->k_head_stride,
+            .k_row_stride = ld->k_row_stride,
+            .v_head_stride = ld->v_head_stride,
+            .v_row_stride = ld->v_row_stride,
+            .max_ctx = ld->max_ctx,
+            .sliding_window = ld->sliding_window,
+            .causal_flags = ld->causal_flags,
+            .scale = ld->attn_scale,
+            .pad = 0U,
+        };
+        memset(&out_enc[n], 0, sizeof(out_enc[n]));
+        out_enc[n].fused = true;
+        uint32_t layer_sdpa_meta_cnt = sdpa_meta_cnt;
+        if (!layer_split) {
+            uint32_t sgx = wm->use_gqa2_4slice ? (md.n_heads / 2U) : md.n_heads;
+            uint32_t sgy = wm->use_gqa2_4slice ? 4U : 2U;
+            set_dispatch_stage(&out_enc[n].stages[0], pipe_sdpa_short, &s0, sizeof(s0), sgx, sgy,
+                               1U);
+            out_enc[n].num_stages = 1U;
+        } else {
+            VkPipeline pipe_skv = (pol->group_heads > 1U) ? pipe_splitkv_grp : pipe_splitkv_std;
+            if (!pipe_skv) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
+            const bool layer_split_guaranteed =
+                (velri_vk_choose_split_kv(pol, wm->long_kv_min) >= 2U);
+            if (layer_split_guaranteed && md.head_dim >= 32U && (md.head_dim % 32U) == 0U) {
+                layer_sdpa_meta_cnt = md.n_heads * (md.head_dim / 32U);
+            }
+            uint32_t ns = 0U;
+            if (!layer_split_guaranteed) {
+                set_indirect_dispatch_stage(
+                    &out_enc[n].stages[ns++], pipe_sdpa_short, &s0, sizeof(s0), emit->indirect_buf,
+                    ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_SINGLE_BYTES);
+            }
+            vk_split_kv_args skv_a = {
+                .q = ld->q_buf,
+                .k_cache = ld->k_cache,
+                .v_cache = ld->v_cache,
+                .partials = emit->splitkv_bda,
+                .step_params = emit->step_bda,
+                .indirect_entry = ind_entry_bda,
+                .n_heads = md.n_heads,
+                .n_kv_heads = md.n_kv_heads,
+                .d_k = md.head_dim,
+                .d_v = md.head_dim,
+                .max_ctx = ld->max_ctx,
+                .kv_pos = 0U,
+                .part_stride = pol->part_stride,
+                .k_head_stride = ld->k_head_stride,
+                .k_row_stride = ld->k_row_stride,
+                .v_head_stride = ld->v_head_stride,
+                .v_row_stride = ld->v_row_stride,
+                .sliding_window = ld->sliding_window,
+                .causal = ld->causal_flags,
+                .n_splits = 2U,
+                .group_heads = pol->group_heads,
+                .scale = ld->attn_scale,
+            };
+            set_indirect_dispatch_stage(&out_enc[n].stages[ns], pipe_skv, &skv_a, sizeof(skv_a),
+                                        emit->indirect_buf,
+                                        ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_SPLIT_BYTES);
+            if (!layer_split_guaranteed) {
+                out_enc[n].stages[ns].no_barrier_before = true;
+            }
+            ns++;
+
+            vk_fast_sdpa_reduce_args ra = {
+                .partials = emit->splitkv_bda,
+                .attn_out = ld->attn_out,
+                .meta_out = meta_b,
+                .indirect_entry = ind_entry_bda,
+                .n_heads = md.n_heads,
+                .head_dim = md.head_dim,
+                .part_stride = pol->part_stride,
+                .pad = 0U,
+            };
+            set_indirect_dispatch_stage(&out_enc[n].stages[ns++], pipe_sred, &ra, sizeof(ra),
+                                        emit->indirect_buf,
+                                        ind_off + (VkDeviceSize)VK_SDPA_INDIRECT_REDUCE_BYTES);
+            out_enc[n].num_stages = ns;
+            out_enc[n].splitk_kind = VK_SPLITK_ATTN;
+        }
+        n++;
+
+        /* 2c. Pre-Meta O-Proj + Residual + Post-Norm Meta. */
+        const uint32_t post_nf =
+            ((ld->layer_flags & 2U) ? 1U : 0U) | ((ld->layer_flags & 8U) ? 2U : 0U) | 4U;
+        emit_fast_gemv_res(&out_enc[n++], pipe_o, ld->attn_out, meta_b, ld->ow, ld->o_scale,
+                           ld->o_bias, x_work, ld->post_norm_w, meta_a, md.dim, md.q_dim,
+                           layer_sdpa_meta_cnt, post_nf, wm->o_gx);
+
+        /* 2d. Pre-Meta Gate/Up + SiLU/GeGLU + Amax Meta. */
+        vk_fast_gated_direct_args ga = {
+            .x = x_work, .norm_w = ld->post_norm_w, .meta_in = meta_a,
+            .gate_w = ld->gate_w, .up_w = ld->up_w,
+            .gate_scale = ld->gate_scale, .up_scale = ld->up_scale,
+            .gate_bias = ld->gate_bias, .up_bias = ld->up_bias,
+            .y_out = ld->mlp_buf, .meta_out = meta_b,
+            .m = md.ff, .k16 = md.dim / 16U, .meta_count = wm->o_gx,
+            .flags = ((ld->layer_flags & 2U) ? 1U : 0U) | ((ld->layer_flags & 8U) ? 2U : 0U) |
+                     ((ld->layer_flags & 16U) ? 4U : 0U),
+            .eps = ld->post_eps, .clamp_limit = ld->clamp_limit, .grid_x = wm->g_gx,
+        };
+        memset(&out_enc[n], 0, sizeof(out_enc[n]));
+        set_dispatch_stage(&out_enc[n].stages[0], pipe_gated, &ga, sizeof(ga), wm->g_gx, 1U, 1U);
+        out_enc[n].num_stages = 1U;
+        out_enc[n].fused = true;
+        n++;
+
+        /* 2e. Pre-Meta Down-Proj + Residual + Next-Norm Meta. */
+        uint64_t next_nw = 0ULL;
+        uint32_t next_nf = 0U;
+        if (L + 1U < n_layers) {
+            next_nw = ld_arr[L + 1U].in_norm_w;
+            next_nf = ((ld_arr[L + 1U].layer_flags & 1U) ? 1U : 0U) |
+                      ((ld_arr[L + 1U].layer_flags & 4U) ? 2U : 0U) | 4U;
+        } else if ((md.model_flags & 1U) != 0U) {
+            next_nw = md.final_norm_w;
+            next_nf = ((md.model_flags & 4U) ? 1U : 0U) | ((md.model_flags & 2U) ? 2U : 0U) | 4U;
+        }
+        emit_fast_gemv_res(&out_enc[n++], pipe_d, ld->mlp_buf, meta_b, ld->down_w, ld->down_scale,
+                           ld->down_bias, x_work, next_nw, meta_a, md.dim, md.ff, wm->g_gx, next_nf,
+                           wm->d_gx);
+        cur_meta_cnt = wm->d_gx;
+    }
+
+    /* 3. Final Pre-Meta RMS-Quant + LM-Head GEMV. */
+    if ((md.model_flags & 1U) != 0U) {
+        vk_fast_premeta_rms_quant_args fqa = {
+            .x = x_work, .norm_w = md.final_norm_w, .meta_in = meta_a,
+            .x_i8_out = xi8_bda, .x_scale_out = xsc_bda,
+            .dim4 = md.dim / 4U, .meta_count = cur_meta_cnt,
+            .flags = ((md.model_flags & 4U) ? 1U : 0U) | ((md.model_flags & 2U) ? 2U : 0U),
+            .eps = md.final_eps,
+        };
+        memset(&out_enc[n], 0, sizeof(out_enc[n]));
+        set_dispatch_stage(&out_enc[n].stages[0], pipe_prmsq, &fqa, sizeof(fqa), 1U, 1U, 1U);
+        out_enc[n].num_stages = 1U;
+        out_enc[n].fused = true;
+        n++;
+
+        vk_linear_args lm_a = {
+            .x = xi8_bda, .w = md.lm_head_w, .bias = md.lm_head_bias,
+            .x_scale = xsc_bda, .w_scale = md.lm_head_scale, .y = md.logits,
+            .rows = 1U, .m = md.vocab_size, .k = md.dim, .x_stride = md.dim,
+            .w_stride = md.lm_head_stride16 * 16U, .y_stride = md.vocab_size,
+            .flags = 6U | ((md.lm_head_bias != 0ULL) ? 1U : 0U),
+            .split_k = 1U, .residual = 0ULL, .grid_x = wm->lm_gx, .pad = 0U,
+        };
+        memset(&out_enc[n], 0, sizeof(out_enc[n]));
+        set_dispatch_stage(&out_enc[n].stages[0], pipe_lm, &lm_a, sizeof(lm_a), wm->lm_gx, 1U, 1U);
+        out_enc[n].num_stages = 1U;
+        out_enc[n].fused = true;
+        n++;
+    }
+
+    *out_num_enc = n;
+    return VELRI_OK;
 }
