@@ -1928,6 +1928,20 @@ static velri_status auva_copy_uva_async(velri_backend_device *dev, const velri_b
     (void)bytes;
     return VELRI_OK;
 }
+static velri_status auva_apply_program_options(const velri_backend_device *dev,
+                                               const velri_backend_option *opts, uint32_t num_opts,
+                                               velri_device_caps *io_caps) {
+    (void)dev;
+    for (uint32_t i = 0U; i < num_opts; ++i) {
+        if (!opts[i].backend_name || strcmp(opts[i].backend_name, "audit_uva_acc") != 0) {
+            return VELRI_ERR_INVALID;
+        }
+        if (opts[i].key && strcmp(opts[i].key, "prefill-chunk-size") == 0 && opts[i].value) {
+            io_caps->preferred_prefill_chunk = (uint32_t)strtoul(opts[i].value, nullptr, 10);
+        }
+    }
+    return VELRI_OK;
+}
 static const velri_backend_vtable g_audit_uva_acc_vt = {
     .name = "audit_uva_acc",
     .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
@@ -1943,6 +1957,7 @@ static const velri_backend_vtable g_audit_uva_acc_vt = {
     .submit = ap_submit,
     .import_host_ptr = auva_import_host_ptr,
     .copy_uva_to_device_async = auva_copy_uva_async,
+    .apply_program_options = auva_apply_program_options,
 };
 
 static void test_core_audit_regressions(void) {
@@ -2617,6 +2632,23 @@ static void test_core_audit_regressions(void) {
         velri_plan_destroy(p_pack);
         velri_graph_destroy(g_peer);
         velri_graph_destroy(g_pack);
+
+        /* (R2-C5) velri_context_device_caps_with_options filters options by backend name. */
+        velri_backend_option mix_opts[3] = {
+            {.backend_name = "other_backend", .key = "prefill-chunk-size", .value = "999"},
+            {.backend_name = "audit_uva_acc", .key = "prefill-chunk-size", .value = "384"},
+            {.backend_name = "audit_pack", .key = "prefill-chunk-size", .value = "128"},
+        };
+        velri_device_caps caps_out;
+        memset(&caps_out, 0, sizeof(caps_out));
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 3U, &caps_out),
+                 "r2c5 device_caps_with_options mixed");
+        CHECK(caps_out.preferred_prefill_chunk == 384U,
+              "r2c5 only matching backend options reach apply_program_options");
+        CHECK_OK(velri_context_device_caps_with_options(ctx, uva_acc, mix_opts, 1U, &caps_out),
+                 "r2c5 device_caps_with_options no match");
+        CHECK(caps_out.preferred_prefill_chunk == 0U,
+              "r2c5 unmatched backend options preserve base caps");
     }
 
     velri_context_destroy(ctx);
