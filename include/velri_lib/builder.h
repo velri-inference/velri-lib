@@ -54,8 +54,6 @@ velri_tensor velri_b_weight(velri_builder *b, uint64_t logical_id, velri_dtype d
 velri_tensor velri_b_input(velri_builder *b, velri_dtype dtype, uint32_t rank, const size_t *dims);
 velri_tensor velri_b_output(velri_builder *b, velri_dtype dtype, uint32_t rank,
                             const size_t *dims);
-velri_tensor velri_b_state(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
-                           const size_t *dims);
 velri_tensor velri_b_state_ex(velri_builder *b, uint64_t logical_id, velri_dtype dtype,
                               uint32_t rank, const size_t *dims, uint32_t storage_flags);
 velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,
@@ -105,8 +103,6 @@ velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor
                                   velri_rope_mode mode);
 velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
-velri_tensor velri_b_gated_act(velri_builder *b, velri_tensor gate, velri_tensor up,
-                               velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
                                        velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);

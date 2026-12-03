@@ -251,11 +251,6 @@ velri_tensor velri_b_output(velri_builder *b, velri_dtype dtype, uint32_t rank,
     return alloc_compute_tensor(b, VELRI_STORAGE_OUTPUT, dtype, rank, dims);
 }
 
-velri_tensor velri_b_state(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
-                           const size_t *dims) {
-    return velri_b_state_ex(b, logical_id, dtype, rank, dims, 0U);
-}
-
 velri_tensor velri_b_state_ex(velri_builder *b, uint64_t logical_id, velri_dtype dtype,
                               uint32_t rank, const size_t *dims, uint32_t storage_flags) {
     if (!b || b->err != VELRI_OK) {
@@ -695,8 +690,8 @@ velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_
     return emit_activation(b, x, act_kind, true);
 }
 
-static velri_tensor emit_gated_act(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                   velri_act_kind act_kind, float clamp_limit, bool inplace) {
+velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
+                                       velri_act_kind act_kind, float clamp_limit) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
@@ -708,7 +703,7 @@ static velri_tensor emit_gated_act(velri_builder *b, velri_tensor gate, velri_te
 
     velri_device_id compute_dev = 0U;
     velri_tensor out = VELRI_TENSOR_NONE;
-    if (!alloc_or_reuse_out(b, gate, inplace, &compute_dev, &out)) {
+    if (!alloc_or_reuse_out(b, gate, true, &compute_dev, &out)) {
         return VELRI_TENSOR_NONE;
     }
     bool dyn = gate.is_seq_dynamic || up.is_seq_dynamic;
@@ -741,16 +736,6 @@ static velri_tensor emit_gated_act(velri_builder *b, velri_tensor gate, velri_te
     mul_op.inputs[1] = up_eff.view_id;
     mul_op.outputs[0] = out.view_id;
     return velri_b_int_emit_op_on(b, &mul_op, compute_dev) ? out : VELRI_TENSOR_NONE;
-}
-
-velri_tensor velri_b_gated_act(velri_builder *b, velri_tensor gate, velri_tensor up,
-                               velri_act_kind act_kind, float clamp_limit) {
-    return emit_gated_act(b, gate, up, act_kind, clamp_limit, false);
-}
-
-velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                       velri_act_kind act_kind, float clamp_limit) {
-    return emit_gated_act(b, gate, up, act_kind, clamp_limit, true);
 }
 
 static velri_tensor emit_add(velri_builder *b, velri_tensor a, velri_tensor b_in, bool inplace) {
