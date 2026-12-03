@@ -3487,7 +3487,7 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         velri_graph_destroy(g_ref);
     }
 
-    /* 22. Wave 3 Step 6: D=256 Flash SDPA (GEMM+q2 on CPU / NV FA2 on GPU),
+    /* 22. Wave 3 Step 6: D=256 Flash SDPA (GEMM+q2 on CPU / KHR FA2 on GPU),
      * LayerNorm+QuantizeRow, GeLU-Tanh+QuantizeRow, and clamped (3-op+quant) Gated MLP. */
     verify_attention_case(ctx, dev, tag, "w3_s6_hd256_f32", 4U, 2U, 256U,
                           24U, 36U, 18U, 3U, 0U, true, false, 0U, false,

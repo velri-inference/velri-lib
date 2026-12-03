@@ -1080,10 +1080,6 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
     if (velri_vk_fa2_fits(dev, reg, rows)) {
         out_ids[n++] = velri_vk_fa2_pipe_id(dev, dk, f16);
     }
-    if ((dk == 64U || dk == 128U || dk == 256U) && velri_region_sdpa_dv(reg) == dk && rows >= 16U &&
-        (dev->caps_mask & VK_CAP_NV_ATTENTION) != 0U) {
-        out_ids[n++] = velri_vk_nv_fa2_pipe_id(dev, dk, f16);
-    }
     *out_n = n;
 }
 

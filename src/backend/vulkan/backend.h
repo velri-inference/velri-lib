@@ -91,9 +91,8 @@ enum {
     VK_CAP_CM_I8         = 1U << 5,
     VK_CAP_F16_KV        = 1U << 6,
     VK_CAP_SHARED_32K    = 1U << 7,
-    VK_CAP_NV_ATTENTION  = 1U << 8,
-    VK_CAP_SHARED_48K    = 1U << 9,
-    VK_CAP_SUBGROUP_VOTE = 1U << 10
+    VK_CAP_SHARED_48K    = 1U << 8,
+    VK_CAP_SUBGROUP_VOTE = 1U << 9
 };
 
 enum {
@@ -499,48 +498,6 @@ static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
            (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U && dk == dv &&
            (dk == 64U || dk == 128U || dk == 256U) && (q->strides[0] & 3U) == 0U &&
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
-}
-
-/* GQA-adaptive NV CoopMat2 FlashAttention-2 (D=64, 8 warps/WG, 2 WGs/SM, F32KV & F16KV).
- * Returns qh_per_wg in {8, 4, 2, 1} dividing gqa with (16 * (8/qh_per_wg)) dividing rows, else 0. */
-static inline uint32_t velri_vk_nv_fa2_qh_per_wg(const velri_backend_device *dev,
-                                                 const velri_resolved_region *reg, uint32_t rows) {
-    const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
-    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
-    const uint32_t dv = velri_region_sdpa_dv(reg);
-    if (rows < 16U || (rows & 15U) != 0U || reg->raw.attr.sdpa.ring_kv ||
-        dev->subgroup_size != 32U || (dev->caps_mask & VK_CAP_NV_ATTENTION) == 0U ||
-        (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) == 0U || dk != dv ||
-        (dk != 64U && dk != 128U && dk != 256U) || (q->strides[0] & 3U) != 0U) {
-        return 0U;
-    }
-    size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
-    if (((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) != 0U) {
-        return 0U;
-    }
-    uint32_t gqa = reg->raw.attr.sdpa.n_heads / reg->raw.attr.sdpa.n_kv_heads;
-    const uint32_t cands[4] = {8U, 4U, 2U, 1U};
-    for (uint32_t i = 0U; i < 4U; ++i) {
-        uint32_t qh = cands[i];
-        uint32_t wg_q_rows = (8U / qh) * 16U;
-        if (gqa % qh == 0U && rows % wg_q_rows == 0U) {
-            return qh;
-        }
-    }
-    return 0U;
-}
-
-static inline int velri_vk_nv_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {
-    static const int k_tbl[3][2][2] = {
-        {{PIPE_PREFILL_NV_D64_F32_COMP, PIPE_PREFILL_NV_D64_F32_FAST},
-         {PIPE_PREFILL_NV_D64_F16KV_COMP, PIPE_PREFILL_NV_D64_F16KV_FAST}},
-        {{PIPE_PREFILL_NV_D128_F32_COMP, PIPE_PREFILL_NV_D128_F32_FAST},
-         {PIPE_PREFILL_NV_D128_F16KV_COMP, PIPE_PREFILL_NV_D128_F16KV_FAST}},
-        {{PIPE_PREFILL_NV_D256_F32_COMP, PIPE_PREFILL_NV_D256_F32_FAST},
-         {PIPE_PREFILL_NV_D256_F16KV_COMP, PIPE_PREFILL_NV_D256_F16KV_FAST}},
-    };
-    uint32_t di = (dk == 128U) ? 1U : ((dk == 256U) ? 2U : 0U);
-    return k_tbl[di][f16 ? 1U : 0U][dev->allow_f16_attention_matmul ? 1U : 0U];
 }
 
 static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {

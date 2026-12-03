@@ -218,7 +218,7 @@ velri_vk_pipe(EMBEDDING_BF16_F32        "${_vk_kernels}/gather_copy.slang" embed
 velri_vk_pipe(COPY_LAST_ROW_F32         "${_vk_kernels}/gather_copy.slang" copy_last_row_f32 "VK_CAP_NONE")
 velri_vk_pipe_f16kv_pair(KV_APPEND      "${_vk_kernels}/gather_copy.slang" kv_append         "VK_CAP_NONE" "VK_CAP_F16_KV")
 
-# SDPA Decode, Prefill, FlashAttention-2, NV CoopMat2 FA2, Split-KV, Paged
+# SDPA Decode, Prefill, FlashAttention-2, Split-KV, Paged
 velri_vk_pipe_f16kv_pair(ATTENTION_DECODE  "${_vk_kernels}/fused/sdpa_decode.slang"  attention_decode  "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe_f16kv_pair(ATTENTION_PREFILL "${_vk_kernels}/fused/sdpa_decode.slang"  attention_prefill "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe_f16kv_pair(FLASH_ATTENTION   "${_vk_kernels}/fused/sdpa_prefill.slang" flash_attention   "VK_CAP_NONE" "VK_CAP_F16_KV")
@@ -236,23 +236,6 @@ foreach(_d 64 128 256)
     velri_vk_pipe(PREFILL_FA2_D${_d}_COMP_F16KV "${_vk_kernels}/fused/sdpa_prefill.slang"
         prefill_fa2_d${_d}_comp_f16kv "${_fa2_caps} | VK_CAP_F16_KV"
         ENTRY vk_prefill_fa2_d${_d}_f32 FLAGS "-DVELRI_F16_KV=1 -DVELRI_F16_KV_COMP=1")
-endforeach()
-
-foreach(_d 64 128 256)
-    set(_nv_f32_caps "VK_CAP_NV_ATTENTION | VK_CAP_SUBGROUP_VOTE")
-    set(_nv_f16_caps "VK_CAP_NV_ATTENTION | VK_CAP_F16_KV | VK_CAP_SUBGROUP_VOTE")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F32_COMP "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f32_comp "${_nv_f32_caps}"
-        ENTRY vk_prefill_nv_f32_comp FLAGS "-DVELRI_NV_D=${_d}")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F32_FAST "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f32_fast "${_nv_f32_caps}"
-        ENTRY vk_prefill_nv_f32_fast FLAGS "-DVELRI_NV_D=${_d}")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F16KV_COMP "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f16kv_comp "${_nv_f16_caps}"
-        ENTRY vk_prefill_nv_f16kv_comp FLAGS "-DVELRI_NV_D=${_d} -DVELRI_F16_KV=1")
-    velri_vk_pipe(PREFILL_NV_D${_d}_F16KV_FAST "${_vk_kernels}/fused/sdpa_prefill_nv.slang"
-        prefill_nv_d${_d}_f16kv_fast "${_nv_f16_caps}"
-        ENTRY vk_prefill_nv_f16kv_fast FLAGS "-DVELRI_NV_D=${_d} -DVELRI_F16_KV=1")
 endforeach()
 
 velri_vk_pipe_f16kv_pair(ATTENTION_WIDE    "${_vk_kernels}/fused/sdpa_decode.slang" attention_wide    "VK_CAP_NONE" "VK_CAP_F16_KV")
