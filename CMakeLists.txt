@@ -134,6 +134,7 @@ set(VELRI_SOURCES
     src/core/runtime_ctx.c
     src/ops/registry.c
     src/graph/graph.c
+    src/graph/regions.c
     src/blocks/builder.c
     src/blocks/manifest.c
     src/blocks/norm.c

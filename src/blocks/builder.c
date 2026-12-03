@@ -574,15 +574,18 @@ velri_projection_input velri_blocks_projection_input(velri_builder *b, velri_ten
     };
 }
 
-bool velri_blocks_materialize_projection_input(velri_builder *b, velri_projection_input *input) {
-    if (!b || b->err != VELRI_OK || !input) {
+bool velri_b_quantize_row(velri_builder *b, velri_tensor x, velri_tensor *out_q,
+                          velri_tensor *out_scale) {
+    if (out_q) {
+        *out_q = VELRI_TENSOR_NONE;
+    }
+    if (out_scale) {
+        *out_scale = VELRI_TENSOR_NONE;
+    }
+    if (!b || b->err != VELRI_OK) {
         return false;
     }
-    if (input->target_w_dtype != VELRI_DTYPE_I8 || input->quantized) {
-        return input->values.valid;
-    }
-    velri_tensor x = input->f32_values;
-    if (!x.valid || x.rank != 2U || x.dtype != VELRI_DTYPE_F32) {
+    if (!out_q || !out_scale || !x.valid || x.rank != 2U || x.dtype != VELRI_DTYPE_F32) {
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return false;
     }
@@ -600,27 +603,45 @@ bool velri_blocks_materialize_projection_input(velri_builder *b, velri_projectio
     if (!emit_op(b, &op)) {
         return false;
     }
+    *out_q = q;
+    *out_scale = scale;
+    return true;
+}
+
+bool velri_blocks_materialize_projection_input(velri_builder *b, velri_projection_input *input) {
+    if (!b || b->err != VELRI_OK || !input) {
+        return false;
+    }
+    if (input->target_w_dtype != VELRI_DTYPE_I8 || input->quantized) {
+        return input->values.valid;
+    }
+    velri_tensor q = VELRI_TENSOR_NONE;
+    velri_tensor scale = VELRI_TENSOR_NONE;
+    if (!velri_b_quantize_row(b, input->f32_values, &q, &scale)) {
+        return false;
+    }
     input->values = q;
     input->scale = scale;
     input->quantized = true;
     return true;
 }
 
-velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
-                                      velri_tensor bias_or_none, velri_tensor weight_scale,
-                                      velri_tensor out) {
+velri_tensor velri_b_linear_scaled_into(velri_builder *b, velri_tensor x,
+                                        velri_tensor x_scale_or_none, velri_tensor w,
+                                        velri_tensor w_scale_or_none, velri_tensor bias_or_none,
+                                        velri_tensor out) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
-    velri_tensor x = input.values;
     if (!x.valid || !w.valid || !out.valid || x.rank != 2U || w.rank != 2U || out.rank != 2U ||
         x.dims[1] != w.dims[1] || out.dims[0] != x.dims[0] || out.dims[1] != w.dims[0]) {
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
 
-    uint32_t num_inputs =
-        weight_scale.valid ? 5U : (input.scale.valid ? 4U : (bias_or_none.valid ? 3U : 2U));
+    uint32_t num_inputs = w_scale_or_none.valid
+                              ? 5U
+                              : (x_scale_or_none.valid ? 4U : (bias_or_none.valid ? 3U : 2U));
     velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_LINEAR, num_inputs, 1U);
     op.dynamic_seq = x.is_seq_dynamic;
     op.inputs[0] = x.view_id;
@@ -628,29 +649,36 @@ velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input i
     if (bias_or_none.valid) {
         op.inputs[2] = bias_or_none.view_id;
     }
-    if (input.scale.valid) {
-        op.inputs[3] = input.scale.view_id;
+    if (x_scale_or_none.valid) {
+        op.inputs[3] = x_scale_or_none.view_id;
     }
-    if (weight_scale.valid) {
-        op.inputs[4] = weight_scale.view_id;
+    if (w_scale_or_none.valid) {
+        op.inputs[4] = w_scale_or_none.view_id;
     }
     op.outputs[0] = out.view_id;
     op.attr.linear.desc = (velri_linear_desc){
         .x_dtype = x.dtype,
         .w_dtype = w.dtype,
         .y_dtype = out.dtype,
-        .has_x_scale = input.scale.valid,
-        .has_w_scale = weight_scale.valid,
+        .has_x_scale = x_scale_or_none.valid,
+        .has_w_scale = w_scale_or_none.valid,
     };
 
     out.is_seq_dynamic = x.is_seq_dynamic;
     return emit_op(b, &op) ? out : VELRI_TENSOR_NONE;
 }
 
+velri_tensor velri_blocks_linear_into(velri_builder *b, velri_projection_input input, velri_tensor w,
+                                      velri_tensor bias_or_none, velri_tensor weight_scale,
+                                      velri_tensor out) {
+    return velri_b_linear_scaled_into(b, input.values, input.scale, w, weight_scale, bias_or_none,
+                                      out);
+}
+
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
                                  velri_tensor bias_or_none, velri_tensor out) {
-    velri_projection_input input = {.values = x};
-    return velri_blocks_linear_into(b, input, w, bias_or_none, VELRI_TENSOR_NONE, out);
+    return velri_b_linear_scaled_into(b, x, VELRI_TENSOR_NONE, w, VELRI_TENSOR_NONE, bias_or_none,
+                                      out);
 }
 
 velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,

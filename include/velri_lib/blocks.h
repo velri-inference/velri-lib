@@ -169,6 +169,12 @@ velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                             velri_tensor bias_or_none);
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
                                  velri_tensor bias_or_none, velri_tensor out);
+velri_tensor velri_b_linear_scaled_into(velri_builder *b, velri_tensor x,
+                                        velri_tensor x_scale_or_none, velri_tensor w,
+                                        velri_tensor w_scale_or_none, velri_tensor bias_or_none,
+                                        velri_tensor out);
+bool velri_b_quantize_row(velri_builder *b, velri_tensor x, velri_tensor *out_q,
+                          velri_tensor *out_scale);
 velri_tensor velri_b_fwht(velri_builder *b, velri_tensor x, velri_tensor suh_or_none,
                           size_t block_size, size_t padded_cols, bool inverse);
 velri_tensor velri_b_custom_op(velri_builder *b, velri_ext_op_id ext_op_id,
@@ -200,6 +206,27 @@ velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
 velri_tensor velri_b_copy_last_row(velri_builder *b, velri_tensor x);
+
+/* ---- Semantic Region Emitters (Canonical Pure-MatOp Subgraphs + Region Tags) ---- */
+
+typedef struct {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim_k;     /* Key/query dim d_k (1..VELRI_ATTN_MAX_HEAD_DIM) */
+    uint32_t head_dim_v;     /* Value/output dim d_v (0 => head_dim_k) */
+    uint32_t sliding_window;
+    uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
+    float scale;             /* 0.0f => 1.0f / sqrt(head_dim_k) */
+    bool causal;
+    bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
+    bool inplace_q;          /* Write output in-place into `q` when head_dim_k == head_dim_v */
+} velri_sdpa_params;
+
+/* Emit the canonical SDPA subgraph (SLICE_WRITE + BMM SEQ_NT + optional MASK + SOFTMAX +
+ * BMM SEQ_NN) wrapped in a semantic `VELRI_REGION_SDPA` tag. */
+velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
+                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
+                               const velri_sdpa_params *params);
 
 /* ---- High-Level Reusable Blocks (model- & config-agnostic) ---- */
 
