@@ -302,7 +302,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
     velri_tensor token_ids = velri_b_input(b, VELRI_DTYPE_I32, 1U, d_ids);
     velri_tensor tok_w = vtest_add_weight(g, dev, &io->weights, 1ULL, VELRI_DTYPE_F32, 2U, d_tok,
                                           VTEST_ROLE_GENERIC);
-    velri_tensor x = velri_b_embedding(b, tok_w, token_ids, 0U, 1U);
+    velri_tensor x = velri_b_gather(b, tok_w, token_ids, 0U, 1U);
 
     velri_tensor cos_t = vtest_add_weight(g, dev, &io->weights, 2ULL, VELRI_DTYPE_F32, 2U, d_rope,
                                           VTEST_ROLE_ROPE_COS);
@@ -359,7 +359,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
             vtest_w8_proj_into(g, b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 20ULL);
         velri_tensor up =
             vtest_w8_proj_into(g, b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 22ULL);
-        velri_tensor act = velri_b_gated_mlp_act_inplace(b, gate, up, VELRI_ACT_SILU, 0.0f);
+        velri_tensor act = velri_b_gated_act_inplace(b, gate, up, VELRI_ACT_SILU, 0.0f);
 
         velri_tensor dq = VELRI_TENSOR_NONE, ds_q = VELRI_TENSOR_NONE;
         (void)velri_b_quantize_row(b, act, &dq, &ds_q);

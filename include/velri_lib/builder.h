@@ -1,5 +1,5 @@
-#ifndef VELRI_LIB_BLOCKS_H
-#define VELRI_LIB_BLOCKS_H
+#ifndef VELRI_LIB_BUILDER_H
+#define VELRI_LIB_BUILDER_H
 
 #include "velri_lib/graph.h"
 
@@ -70,8 +70,8 @@ velri_tensor velri_b_reshape_3d_to_2d(velri_builder *b, velri_tensor base);
 
 /* ---- Primitive Operation Builders ---- */
 
-velri_tensor velri_b_embedding(velri_builder *b, velri_tensor table, velri_tensor ids_or_none,
-                               size_t pos_offset, size_t max_seq_len);
+velri_tensor velri_b_gather(velri_builder *b, velri_tensor table, velri_tensor ids_or_none,
+                            size_t pos_offset, size_t max_seq_len);
 velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                             velri_tensor bias_or_none);
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
@@ -105,10 +105,10 @@ velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor
                                   velri_rope_mode mode);
 velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
-velri_tensor velri_b_gated_mlp_act(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                   velri_act_kind act_kind, float clamp_limit);
-velri_tensor velri_b_gated_mlp_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                           velri_act_kind act_kind, float clamp_limit);
+velri_tensor velri_b_gated_act(velri_builder *b, velri_tensor gate, velri_tensor up,
+                               velri_act_kind act_kind, float clamp_limit);
+velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
+                                       velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
@@ -135,4 +135,4 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
                                velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
                                const velri_sdpa_params *params);
 
-#endif /* VELRI_LIB_BLOCKS_H */
+#endif /* VELRI_LIB_BUILDER_H */

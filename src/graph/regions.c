@@ -1,4 +1,4 @@
-#include "blocks_internal.h"
+#include "builder_internal.h"
 
 /* ---- Semantic Region Emitters (Pure MatOps + Region Tags) ---- */
 
@@ -20,7 +20,7 @@ static bool validate_sdpa_dims_scale(velri_builder *b, uint32_t n_heads, uint32_
 static bool emit_kv_slice_write(velri_builder *b, velri_device_id dev, velri_tensor src,
                                 velri_tensor cache, uint32_t max_ctx, bool ring_kv,
                                 velri_node_id *out_nid) {
-    velri_op_desc wr = velri_blocks_init_op_desc(VELRI_OP_SLICE_WRITE, 1U, 1U);
+    velri_op_desc wr = velri_b_int_init_op_desc(VELRI_OP_SLICE_WRITE, 1U, 1U);
     wr.dynamic_seq = true;
     wr.inputs[0] = src.view_id;
     wr.outputs[0] = cache.view_id;
@@ -38,7 +38,7 @@ static bool emit_sdpa_bmm(velri_builder *b, velri_device_id dev, velri_bmm_layou
                           velri_tensor a, velri_tensor b_in, velri_tensor out, uint32_t n_heads,
                           uint32_t n_groups, uint32_t in_dim, uint32_t out_dim, float scale,
                           uint32_t max_ctx, bool ring_kv, velri_node_id *out_nid) {
-    velri_op_desc op = velri_blocks_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
+    velri_op_desc op = velri_b_int_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
     op.dynamic_seq = true;
     op.inputs[0] = a.view_id;
     op.inputs[1] = b_in.view_id;
@@ -105,7 +105,7 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
                        q.dims[1] == attn_dim && q.strides[1] == 1U && q.strides[0] == q.dims[1];
     if (!can_inplace) {
         const size_t out_dims[2] = {q.dims[0], attn_dim};
-        out = velri_blocks_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, q.dtype, 2U,
+        out = velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, q.dtype, 2U,
                                         out_dims);
         if (!out.valid) {
             return VELRI_TENSOR_NONE;
@@ -146,7 +146,7 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     }
 
     const size_t score_dims[3] = {max_t, (size_t)n_heads, cache_len};
-    velri_tensor scores = velri_blocks_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev,
+    velri_tensor scores = velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev,
                                                     VELRI_DTYPE_F32, 3U, score_dims);
     if (!scores.valid) {
         return VELRI_TENSOR_NONE;
@@ -160,7 +160,7 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     }
 
     if (causal || sliding_window > 0U) {
-        velri_op_desc mask_op = velri_blocks_init_op_desc(VELRI_OP_MASK, 1U, 1U);
+        velri_op_desc mask_op = velri_b_int_init_op_desc(VELRI_OP_MASK, 1U, 1U);
         mask_op.dynamic_seq = true;
         mask_op.inputs[0] = scores.view_id;
         mask_op.outputs[0] = scores.view_id;
@@ -168,19 +168,19 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
         mask_op.attr.mask.sliding_window = sliding_window;
         mask_op.attr.mask.max_ctx = eff_max_ctx;
         mask_op.attr.mask.ring_kv = ring_kv;
-        if (!velri_blocks_emit_op_on(b, &mask_op, compute_dev)) {
+        if (!velri_b_int_emit_op_on(b, &mask_op, compute_dev)) {
             return VELRI_TENSOR_NONE;
         }
     }
 
-    velri_op_desc sm_op = velri_blocks_init_op_desc(VELRI_OP_SOFTMAX, 1U, 1U);
+    velri_op_desc sm_op = velri_b_int_init_op_desc(VELRI_OP_SOFTMAX, 1U, 1U);
     sm_op.dynamic_seq = true;
     sm_op.inputs[0] = scores.view_id;
     sm_op.outputs[0] = scores.view_id;
     sm_op.attr.softmax.dynamic_kv = true;
     sm_op.attr.softmax.max_ctx = eff_max_ctx;
     sm_op.attr.softmax.ring_kv = ring_kv;
-    if (!velri_blocks_emit_op_on(b, &sm_op, compute_dev)) {
+    if (!velri_b_int_emit_op_on(b, &sm_op, compute_dev)) {
         return VELRI_TENSOR_NONE;
     }
 

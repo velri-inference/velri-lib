@@ -134,8 +134,8 @@ set(VELRI_SOURCES
     src/core/runtime_ctx.c
     src/ops/registry.c
     src/graph/graph.c
+    src/graph/builder.c
     src/graph/regions.c
-    src/blocks/builder.c
     src/plan/planner.c
     src/plan/arenas.c
     src/plan/lowering.c
@@ -165,7 +165,7 @@ target_include_directories(velri
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/blocks"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/graph"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang"
         ${VELRI_BACKEND_INCLUDES}
 )

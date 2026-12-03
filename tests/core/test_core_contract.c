@@ -1372,11 +1372,11 @@ static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
     velri_tensor tok_ids = velri_b_input(b, VELRI_DTYPE_I32, 1U, d_ids);
     velri_tensor tok_w = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_tok,
                                           VTEST_ROLE_GENERIC);
-    velri_tensor h = velri_b_embedding(b, tok_w, tok_ids, 0U, max_t);
+    velri_tensor h = velri_b_gather(b, tok_w, tok_ids, 0U, max_t);
     if (!cfg->use_rope) {
         velri_tensor pos_w = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_pos,
                                               VTEST_ROLE_GENERIC);
-        velri_tensor pos = velri_b_embedding(b, pos_w, VELRI_TENSOR_NONE, 0U, max_t);
+        velri_tensor pos = velri_b_gather(b, pos_w, VELRI_TENSOR_NONE, 0U, max_t);
         h = velri_b_add_inplace(b, h, pos);
     }
 
@@ -1531,7 +1531,7 @@ static void build_tiny_transformer(velri_graph *g, vtest_tensor_list *weights,
                                            VTEST_ROLE_GENERIC);
         velri_tensor g_t = velri_b_linear(b, n2, wg, VELRI_TENSOR_NONE);
         velri_tensor u_t = velri_b_linear(b, n2, wu, VELRI_TENSOR_NONE);
-        f_h = velri_b_gated_mlp_act_inplace(b, g_t, u_t, VELRI_ACT_SILU, cfg->clamp_limit);
+        f_h = velri_b_gated_act_inplace(b, g_t, u_t, VELRI_ACT_SILU, cfg->clamp_limit);
     } else {
         velri_tensor wu = vtest_add_weight(g, dev, weights, next_id++, VELRI_DTYPE_F32, 2U, d_up_w,
                                            VTEST_ROLE_GENERIC);

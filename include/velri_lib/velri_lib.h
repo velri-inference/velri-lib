@@ -6,6 +6,6 @@
 #include "velri_lib/ext_op.h"
 #include "velri_lib/backend.h"
 #include "velri_lib/graph.h"
-#include "velri_lib/blocks.h"
+#include "velri_lib/builder.h"
 
 #endif /* VELRI_LIB_H */
