@@ -3349,9 +3349,9 @@ static void verify_all_ops_on_device(velri_context *ctx, velri_device_id dev, co
         CHECK_OK(velri_graph_create(&g_ref), "w3 k ref g");
 
         velri_builder *bp = nullptr, *bd = nullptr, *br = nullptr;
-        CHECK_OK(velri_b_create(g_pre, nullptr, dev, dev, &bp), "w3 k bp create");
-        CHECK_OK(velri_b_create(g_dec, nullptr, dev, dev, &bd), "w3 k bd create");
-        CHECK_OK(velri_b_create(g_ref, nullptr, dev, dev, &br), "w3 k br create");
+        CHECK_OK(velri_b_create(g_pre, dev, dev, &bp), "w3 k bp create");
+        CHECK_OK(velri_b_create(g_dec, dev, dev, &bd), "w3 k bd create");
+        CHECK_OK(velri_b_create(g_ref, dev, dev, &br), "w3 k br create");
 
         const size_t xdims_p[2] = {chunk, dim};
         const size_t xdims_d[2] = {1U, dim};

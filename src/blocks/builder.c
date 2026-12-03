@@ -173,9 +173,8 @@ static bool same_shape(const velri_tensor *a, const velri_tensor *b) {
 
 /* ---- Lifecycle, Sticky Error Handling & Explicit Device Selection ---- */
 
-velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
-                            velri_device_id store_dev, velri_device_id compute_dev,
-                            velri_builder **out_builder) {
+velri_status velri_b_create(velri_graph *graph, velri_device_id store_dev,
+                            velri_device_id compute_dev, velri_builder **out_builder) {
     if (!out_builder) {
         return VELRI_ERR_INVALID;
     }
@@ -188,7 +187,6 @@ velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
         return VELRI_ERR_NOMEM;
     }
     b->graph = graph;
-    b->manifest = manifest;
     b->err = VELRI_OK;
     b->store_dev = store_dev;
     b->compute_dev = compute_dev;
@@ -198,10 +196,6 @@ velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
 
 void velri_b_destroy(velri_builder *b) {
     free(b);
-}
-
-bool velri_b_has_manifest(const velri_builder *b) {
-    return b && b->manifest != nullptr;
 }
 
 velri_status velri_b_status(const velri_builder *b) {
@@ -234,6 +228,15 @@ void velri_b_devices(const velri_builder *b, velri_device_id *out_store,
 
 /* ---- Tensor Constructors & Subviews ---- */
 
+velri_tensor velri_b_weight(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
+                            const size_t *dims) {
+    if (!b || b->err != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_blocks_alloc_tensor_ex(b, VELRI_STORAGE_WEIGHT, b->store_dev, dtype, rank, dims,
+                                        0U, logical_id);
+}
+
 velri_tensor velri_b_input(velri_builder *b, velri_dtype dtype, uint32_t rank, const size_t *dims) {
     return alloc_compute_tensor(b, VELRI_STORAGE_INPUT, dtype, rank, dims);
 }
@@ -241,6 +244,20 @@ velri_tensor velri_b_input(velri_builder *b, velri_dtype dtype, uint32_t rank, c
 velri_tensor velri_b_output(velri_builder *b, velri_dtype dtype, uint32_t rank,
                             const size_t *dims) {
     return alloc_compute_tensor(b, VELRI_STORAGE_OUTPUT, dtype, rank, dims);
+}
+
+velri_tensor velri_b_state(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
+                           const size_t *dims) {
+    return velri_b_state_ex(b, logical_id, dtype, rank, dims, 0U);
+}
+
+velri_tensor velri_b_state_ex(velri_builder *b, uint64_t logical_id, velri_dtype dtype,
+                              uint32_t rank, const size_t *dims, uint32_t storage_flags) {
+    if (!b || b->err != VELRI_OK) {
+        return VELRI_TENSOR_NONE;
+    }
+    return velri_blocks_alloc_tensor_ex(b, VELRI_STORAGE_STATE, b->store_dev, dtype, rank, dims,
+                                        storage_flags, logical_id);
 }
 
 velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,

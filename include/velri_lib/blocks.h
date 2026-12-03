@@ -4,17 +4,14 @@
 #include "velri_lib/graph.h"
 
 /*
- * Composable Neural Network Graph Builder and Named Manifest.
+ * Composable Neural Network Graph Builder & Semantic Region Emitters.
  *
  * Design guarantees:
  *   - Explicit device placement via `velri_b_set_devices(store_dev, compute_dev)`.
+ *   - Numeric `logical_id` weight/state tags (zero model names or model vocabulary).
  *   - Sticky first-error propagation via `velri_b_status()` / `velri_b_set_error()`.
  *   - Pure MatOps and semantic region emitters (`velri_region_sdpa`).
  */
-
-enum {
-    VELRI_MANIFEST_NAME_MAX = 128
-};
 
 /* ---- Typed Tensor Handle ---- */
 
@@ -34,58 +31,13 @@ typedef struct {
 #define VELRI_TENSOR_NONE                                                                          \
     ((velri_tensor){.storage_id = VELRI_INVALID_ID, .view_id = VELRI_INVALID_ID, .valid = false})
 
-/* ---- Named Weight & State Manifest (populated automatically by blocks) ---- */
-
-typedef struct {
-    const char *name;        /* Logical tensor name (e.g. "transformer.wte.weight") */
-    const char *source_name; /* Canonical weight name for a replica on another device ("" if canonical) */
-    uint64_t logical_id;     /* Deterministic 64-bit ID matching storage_desc.logical_id */
-    velri_storage_id storage_id;
-    velri_view_id view_id;
-    velri_dtype dtype;
-    uint32_t rank;
-    size_t dims[VELRI_MAX_RANK];
-    velri_device_id device_id;
-} velri_manifest_entry;
-
-static inline const char *velri_manifest_weight_source(const velri_manifest_entry *entry) {
-    if (!entry) {
-        return "";
-    }
-    return (entry->source_name && entry->source_name[0]) ? entry->source_name
-                                                         : (entry->name ? entry->name : "");
-}
-
-typedef struct {
-    velri_storage_id token_ids_in;
-    velri_storage_id logits_out;
-
-    velri_manifest_entry *weights;
-    uint32_t num_weights;
-    uint32_t cap_weights;
-
-    velri_manifest_entry *states;
-    uint32_t num_states;
-    uint32_t cap_states;
-
-    struct velri_manifest_index *index; /* O(1) hash tables, alias table & string arena. */
-} velri_manifest;
-
-void velri_manifest_init(velri_manifest *m);
-void velri_manifest_destroy(velri_manifest *m);
-/* weights[] lists one binding per source and device. Remote tied names also resolve here. */
-const velri_manifest_entry *velri_manifest_find_weight(const velri_manifest *m, const char *name);
-const velri_manifest_entry *velri_manifest_find_state(const velri_manifest *m, const char *name);
-
 /* ---- Opaque Graph Builder ---- */
 
 typedef struct velri_builder velri_builder;
 
-velri_status velri_b_create(velri_graph *graph, velri_manifest *manifest,
-                            velri_device_id store_dev, velri_device_id compute_dev,
-                            velri_builder **out_builder);
+velri_status velri_b_create(velri_graph *graph, velri_device_id store_dev,
+                            velri_device_id compute_dev, velri_builder **out_builder);
 void velri_b_destroy(velri_builder *b);
-bool velri_b_has_manifest(const velri_builder *b);
 velri_status velri_b_status(const velri_builder *b);
 void velri_b_set_error(velri_builder *b, velri_status err);
 
@@ -95,21 +47,17 @@ void velri_b_set_devices(velri_builder *b, velri_device_id store_dev, velri_devi
 void velri_b_devices(const velri_builder *b, velri_device_id *out_store,
                      velri_device_id *out_compute);
 
-/* ---- Tensor Constructors & Named Registration ---- */
+/* ---- Tensor Constructors & Views ---- */
 
-velri_tensor velri_b_weight(velri_builder *b, const char *name, velri_dtype dtype, uint32_t rank,
+velri_tensor velri_b_weight(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
                             const size_t *dims);
-velri_tensor velri_b_weight_shared(velri_builder *b, const char *name, velri_dtype dtype,
-                                   uint32_t rank, const size_t *dims);
-velri_tensor velri_b_weight_tied(velri_builder *b, const char *name, const char *tie_to,
-                                 velri_dtype dtype, uint32_t rank, const size_t *dims);
 velri_tensor velri_b_input(velri_builder *b, velri_dtype dtype, uint32_t rank, const size_t *dims);
 velri_tensor velri_b_output(velri_builder *b, velri_dtype dtype, uint32_t rank,
                             const size_t *dims);
-velri_tensor velri_b_state(velri_builder *b, const char *name, velri_dtype dtype, uint32_t rank,
+velri_tensor velri_b_state(velri_builder *b, uint64_t logical_id, velri_dtype dtype, uint32_t rank,
                            const size_t *dims);
-velri_tensor velri_b_state_ex(velri_builder *b, const char *name, velri_dtype dtype, uint32_t rank,
-                              const size_t *dims, uint32_t storage_flags);
+velri_tensor velri_b_state_ex(velri_builder *b, uint64_t logical_id, velri_dtype dtype,
+                              uint32_t rank, const size_t *dims, uint32_t storage_flags);
 velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,
                              const size_t *dims);
 velri_tensor velri_b_subview_2d_cols(velri_builder *b, velri_tensor base, size_t col_offset,

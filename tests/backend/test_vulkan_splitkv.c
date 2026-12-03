@@ -257,7 +257,7 @@ static void test_captured_vs_uncaptured_grouped_f16_decode(void) {
     velri_graph *g = nullptr;
     CHECK_OK(velri_graph_create(&g), "graph");
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, nullptr, vk_dev, vk_dev, &b), "builder");
+    CHECK_OK(velri_b_create(g, vk_dev, vk_dev, &b), "builder");
 
     const size_t dq[2] = {1U, (size_t)NH * D};
     const size_t dkv_in[2] = {1U, (size_t)NKVH * D};
@@ -1163,7 +1163,7 @@ static void test_first_run_zero_allocs_uncaptured_argmax_and_large_batch(void) {
     velri_graph *g = nullptr;
     CHECK_OK(velri_graph_create(&g), "300-op graph");
     velri_builder *b = nullptr;
-    CHECK_OK(velri_b_create(g, nullptr, vk_dev, vk_dev, &b), "builder");
+    CHECK_OK(velri_b_create(g, vk_dev, vk_dev, &b), "builder");
 
     const size_t dims[2] = {1U, LEN};
     velri_tensor inp = velri_b_input(b, VELRI_DTYPE_F32, 2U, dims);

@@ -136,7 +136,6 @@ set(VELRI_SOURCES
     src/graph/graph.c
     src/graph/regions.c
     src/blocks/builder.c
-    src/blocks/manifest.c
     src/plan/planner.c
     src/plan/arenas.c
     src/plan/lowering.c

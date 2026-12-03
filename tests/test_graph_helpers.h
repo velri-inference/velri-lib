@@ -285,7 +285,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
     io->logits_out = VELRI_INVALID_ID;
 
     velri_builder *b = nullptr;
-    velri_status st = velri_b_create(g, nullptr, dev, dev, &b);
+    velri_status st = velri_b_create(g, dev, dev, &b);
     if (st != VELRI_OK) {
         return st;
     }

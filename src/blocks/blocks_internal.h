@@ -14,14 +14,13 @@
 
 struct velri_builder {
     velri_graph *graph;
-    velri_manifest *manifest; /* Optional; when non-null, named weights/states/IO are recorded */
     velri_status err;
 
     velri_device_id store_dev;
     velri_device_id compute_dev;
 };
 
-/* Shared builder primitives across `builder.c`, `manifest.c`, and `regions.c`. */
+/* Shared builder primitives across `builder.c` and `regions.c`. */
 velri_tensor velri_blocks_tensor_from_view(const velri_tensor_view *v, velri_view_id vid,
                                            velri_device_id device_id, bool is_seq_dynamic);
 velri_tensor velri_blocks_alloc_tensor(velri_builder *b, velri_storage_kind kind,
