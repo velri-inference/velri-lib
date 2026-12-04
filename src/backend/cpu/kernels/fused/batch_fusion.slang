@@ -1,5 +1,5 @@
-// Optional CPU batch-lowering fusion kernels (Add+RMSNorm, RMSNorm+Quant, GatedAct+Quant).
-// Pure MatOp execution does not depend on this file; dispatch falls back cleanly if not fused.
+// CPU semantic region kernels (ADD_RMSNORM, NORM_QUANT, GATED_ACT).
+// Pure MatOp execution does not depend on this file; T0 backends execute the reference MatOps.
 module batch_fusion;
 
 import numeric;
@@ -197,7 +197,7 @@ public void layernorm_quant_rows_cpu(
 
 float gated_act_range_impl<A : IActivation, let CLAMP : bool, let INPLACE : bool, let TRACK_AMAX : bool>(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up,
-    Ptr<float> y, Ptr<float> up_clamped_out, uint i0, uint i1, float clamp_limit)
+    Ptr<float> y, uint i0, uint i1, float clamp_limit)
 {
     float amax = 0.0f;
     for (uint i = i0; i < i1; ++i) {
@@ -206,7 +206,6 @@ float gated_act_range_impl<A : IActivation, let CLAMP : bool, let INPLACE : bool
         if (CLAMP) {
             g = apply_symmetric_clamp(g, clamp_limit);
             u = apply_symmetric_clamp(u, clamp_limit);
-            up_clamped_out[i] = u;
         }
         float v = A::apply(g) * u;
         y[i] = v;
@@ -220,29 +219,29 @@ float gated_act_range_impl<A : IActivation, let CLAMP : bool, let INPLACE : bool
 
 float gated_act_range<A : IActivation, let TRACK_AMAX : bool>(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up,
-    Ptr<float> y, Ptr<float> up_clamped_out, uint i0, uint i1, float clamp_limit, bool inplace)
+    Ptr<float> y, uint i0, uint i1, float clamp_limit, bool inplace)
 {
     if (clamp_limit > 0.0f) {
         return inplace
-            ? gated_act_range_impl<A, true, true, TRACK_AMAX>(gate, up, y, up_clamped_out, i0, i1, clamp_limit)
-            : gated_act_range_impl<A, true, false, TRACK_AMAX>(gate, up, y, up_clamped_out, i0, i1, clamp_limit);
+            ? gated_act_range_impl<A, true, true, TRACK_AMAX>(gate, up, y, i0, i1, clamp_limit)
+            : gated_act_range_impl<A, true, false, TRACK_AMAX>(gate, up, y, i0, i1, clamp_limit);
     }
     return inplace
-        ? gated_act_range_impl<A, false, true, TRACK_AMAX>(gate, up, y, up_clamped_out, i0, i1, clamp_limit)
-        : gated_act_range_impl<A, false, false, TRACK_AMAX>(gate, up, y, up_clamped_out, i0, i1, clamp_limit);
+        ? gated_act_range_impl<A, false, true, TRACK_AMAX>(gate, up, y, i0, i1, clamp_limit)
+        : gated_act_range_impl<A, false, false, TRACK_AMAX>(gate, up, y, i0, i1, clamp_limit);
 }
 
 public void gated_mlp_cpu<A : IActivation>(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up,
-    Ptr<float> y, Ptr<float> up_clamped_out, uint i0, uint i1, float clamp_limit)
+    Ptr<float> y, uint i0, uint i1, float clamp_limit)
 {
-    gated_act_range<A, false>(gate, up, y, up_clamped_out, i0, i1, clamp_limit,
+    gated_act_range<A, false>(gate, up, y, i0, i1, clamp_limit,
                               Ptr<float, Access.Read>(y) == gate);
 }
 
 public void gated_act_quant_rows_cpu<A : IActivation>(
     Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up,
-    Ptr<float> y, Ptr<float> up_clamped_out,
+    Ptr<float> y,
     Ptr<int8_t> x_i8, uint xi8_stride, Ptr<float> scale_out,
     uint r0, uint r1, uint cols, float clamp_limit)
 {
@@ -250,9 +249,8 @@ public void gated_act_quant_rows_cpu<A : IActivation>(
     for (uint r = r0; r < r1; ++r) {
         uint64_t row_off = uint64_t(r) * uint64_t(cols);
         Ptr<float> yr = y + row_off;
-        Ptr<float> uor = (clamp_limit > 0.0f) ? (up_clamped_out + row_off) : up_clamped_out;
         float amax = gated_act_range<A, true>(
-            gate + row_off, up + row_off, yr, uor, 0u, cols, clamp_limit, inplace_gate);
+            gate + row_off, up + row_off, yr, 0u, cols, clamp_limit, inplace_gate);
         quantize_hot_row_f32_i8_cpu(
             Ptr<float, Access.Read>(yr), x_i8 + uint64_t(r) * uint64_t(xi8_stride),
             scale_out, r, cols, amax);

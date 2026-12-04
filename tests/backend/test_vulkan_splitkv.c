@@ -949,6 +949,142 @@ static void verify_fast_w8_direct_case(velri_backend_device *dev, const char *la
     }
 
     velri_vk_destroy_captured_graph(dev, cg);
+
+    /* Also verify the 15-item region-emitted W8A8 decode layer (`NORM_QUANT`,
+     * `ADD_RMSNORM(quant=true)`, `GATED_ACT(quant=true)`, `SDPA`) matches fast-W8
+     * (`cg_reg->fast_meta_buf != nullptr`) and achieves captured vs uncaptured parity. */
+    {
+        velri_resolved_region reg_nq = {0};
+        reg_nq.kind = VELRI_REGION_NORM_QUANT;
+        reg_nq.num_inputs = 2U; reg_nq.input_present[0] = true; reg_nq.input_present[1] = true;
+        reg_nq.num_outputs = 3U;
+        reg_nq.raw.attr.norm_quant.is_layernorm = false;
+        reg_nq.raw.attr.norm_quant.eps = 1e-6f;
+        make_view_2d(&reg_nq.inputs[0], B_X, VELRI_DTYPE_F32, 1U, dim);
+        make_view_1d(&reg_nq.inputs[1], B_NW0, VELRI_DTYPE_F32, dim);
+        make_view_2d(&reg_nq.outputs[0], B_R0, VELRI_DTYPE_F32, 1U, dim);
+        make_view_2d(&reg_nq.outputs[1], B_XI8_0, VELRI_DTYPE_I8, 1U, dim);
+        make_view_1d(&reg_nq.outputs[2], B_XS0, VELRI_DTYPE_F32, 1U);
+        velri_buffer_binding nq_in[2] = {bind_tb(bufs[B_X]), bind_tb(bufs[B_NW0])};
+        velri_buffer_binding nq_out[3] = {
+            bind_tb(bufs[B_R0]), bind_tb(bufs[B_XI8_0]), bind_tb(bufs[B_XS0])};
+
+        velri_resolved_region reg_ar = {0};
+        reg_ar.kind = VELRI_REGION_ADD_RMSNORM;
+        reg_ar.num_inputs = 3U;
+        reg_ar.input_present[0] = true; reg_ar.input_present[1] = true; reg_ar.input_present[2] = true;
+        reg_ar.num_outputs = 4U;
+        reg_ar.raw.attr.add_rmsnorm.eps = 1e-6f;
+        reg_ar.raw.attr.add_rmsnorm.quantize_out = true;
+        make_view_2d(&reg_ar.inputs[0], B_X, VELRI_DTYPE_F32, 1U, dim);
+        make_view_2d(&reg_ar.inputs[1], B_OY, VELRI_DTYPE_F32, 1U, dim);
+        make_view_1d(&reg_ar.inputs[2], B_NW1, VELRI_DTYPE_F32, dim);
+        make_view_2d(&reg_ar.outputs[0], B_X, VELRI_DTYPE_F32, 1U, dim);
+        make_view_2d(&reg_ar.outputs[1], B_R1, VELRI_DTYPE_F32, 1U, dim);
+        make_view_2d(&reg_ar.outputs[2], B_XI8_1, VELRI_DTYPE_I8, 1U, dim);
+        make_view_1d(&reg_ar.outputs[3], B_XS1, VELRI_DTYPE_F32, 1U);
+        velri_buffer_binding ar_in[3] = {
+            bind_tb(bufs[B_X]), bind_tb(bufs[B_OY]), bind_tb(bufs[B_NW1])};
+        velri_buffer_binding ar_out[4] = {
+            bind_tb(bufs[B_X]), bind_tb(bufs[B_R1]), bind_tb(bufs[B_XI8_1]), bind_tb(bufs[B_XS1])};
+
+        velri_resolved_region reg_ga = {0};
+        reg_ga.kind = VELRI_REGION_GATED_ACT;
+        reg_ga.num_inputs = 2U; reg_ga.input_present[0] = true; reg_ga.input_present[1] = true;
+        reg_ga.num_outputs = 3U;
+        reg_ga.raw.attr.gated_act.act_kind = VELRI_ACT_SILU;
+        reg_ga.raw.attr.gated_act.quantize_out = true;
+        make_view_2d(&reg_ga.inputs[0], B_GY, VELRI_DTYPE_F32, 1U, ff);
+        make_view_2d(&reg_ga.inputs[1], B_UY, VELRI_DTYPE_F32, 1U, ff);
+        make_view_2d(&reg_ga.outputs[0], B_GY, VELRI_DTYPE_F32, 1U, ff);
+        make_view_2d(&reg_ga.outputs[1], B_DI8, VELRI_DTYPE_I8, 1U, ff);
+        make_view_1d(&reg_ga.outputs[2], B_DS, VELRI_DTYPE_F32, 1U);
+        velri_buffer_binding ga_in[2] = {bind_tb(bufs[B_GY]), bind_tb(bufs[B_UY])};
+        velri_buffer_binding ga_out[3] = {
+            bind_tb(bufs[B_GY]), bind_tb(bufs[B_DI8]), bind_tb(bufs[B_DS])};
+
+        velri_prepared_op *p_nq = nullptr, *p_ar = nullptr, *p_ga = nullptr;
+        CHECK_OK(velri_vk_prepare_region(dev, &reg_nq, &p_nq), "prep region nq");
+        CHECK_OK(velri_vk_prepare_region(dev, &reg_ar, &p_ar), "prep region ar");
+        CHECK_OK(velri_vk_prepare_region(dev, &reg_ga, &p_ga), "prep region ga");
+
+        velri_submit_item ritems[15];
+        memset(ritems, 0, sizeof(ritems));
+        ritems[0] = (velri_submit_item){
+            .region = &reg_nq, .prepared = p_nq, .inputs = nq_in, .num_inputs = 2U,
+            .outputs = nq_out, .num_outputs = 3U};
+        for (uint32_t k = 0U; k < 8U; ++k) {
+            ritems[1U + k] = items[2U + k]; /* Q,K,V,RoPE,RoPE,SDPA,QuantO,O */
+        }
+        ritems[9] = (velri_submit_item){
+            .region = &reg_ar, .prepared = p_ar, .inputs = ar_in, .num_inputs = 3U,
+            .outputs = ar_out, .num_outputs = 4U};
+        ritems[10] = items[13]; /* Gate */
+        ritems[11] = items[14]; /* Up */
+        ritems[12] = (velri_submit_item){
+            .region = &reg_ga, .prepared = p_ga, .inputs = ga_in, .num_inputs = 2U,
+            .outputs = ga_out, .num_outputs = 3U};
+        ritems[13] = items[18]; /* Down */
+        ritems[14] = items[19]; /* Add */
+
+        velri_captured_graph *cg_reg = nullptr;
+        CHECK_OK(velri_vk_capture_graph(dev, ritems, 15U, nullptr, nullptr, &cg_reg),
+                 "capture region fast_w8");
+        CHECK(cg_reg->fast_meta_buf != nullptr,
+              "region fast-W8 batch fusion MUST match (fast_meta_buf non-null)");
+        CHECK(cg_reg->cmd_long != VK_NULL_HANDLE, "region fast-W8 long Split-KV prepared");
+
+        const uint32_t reg_kv = 2048U;
+        const uint32_t reg_pos = reg_kv - 1U;
+        velri_step_params rsp = {
+            .pos_offset_override = reg_pos, .has_pos_offset = true,
+            .seq_len_override = 1U, .has_seq_len = true,
+            .kv_len_override = reg_pos, .has_kv_len = true,
+        };
+        velri_buffer_binding x_bind = bind_tb(bufs[B_X]);
+        CHECK_OK(velri_vk_copy_from_ram(dev, &x_bind, h_x_init, (size_t)dim * sizeof(float)),
+                 "reset X reg fast");
+        velri_completion *c_rf = nullptr;
+        CHECK_OK(velri_vk_replay_graph(dev, cg_reg, &rsp, &c_rf), "replay reg fast_w8");
+        if (c_rf) {
+            CHECK_OK(velri_vk_wait(dev, c_rf), "wait reg fast_w8");
+            velri_vk_destroy_completion(dev, c_rf);
+        }
+        CHECK_OK(velri_vk_copy_to_ram(dev, out_fast, &x_bind, (size_t)dim * sizeof(float)),
+                 "read X reg fast");
+
+        CHECK_OK(velri_vk_copy_from_ram(dev, &x_bind, h_x_init, (size_t)dim * sizeof(float)),
+                 "reset X reg uncap");
+        for (uint32_t i = 0U; i < 15U; ++i) ritems[i].params = &rsp;
+        velri_completion *c_ru = nullptr;
+        CHECK_OK(velri_vk_submit_batch(dev, ritems, 15U, &c_ru), "submit reg uncap");
+        if (c_ru) {
+            CHECK_OK(velri_vk_wait(dev, c_ru), "wait reg uncap");
+            velri_vk_destroy_completion(dev, c_ru);
+        }
+        CHECK_OK(velri_vk_copy_to_ram(dev, out_uncap, &x_bind, (size_t)dim * sizeof(float)),
+                 "read X reg uncap");
+
+        float max_abs = 0.0f, max_ref = 0.0f;
+        for (uint32_t i = 0U; i < dim; ++i) {
+            CHECK(isfinite(out_fast[i]) && isfinite(out_uncap[i]), "finite reg fast/uncap");
+            float d = fabsf(out_fast[i] - out_uncap[i]);
+            if (d > max_abs) max_abs = d;
+            float av = fabsf(out_uncap[i]);
+            if (av > max_ref) max_ref = av;
+        }
+        if (max_abs > 2e-3f * (1.0f + max_ref)) {
+            fprintf(stderr, "FAIL [%s region-fast-w8]: max_abs=%.6f (max_ref=%.6f)\n", label,
+                    max_abs, max_ref);
+            exit(1);
+        }
+
+        velri_vk_destroy_captured_graph(dev, cg_reg);
+        velri_vk_destroy_prepared_op(dev, p_ga);
+        velri_vk_destroy_prepared_op(dev, p_ar);
+        velri_vk_destroy_prepared_op(dev, p_nq);
+    }
+
     for (uint32_t i = 0U; i < 20U; ++i) velri_vk_destroy_prepared_op(dev, preps[i]);
     for (uint32_t i = 0U; i < B_COUNT; ++i) velri_vk_free(dev, bufs[i].h);
     free(out_uncap); free(out_fast); free(h_vc); free(h_kc);
@@ -1016,7 +1152,7 @@ static void test_fast_w8_public_slot_parity(void) {
         vtest_w8_graph_cfg wcfg = {
             .vocab = VOCAB, .dim = DIM, .ff = FF,
             .n_heads = NH, .n_kv_heads = nkvh, .head_dim = HD,
-            .max_ctx = MAX_CTX, .n_layers = 1U, .f16_kv = true,
+            .max_ctx = MAX_CTX, .n_layers = 2U, .f16_kv = true,
         };
         vtest_w8_graph_io gio;
         CHECK_OK(vtest_build_w8_decode_graph(g, vk_dev, &wcfg, &gio), "build pub w8 model");

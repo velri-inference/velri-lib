@@ -1187,12 +1187,13 @@ static void verify_rms_gated_outputs(velri_context *ctx, velri_device_id dev, bo
         };
         CHECK_OK(velri_graph_add_op(g, &projection, dev, nullptr), "add gated projection");
     }
+    velri_node_id first_ga = VELRI_INVALID_ID, last_ga = VELRI_INVALID_ID;
     velri_op_desc act_g = {
         .kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
         .inputs = {projections[0]}, .outputs = {projections[0]},
         .attr.activation = {.kind = VELRI_ACT_SILU, .clamp_limit = clamp},
     };
-    CHECK_OK(velri_graph_add_op(g, &act_g, dev, nullptr), "add gate SiLU");
+    CHECK_OK(velri_graph_add_op(g, &act_g, dev, &first_ga), "add gate SiLU");
     velri_view_id up_mul = projections[1];
     if (clamp > 0.0f) {
         velri_storage_id s_up_c = add_store(g, VELRI_STORAGE_SCRATCH, dt, m, dev);
@@ -1208,7 +1209,18 @@ static void verify_rms_gated_outputs(velri_context *ctx, velri_device_id dev, bo
         .kind = VELRI_OP_VEC_MUL, .num_inputs = 2U, .num_outputs = 1U,
         .inputs = {projections[0], up_mul}, .outputs = {projections[0]},
     };
-    CHECK_OK(velri_graph_add_op(g, &mul_gu, dev, nullptr), "add gated mul");
+    CHECK_OK(velri_graph_add_op(g, &mul_gu, dev, &last_ga), "add gated mul");
+    velri_graph_region ga_reg = {
+        .kind = VELRI_REGION_GATED_ACT,
+        .first_node = first_ga,
+        .last_node = last_ga,
+        .num_inputs = 2U,
+        .num_outputs = 1U,
+        .inputs = {projections[0], projections[1]},
+        .outputs = {projections[0]},
+        .attr.gated_act = {.act_kind = VELRI_ACT_SILU, .clamp_limit = clamp, .quantize_out = false},
+    };
+    CHECK_OK(velri_graph_add_region(g, &ga_reg), "add gated act region");
     velri_plan *plan = nullptr;
     velri_slot *slot = nullptr;
     uint64_t rng = 0xE99311U;

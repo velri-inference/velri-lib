@@ -1246,6 +1246,188 @@ static velri_status encode_fwht_op(velri_backend_device *dev, const velri_submit
     return VELRI_OK;
 }
 
+static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
+                                              const velri_submit_item *item,
+                                              const uint64_t ib[VELRI_OP_MAX_INPUTS],
+                                              const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                              vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status st = velri_region_validate(reg);
+        if (st != VELRI_OK) return st;
+        st = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (st != VELRI_OK) return st;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+
+    uint32_t rows = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+
+    const uint32_t dim = (uint32_t)reg->inputs[0].dims[1];
+    const uint32_t ys = (uint32_t)reg->outputs[1].strides[0];
+    const uint32_t gx = velri_vk_clamp_gx(dev, rows);
+    const bool has_w = (reg->num_inputs > 2U && reg->input_present[2]);
+
+    if (reg->raw.attr.add_rmsnorm.quantize_out) {
+        if (!has_w || ((ob[0] | ib[1] | ib[2] | ob[1]) & 15ULL) != 0ULL || (ob[2] & 3ULL) != 0ULL) {
+            return VELRI_ERR_INVALID;
+        }
+        vk_add_rms_quant_args args = {
+            .residual = ob[0],
+            .delta = ib[1],
+            .weight = ib[2],
+            .normalized = ob[1],
+            .quantized = ob[2],
+            .scale = ob[3],
+            .rows = rows,
+            .dim = dim,
+            .y_stride = ys,
+            .xi8_stride = (uint32_t)reg->outputs[2].strides[0],
+            .eps = reg->raw.attr.add_rmsnorm.eps,
+            .unit_offset = reg->raw.attr.add_rmsnorm.unit_offset ? 1U : 0U,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    } else {
+        vk_fused_add_rms_norm_args args = {
+            .residual_inout = ob[0],
+            .x = ib[1],
+            .w = has_w ? ib[2] : 0ULL,
+            .y = ob[1],
+            .rows = rows,
+            .dim = dim,
+            .r_stride = (uint32_t)reg->inputs[0].strides[0],
+            .x_stride = (uint32_t)reg->inputs[1].strides[0],
+            .y_stride = ys,
+            .eps = reg->raw.attr.add_rmsnorm.eps,
+            .has_weight = has_w ? 1U : 0U,
+            .unit_offset = reg->raw.attr.add_rmsnorm.unit_offset ? 1U : 0U,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    }
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
+static velri_status encode_norm_quant_region(velri_backend_device *dev,
+                                             const velri_submit_item *item,
+                                             const uint64_t ib[VELRI_OP_MAX_INPUTS],
+                                             const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                             vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status st = velri_region_validate(reg);
+        if (st != VELRI_OK) return st;
+        st = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (st != VELRI_OK) return st;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+
+    uint32_t rows = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+
+    const bool has_w = (reg->num_inputs > 1U && reg->input_present[1]);
+    if (!has_w || ((ib[0] | ib[1] | ob[0]) & 15ULL) != 0ULL || (ob[1] & 3ULL) != 0ULL) {
+        return VELRI_ERR_INVALID;
+    }
+    const uint32_t gx = velri_vk_clamp_gx(dev, rows);
+    vk_rms_quant_args args = {
+        .x = ib[0],
+        .weight = ib[1],
+        .normalized = ob[0],
+        .quantized = ob[1],
+        .scale = ob[2],
+        .rows = rows,
+        .dim = (uint32_t)reg->inputs[0].dims[1],
+        .x_stride = (uint32_t)reg->inputs[0].strides[0],
+        .y_stride = (uint32_t)reg->outputs[0].strides[0],
+        .xi8_stride = (uint32_t)reg->outputs[1].strides[0],
+        .eps = reg->raw.attr.norm_quant.eps,
+        .unit_offset = reg->raw.attr.norm_quant.unit_offset ? 1U : 0U,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
+static velri_status encode_gated_act_region(velri_backend_device *dev,
+                                            const velri_submit_item *item,
+                                            const uint64_t ib[VELRI_OP_MAX_INPUTS],
+                                            const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                            vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status st = velri_region_validate(reg);
+        if (st != VELRI_OK) return st;
+        st = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (st != VELRI_OK) return st;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+
+    if (reg->raw.attr.gated_act.quantize_out) {
+        uint32_t rows = 0U;
+        velri_status st = velri_region_active_rows(reg, item->params, &rows);
+        if (st != VELRI_OK) return st;
+        if (((ib[0] | ib[1] | ob[0]) & 15ULL) != 0ULL || (ob[1] & 3ULL) != 0ULL) {
+            return VELRI_ERR_INVALID;
+        }
+        const uint32_t gx = velri_vk_clamp_gx(dev, rows);
+        vk_gated_silu_quant_args args = {
+            .gate = ib[0],
+            .up = ib[1],
+            .y = ob[0],
+            .x_i8 = ob[1],
+            .scale_out = ob[2],
+            .rows = rows,
+            .k = (uint32_t)reg->inputs[0].dims[1],
+            .xi8_stride = (uint32_t)reg->outputs[1].strides[0],
+            .clamp_limit = reg->raw.attr.gated_act.clamp_limit,
+            .act_kind = (reg->raw.attr.gated_act.act_kind == VELRI_ACT_GELU_TANH) ? 1U : 0U,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    } else {
+        uint32_t count = 0U;
+        velri_status st =
+            velri_region_effective_elemwise_count(reg, &reg->inputs[0], item->params, &count);
+        if (st != VELRI_OK) return st;
+        const uint32_t gx =
+            velri_vk_clamp_gx(dev, velri_div_ceil_u32(velri_div_ceil_u32(count, 4U), 256U));
+        vk_gated_mlp_args args = {
+            .gate = ib[0],
+            .up = ib[1],
+            .y = ob[0],
+            .count = count,
+            .clamp_limit = reg->raw.attr.gated_act.clamp_limit,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    }
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
 static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit_item *item,
                                    uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
                                    bool allow_splitk, bool reject_wanted_splitk,
@@ -1272,8 +1454,24 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
 
     velri_status st = VELRI_OK;
     if (item->region) {
-        st = encode_sdpa_region(dev, item, ib, ob, step_params_bda, paged, allow_splitk, splitk_bda,
-                                splitk_cap, skip_kv_append, out);
+        switch (item->region->kind) {
+        case VELRI_REGION_SDPA:
+            st = encode_sdpa_region(dev, item, ib, ob, step_params_bda, paged, allow_splitk,
+                                    splitk_bda, splitk_cap, skip_kv_append, out);
+            break;
+        case VELRI_REGION_ADD_RMSNORM:
+            st = encode_add_rmsnorm_region(dev, item, ib, ob, out);
+            break;
+        case VELRI_REGION_NORM_QUANT:
+            st = encode_norm_quant_region(dev, item, ib, ob, out);
+            break;
+        case VELRI_REGION_GATED_ACT:
+            st = encode_gated_act_region(dev, item, ib, ob, out);
+            break;
+        default:
+            st = VELRI_ERR_UNSUPPORTED;
+            break;
+        }
     } else {
         const velri_resolved_op *op = item->op;
         struct velri_prepared_op plan;
