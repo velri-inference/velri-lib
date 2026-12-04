@@ -39,10 +39,16 @@ const velri_op_meta *velri_op_get_meta(velri_op_kind kind) {
 }
 
 bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
-    if (kind == VELRI_REGION_SDPA) {
+    switch (kind) {
+    case VELRI_REGION_SDPA:
         return out_idx == 1U || out_idx == 2U;
+    case VELRI_REGION_ADD_RMSNORM:
+        return out_idx == 0U;
+    case VELRI_REGION_NORM_QUANT:
+    case VELRI_REGION_GATED_ACT:
+    default:
+        return false;
     }
-    return false;
 }
 
 velri_linear_mode velri_linear_classify(const velri_linear_desc *d) {
@@ -649,14 +655,7 @@ velri_status velri_op_validate(const velri_resolved_op *op) {
     }
 }
 
-velri_status velri_region_validate(const velri_resolved_region *reg) {
-    if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
-        reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
-        return VELRI_ERR_INVALID;
-    }
-    if (reg->kind != VELRI_REGION_SDPA) {
-        return VELRI_ERR_UNSUPPORTED;
-    }
+static velri_status validate_region_sdpa(const velri_resolved_region *reg) {
     if (reg->num_inputs != 3U || reg->num_outputs != 3U ||
         !reg->input_present[0] || !reg->input_present[1] || !reg->input_present[2]) {
         return VELRI_ERR_INVALID;
@@ -743,4 +742,174 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         return VELRI_ERR_INVALID;
     }
     return VELRI_OK;
+}
+
+static bool check_region_quant_outputs(const velri_tensor_view *src,
+                                       const velri_tensor_view *q_out,
+                                       const velri_tensor_view *s_out,
+                                       const velri_resolved_region *reg, uint32_t q_out_idx) {
+    if (!is_unit_inner_2d(src) || !is_unit_inner_2d(q_out) || !is_unit_1d(s_out) ||
+        q_out->dtype != VELRI_DTYPE_I8 || s_out->dtype != VELRI_DTYPE_F32 ||
+        q_out->dims[0] != src->dims[0] || q_out->dims[1] != src->dims[1] ||
+        s_out->dims[0] != src->dims[0] || velri_tensor_view_overlaps(q_out, s_out)) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < reg->num_inputs; ++i) {
+        if (!reg->input_present[i]) continue;
+        if (velri_tensor_view_overlaps(&reg->inputs[i], q_out) ||
+            velri_tensor_view_overlaps(&reg->inputs[i], s_out)) {
+            return false;
+        }
+    }
+    for (uint32_t o = 0U; o < q_out_idx; ++o) {
+        if (velri_tensor_view_overlaps(&reg->outputs[o], q_out) ||
+            velri_tensor_view_overlaps(&reg->outputs[o], s_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_region_opt_1d_param(const velri_resolved_region *reg, uint32_t idx, size_t len) {
+    if (idx >= reg->num_inputs || !reg->input_present[idx]) {
+        return true;
+    }
+    const velri_tensor_view *p = &reg->inputs[idx];
+    if (!is_unit_1d(p) || p->dtype != VELRI_DTYPE_F32 || p->dims[0] != len) {
+        return false;
+    }
+    for (uint32_t o = 0U; o < reg->num_outputs; ++o) {
+        if (velri_tensor_view_overlaps(p, &reg->outputs[o])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static velri_status validate_region_add_rmsnorm(const velri_resolved_region *reg) {
+    const float eps = reg->raw.attr.add_rmsnorm.eps;
+    const bool quant = reg->raw.attr.add_rmsnorm.quantize_out;
+    if (!(eps > 0.0f) || !isfinite(eps)) {
+        return VELRI_ERR_INVALID;
+    }
+    if ((reg->num_inputs != 2U && reg->num_inputs != 3U) ||
+        !reg->input_present[0] || !reg->input_present[1] ||
+        reg->num_outputs != (quant ? 4U : 2U)) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *res = &reg->inputs[0];
+    const velri_tensor_view *delta = &reg->inputs[1];
+    const velri_tensor_view *res_out = &reg->outputs[0];
+    const velri_tensor_view *norm_out = &reg->outputs[1];
+
+    size_t n_res = 0U, n_delta = 0U;
+    velri_status st = check_elemwise_f32_view(res, &n_res);
+    if (st != VELRI_OK) return st;
+    st = check_elemwise_f32_view(delta, &n_delta);
+    if (st != VELRI_OK) return st;
+    if (!is_unit_inner_2d(res) || !check_same_2d(res, delta) || !check_same_2d(res, norm_out) ||
+        n_res != n_delta || !velri_tensor_view_identical_layout(res, res_out)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (velri_tensor_view_overlaps(res, delta) || velri_tensor_view_overlaps(res, norm_out) ||
+        !velri_tensor_view_no_partial_overlap(delta, norm_out)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!check_region_opt_1d_param(reg, 2U, res->dims[1])) {
+        return VELRI_ERR_INVALID;
+    }
+    if (quant &&
+        !check_region_quant_outputs(norm_out, &reg->outputs[2], &reg->outputs[3], reg, 2U)) {
+        return VELRI_ERR_INVALID;
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_norm_quant(const velri_resolved_region *reg) {
+    const bool is_ln = reg->raw.attr.norm_quant.is_layernorm;
+    const float eps = reg->raw.attr.norm_quant.eps;
+    if (!(eps > 0.0f) || !isfinite(eps) || (is_ln && reg->raw.attr.norm_quant.unit_offset)) {
+        return VELRI_ERR_INVALID;
+    }
+    const uint32_t max_in = is_ln ? 3U : 2U;
+    if (reg->num_inputs < 1U || reg->num_inputs > max_in || !reg->input_present[0] ||
+        reg->num_outputs != 3U) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *x = &reg->inputs[0];
+    const velri_tensor_view *norm_out = &reg->outputs[0];
+    if (x->dtype != VELRI_DTYPE_F32 || !check_same_2d(x, norm_out) ||
+        !velri_tensor_view_no_partial_overlap(x, norm_out)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!check_region_opt_1d_param(reg, 1U, x->dims[1]) ||
+        (is_ln && !check_region_opt_1d_param(reg, 2U, x->dims[1]))) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!check_region_quant_outputs(norm_out, &reg->outputs[1], &reg->outputs[2], reg, 1U)) {
+        return VELRI_ERR_INVALID;
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_gated_act(const velri_resolved_region *reg) {
+    const velri_act_kind ak = reg->raw.attr.gated_act.act_kind;
+    const float lim = reg->raw.attr.gated_act.clamp_limit;
+    const bool quant = reg->raw.attr.gated_act.quantize_out;
+    if (ak != VELRI_ACT_SILU && ak != VELRI_ACT_GELU_TANH && ak != VELRI_ACT_RELU2 &&
+        ak != VELRI_ACT_IDENTITY && ak != VELRI_ACT_GELU_EXACT && ak != VELRI_ACT_RELU) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (!isfinite(lim) || lim < 0.0f) {
+        return VELRI_ERR_INVALID;
+    }
+    if (reg->num_inputs != 2U || !reg->input_present[0] || !reg->input_present[1] ||
+        reg->num_outputs != (quant ? 3U : 1U)) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *gate = &reg->inputs[0];
+    const velri_tensor_view *up = &reg->inputs[1];
+    const velri_tensor_view *out = &reg->outputs[0];
+
+    size_t ng = 0U, nu = 0U, no = 0U;
+    velri_status st = check_elemwise_f32_view(gate, &ng);
+    if (st != VELRI_OK) return st;
+    st = check_elemwise_f32_view(up, &nu);
+    if (st != VELRI_OK) return st;
+    st = check_elemwise_f32_view(out, &no);
+    if (st != VELRI_OK) return st;
+    if (ng != nu || ng != no || gate->rank != up->rank || gate->rank != out->rank) {
+        return VELRI_ERR_INVALID;
+    }
+    for (uint32_t d = 0U; d < gate->rank; ++d) {
+        if (gate->dims[d] != up->dims[d] || gate->dims[d] != out->dims[d]) {
+            return VELRI_ERR_INVALID;
+        }
+    }
+    if (!velri_tensor_view_no_partial_overlap(gate, out) || velri_tensor_view_overlaps(up, out)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (quant && !check_region_quant_outputs(out, &reg->outputs[1], &reg->outputs[2], reg, 1U)) {
+        return VELRI_ERR_INVALID;
+    }
+    return VELRI_OK;
+}
+
+velri_status velri_region_validate(const velri_resolved_region *reg) {
+    if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
+        reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
+        return VELRI_ERR_INVALID;
+    }
+    switch (reg->kind) {
+    case VELRI_REGION_SDPA:
+        return validate_region_sdpa(reg);
+    case VELRI_REGION_ADD_RMSNORM:
+        return validate_region_add_rmsnorm(reg);
+    case VELRI_REGION_NORM_QUANT:
+        return validate_region_norm_quant(reg);
+    case VELRI_REGION_GATED_ACT:
+        return validate_region_gated_act(reg);
+    default:
+        return VELRI_ERR_UNSUPPORTED;
+    }
 }

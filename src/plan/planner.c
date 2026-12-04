@@ -224,6 +224,19 @@ uint32_t velri_plan_launch_step_count(const velri_plan *plan) {
     return plan ? plan->num_steps : 0U;
 }
 
+uint32_t velri_plan_region_step_count(const velri_plan *plan) {
+    if (!plan) {
+        return 0U;
+    }
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < plan->num_steps; ++i) {
+        if (plan->steps[i].kind == VELRI_STEP_OP && plan->steps[i].u.op.is_region) {
+            n++;
+        }
+    }
+    return n;
+}
+
 velri_status velri_plan_barrier_stats(const velri_plan *plan, uint32_t *out_total_ops,
                                       uint32_t *out_elided_barriers) {
     if (!plan) {

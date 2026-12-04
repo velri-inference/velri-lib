@@ -58,10 +58,10 @@ typedef struct {
     (const T *, uint32_t, uint32_t, const float *, const float *, T *, uint32_t, uint32_t,         \
      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
 #define CPU_SIG_ACT (const float *, float *, uint32_t, uint32_t, float)
-#define CPU_SIG_GATED (const float *, const float *, float *, float *, uint32_t, uint32_t, float)
+#define CPU_SIG_GATED (const float *, const float *, float *, uint32_t, uint32_t, float)
 #define CPU_SIG_GATED_QUANT                                                                        \
-    (const float *, const float *, float *, float *, int8_t *, uint32_t, float *, uint32_t,        \
-     uint32_t, uint32_t, float)
+    (const float *, const float *, float *, int8_t *, uint32_t, float *, uint32_t, uint32_t,       \
+     uint32_t, float)
 #define CPU_SIG_EMBED(T)                                                                           \
     (const T *, uint32_t, const int32_t *, uint32_t, uint32_t, uint32_t, float *, uint32_t,        \
      uint32_t, uint32_t, uint32_t)
@@ -248,19 +248,6 @@ static inline bool cpu_spans_overlap(cpu_span a, cpu_span b) {
            (a.addr <= b.addr ? b.addr - a.addr < a.bytes : a.addr - b.addr < b.bytes);
 }
 
-static inline bool cpu_spans_independent(const cpu_span *reads, size_t nr, const cpu_span *writes,
-                                         size_t nw) {
-    for (size_t i = 0U; i < nw; ++i) {
-        for (size_t j = 0U; j < nr; ++j) {
-            if (cpu_spans_overlap(writes[i], reads[j])) return false;
-        }
-        for (size_t j = 0U; j < i; ++j) {
-            if (cpu_spans_overlap(writes[i], writes[j])) return false;
-        }
-    }
-    return true;
-}
-
 /* Physical host bindings can overlap even when the graph uses separate storage IDs. */
 static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *item,
                                                     size_t packed_bytes) {
@@ -283,40 +270,6 @@ static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *ite
     }
     return false;
 }
-
-typedef enum {
-    CPU_FUSED_ADD_RMS = 0,
-    CPU_FUSED_RMS_QUANT,
-    CPU_FUSED_ADD_RMS_QUANT,
-    CPU_FUSED_LAYERNORM_QUANT,
-    CPU_FUSED_GATED_SILU,
-    CPU_FUSED_GATED_GELU,
-    CPU_FUSED_GATED_SILU_QUANT,
-    CPU_FUSED_GATED_GELU_QUANT,
-} cpu_fused_kind;
-
-typedef struct {
-    const slang_cpu_vtable *vt;
-    cpu_fused_kind kind;
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t r_stride;
-    uint32_t x_stride;
-    uint32_t y_stride;
-    uint32_t xi8_stride;
-    uint32_t has_weight;
-    uint32_t has_bias;
-    uint32_t unit_offset;
-    float eps_or_clamp;
-    float *res;
-    const float *x;
-    const float *w;
-    const float *b;
-    float *y;
-    float *up_out;
-    int8_t *x_i8;
-    float *scale_out;
-} cpu_fused_ctx;
 
 typedef struct {
     velri_backend_device *dev;
@@ -342,20 +295,6 @@ typedef struct {
         uint32_t n_panels;
     } ops[3];
 } cpu_multi_w8a8_ctx;
-
-typedef enum {
-    CPU_FUSE_NONE = 0,
-    CPU_FUSE_NORM_ACT,
-    CPU_FUSE_MULTI_W8A8
-} cpu_fuse_kind;
-
-typedef struct {
-    cpu_fuse_kind kind;
-    union {
-        cpu_fused_ctx norm_act;
-        cpu_multi_w8a8_ctx multi_w8a8;
-    } u;
-} cpu_fused_plan;
 
 /* cpu_caps.c */
 const cpu_isa_info *velri_cpu_caps_info(void);
@@ -391,11 +330,8 @@ velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared);
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared);
-void velri_cpu_plan_extend_lifetimes(const velri_backend_device *dev,
-                                     const velri_lifetime_step *steps, uint32_t num_steps,
-                                     uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
 uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
-                                  uint32_t rem, cpu_fused_plan *out);
+                                  uint32_t rem, cpu_multi_w8a8_ctx *out);
 
 /* dispatch.c */
 velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item *item,

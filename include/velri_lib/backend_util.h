@@ -516,6 +516,52 @@ static inline bool velri_kv_views_share_prefix(velri_storage_id k_in_sid, size_t
     return cache_ok && in_ok;
 }
 
+static inline bool velri_region_is_dynamic_seq(const velri_resolved_region *reg) {
+    if (!reg) {
+        return false;
+    }
+    return reg->kind == VELRI_REGION_SDPA || reg->raw.dynamic_seq;
+}
+
+static inline velri_status velri_region_active_rows(const velri_resolved_region *reg,
+                                                    const velri_step_params *params,
+                                                    uint32_t *out_rows) {
+    if (!reg || reg->num_inputs == 0U || !reg->input_present[0]) {
+        return VELRI_ERR_INVALID;
+    }
+    return velri_resolve_active_rows_for(reg->inputs[0].dims[0],
+                                         velri_region_is_dynamic_seq(reg), params, out_rows);
+}
+
+static inline velri_status velri_region_effective_elemwise_count(const velri_resolved_region *reg,
+                                                                 const velri_tensor_view *v,
+                                                                 const velri_step_params *params,
+                                                                 uint32_t *out_count) {
+    if (!reg || !v || !out_count) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t n = 0U;
+    velri_status st = velri_tensor_view_num_elements(v, &n);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (params && params->has_seq_len && velri_region_is_dynamic_seq(reg) && v->rank >= 1U &&
+        v->dims[0] > 0U) {
+        if (params->seq_len_override == 0U || params->seq_len_override > v->dims[0]) {
+            return VELRI_ERR_INVALID;
+        }
+        n = params->seq_len_override * (n / v->dims[0]);
+    }
+    if (n == 0U) {
+        return VELRI_ERR_INVALID;
+    }
+    if (n > (size_t)UINT32_MAX) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    *out_count = (uint32_t)n;
+    return VELRI_OK;
+}
+
 static inline uint32_t velri_region_sdpa_dv(const velri_resolved_region *reg) {
     uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
     return reg->raw.attr.sdpa.head_dim_v ? reg->raw.attr.sdpa.head_dim_v : dk;
@@ -619,5 +665,18 @@ static inline const velri_tensor_view *velri_submit_item_output_view(const velri
                                                                      uint32_t o) {
     return item->region ? &item->region->outputs[o] : &item->op->outputs[o];
 }
+
+/* Bitmask helper and conformance-tier masks for `velri_device_caps.supported_regions_mask`
+ * (each bit indicates that at least one instance of that kind lowers natively; `query_region`
+ * decides per instance). */
+static inline uint32_t velri_region_bit(velri_region_kind kind) {
+    return 1U << (uint32_t)kind;
+}
+
+enum {
+    VELRI_REGION_TIER1_MASK = (1U << VELRI_REGION_SDPA),
+    VELRI_REGION_TIER2_MASK = (1U << VELRI_REGION_SDPA) | (1U << VELRI_REGION_ADD_RMSNORM) |
+                              (1U << VELRI_REGION_NORM_QUANT) | (1U << VELRI_REGION_GATED_ACT)
+};
 
 #endif /* VELRI_LIB_BACKEND_UTIL_H */

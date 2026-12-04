@@ -409,7 +409,7 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
                 w_cnt = 0U;
             }
             if (is_reg) {
-                if (reg->inputs[0].dims[0] != 1U) {
+                if (velri_region_is_dynamic_seq(reg) && reg->inputs[0].dims[0] != 1U) {
                     batch->static_t1 = false;
                 }
             } else if (velri_op_is_dynamic_seq(op) && velri_op_static_rows(op) != 1U) {

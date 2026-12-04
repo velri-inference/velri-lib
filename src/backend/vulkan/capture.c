@@ -304,6 +304,19 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                     }
                 }
             }
+        } else if (items[i].region) {
+            if (items[i].region->kind == VELRI_REGION_GATED_ACT &&
+                !items[i].region->raw.attr.gated_act.quantize_out && dev->subgroup_size == 32U) {
+                push_unique_pipe(ids, seen, &n, PIPE_RMS_GATED_GEMV_F32);
+            }
+            if (!items[i].prepared) {
+                struct velri_prepared_op plan;
+                if (velri_region_validate(items[i].region) == VELRI_OK &&
+                    velri_vk_resolve_region_pipes(dev, items[i].region, &plan) == VELRI_OK) {
+                    push_unique_pipe(ids, seen, &n, plan.pipe_id);
+                    push_unique_pipe(ids, seen, &n, plan.stage2_quant_pipe_id);
+                }
+            }
         } else if (items[i].op) {
             if (items[i].op->kind == VELRI_OP_LINEAR &&
                 velri_linear_classify(&items[i].op->raw.attr.linear.desc) == VELRI_LIN_W8A8_F32) {

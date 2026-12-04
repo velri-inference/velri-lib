@@ -437,6 +437,25 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                                          (uint32_t)static_rows, true);
                     record_acc_use(plan, meta, rr->outputs[o].storage_id, u->dev, false, false);
                 }
+            } else {
+                bool is_dyn = velri_region_is_dynamic_seq(rr);
+                size_t static_rows =
+                    (rr->num_inputs > 0U && rr->input_present[0]) ? rr->inputs[0].dims[0] : 0U;
+                for (uint32_t i = 0U; i < rr->num_inputs; ++i) {
+                    if (!rr->input_present[i]) {
+                        continue;
+                    }
+                    record_dyn_row_view(plan, meta, &rr->inputs[i], is_dyn, static_rows);
+                    record_kv_state_view(plan, meta, &rr->inputs[i], false, false, 0U, false, 0U,
+                                         false);
+                    record_acc_use(plan, meta, rr->inputs[i].storage_id, u->dev, false, false);
+                }
+                for (uint32_t o = 0U; o < rr->num_outputs; ++o) {
+                    record_dyn_row_view(plan, meta, &rr->outputs[o], is_dyn, static_rows);
+                    record_kv_state_view(plan, meta, &rr->outputs[o], false, false, 0U, false, 0U,
+                                         false);
+                    record_acc_use(plan, meta, rr->outputs[o].storage_id, u->dev, false, false);
+                }
             }
             continue;
         }
@@ -1007,7 +1026,8 @@ static velri_status lower_step_common(velri_plan_builder *pb, coherence_state *c
     velri_status st = lower_resolve_inputs(pb, cs, wcache, op, n_in, in_present, in_views,
                                            chosen_dev, in_storage_idx, &cur_w);
     if (st == VELRI_OK) {
-        const bool is_dynamic_seq = is_reg ? true : velri_op_is_dynamic_seq(op);
+        const bool is_dynamic_seq =
+            is_reg ? velri_region_is_dynamic_seq(reg) : velri_op_is_dynamic_seq(op);
         const uint32_t sdpa_sw =
             (is_reg && reg->kind == VELRI_REGION_SDPA) ? reg->raw.attr.sdpa.sliding_window : 0U;
         st = lower_resolve_outputs(pb, cs, meta, n_out, out_views, is_reg, is_dynamic_seq,

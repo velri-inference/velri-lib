@@ -4,7 +4,7 @@
 
 **Velri-lib** is the computation library living in the `velri-lib/` directory of the Velri repository. It provides mathematical operations, a unified kernel system, compute graphs, and device backends behind a common **C23 API** (`include/velri_lib/`). It is implemented in **C23** (`LANGUAGES C`) plus Khronos Slang kernels, and builds and runs tests standalone through CMake with no Python or PyTorch dependency.
 
-**Status:** the consolidated `VelriLib::velri` library is implemented and verified today: `Storage`/`TensorView`, operation graph, liveness memory planner, plan-shared weights, device-resident state, Backend Contract v4 with batched async execution, RAM transfer bus, and modular Lego-brick backends selected by `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`, see [kernels.md](kernels.md)). The earlier handwritten C23/SIMD backend is preserved on branch `archive/c23-cpu-legacy`.
+**Status:** the consolidated `VelriLib::velri` library is implemented and verified today: `Storage`/`TensorView`, operation graph, liveness memory planner, plan-shared weights, device-resident state, Backend Contract v5 with batched async execution, RAM transfer bus, and modular Lego-brick backends selected by `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`, see [kernels.md](kernels.md)). The earlier handwritten C23/SIMD backend is preserved on branch `archive/c23-cpu-legacy`.
 
 ---
 
@@ -16,7 +16,7 @@ Adding a new model architecture or engine layer descriptor built from supported 
 | :--- | :--- |
 | Tensor views, storage descriptors (`logical_id`), layouts, and numeric formats | Model metadata (`velri_model_params`), config parsing, weight-name mapping, and family adapters |
 | Unified kernel suite (**Slang AOT**) and independent C23 references | Placement JSON scopes (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), metadata-driven layer helpers (`src/models/layers.{h,c}`), and model architectures (`src/models/arch/`) |
-| Operation graph, `velri_builder` (`builder.h`, explicit `velri_b_set_devices`), MatOp constructors, and region emitters (`velri_region_sdpa`) | Engine-internal reusable blocks & layers (`src/blocks/blocks.h`: named weight/state registry, placement builder `velri_model_builder`, KV-cache sizing, format hooks, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
+| Operation graph, `velri_builder` (`builder.h`, explicit `velri_b_set_devices`), MatOp constructors, and region emitters (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`) | Engine-internal reusable blocks & layers (`src/blocks/blocks.h`: named weight/state registry, placement builder `velri_model_builder`, KV-cache sizing, format hooks, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
 | Validation, kernel selection, memory planning, weight packing, RAM transfers, and launch plans | Placement policies, resource budgets, and workload limits |
 | Backend registry, devices, `velri_pool`, GPU queues, and completion | `Model`, `Program`, `Session`, request batching, generation, and sampling |
 | Mathematical decoding of quantized weight formats | Model file/container I/O, metadata, tokenization, and CLI/HTTP |
@@ -87,14 +87,15 @@ Each backend implements six function groups in a plain C struct — without addi
 | Group | Responsibility |
 | :--- | :--- |
 | Registration | Name (`cpu`, `vulkan`, ...), internal contract version, `backends.<name>` option validation, device enumeration |
-| Device | Open, capability/limit queries, close after dependent resources are released |
+| Device | Open, capability/limit queries (`velri_device_caps`: conformance `tier` `T0`/`T1`/`T2`, `supported_regions_mask`), close after dependent resources are released |
 | Memory | Size/alignment checks, allocate/free, transfer to and from a host RAM buffer |
-| Preparation | `query_operation` (full shape, dtype, stride, aliasing, state, and accuracy check), prepare implementations |
+| Preparation | `query_operation` (full shape, dtype, stride, aliasing, state, and accuracy check), optional `query_region` / `prepare_region`, prepare implementations |
 | Execution | `submit` prepared work with slot, buffers, and bounded dynamic arguments |
 | Completion | `poll` / `wait`, final status, release completion record |
 
 **Shared contract rules:**
 - **No backend-name branches** in models or the common planner; new operations are added to the operation registry (with validator and reference), and each backend either supports them or explicitly returns `VELRI_ERR_UNSUPPORTED`.
+- **Conformance tiers and region mask:** each device advertises its `velri_backend_tier` (`T0` pure MatOps, `T1` T0 + SDPA region, `T2` T1 + ADD_RMSNORM, NORM_QUANT, GATED_ACT regions) and `supported_regions_mask` in `velri_device_caps`. A bit set in `supported_regions_mask` means at least one instance of that region kind lowers natively; `query_region` decides per instance. `test_conformance` (`backend_conformance`) verifies MatOp parity, region parity, native region collapse, and tier caps across every built backend and `minimal_matops`.
 - **No silent CPU fallback mid-step:** selecting another allowed device or an equivalent operation decomposition happens only during `prepare` when policy permits, and appears in the plan report.
 - **RAM transfer bus between any two backends:** the baseline path `Device A → agreed RAM buffer → Device B` avoids quadratic pairwise adapters. Direct device-to-device copies can be added later as optional accelerators.
 - **Acceptance ≠ completion:** if an error occurs after partial submission, the backend must still return a completion object covering all accepted work so the runtime waits before releasing memory. See [execution.md](execution.md).
@@ -117,9 +118,9 @@ Input storage, weight storage, accumulator, and output dtypes are specified inde
 | `src/backend/cpu/` | Implemented (`cpu` in `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `pool.{h,c}`, `kernels/`) | Self-contained Slang AOT CPU backend brick + `velri_pool` + `backend_cpu_ext.h` |
 | `src/platform/` | Implemented (`os.h`, `os_posix.c`, `os_win32.c`, `cpu_caps.c`) | OS abstraction boundary and CPU ISA detection |
 | `src/math/slang/` | Implemented (`numeric.slang`, `activations.slang`, `epilogue.slang`, `key_iter.slang`, `reductions.slang`, `fwht_constants.h`) | Portable hardware-agnostic Slang math primitives shared across backends |
-| `src/core/`, `src/ops/`, `src/graph/` | Implemented (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`, `builder.c`, `regions.c`) | Tensors, storage, op validator, static backend registry, graph IR, graph builder, and region emitters (`velri_region_sdpa`) |
+| `src/core/`, `src/ops/`, `src/graph/` | Implemented (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`, `builder.c`, `regions.c`) | Tensors, storage, op validator, static backend registry, graph IR, graph builder, and region emitters (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`) |
 | `src/plan/`, `src/runtime/` | Implemented (`planner.c`, `executor.c`) | Liveness scratch planner, RAM transfers, batched execution slots, cancellation |
 | `src/backend/vulkan/` | Implemented (`vulkan` in `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `capture.c`, `kernels/`) | Self-contained Vulkan 1.3 / SPIR-V 1.6 backend brick with async `VkFence` ring + `backend_vulkan_ext.h` |
-| `tests/`, `tools/`, `cmake/` | Implemented | References (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), optional `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |
+| `tests/`, `tools/`, `cmake/` | Implemented | References (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), `test_conformance` (`backend_conformance`), optional `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |
 
 Planned directories are not populated with stub APIs ahead of working code. Standalone and integrated build instructions live in [velri-lib/README.md](../../README.md) and [Velri Architecture](https://github.com/velri-inference/velri/blob/main/docs/EN/architecture.md).

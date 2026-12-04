@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v4.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v5.
  *
  * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
  *   1. Registration   (name, contract version, option validation, device enumeration)
@@ -18,7 +18,7 @@
  *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 4U
+#define VELRI_BACKEND_CONTRACT_VERSION 5U
 
 enum {
     VELRI_MAX_RANK = 4,
@@ -212,7 +212,10 @@ typedef struct velri_resolved_op {
 /* ---- Semantic Graph Regions (Optional Backend Lowering Hints over Pure MatOps) ---- */
 
 typedef enum {
-    VELRI_REGION_SDPA = 0
+    VELRI_REGION_SDPA = 0,
+    VELRI_REGION_ADD_RMSNORM = 1,
+    VELRI_REGION_NORM_QUANT = 2,
+    VELRI_REGION_GATED_ACT = 3
 } velri_region_kind;
 
 typedef struct {
@@ -223,6 +226,7 @@ typedef struct {
     uint32_t num_outputs;
     velri_view_id inputs[VELRI_OP_MAX_INPUTS];
     velri_view_id outputs[VELRI_OP_MAX_OUTPUTS];
+    bool dynamic_seq;         /* True => axis-0 scales dynamically with seq_len_override */
     union {
         struct {
             uint32_t n_heads;
@@ -235,6 +239,21 @@ typedef struct {
             uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
             bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
         } sdpa;
+        struct {
+            float eps;
+            bool unit_offset;
+            bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
+        } add_rmsnorm;
+        struct {
+            bool is_layernorm;       /* False => RMSNORM, true => LAYERNORM */
+            float eps;
+            bool unit_offset;        /* RMSNORM only (must be false for LAYERNORM) */
+        } norm_quant;
+        struct {
+            velri_act_kind act_kind;
+            float clamp_limit;       /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] */
+            bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
+        } gated_act;
     } attr;
 } velri_graph_region;
 
@@ -333,6 +352,12 @@ typedef struct {
     uint32_t stride;
 } velri_weight_packing;
 
+typedef enum {
+    VELRI_BACKEND_TIER_0 = 0, /* Pure 15 MatOps (+ optional VELRI_OP_CUSTOM provider) */
+    VELRI_BACKEND_TIER_1 = 1, /* T0 + VELRI_REGION_SDPA */
+    VELRI_BACKEND_TIER_2 = 2  /* T1 + ADD_RMSNORM, NORM_QUANT, GATED_ACT */
+} velri_backend_tier;
+
 typedef struct {
     char backend_name[32];
     char device_name[128];
@@ -353,6 +378,10 @@ typedef struct {
     size_t host_ptr_import_align;     /* Required alignment for host pointer import (0 => unsupported) */
     size_t direct_host_budget_bytes;  /* Max host-visible direct-access heap budget (0 => unknown) */
     bool supports_async_transfer;     /* Device supports async RAM -> device DMA overlapping compute */
+    velri_backend_tier tier;          /* Highest conformance tier implemented by this device (T0..T2) */
+    uint32_t supported_regions_mask;  /* Bitmask of (1U << velri_region_kind) where at least one
+                                       * instance of the kind lowers natively; query_region decides
+                                       * per instance. */
 } velri_device_caps;
 
 typedef struct {

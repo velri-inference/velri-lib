@@ -103,8 +103,6 @@ velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor
                                   velri_rope_mode mode);
 velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
-velri_tensor velri_b_gated_act_inplace(velri_builder *b, velri_tensor gate, velri_tensor up,
-                                       velri_act_kind act_kind, float clamp_limit);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
@@ -130,5 +128,50 @@ typedef struct {
 velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
                                velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
                                const velri_sdpa_params *params);
+
+typedef struct {
+    float eps;
+    bool unit_offset;
+    bool quantize_out; /* True => also emit trailing F32->I8 QUANTIZE_ROW epilogue */
+} velri_add_rmsnorm_params;
+
+/* Emit in-place residual add (`residual += delta`) -> RMSNorm -> optional F32->I8 QUANTIZE_ROW,
+ * wrapped in `VELRI_REGION_ADD_RMSNORM`. Updates `residual` in place (and writes the updated
+ * residual handle with merged `is_seq_dynamic` into optional `out_residual`), returns the
+ * normalized F32 tensor, and when `params->quantize_out` is true writes quantized I8 + F32 row
+ * scales into `out_q` and `out_scale` (both required non-null). */
+velri_tensor velri_region_add_rmsnorm(velri_builder *b, velri_tensor residual, velri_tensor delta,
+                                      velri_tensor weight_or_none,
+                                      const velri_add_rmsnorm_params *params,
+                                      velri_tensor *out_residual, velri_tensor *out_q,
+                                      velri_tensor *out_scale);
+
+typedef struct {
+    bool is_layernorm; /* False => RMSNORM, true => LAYERNORM */
+    float eps;
+    bool unit_offset;  /* RMSNORM only (must be false when is_layernorm is true) */
+    bool inplace;      /* Reuse `x` for normalized F32 output when on compute_dev */
+} velri_norm_quant_params;
+
+/* Emit RMSNorm or LayerNorm -> F32->I8 QUANTIZE_ROW, wrapped in `VELRI_REGION_NORM_QUANT`.
+ * Returns normalized F32 and writes quantized I8 + F32 row scales into `out_q` and `out_scale`. */
+velri_tensor velri_region_norm_quant(velri_builder *b, velri_tensor x,
+                                     velri_tensor weight_or_none, velri_tensor bias_or_none,
+                                     const velri_norm_quant_params *params,
+                                     velri_tensor *out_q, velri_tensor *out_scale);
+
+typedef struct {
+    velri_act_kind act_kind;
+    float clamp_limit; /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] on gate & up */
+    bool inplace_gate; /* Reuse `gate` for F32 output when on compute_dev */
+    bool quantize_out; /* True => also emit trailing F32->I8 QUANTIZE_ROW epilogue */
+} velri_gated_act_params;
+
+/* Emit gated activation (`act(clamp(gate)) * clamp(up)`) -> optional F32->I8 QUANTIZE_ROW,
+ * wrapped in `VELRI_REGION_GATED_ACT`. Returns activated F32 and when `params->quantize_out` is
+ * true writes quantized I8 + F32 row scales into `out_q` and `out_scale`. */
+velri_tensor velri_region_gated_act(velri_builder *b, velri_tensor gate, velri_tensor up,
+                                    const velri_gated_act_params *params,
+                                    velri_tensor *out_q, velri_tensor *out_scale);
 
 #endif /* VELRI_LIB_BUILDER_H */

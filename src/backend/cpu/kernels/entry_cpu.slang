@@ -162,14 +162,14 @@ VELRI_EXPORT(mask_scores_f32)(
 
 #define EXPORT_GATED(NAME, ACT)                                                                    \
     VELRI_EXPORT(NAME)(Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,     \
-                       Ptr<float> up_out, uint i0, uint i1, float clamp_limit) {                   \
-        gated_mlp_cpu<ACT>(gate, up, y, up_out, i0, i1, clamp_limit);                              \
+                       uint i0, uint i1, float clamp_limit) {                                      \
+        gated_mlp_cpu<ACT>(gate, up, y, i0, i1, clamp_limit);                                      \
     }
 #define EXPORT_GATED_QUANT(NAME, ACT)                                                              \
     VELRI_EXPORT(NAME)(Ptr<float, Access.Read> gate, Ptr<float, Access.Read> up, Ptr<float> y,     \
-                       Ptr<float> up_out, Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,        \
+                       Ptr<int8_t> xi8, uint xi8s, Ptr<float> scale_out,                           \
                        uint r0, uint r1, uint cols, float clamp_limit) {                           \
-        gated_act_quant_rows_cpu<ACT>(gate, up, y, up_out, xi8, xi8s, scale_out,                   \
+        gated_act_quant_rows_cpu<ACT>(gate, up, y, xi8, xi8s, scale_out,                           \
                                       r0, r1, cols, clamp_limit);                                  \
     }
 

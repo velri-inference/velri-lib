@@ -44,6 +44,12 @@ static bool has_pipe_caps(const velri_backend_device *dev, int id) {
     return true;
 }
 
+/* The fused RMSNorm+quantize kernel reduces with Wave32 subgroup ops; one source of truth for the
+ * NORM_QUANT mask bit and per-instance resolution. */
+static bool vk_norm_quant_available(const velri_backend_device *dev) {
+    return dev->subgroup_size == 32U && has_pipe_caps(dev, PIPE_RMS_QUANT);
+}
+
 static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids, size_t count) {
     int todo[32];
     VkShaderModule mods[32];
@@ -630,6 +636,7 @@ static void vk_reset_prepared_op(struct velri_prepared_op *p) {
         .alt_pipe_id = -1,
         .reduce_pipe_id = -1,
         .stage2_decode_pipe_id = -1,
+        .stage2_quant_pipe_id = -1,
         .linear_mode = VELRI_LIN_UNSUPPORTED,
         .stage2_prefill_pipe_id = -1,
         .stage2_splitkv_pipe_id = -1,
@@ -898,7 +905,91 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            struct velri_prepared_op *out_plan) {
     vk_reset_prepared_op(out_plan);
 
-    if (reg->kind != VELRI_REGION_SDPA) {
+    switch (reg->kind) {
+    case VELRI_REGION_ADD_RMSNORM: {
+        if (reg->raw.attr.add_rmsnorm.quantize_out) {
+            const bool has_w = (reg->num_inputs > 2U && reg->input_present[2]);
+            const size_t dim = reg->inputs[0].dims[1];
+            const size_t ys = reg->outputs[1].strides[0];
+            const size_t xi8s = reg->outputs[2].strides[0];
+            const bool fused_ok =
+                dev->subgroup_size == 32U && has_w && ((dim | ys | xi8s) & 3U) == 0U &&
+                ((reg->inputs[0].byte_offset | reg->inputs[1].byte_offset |
+                  reg->inputs[2].byte_offset | reg->outputs[1].byte_offset) &
+                 15U) == 0U &&
+                (reg->outputs[2].byte_offset & 3U) == 0U &&
+                has_pipe_caps(dev, PIPE_ADD_RMS_QUANT);
+            if (fused_ok) {
+                out_plan->pipe_id = PIPE_ADD_RMS_QUANT;
+                return VELRI_OK;
+            }
+            /* Non-Wave32 / unaligned / weightless: lower to 2 stages (Fused Add+RMS -> Quantize)
+             * instead of falling back to 3 separate MatOps. */
+            out_plan->pipe_id = PIPE_FUSED_ADD_RMSNORM_F32;
+            out_plan->stage2_quant_pipe_id = PIPE_QUANTIZE_ROW_F32_I8;
+            return (has_pipe_caps(dev, out_plan->pipe_id) &&
+                    has_pipe_caps(dev, out_plan->stage2_quant_pipe_id))
+                       ? VELRI_OK
+                       : VELRI_ERR_UNSUPPORTED;
+        }
+        out_plan->pipe_id = PIPE_FUSED_ADD_RMSNORM_F32;
+        return has_pipe_caps(dev, out_plan->pipe_id) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+    }
+    case VELRI_REGION_NORM_QUANT: {
+        if (reg->raw.attr.norm_quant.is_layernorm) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        const bool has_w = (reg->num_inputs > 1U && reg->input_present[1]);
+        const size_t dim = reg->inputs[0].dims[1];
+        const size_t xs = reg->inputs[0].strides[0];
+        const size_t ys = reg->outputs[0].strides[0];
+        const size_t xi8s = reg->outputs[1].strides[0];
+        if (!vk_norm_quant_available(dev) || !has_w || ((dim | xs | ys | xi8s) & 3U) != 0U ||
+            ((reg->inputs[0].byte_offset | reg->inputs[1].byte_offset |
+              reg->outputs[0].byte_offset) &
+             15U) != 0U ||
+            (reg->outputs[1].byte_offset & 3U) != 0U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        out_plan->pipe_id = PIPE_RMS_QUANT;
+        return VELRI_OK;
+    }
+    case VELRI_REGION_GATED_ACT: {
+        const velri_act_kind ak = reg->raw.attr.gated_act.act_kind;
+        if (ak != VELRI_ACT_SILU && ak != VELRI_ACT_GELU_TANH) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        if (reg->raw.attr.gated_act.quantize_out) {
+            const size_t k = reg->inputs[0].dims[1];
+            const size_t xi8s = reg->outputs[1].strides[0];
+            const bool fused_ok =
+                dev->subgroup_size == 32U && ((k | xi8s) & 3U) == 0U &&
+                ((reg->inputs[0].byte_offset | reg->inputs[1].byte_offset |
+                  reg->outputs[0].byte_offset) &
+                 15U) == 0U &&
+                (reg->outputs[1].byte_offset & 3U) == 0U &&
+                has_pipe_caps(dev, PIPE_GATED_SILU_QUANT);
+            if (fused_ok) {
+                out_plan->pipe_id = PIPE_GATED_SILU_QUANT;
+                return VELRI_OK;
+            }
+            /* Non-Wave32 / unaligned: lower to 2 stages (GatedAct -> Quantize) instead of falling
+             * back to 3-4 separate MatOps. */
+            out_plan->pipe_id =
+                (ak == VELRI_ACT_GELU_TANH) ? PIPE_GATED_GELU_F32 : PIPE_GATED_SILU_F32;
+            out_plan->stage2_quant_pipe_id = PIPE_QUANTIZE_ROW_F32_I8;
+            return (has_pipe_caps(dev, out_plan->pipe_id) &&
+                    has_pipe_caps(dev, out_plan->stage2_quant_pipe_id))
+                       ? VELRI_OK
+                       : VELRI_ERR_UNSUPPORTED;
+        }
+        out_plan->pipe_id =
+            (ak == VELRI_ACT_GELU_TANH) ? PIPE_GATED_GELU_F32 : PIPE_GATED_SILU_F32;
+        return has_pipe_caps(dev, out_plan->pipe_id) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+    }
+    case VELRI_REGION_SDPA:
+        break;
+    default:
         return VELRI_ERR_UNSUPPORTED;
     }
 
@@ -955,6 +1046,26 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         }
     }
     return VELRI_OK;
+}
+
+uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev) {
+    uint32_t mask = 0U;
+    if (has_pipe_caps(dev, PIPE_KV_APPEND_F32) && has_pipe_caps(dev, PIPE_ATTENTION_DECODE_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_PREFILL_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_SPLITKV_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_SPLITKV_REDUCE_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_SDPA);
+    }
+    if (has_pipe_caps(dev, PIPE_FUSED_ADD_RMSNORM_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_ADD_RMSNORM);
+    }
+    if (vk_norm_quant_available(dev)) {
+        mask |= velri_region_bit(VELRI_REGION_NORM_QUANT);
+    }
+    if (has_pipe_caps(dev, PIPE_GATED_SILU_F32) || has_pipe_caps(dev, PIPE_GATED_GELU_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_GATED_ACT);
+    }
+    return mask;
 }
 
 static void collect_optional_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
@@ -1030,35 +1141,6 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
             out_ids[n++] = PIPE_GEMM_F32_128x256;
         }
     }
-    if (plan->pipe_id == PIPE_RMSNORM_F32) {
-        out_ids[n++] = PIPE_FUSED_ADD_RMSNORM_F32;
-    } else if (plan->pipe_id == PIPE_ACT_SILU_F32) {
-        out_ids[n++] = PIPE_GATED_SILU_F32;
-    } else if (plan->pipe_id == PIPE_ACT_GELU_F32) {
-        out_ids[n++] = PIPE_GATED_GELU_F32;
-    }
-
-    if (dev->subgroup_size == 32U) {
-        switch (plan->pipe_id) {
-        case PIPE_QUANTIZE_ROW_F32_I8: {
-            const velri_tensor_view *x = &op->inputs[0];
-            if (!(x->dims[1] & 3U)) {
-                out_ids[n++] = PIPE_GATED_SILU_QUANT;
-                out_ids[n++] = PIPE_RMS_QUANT;
-                out_ids[n++] = PIPE_ADD_RMS_QUANT;
-            }
-            break;
-        }
-        case PIPE_ACT_SILU_F32:
-        case PIPE_ACT_GELU_F32:
-            if (may_decode) {
-                out_ids[n++] = PIPE_RMS_GATED_GEMV_F32;
-            }
-            break;
-        default:
-            break;
-        }
-    }
     *out_n = n;
 }
 
@@ -1066,10 +1148,19 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
                                           const velri_resolved_region *reg,
                                           const velri_prepared_op *plan, int *out_ids,
                                           size_t *out_n) {
+    size_t n = *out_n;
+    if (reg->kind == VELRI_REGION_GATED_ACT) {
+        const bool may_decode =
+            (reg->inputs[0].dims[0] == 1U || velri_region_is_dynamic_seq(reg));
+        if (dev->subgroup_size == 32U && !reg->raw.attr.gated_act.quantize_out && may_decode) {
+            out_ids[n++] = PIPE_RMS_GATED_GEMV_F32;
+        }
+        *out_n = n;
+        return;
+    }
     if (reg->kind != VELRI_REGION_SDPA) {
         return;
     }
-    size_t n = *out_n;
     const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;
     const uint32_t rows = (uint32_t)reg->inputs[0].dims[0];
     const bool may_decode = (rows == 1U);
@@ -1243,18 +1334,19 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
 
     int batch_ids[32];
     size_t n_batch = 0U;
-    const int req[5] = {
+    const int req[6] = {
         plan.pipe_id,
         plan.stage2_decode_pipe_id,
+        plan.stage2_quant_pipe_id,
         plan.stage2_prefill_pipe_id,
         plan.stage2_splitkv_pipe_id,
         plan.stage3_splitkv_reduce_pipe_id,
     };
-    for (size_t i = 0U; i < 5U; ++i) {
+    for (size_t i = 0U; i < 6U; ++i) {
         if (req[i] >= 0) batch_ids[n_batch++] = req[i];
     }
     collect_optional_region_pipes(dev, reg, &plan, batch_ids, &n_batch);
-    st = vk_activate_and_compile_pipes(dev, req, 5U, batch_ids, n_batch);
+    st = vk_activate_and_compile_pipes(dev, req, 6U, batch_ids, n_batch);
     if (st != VELRI_OK) return st;
     return vk_commit_prepared_plan(dev, &plan, false, out_prepared);
 }

@@ -117,6 +117,8 @@ bool velri_plan_weight_is_borrowed(const velri_plan *plan, velri_storage_id stor
 
 velri_status velri_plan_memory_report(const velri_plan *plan, velri_memory_report *out_report);
 uint32_t velri_plan_launch_step_count(const velri_plan *plan);
+/* Count of launch steps representing natively lowered semantic regions (collapsed from MatOps). */
+uint32_t velri_plan_region_step_count(const velri_plan *plan);
 velri_status velri_plan_barrier_stats(const velri_plan *plan, uint32_t *out_total_ops,
                                       uint32_t *out_elided_barriers);
 

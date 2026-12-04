@@ -223,6 +223,18 @@ if(VELRI_LIB_BUILD_TESTS)
     target_link_libraries(test_core_contract PRIVATE velri velri_typed_reference)
     add_test(NAME core_contract COMMAND test_core_contract)
 
+    add_executable(test_conformance
+        tests/test_conformance.c
+        tests/core/minimal_matops_backend.c
+    )
+    target_include_directories(test_conformance PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_compile_options(test_conformance PRIVATE ${VELRI_BASE_FLAGS})
+    velri_strict_target(test_conformance)
+    target_link_libraries(test_conformance PRIVATE velri velri_typed_reference)
+    add_test(NAME backend_conformance COMMAND test_conformance)
+
     if(VELRI_ENABLED_BACKENDS)
         add_executable(test_kernels tests/test_kernels.c tests/guard_buffer.c)
         target_include_directories(test_kernels PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")

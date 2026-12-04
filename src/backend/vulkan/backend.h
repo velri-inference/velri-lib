@@ -332,6 +332,7 @@ struct velri_prepared_op {
     int alt_pipe_id;                   /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
     int reduce_pipe_id;                /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
     int stage2_decode_pipe_id;         /* SDPA: stage 2 decode/wide pipeline */
+    int stage2_quant_pipe_id;          /* ADD_RMSNORM/GATED_ACT quant 2-stage: PIPE_QUANTIZE_ROW_F32_I8 */
     velri_linear_mode linear_mode;     /* LINEAR: classified mode for unified CoopMat tile selection */
     bool short_w8a8;
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
@@ -740,9 +741,8 @@ typedef struct {
 } vk_device_span;
 
 typedef enum {
-    VK_RMS_ALIGN_NONE  = 0,
-    VK_RMS_ALIGN_ROW4  = 1, /* dim/xs/ys % 4 == 0, x/y/w BDA % 16 == 0 */
-    VK_RMS_ALIGN_DIM16 = 2, /* dim % 16 == 0, x/w BDA % 16 == 0 */
+    VK_RMS_ALIGN_ROW4  = 0, /* dim/xs/ys % 4 == 0, x/y/w BDA % 16 == 0 */
+    VK_RMS_ALIGN_DIM16 = 1, /* dim % 16 == 0, x/w BDA % 16 == 0 */
 } vk_rms_align_mode;
 
 typedef struct {
@@ -780,10 +780,9 @@ typedef struct {
     vk_device_span sp_cos, sp_sin;
 } vk_rope_info;
 
-bool velri_vk_parse_rms_f32(const velri_submit_item *it, bool single_row_only, bool require_weight,
-                            vk_rms_align_mode align_mode, vk_rms_info *out);
-bool velri_vk_parse_quant_row(const velri_submit_item *it, bool single_row_only,
-                              vk_quant_info *out);
+bool velri_vk_parse_rms_f32(const velri_submit_item *it, vk_rms_align_mode align_mode,
+                            vk_rms_info *out);
+bool velri_vk_parse_quant_row(const velri_submit_item *it, vk_quant_info *out);
 bool velri_vk_parse_w8_linear(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
                               vk_w8_lin_info *out);
 bool velri_vk_parse_axpby_add_inplace(const velri_submit_item *it, bool allow_commuted,
@@ -939,6 +938,7 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            const velri_resolved_region *reg,
                                            struct velri_prepared_op *out_plan);
+uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev);
 velri_status velri_vk_query_operation(const velri_backend_device *dev, const velri_resolved_op *op);
 velri_status velri_vk_query_region(const velri_backend_device *dev,
                                    const velri_resolved_region *reg);

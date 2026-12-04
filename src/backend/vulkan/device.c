@@ -1251,6 +1251,17 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
         velri_vk_close_device(dev);
         return st;
     }
+    {
+        const uint32_t reg_mask = velri_vk_supported_regions_mask(dev);
+        dev->caps.supported_regions_mask = reg_mask;
+        if ((reg_mask & VELRI_REGION_TIER2_MASK) == VELRI_REGION_TIER2_MASK) {
+            dev->caps.tier = VELRI_BACKEND_TIER_2;
+        } else if ((reg_mask & VELRI_REGION_TIER1_MASK) == VELRI_REGION_TIER1_MASK) {
+            dev->caps.tier = VELRI_BACKEND_TIER_1;
+        } else {
+            dev->caps.tier = VELRI_BACKEND_TIER_0;
+        }
+    }
 
     if (!velri_os_mutex_create(&dev->mtx) || !velri_os_mutex_create(&dev->pipe_mtx) ||
         !velri_os_mutex_create(&dev->readback_mtx) || !velri_os_cond_create(&dev->slot_cv)) {

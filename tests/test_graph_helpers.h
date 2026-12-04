@@ -271,14 +271,23 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
     velri_tensor sin_t = vtest_add_weight(b, dev, &io->weights, 3ULL, VELRI_DTYPE_F32, 2U, d_rope,
                                           VTEST_ROLE_ROPE_SIN);
 
+    velri_tensor pending_delta = VELRI_TENSOR_NONE;
     for (uint32_t L = 0U; L < cfg->n_layers; ++L) {
         const uint64_t base = 100ULL + (uint64_t)L * 100ULL;
 
         velri_tensor nw1 = vtest_add_weight(b, dev, &io->weights, base + 1ULL, VELRI_DTYPE_F32, 1U,
                                             d_norm, VTEST_ROLE_NORM_WEIGHT);
-        velri_tensor h = velri_b_rmsnorm(b, x, nw1, 1e-6f, false);
         velri_tensor hq = VELRI_TENSOR_NONE, hs = VELRI_TENSOR_NONE;
-        (void)velri_b_quantize_row(b, h, &hq, &hs);
+        if (pending_delta.valid) {
+            const velri_add_rmsnorm_params arp = {
+                .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
+            (void)velri_region_add_rmsnorm(b, x, pending_delta, nw1, &arp, &x, &hq, &hs);
+            pending_delta = VELRI_TENSOR_NONE;
+        } else {
+            const velri_norm_quant_params nqp = {
+                .is_layernorm = false, .eps = 1e-6f, .unit_offset = false, .inplace = false};
+            (void)velri_region_norm_quant(b, x, nw1, VELRI_TENSOR_NONE, &nqp, &hq, &hs);
+        }
 
         velri_tensor q =
             vtest_w8_proj_into(b, dev, hq, hs, q_dim, VELRI_TENSOR_NONE, &io->weights, base + 10ULL);
@@ -309,36 +318,47 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
         (void)velri_b_quantize_row(b, attn, &aq, &as);
         velri_tensor o = vtest_w8_proj_into(b, dev, aq, as, cfg->dim, VELRI_TENSOR_NONE,
                                             &io->weights, base + 16ULL);
-        x = velri_b_add_inplace(b, x, o);
 
         velri_tensor nw2 = vtest_add_weight(b, dev, &io->weights, base + 2ULL, VELRI_DTYPE_F32, 1U,
                                             d_norm, VTEST_ROLE_NORM_WEIGHT);
-        velri_tensor m = velri_b_rmsnorm(b, x, nw2, 1e-6f, false);
         velri_tensor mq = VELRI_TENSOR_NONE, ms = VELRI_TENSOR_NONE;
-        (void)velri_b_quantize_row(b, m, &mq, &ms);
+        const velri_add_rmsnorm_params arp2 = {
+            .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
+        (void)velri_region_add_rmsnorm(b, x, o, nw2, &arp2, &x, &mq, &ms);
 
         velri_tensor gate =
             vtest_w8_proj_into(b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 20ULL);
         velri_tensor up =
             vtest_w8_proj_into(b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 22ULL);
-        velri_tensor act = velri_b_gated_act_inplace(b, gate, up, VELRI_ACT_SILU, 0.0f);
-
+        const velri_gated_act_params gp = {
+            .act_kind = VELRI_ACT_SILU,
+            .clamp_limit = 0.0f,
+            .inplace_gate = true,
+            .quantize_out = true,
+        };
         velri_tensor dq = VELRI_TENSOR_NONE, ds_q = VELRI_TENSOR_NONE;
-        (void)velri_b_quantize_row(b, act, &dq, &ds_q);
-        velri_tensor down = vtest_w8_proj_into(b, dev, dq, ds_q, cfg->dim, VELRI_TENSOR_NONE,
-                                               &io->weights, base + 24ULL);
-        x = velri_b_add_inplace(b, x, down);
+        (void)velri_region_gated_act(b, gate, up, &gp, &dq, &ds_q);
+
+        pending_delta = vtest_w8_proj_into(b, dev, dq, ds_q, cfg->dim, VELRI_TENSOR_NONE,
+                                           &io->weights, base + 24ULL);
     }
 
     velri_tensor nw_f = vtest_add_weight(b, dev, &io->weights, 90ULL, VELRI_DTYPE_F32, 1U, d_norm,
                                          VTEST_ROLE_NORM_WEIGHT);
-    velri_tensor hf = velri_b_rmsnorm(b, x, nw_f, 1e-6f, false);
+    velri_tensor fq = VELRI_TENSOR_NONE, fs = VELRI_TENSOR_NONE;
+    velri_tensor hf = VELRI_TENSOR_NONE;
+    if (pending_delta.valid) {
+        const velri_add_rmsnorm_params arpf = {
+            .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
+        hf = velri_region_add_rmsnorm(b, x, pending_delta, nw_f, &arpf, &x, &fq, &fs);
+    } else {
+        const velri_norm_quant_params nqpf = {
+            .is_layernorm = false, .eps = 1e-6f, .unit_offset = false, .inplace = false};
+        hf = velri_region_norm_quant(b, x, nw_f, VELRI_TENSOR_NONE, &nqpf, &fq, &fs);
+    }
     const size_t d_log[2] = {1U, cfg->vocab};
     velri_tensor logits = velri_b_output(b, VELRI_DTYPE_F32, 2U, d_log);
     logits.is_seq_dynamic = hf.is_seq_dynamic;
-
-    velri_tensor fq = VELRI_TENSOR_NONE, fs = VELRI_TENSOR_NONE;
-    (void)velri_b_quantize_row(b, hf, &fq, &fs);
     (void)vtest_w8_proj_into(b, dev, fq, fs, cfg->vocab, logits, &io->weights, 92ULL);
 
     st = velri_b_status(b);
