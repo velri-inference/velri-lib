@@ -129,16 +129,39 @@ static void check_f16_close(const velri_fp16 *got, const velri_fp16 *ref, size_t
 static void check_quant_close(const int8_t *q_got, const float *s_got, const int8_t *q_ref,
                               const float *s_ref, size_t rows, size_t cols, const char *label) {
     check_f32_close(s_got, s_ref, rows, 1e-5f, 1e-3f, label);
+    size_t non_exact_elems = 0U;
+    size_t non_exact_diff1 = 0U;
     for (size_t r = 0U; r < rows; ++r) {
+        const bool scale_bit_eq = (memcmp(&s_got[r], &s_ref[r], sizeof(float)) == 0);
         for (size_t c = 0U; c < cols; ++c) {
-            size_t idx = r * cols + c;
-            int diff = abs((int)q_got[idx] - (int)q_ref[idx]);
-            if (diff > 1) {
-                fprintf(stderr, "FAIL [%s]: i8 (%zu,%zu) got=%d ref=%d s_got=%g s_ref=%g\n", label,
-                        r, c, (int)q_got[idx], (int)q_ref[idx], (double)s_got[r], (double)s_ref[r]);
-                exit(1);
+            const size_t idx = r * cols + c;
+            const int diff = abs((int)q_got[idx] - (int)q_ref[idx]);
+            if (scale_bit_eq) {
+                if (diff != 0) {
+                    fprintf(stderr,
+                            "FAIL [%s]: bit-equal scale row %zu col %zu i8 mismatch got=%d "
+                            "ref=%d (scale=%g)\n",
+                            label, r, c, (int)q_got[idx], (int)q_ref[idx], (double)s_got[r]);
+                    exit(1);
+                }
+            } else {
+                non_exact_elems++;
+                if (diff > 1) {
+                    fprintf(stderr, "FAIL [%s]: i8 (%zu,%zu) got=%d ref=%d s_got=%g s_ref=%g\n",
+                            label, r, c, (int)q_got[idx], (int)q_ref[idx], (double)s_got[r],
+                            (double)s_ref[r]);
+                    exit(1);
+                }
+                if (diff == 1) {
+                    non_exact_diff1++;
+                }
             }
         }
+    }
+    if (non_exact_elems > 0U && non_exact_diff1 * 100U > non_exact_elems) {
+        fprintf(stderr, "FAIL [%s]: %zu/%zu (>1%%) i8 elements differed by 1\n", label,
+                non_exact_diff1, non_exact_elems);
+        exit(1);
     }
 }
 
