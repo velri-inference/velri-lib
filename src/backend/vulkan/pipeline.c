@@ -44,6 +44,12 @@ static bool has_pipe_caps(const velri_backend_device *dev, int id) {
     return true;
 }
 
+/* The fused RMSNorm+quantize kernel reduces with Wave32 subgroup ops; one source of truth for the
+ * NORM_QUANT mask bit and per-instance resolution. */
+static bool vk_norm_quant_available(const velri_backend_device *dev) {
+    return dev->subgroup_size == 32U && has_pipe_caps(dev, PIPE_RMS_QUANT);
+}
+
 static void compile_pipe_batch_locked(velri_backend_device *dev, const int *ids, size_t count) {
     int todo[32];
     VkShaderModule mods[32];
@@ -938,7 +944,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         const size_t xs = reg->inputs[0].strides[0];
         const size_t ys = reg->outputs[0].strides[0];
         const size_t xi8s = reg->outputs[1].strides[0];
-        if (dev->subgroup_size != 32U || !has_w || ((dim | xs | ys | xi8s) & 3U) != 0U ||
+        if (!vk_norm_quant_available(dev) || !has_w || ((dim | xs | ys | xi8s) & 3U) != 0U ||
             ((reg->inputs[0].byte_offset | reg->inputs[1].byte_offset |
               reg->outputs[0].byte_offset) &
              15U) != 0U ||
@@ -946,7 +952,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
             return VELRI_ERR_UNSUPPORTED;
         }
         out_plan->pipe_id = PIPE_RMS_QUANT;
-        return has_pipe_caps(dev, out_plan->pipe_id) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+        return VELRI_OK;
     }
     case VELRI_REGION_GATED_ACT: {
         const velri_act_kind ak = reg->raw.attr.gated_act.act_kind;
@@ -1053,7 +1059,7 @@ uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev) {
     if (has_pipe_caps(dev, PIPE_FUSED_ADD_RMSNORM_F32)) {
         mask |= velri_region_bit(VELRI_REGION_ADD_RMSNORM);
     }
-    if (dev->subgroup_size == 32U && has_pipe_caps(dev, PIPE_RMS_QUANT)) {
+    if (vk_norm_quant_available(dev)) {
         mask |= velri_region_bit(VELRI_REGION_NORM_QUANT);
     }
     if (has_pipe_caps(dev, PIPE_GATED_SILU_F32) || has_pipe_caps(dev, PIPE_GATED_GELU_F32)) {

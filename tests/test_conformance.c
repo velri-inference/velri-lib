@@ -1621,11 +1621,13 @@ static void test_region_norm_quant_conformance(velri_context *ctx, velri_device_
     };
     const bool has_nq_bit =
         (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_NORM_QUANT)) != 0U;
-    const bool is_cpu = (strcmp(caps->backend_name, "cpu") == 0);
     for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
         size_t mt = cases[ci].max_t, at = cases[ci].act_t, d = cases[ci].dim;
+        /* Only the canonical instance (RMSNorm with weight, 16-byte aligned rows) is mandatory for a
+         * device claiming the bit; other instances are the backend's per-instance choice, checked by
+         * the dry-run/prepare agreement in run_graph_once_ex. */
         const bool canonical_eligible = !cases[ci].is_ln && cases[ci].has_w && ((d & 3U) == 0U);
-        const bool expect_fused = has_nq_bit && (canonical_eligible || is_cpu);
+        const bool expect_fused = has_nq_bit && canonical_eligible;
 
         float *hx = (float *)calloc(mt * d, sizeof(float));
         float *hw = (float *)calloc(d, sizeof(float));
