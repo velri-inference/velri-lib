@@ -16,7 +16,7 @@
 | :--- | :--- |
 | Описания тензоров, хранилищ (`logical_id`), раскладок и числовых форматов | Метаданные модели (`velri_model_params`), парсинг конфига, сопоставление имён весов и адаптеры семейств |
 | Единая база кернелов (**Slang AOT**) и независимые C23-эталоны | JSON-скоупы размещения (`input-layer`, `hidden-layers`, `attention`, `kv-cache`, `dense-mlp`, `lm-head`), хелперы слоёв (`src/models/layers.{h,c}`) и архитектуры (`src/models/arch/`) |
-| Граф операций, `velri_builder` (`builder.h`, явный `velri_b_set_devices`), конструкторы MatOps и генераторы регионов (`velri_region_sdpa`) | Внутренние блоки и слои движка (`src/blocks/blocks.h`: именованный реестр весов/состояний, построитель размещения `velri_model_builder`, расчёт KV-кэша, хуки форматов, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
+| Граф операций, `velri_builder` (`builder.h`, явный `velri_b_set_devices`), конструкторы MatOps и генераторы регионов (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`) | Внутренние блоки и слои движка (`src/blocks/blocks.h`: именованный реестр весов/состояний, построитель размещения `velri_model_builder`, расчёт KV-кэша, хуки форматов, `norm`, `embedding`, `attention`, `mlp`, `lm_head`, `pre_norm`) |
 | Валидация, выбор кернелов, план памяти, упаковка весов, передачи через RAM и план запусков | Политики размещения, бюджеты ресурсов и пределы нагрузки |
 | Реестр бэкендов, устройства, `velri_pool`, очереди GPU и завершение | `Model`, `Program`, `Session`, батчинг запросов, генерация и семплирование |
 | Математическое декодирование квантованных форматов весов | Чтение файлов модели, контейнеров, метаданных, токенизация и CLI/HTTP |
@@ -87,14 +87,15 @@ flowchart TD
 | Группа | Обязанность |
 | :--- | :--- |
 | Регистрация | Имя (`cpu`, `vulkan`, ...), версия внутреннего контракта, валидация настроек `backends.<имя>`, перечисление устройств |
-| Устройство | Открытие, запрос возможностей и ограничений, закрытие после освобождения зависимых ресурсов |
+| Устройство | Открытие, запрос возможностей и ограничений (`velri_device_caps`: уровень соответствия `tier` `T0`/`T1`/`T2`, `supported_regions_mask`), закрытие после освобождения зависимых ресурсов |
 | Память | Проверка размеров/выравнивания, выделение/освобождение, передача в буфер RAM и обратно |
-| Подготовка | `query_operation` (по полному описанию формы, типов, шагов, алиасинга, состояния и точности), подготовка реализаций |
+| Подготовка | `query_operation` (по полному описанию формы, типов, шагов, алиасинга, состояния и точности), опциональные `query_region` / `prepare_region`, подготовка реализаций |
 | Исполнение | `submit` подготовленной работы со слотом, буферами и динамическими параметрами |
 | Завершение | `poll` / `wait`, статус выполнения, освобождение объекта завершения |
 
 **Общие правила контракта:**
 - **Никаких веток по имени бэкенда** в моделях и общем планировщике; новые операции добавляются в общий реестр операций (с валидатором и эталоном), а бэкенд либо поддерживает их, либо возвращает явный отказ `VELRI_ERR_UNSUPPORTED`.
+- **Уровни соответствия и маска регионов:** каждое устройство объявляет `velri_backend_tier` (`T0` — чистые MatOps, `T1` — базовые регионы, `T2` — все регионы и слитый decode) и `supported_regions_mask` в `velri_device_caps`. Установленный бит в `supported_regions_mask` означает, что хотя бы один экземпляр данного вида региона опускается нативно; `query_region` решает для каждого конкретного экземпляра. Набор `test_conformance` (`backend_conformance`) проверяет точность MatOps и регионов, нативное сворачивание регионов и заявленный `tier` на всех собранных бэкендах и `minimal_matops`.
 - **Никакого скрытого fallback на CPU во время шага:** выбор другого устройства или эквивалентного разложения операции возможен только на этапе `prepare`, если это разрешено политикой размещения, и отражается в отчёте плана.
 - **Обмен между любыми двумя бэкендами через RAM:** базовый маршрут `Устройство A → согласованный буфер RAM → Устройство B` избавляет от квадратичного числа попарных адаптеров. Прямые межустройственные копии добавляются позже как необязательное ускорение.
 - **Принятие ≠ завершение:** если ошибка возникла после частичного запуска, бэкенд обязан вернуть объект завершения для всех уже принятых работ, чтобы рантайм дождался их окончания до освобождения памяти. Подробнее — в [execution.md](execution.md).
@@ -117,9 +118,9 @@ flowchart TD
 | `src/backend/cpu/` | Есть (`cpu` в `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `pool.{h,c}`, `kernels/`) | Самодостаточный Slang AOT CPU-бэкенд + `velri_pool` + `backend_cpu_ext.h` |
 | `src/platform/` | Есть (`os.h`, `os_posix.c`, `os_win32.c`, `cpu_caps.c`) | Граница OS-вызовов и определение ISA CPU |
 | `src/math/slang/` | Есть (`numeric.slang`, `activations.slang`, `epilogue.slang`, `key_iter.slang`, `reductions.slang`, `fwht_constants.h`) | Переносимые аппаратно-независимые примитивы Slang для всех бэкендов |
-| `src/core/`, `src/ops/`, `src/graph/` | Есть (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`, `builder.c`, `regions.c`) | Тензоры, хранилища, валидатор операций, статический реестр бэкендов, граф, построитель и генераторы регионов (`velri_region_sdpa`) |
+| `src/core/`, `src/ops/`, `src/graph/` | Есть (`tensor.c`, `runtime_ctx.c`, `registry.c`, `graph.c`, `builder.c`, `regions.c`) | Тензоры, хранилища, валидатор операций, статический реестр бэкендов, граф, построитель и генераторы регионов (`velri_region_sdpa`, `velri_region_add_rmsnorm`, `velri_region_norm_quant`, `velri_region_gated_act`) |
 | `src/plan/`, `src/runtime/` | Есть (`planner.c`, `executor.c`) | Планировщик `scratch`, RAM-пересылки, пакетные слоты исполнения и отмена |
 | `src/backend/vulkan/` | Есть (`vulkan` в `VELRI_BACKENDS`: `backend.h`, `device.c`, `memory.c`, `pipeline.c`, `lowering.c`, `dispatch.c`, `capture.c`, `kernels/`) | Самодостаточный Vulkan 1.3 / SPIR-V 1.6 бэкенд с кольцом `VkFence` + `backend_vulkan_ext.h` |
-| `tests/`, `tools/`, `cmake/` | Есть | Эталоны (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), опциональные `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |
+| `tests/`, `tools/`, `cmake/` | Есть | Эталоны (`reference.c`), `test_kernels`, `test_core_contract` (+ `mock_async`), `test_conformance` (`backend_conformance`), опциональные `bench_slang_cpu`/`bench_vulkan`, `slang.cmake` |
 
 Пустые каталоги заранее не заводятся; модули появляются вместе с проверяемой реализацией. Инструкции сборки библиотеки и её интеграции в Velri — в [velri-lib/README.md](../../README.md) и [архитектуре Velri](https://github.com/velri-inference/velri/blob/main/docs/RU/architecture.md).
