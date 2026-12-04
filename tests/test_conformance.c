@@ -178,13 +178,37 @@ static void bind_add_state(conf_bind_list *bl, velri_storage_id sid, void *ptr, 
         (conf_binding){.sid = sid, .host_rw = ptr, .bytes = bytes, .is_state = true};
 }
 
-static velri_status run_graph_once(velri_context *ctx, velri_graph *g, const conf_bind_list *bl,
-                                   const velri_step_params *sp, size_t *out_scratch_unpacked,
-                                   velri_device_id scratch_dev) {
+static velri_status run_graph_once_ex(velri_context *ctx, velri_graph *g, const conf_bind_list *bl,
+                                      const velri_step_params *sp, size_t *out_scratch_unpacked,
+                                      velri_device_id scratch_dev, uint32_t *out_region_steps) {
+    if (out_region_steps) {
+        *out_region_steps = 0U;
+    }
+    uint32_t dry_regions = 0U;
+    bool have_dry = false;
+    if (out_region_steps) {
+        velri_plan *dry_plan = nullptr;
+        velri_status dst = velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_DRY_RUN, &dry_plan);
+        if (dst != VELRI_OK) {
+            return dst;
+        }
+        dry_regions = velri_plan_region_step_count(dry_plan);
+        have_dry = true;
+        velri_plan_destroy(dry_plan);
+    }
+
     velri_plan *plan = nullptr;
     velri_status st = velri_plan_prepare(ctx, g, nullptr, &plan);
     if (st != VELRI_OK) {
         return st;
+    }
+    if (out_region_steps) {
+        uint32_t real_regions = velri_plan_region_step_count(plan);
+        if (have_dry) {
+            CONF_CHECK(dry_regions == real_regions,
+                       "query_region (dry-run) and prepare_region collapsed counts must agree");
+        }
+        *out_region_steps = real_regions;
     }
     if (out_scratch_unpacked) {
         velri_memory_report rep;
@@ -223,6 +247,12 @@ static velri_status run_graph_once(velri_context *ctx, velri_graph *g, const con
     return st;
 }
 
+static velri_status run_graph_once(velri_context *ctx, velri_graph *g, const conf_bind_list *bl,
+                                   const velri_step_params *sp, size_t *out_scratch_unpacked,
+                                   velri_device_id scratch_dev) {
+    return run_graph_once_ex(ctx, g, bl, sp, out_scratch_unpacked, scratch_dev, nullptr);
+}
+
 static velri_storage_id add_storage(velri_graph *g, velri_storage_kind kind, velri_dtype dt,
                                     size_t elems, velri_device_id dev) {
     velri_storage_desc sd = {
@@ -245,24 +275,182 @@ static velri_view_id add_view(velri_graph *g, velri_storage_id sid, velri_dtype 
     return vid;
 }
 
-/* ---- 1. Tier Capability Consistency ---- */
+/* ---- 1. Tier Capability Consistency (Backed by query_region + prepare_region) ---- */
 
-static void check_tier_caps(velri_context *ctx, velri_device_id dev, const velri_device_caps *caps) {
-    (void)ctx;
+static velri_graph *build_canonical_region_graph(velri_device_id dev, velri_region_kind kind) {
+    velri_graph *g = nullptr;
+    CONF_OK(velri_graph_create(&g), "canon region g");
+    velri_builder *b = nullptr;
+    CONF_OK(velri_b_create(g, dev, dev, &b), "canon region b");
+    const size_t d2[2] = {4U, 64U};
+    const size_t d1[1] = {64U};
+    switch (kind) {
+    case VELRI_REGION_SDPA: {
+        const size_t dq[2] = {4U, 4U * 32U}, dkv[2] = {4U, 2U * 32U}, dc[3] = {16U, 2U, 32U};
+        velri_tensor q = velri_b_input(b, VELRI_DTYPE_F32, 2U, dq);
+        velri_tensor k = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv);
+        velri_tensor v = velri_b_input(b, VELRI_DTYPE_F32, 2U, dkv);
+        velri_tensor kc = velri_b_state_ex(b, 1U, VELRI_DTYPE_F32, 3U, dc, 0U);
+        velri_tensor vc = velri_b_state_ex(b, 2U, VELRI_DTYPE_F32, 3U, dc, 0U);
+        const velri_sdpa_params sp = {
+            .n_heads = 4U, .n_kv_heads = 2U, .head_dim_k = 32U, .head_dim_v = 32U, .causal = true};
+        (void)velri_region_sdpa(b, q, k, v, kc, vc, &sp);
+        break;
+    }
+    case VELRI_REGION_ADD_RMSNORM: {
+        velri_tensor r = velri_b_state_ex(b, 1U, VELRI_DTYPE_F32, 2U, d2, 0U);
+        velri_tensor d = velri_b_input(b, VELRI_DTYPE_F32, 2U, d2);
+        velri_tensor w = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 1U, d1);
+        const velri_add_rmsnorm_params p = {.eps = 1e-5f, .unit_offset = false, .quantize_out = false};
+        (void)velri_region_add_rmsnorm(b, r, d, w, &p, nullptr, nullptr);
+        break;
+    }
+    case VELRI_REGION_NORM_QUANT: {
+        velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, d2);
+        velri_tensor w = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 1U, d1);
+        const velri_norm_quant_params p = {.is_layernorm = false, .eps = 1e-5f};
+        velri_tensor q = VELRI_TENSOR_NONE, s = VELRI_TENSOR_NONE;
+        (void)velri_region_norm_quant(b, x, w, VELRI_TENSOR_NONE, &p, &q, &s);
+        break;
+    }
+    case VELRI_REGION_GATED_ACT: {
+        velri_tensor gate = velri_b_input(b, VELRI_DTYPE_F32, 2U, d2);
+        velri_tensor up = velri_b_input(b, VELRI_DTYPE_F32, 2U, d2);
+        const velri_gated_act_params p = {.act_kind = VELRI_ACT_SILU};
+        (void)velri_region_gated_act(b, gate, up, &p, nullptr, nullptr);
+        break;
+    }
+    default:
+        CONF_CHECK(false, "unknown canonical region kind");
+        break;
+    }
+    CONF_OK(velri_b_status(b), "canon region builder status");
+    velri_b_destroy(b);
+    return g;
+}
+
+static bool check_tier_caps(velri_context *ctx, velri_device_id dev, const velri_device_caps *caps,
+                            bool verbose) {
+    if (caps->tier > VELRI_BACKEND_TIER_2) {
+        if (verbose) fprintf(stderr, "FAIL: tier %u out of range\n", (unsigned)caps->tier);
+        return false;
+    }
+    if (caps->tier == VELRI_BACKEND_TIER_0 && caps->supported_regions_mask != 0U) {
+        if (verbose) fprintf(stderr, "FAIL: T0 reported non-zero mask 0x%x\n", caps->supported_regions_mask);
+        return false;
+    }
+    if (caps->tier >= VELRI_BACKEND_TIER_1 &&
+        (caps->supported_regions_mask & VELRI_REGION_TIER1_MASK) != VELRI_REGION_TIER1_MASK) {
+        if (verbose) fprintf(stderr, "FAIL: T1+ missing VELRI_REGION_SDPA in mask 0x%x\n", caps->supported_regions_mask);
+        return false;
+    }
+    if (caps->tier >= VELRI_BACKEND_TIER_2 &&
+        (caps->supported_regions_mask & VELRI_REGION_TIER2_MASK) != VELRI_REGION_TIER2_MASK) {
+        if (verbose) fprintf(stderr, "FAIL: T2 missing Phase-1 regions in mask 0x%x\n", caps->supported_regions_mask);
+        return false;
+    }
+
+    /* Probe query_region (VELRI_PLAN_DRY_RUN) AND prepare_region for a canonical eligible instance
+     * of every Phase-1 region kind and verify exact agreement with `supported_regions_mask`. */
+    const velri_region_kind kinds[4] = {
+        VELRI_REGION_SDPA,
+        VELRI_REGION_ADD_RMSNORM,
+        VELRI_REGION_NORM_QUANT,
+        VELRI_REGION_GATED_ACT,
+    };
+    for (size_t i = 0U; i < 4U; ++i) {
+        velri_graph *g = build_canonical_region_graph(dev, kinds[i]);
+        velri_plan *dry_plan = nullptr;
+        velri_plan *real_plan = nullptr;
+        velri_status dst = velri_plan_prepare_ex(ctx, g, nullptr, VELRI_PLAN_DRY_RUN, &dry_plan);
+        velri_status rst = velri_plan_prepare(ctx, g, nullptr, &real_plan);
+        velri_graph_destroy(g);
+        if (dst != VELRI_OK || rst != VELRI_OK) {
+            if (dry_plan) velri_plan_destroy(dry_plan);
+            if (real_plan) velri_plan_destroy(real_plan);
+            if (verbose) {
+                fprintf(stderr, "FAIL: canonical region kind=%u failed prepare (dry=%d real=%d)\n",
+                        (unsigned)kinds[i], (int)dst, (int)rst);
+            }
+            return false;
+        }
+        const uint32_t dry_n = velri_plan_region_step_count(dry_plan);
+        const uint32_t real_n = velri_plan_region_step_count(real_plan);
+        velri_plan_destroy(dry_plan);
+        velri_plan_destroy(real_plan);
+        const bool claimed = (caps->supported_regions_mask & velri_region_bit(kinds[i])) != 0U;
+        const uint32_t exp_n = claimed ? 1U : 0U;
+        if (dry_n != exp_n || real_n != exp_n) {
+            if (verbose) {
+                fprintf(stderr,
+                        "FAIL: region kind=%u mask_claimed=%d but dry_regions=%u real_regions=%u\n",
+                        (unsigned)kinds[i], (int)claimed, dry_n, real_n);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+static velri_status lying_t0_query_caps(const velri_backend_device *dev,
+                                        velri_device_caps *out_caps) {
+    velri_status st = velri_minimal_matops_backend_vtable()->query_caps(dev, out_caps);
+    if (st == VELRI_OK) {
+        snprintf(out_caps->backend_name, sizeof(out_caps->backend_name), "%s", "lying_t0");
+        out_caps->tier = VELRI_BACKEND_TIER_2;
+        out_caps->supported_regions_mask = VELRI_REGION_TIER2_MASK;
+    }
+    return st;
+}
+
+static velri_status lying_query_region_unsup(const velri_backend_device *dev,
+                                             const velri_resolved_region *reg) {
     (void)dev;
-    CONF_CHECK(caps->tier <= VELRI_BACKEND_TIER_2, "tier within T0..T2");
-    if (caps->tier == VELRI_BACKEND_TIER_0) {
-        CONF_CHECK(caps->supported_regions_mask == 0U, "T0 reports 0 supported regions");
-    }
-    if (caps->tier >= VELRI_BACKEND_TIER_1) {
-        CONF_CHECK((caps->supported_regions_mask & VELRI_REGION_TIER1_MASK) ==
-                       VELRI_REGION_TIER1_MASK,
-                   "T1+ reports VELRI_REGION_SDPA");
-    }
-    if (caps->tier >= VELRI_BACKEND_TIER_2) {
-        CONF_CHECK((caps->supported_regions_mask & VELRI_REGION_TIER2_MASK) ==
-                       VELRI_REGION_TIER2_MASK,
-                   "T2 reports all Phase-1 regions");
+    (void)reg;
+    return VELRI_ERR_UNSUPPORTED;
+}
+
+static velri_status lying_prepare_region_unsup(velri_backend_device *dev,
+                                               const velri_resolved_region *reg,
+                                               velri_prepared_op **out) {
+    (void)dev;
+    (void)reg;
+    if (out) *out = nullptr;
+    return VELRI_ERR_UNSUPPORTED;
+}
+
+static void lying_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *p) {
+    (void)dev;
+    (void)p;
+}
+
+static void test_lying_t0_claims_t2_fails(void) {
+    const velri_backend_vtable *base = velri_minimal_matops_backend_vtable();
+    velri_backend_vtable vts[2] = {*base, *base};
+    vts[0].name = "lying_t0";
+    vts[0].query_caps = lying_t0_query_caps;
+    vts[0].query_region = nullptr;
+    vts[0].prepare_region = nullptr;
+
+    vts[1].name = "lying_t0";
+    vts[1].query_caps = lying_t0_query_caps;
+    vts[1].query_region = lying_query_region_unsup;
+    vts[1].prepare_region = lying_prepare_region_unsup;
+    vts[1].destroy_prepared_op = lying_destroy_prepared_op;
+
+    const char *none_b[1] = {"__none__"};
+    velri_context_config cfg = {.enabled_backends = none_b, .num_enabled_backends = 1U};
+    for (size_t i = 0U; i < 2U; ++i) {
+        velri_context *lctx = nullptr;
+        CONF_OK(velri_context_create(&cfg, &lctx), "lying ctx create");
+        CONF_OK(velri_context_register_backend(lctx, &vts[i]), "reg lying backend");
+        velri_device_id ldev = 0U;
+        CONF_CHECK(velri_context_device_count(lctx) == 1U, "lying device count");
+        velri_device_caps lcaps;
+        CONF_OK(velri_context_device_caps(lctx, ldev, &lcaps), "lying device caps");
+        CONF_CHECK(!check_tier_caps(lctx, ldev, &lcaps, false),
+                   "T0 backend falsely claiming T2 must fail check_tier_caps");
+        velri_context_destroy(lctx);
     }
 }
 
@@ -942,6 +1130,7 @@ static void test_region_sdpa_conformance(velri_context *ctx, velri_device_id dev
         void *kcs[2] = {kc_dev, kc_ref}, *vcs[2] = {vc_dev, vc_ref};
         float *outs[2] = {o_dev, o_ref};
         size_t scratch_unpacked[2] = {0U, 0U};
+        uint32_t region_steps[2] = {0U, 0U};
         bool unsup = false;
 
         for (int pass = 0; pass < 2; ++pass) {
@@ -984,7 +1173,8 @@ static void test_region_sdpa_conformance(velri_context *ctx, velri_device_id dev
             bind_add_io(&bl, out.storage_id, outs[pass], (size_t)mt * nh * dv * sizeof(float));
             velri_step_params stp = {.has_seq_len = true, .seq_len_override = at,
                                      .has_kv_len = true, .kv_len_override = cases[ci].kv_len};
-            velri_status st = run_graph_once(ctx, g, &bl, &stp, &scratch_unpacked[pass], devs[pass]);
+            velri_status st = run_graph_once_ex(ctx, g, &bl, &stp, &scratch_unpacked[pass],
+                                                devs[pass], &region_steps[pass]);
             velri_graph_destroy(g);
             if (pass == 0 && st == VELRI_ERR_UNSUPPORTED && cases[ci].f16_kv) {
                 unsup = true;
@@ -993,9 +1183,14 @@ static void test_region_sdpa_conformance(velri_context *ctx, velri_device_id dev
             CONF_OK(st, cases[ci].name);
         }
         if (!unsup) {
+            const bool expect_fused =
+                (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_SDPA)) != 0U;
+            CONF_CHECK(region_steps[0] == (expect_fused ? 1U : 0U),
+                       "SDPA region collapsed count must match expect_fused");
+            CONF_CHECK(region_steps[1] == 0U, "T0 reference SDPA must run as pure MatOps");
             float tol = cases[ci].f16_kv ? 3e-3f : 2e-4f;
             check_f32_close(o_dev, o_ref, (size_t)at * nh * dv, tol, tol, cases[ci].name);
-            if (caps->tier >= VELRI_BACKEND_TIER_1) {
+            if (expect_fused) {
                 size_t score_bytes = (size_t)mt * nh * mctx * sizeof(float);
                 CONF_CHECK(scratch_unpacked[0] + score_bytes <= scratch_unpacked[1],
                            "T1+ SDPA eliminates 100% of attention score scratch");
@@ -1007,7 +1202,8 @@ static void test_region_sdpa_conformance(velri_context *ctx, velri_device_id dev
 }
 
 static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device_id dev,
-                                                velri_device_id ref_dev) {
+                                                velri_device_id ref_dev,
+                                                const velri_device_caps *caps) {
     uint64_t rng = 0x7001ULL;
     const struct {
         size_t max_t, act_t, dim;
@@ -1016,10 +1212,12 @@ static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device
         {1U, 1U, 13U, true,  false, false},
         {5U, 3U, 37U, false, false, false},
         {5U, 3U, 64U, true,  true,  false},
-        {1U, 1U, 13U, true,  false, true},  /* Odd dim: Vulkan gracefully falls back to MatOps */
+        {1U, 1U, 13U, true,  false, true},  /* Odd dim + quant (CPU fused, VK 2-stage) */
         {5U, 3U, 37U, true,  true,  true},  /* Odd dim + unit_offset + quant */
-        {5U, 3U, 64U, true,  true,  true},  /* Aligned dim: CPU & Vulkan both run fused quant */
+        {5U, 3U, 64U, true,  true,  true},  /* Aligned dim + quant */
     };
+    const bool expect_fused =
+        (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_ADD_RMSNORM)) != 0U;
     for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
         size_t mt = cases[ci].max_t, at = cases[ci].act_t, d = cases[ci].dim;
         float *hres = (float *)calloc(mt * d, sizeof(float));
@@ -1104,7 +1302,15 @@ static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device
                 (void)out_q;
             }
             velri_step_params sp = {.has_seq_len = true, .seq_len_override = at};
-            CONF_OK(run_graph_once(ctx, g, &bl, &sp, nullptr, 0U), "run ADD_RMSNORM");
+            uint32_t reg_steps = 0U;
+            CONF_OK(run_graph_once_ex(ctx, g, &bl, &sp, nullptr, 0U, &reg_steps),
+                    "run ADD_RMSNORM");
+            if (pass == 0) {
+                CONF_CHECK(reg_steps == (expect_fused ? 1U : 0U),
+                           "ADD_RMSNORM emitter collapsed count must match expect_fused");
+            } else {
+                CONF_CHECK(reg_steps == 0U, "T0 reference ADD_RMSNORM must run as pure MatOps");
+            }
             velri_graph_destroy(g);
         }
         check_f32_close(ro_dev, ro_ref, at * d, 1e-4f, 1e-4f, "region_add_rmsnorm_res");
@@ -1166,7 +1372,12 @@ static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device
                 bind_add_io(&bl, sq, qos[pass], mt * d);
                 bind_add_io(&bl, ss, sos[pass], mt * sizeof(float));
                 velri_step_params sp = {.has_seq_len = true, .seq_len_override = at};
-                CONF_OK(run_graph_once(ctx, g, &bl, &sp, nullptr, 0U), "run arq");
+                uint32_t reg_steps = 0U;
+                CONF_OK(run_graph_once_ex(ctx, g, &bl, &sp, nullptr, 0U, &reg_steps), "run arq");
+                if (pass == 0) {
+                    CONF_CHECK(reg_steps == (expect_fused ? 1U : 0U),
+                               "ADD_RMSNORM(quant) collapsed count must match expect_fused");
+                }
                 velri_graph_destroy(g);
             }
             check_f32_close(no_dev, no_ref, at * d, 2e-4f, 1e-4f, "region_add_rmsnorm_q_norm");
@@ -1178,7 +1389,8 @@ static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device
 }
 
 static void test_region_norm_quant_conformance(velri_context *ctx, velri_device_id dev,
-                                               velri_device_id ref_dev) {
+                                               velri_device_id ref_dev,
+                                               const velri_device_caps *caps) {
     uint64_t rng = 0x8001ULL;
     const struct {
         size_t max_t, act_t, dim;
@@ -1192,6 +1404,9 @@ static void test_region_norm_quant_conformance(velri_context *ctx, velri_device_
         {5U, 3U, 64U, true,  false, true},  /* LayerNorm aligned + bias */
         {5U, 3U, 37U, true,  false, false}, /* LayerNorm without bias */
     };
+    const bool has_nq_bit =
+        (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_NORM_QUANT)) != 0U;
+    const bool is_cpu = (strcmp(caps->backend_name, "cpu") == 0);
     for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
         size_t mt = cases[ci].max_t, at = cases[ci].act_t, d = cases[ci].dim;
         float *hx = (float *)calloc(mt * d, sizeof(float));
@@ -1262,7 +1477,20 @@ static void test_region_norm_quant_conformance(velri_context *ctx, velri_device_
             bind_add_io(&bl, sq, qos[pass], mt * d);
             bind_add_io(&bl, ss, sos[pass], mt * sizeof(float));
             velri_step_params sp = {.has_seq_len = true, .seq_len_override = at};
-            CONF_OK(run_graph_once(ctx, g, &bl, &sp, nullptr, 0U), "run NORM_QUANT");
+            uint32_t reg_steps = 0U;
+            CONF_OK(run_graph_once_ex(ctx, g, &bl, &sp, nullptr, 0U, &reg_steps),
+                    "run NORM_QUANT");
+            if (pass == 0) {
+                const bool canonical_eligible = !cases[ci].is_ln && ((d & 3U) == 0U);
+                const bool expect_fused = has_nq_bit && (canonical_eligible || is_cpu);
+                if (expect_fused) {
+                    CONF_CHECK(reg_steps == 1U, "NORM_QUANT eligible case must prepare natively");
+                } else if (!has_nq_bit) {
+                    CONF_CHECK(reg_steps == 0U, "device without NORM_QUANT bit must fall back");
+                }
+            } else {
+                CONF_CHECK(reg_steps == 0U, "T0 reference NORM_QUANT must run as pure MatOps");
+            }
             velri_graph_destroy(g);
         }
         check_f32_close(no_dev, no_ref, at * d, 2e-4f, 1e-4f, "region_norm_quant_norm");
@@ -1371,8 +1599,22 @@ static void test_region_gated_act_conformance(velri_context *ctx, velri_device_i
                 bind_add_io(&bl, ss, sos[pass], mt * sizeof(float));
             }
             velri_step_params sp = {.has_seq_len = true, .seq_len_override = at};
-            CONF_OK(run_graph_once(ctx, g, &bl, &sp, &scratch_unpacked[pass], devs[pass]),
+            uint32_t reg_steps = 0U;
+            CONF_OK(run_graph_once_ex(ctx, g, &bl, &sp, &scratch_unpacked[pass], devs[pass],
+                                      &reg_steps),
                     "run GATED_ACT");
+            if (pass == 0) {
+                const bool eligible = (cases[ci].act == VELRI_ACT_SILU ||
+                                       cases[ci].act == VELRI_ACT_GELU_TANH);
+                const bool expect_fused =
+                    ((caps->supported_regions_mask & velri_region_bit(VELRI_REGION_GATED_ACT)) !=
+                     0U) &&
+                    eligible;
+                CONF_CHECK(reg_steps == (expect_fused ? 1U : 0U),
+                           "GATED_ACT collapsed count must match expect_fused");
+            } else {
+                CONF_CHECK(reg_steps == 0U, "T0 reference GATED_ACT must run as pure MatOps");
+            }
             velri_graph_destroy(g);
         }
         check_f32_close(yo_dev, yo_ref, at * d, 2e-4f, 1e-4f, "region_gated_act_y");
@@ -1397,15 +1639,15 @@ static void run_conformance_for_device(velri_context *ctx, velri_device_id dev,
     printf("  Testing backend '%s' (%s, tier=T%u, regions=0x%x)...\n", caps.backend_name,
            caps.device_name, (unsigned)caps.tier, caps.supported_regions_mask);
 
-    check_tier_caps(ctx, dev, &caps);
+    CONF_CHECK(check_tier_caps(ctx, dev, &caps, true), "tier caps match query_region");
     test_matop_linear(ctx, dev, ref_dev);
     test_matop_bmm(ctx, dev, ref_dev);
     test_matop_norms_rope(ctx, dev, ref_dev);
     test_matop_elem_softmax_mask_fwht_quant(ctx, dev, ref_dev);
     test_matop_gather_slice(ctx, dev, ref_dev);
     test_region_sdpa_conformance(ctx, dev, ref_dev, &caps);
-    test_region_add_rmsnorm_conformance(ctx, dev, ref_dev);
-    test_region_norm_quant_conformance(ctx, dev, ref_dev);
+    test_region_add_rmsnorm_conformance(ctx, dev, ref_dev, &caps);
+    test_region_norm_quant_conformance(ctx, dev, ref_dev, &caps);
     test_region_gated_act_conformance(ctx, dev, ref_dev, &caps);
     printf("  [PASS] Conformance passed for '%s' (tier=T%u).\n", caps.backend_name,
            (unsigned)caps.tier);
@@ -1427,6 +1669,8 @@ int main(void) {
         run_conformance_for_device(ctx, (velri_device_id)d, ref_dev);
     }
 
+    test_lying_t0_claims_t2_fails();
+    printf("  [PASS] Negative check: T0 backend falsely claiming T2 rejected by check_tier_caps.\n");
     velri_context_destroy(ctx);
     printf("=== All Backend Conformance Tests PASSED (%u device(s)) ===\n", ndevs);
     return 0;
