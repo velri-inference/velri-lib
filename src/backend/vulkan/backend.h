@@ -741,9 +741,8 @@ typedef struct {
 } vk_device_span;
 
 typedef enum {
-    VK_RMS_ALIGN_NONE  = 0,
-    VK_RMS_ALIGN_ROW4  = 1, /* dim/xs/ys % 4 == 0, x/y/w BDA % 16 == 0 */
-    VK_RMS_ALIGN_DIM16 = 2, /* dim % 16 == 0, x/w BDA % 16 == 0 */
+    VK_RMS_ALIGN_ROW4  = 0, /* dim/xs/ys % 4 == 0, x/y/w BDA % 16 == 0 */
+    VK_RMS_ALIGN_DIM16 = 1, /* dim % 16 == 0, x/w BDA % 16 == 0 */
 } vk_rms_align_mode;
 
 typedef struct {
@@ -781,10 +780,9 @@ typedef struct {
     vk_device_span sp_cos, sp_sin;
 } vk_rope_info;
 
-bool velri_vk_parse_rms_f32(const velri_submit_item *it, bool single_row_only, bool require_weight,
-                            vk_rms_align_mode align_mode, vk_rms_info *out);
-bool velri_vk_parse_quant_row(const velri_submit_item *it, bool single_row_only,
-                              vk_quant_info *out);
+bool velri_vk_parse_rms_f32(const velri_submit_item *it, vk_rms_align_mode align_mode,
+                            vk_rms_info *out);
+bool velri_vk_parse_quant_row(const velri_submit_item *it, vk_quant_info *out);
 bool velri_vk_parse_w8_linear(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
                               vk_w8_lin_info *out);
 bool velri_vk_parse_axpby_add_inplace(const velri_submit_item *it, bool allow_commuted,

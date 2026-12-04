@@ -248,19 +248,6 @@ static inline bool cpu_spans_overlap(cpu_span a, cpu_span b) {
            (a.addr <= b.addr ? b.addr - a.addr < a.bytes : a.addr - b.addr < b.bytes);
 }
 
-static inline bool cpu_spans_independent(const cpu_span *reads, size_t nr, const cpu_span *writes,
-                                         size_t nw) {
-    for (size_t i = 0U; i < nw; ++i) {
-        for (size_t j = 0U; j < nr; ++j) {
-            if (cpu_spans_overlap(writes[i], reads[j])) return false;
-        }
-        for (size_t j = 0U; j < i; ++j) {
-            if (cpu_spans_overlap(writes[i], writes[j])) return false;
-        }
-    }
-    return true;
-}
-
 /* Physical host bindings can overlap even when the graph uses separate storage IDs. */
 static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *item,
                                                     size_t packed_bytes) {

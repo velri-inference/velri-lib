@@ -82,8 +82,8 @@ static inline bool finish_fused_stage(vk_encoded_dispatch *out, VkPipeline pipe,
 
 /* ---- Typed Item Extractors (Shared with capture.c) ---- */
 
-bool velri_vk_parse_rms_f32(const velri_submit_item *it, bool single_row_only, bool require_weight,
-                            vk_rms_align_mode align_mode, vk_rms_info *out) {
+bool velri_vk_parse_rms_f32(const velri_submit_item *it, vk_rms_align_mode align_mode,
+                            vk_rms_info *out) {
     if (!item_is_op(it, VELRI_OP_RMSNORM)) return false;
     const velri_resolved_op *op = it->op;
     if (op->inputs[0].rank != 2U || op->inputs[0].dtype != VELRI_DTYPE_F32 ||
@@ -91,12 +91,10 @@ bool velri_vk_parse_rms_f32(const velri_submit_item *it, bool single_row_only, b
         return false;
     }
     uint32_t rows = 0U;
-    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows == 0U ||
-        (single_row_only && rows != 1U)) {
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows != 1U) {
         return false;
     }
     bool has_w = (op->num_inputs > 1U && op->input_present[1]);
-    if (require_weight && !has_w) return false;
     if (has_w && op->inputs[1].dtype != VELRI_DTYPE_F32) return false;
     uint64_t xb = 0ULL, wb = 0ULL, yb = 0ULL;
     if (!item_in_bda(it, 0U, &xb) || !item_out_bda(it, 0U, &yb)) return false;
@@ -126,13 +124,11 @@ bool velri_vk_parse_rms_f32(const velri_submit_item *it, bool single_row_only, b
     return true;
 }
 
-bool velri_vk_parse_quant_row(const velri_submit_item *it, bool single_row_only,
-                              vk_quant_info *out) {
+bool velri_vk_parse_quant_row(const velri_submit_item *it, vk_quant_info *out) {
     if (!item_is_op(it, VELRI_OP_QUANTIZE_ROW)) return false;
     const velri_resolved_op *op = it->op;
     uint32_t rows = 0U;
-    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows == 0U ||
-        (single_row_only && rows != 1U)) {
+    if (velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows != 1U) {
         return false;
     }
     uint64_t xb = 0ULL, qb = 0ULL, sb = 0ULL;
@@ -292,16 +288,14 @@ typedef struct {
     vk_device_span sp_delta, sp_xi8, sp_scale;
 } vk_add_rms_region_info;
 
-static bool parse_add_rmsnorm_region(const velri_submit_item *it, bool single_row_only,
-                                     bool require_quant, bool forbid_quant,
+static bool parse_add_rmsnorm_region(const velri_submit_item *it, bool expect_quant,
                                      vk_rms_align_mode align_mode, vk_add_rms_region_info *out) {
     if (!item_is_region(it, VELRI_REGION_ADD_RMSNORM)) return false;
     const velri_resolved_region *reg = it->region;
     const bool quant = reg->raw.attr.add_rmsnorm.quantize_out;
-    if ((require_quant && !quant) || (forbid_quant && quant)) return false;
+    if (quant != expect_quant) return false;
     uint32_t rows = 0U;
-    if (velri_region_active_rows(reg, it->params, &rows) != VELRI_OK || rows == 0U ||
-        (single_row_only && rows != 1U)) {
+    if (velri_region_active_rows(reg, it->params, &rows) != VELRI_OK || rows != 1U) {
         return false;
     }
     const bool has_w = (reg->num_inputs > 2U && reg->input_present[2]);
@@ -348,15 +342,13 @@ static bool parse_add_rmsnorm_region(const velri_submit_item *it, bool single_ro
     return true;
 }
 
-static bool parse_norm_quant_region(const velri_submit_item *it, bool single_row_only,
-                                    vk_rms_align_mode align_mode, vk_rms_info *out_norm,
+static bool parse_norm_quant_region(const velri_submit_item *it, vk_rms_info *out_norm,
                                     uint64_t *out_xi8, uint64_t *out_xs) {
     if (!item_is_region(it, VELRI_REGION_NORM_QUANT)) return false;
     const velri_resolved_region *reg = it->region;
     if (reg->raw.attr.norm_quant.is_layernorm) return false;
     uint32_t rows = 0U;
-    if (velri_region_active_rows(reg, it->params, &rows) != VELRI_OK || rows == 0U ||
-        (single_row_only && rows != 1U)) {
+    if (velri_region_active_rows(reg, it->params, &rows) != VELRI_OK || rows != 1U) {
         return false;
     }
     const bool has_w = (reg->num_inputs > 1U && reg->input_present[1]);
@@ -369,14 +361,8 @@ static bool parse_norm_quant_region(const velri_submit_item *it, bool single_row
     uint32_t dim = (uint32_t)reg->inputs[0].dims[1];
     uint32_t xs = (uint32_t)reg->inputs[0].strides[0];
     uint32_t ys = (uint32_t)reg->outputs[0].strides[0];
-    if (dim == 0U) return false;
-    if (align_mode == VK_RMS_ALIGN_ROW4 &&
-        (((dim | xs | ys) & 3U) != 0U || ((xb | yb) & 15ULL) != 0ULL ||
-         (has_w && (wb & 15ULL) != 0ULL))) {
-        return false;
-    }
-    if (align_mode == VK_RMS_ALIGN_DIM16 &&
-        ((dim & 15U) != 0U || (xb & 15ULL) != 0ULL || (has_w && (wb & 15ULL) != 0ULL))) {
+    if (dim == 0U || (dim & 15U) != 0U || (xb & 15ULL) != 0ULL ||
+        (has_w && (wb & 15ULL) != 0ULL)) {
         return false;
     }
     *out_norm = (vk_rms_info){
@@ -394,15 +380,14 @@ static bool parse_norm_quant_region(const velri_submit_item *it, bool single_row
     return true;
 }
 
-static bool parse_gated_act_region(const velri_submit_item *it, bool allow_gelu, bool require_quant,
-                                   bool forbid_quant, gated_act_info *out, uint64_t *out_xi8,
-                                   uint64_t *out_xs) {
+static bool parse_gated_act_region(const velri_submit_item *it, bool expect_quant,
+                                   gated_act_info *out, uint64_t *out_xi8, uint64_t *out_xs) {
     if (!item_is_region(it, VELRI_REGION_GATED_ACT)) return false;
     const velri_resolved_region *reg = it->region;
     const velri_act_kind kind = reg->raw.attr.gated_act.act_kind;
-    if (kind != VELRI_ACT_SILU && (!allow_gelu || kind != VELRI_ACT_GELU_TANH)) return false;
+    if (kind != VELRI_ACT_SILU && kind != VELRI_ACT_GELU_TANH) return false;
     const bool quant = reg->raw.attr.gated_act.quantize_out;
-    if ((require_quant && !quant) || (forbid_quant && quant)) return false;
+    if (quant != expect_quant) return false;
     uint32_t count = 0U;
     if (velri_region_effective_elemwise_count(reg, &reg->inputs[0], it->params, &count) !=
             VELRI_OK ||
@@ -609,7 +594,7 @@ static bool try_dense_gated_gemv(velri_backend_device *dev, const velri_submit_i
     dense_lin_info up;
     gated_act_info act;
     if (!items[1].no_barrier_before || !parse_dense_decode_linear(&items[1], &up) ||
-        !parse_gated_act_region(&items[2], true, false, true, &act, nullptr, nullptr)) {
+        !parse_gated_act_region(&items[2], false, &act, nullptr, nullptr)) {
         return false;
     }
     if (gate->x != up.x || gate->m != up.m || gate->k != up.k || gate->w_fmt != up.w_fmt ||
@@ -670,7 +655,7 @@ static bool try_dense_gemv_add_rms_chain(velri_backend_device *dev, const velri_
     if (!gemv_pipe) return false;
 
     vk_add_rms_region_info ar;
-    if (!parse_add_rmsnorm_region(&items[1], true, false, true, VK_RMS_ALIGN_ROW4, &ar) ||
+    if (!parse_add_rmsnorm_region(&items[1], false, VK_RMS_ALIGN_ROW4, &ar) ||
         ar.delta != lin->y || ar.norm.dim != lin->m) {
         return false;
     }
@@ -944,7 +929,7 @@ uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_i
     if (k0 == VELRI_OP_RMSNORM) {
         vk_rms_info norm;
         if (count < 4U ||
-            !velri_vk_parse_rms_f32(&items[0], true, false, VK_RMS_ALIGN_ROW4, &norm)) {
+            !velri_vk_parse_rms_f32(&items[0], VK_RMS_ALIGN_ROW4, &norm)) {
             return 0U;
         }
         dense_lin_info first;
@@ -1083,14 +1068,14 @@ static bool match_fast_w8_lin(const velri_submit_item *it, uint32_t exp_m, uint3
 
 static bool match_fast_rms(const velri_submit_item *it, uint64_t exp_x, uint32_t exp_dim,
                            vk_rms_info *out) {
-    return velri_vk_parse_rms_f32(it, true, false, VK_RMS_ALIGN_DIM16, out) &&
+    return velri_vk_parse_rms_f32(it, VK_RMS_ALIGN_DIM16, out) &&
            (!exp_x || out->x == exp_x) && (!exp_dim || out->dim == exp_dim);
 }
 
 static bool match_fast_quant(const velri_submit_item *it, uint64_t exp_x, uint32_t exp_k,
                              uint64_t *out_xi8, uint64_t *out_xs) {
     vk_quant_info qi;
-    if (!velri_vk_parse_quant_row(it, true, &qi) || qi.x != exp_x || qi.k != exp_k) return false;
+    if (!velri_vk_parse_quant_row(it, &qi) || qi.x != exp_x || qi.k != exp_k) return false;
     *out_xi8 = qi.x_i8;
     *out_xs = qi.scale_out;
     return true;
@@ -1124,7 +1109,7 @@ static bool match_fast_norm_quant(const velri_submit_item *items, uint32_t count
     if (p >= count) return false;
     if (*io_carry_delta != 0ULL) {
         vk_add_rms_region_info ar;
-        if (!parse_add_rmsnorm_region(&items[p], true, true, false, VK_RMS_ALIGN_DIM16, &ar) ||
+        if (!parse_add_rmsnorm_region(&items[p], true, VK_RMS_ALIGN_DIM16, &ar) ||
             ar.norm.x != exp_x || ar.delta != *io_carry_delta ||
             (exp_dim != 0U && ar.norm.dim != exp_dim)) {
             return false;
@@ -1136,7 +1121,7 @@ static bool match_fast_norm_quant(const velri_submit_item *items, uint32_t count
         *io_pos = p + 1U;
         return true;
     }
-    if (parse_norm_quant_region(&items[p], true, VK_RMS_ALIGN_DIM16, out_r, out_xi8, out_xs) &&
+    if (parse_norm_quant_region(&items[p], out_r, out_xi8, out_xs) &&
         (!exp_x || out_r->x == exp_x) && (!exp_dim || out_r->dim == exp_dim)) {
         *io_pos = p + 1U;
         return true;
@@ -1183,7 +1168,7 @@ static bool match_fast_gated_quant(const velri_submit_item *items, uint32_t coun
     uint32_t p = *io_pos;
     if (p >= count) return false;
     gated_act_info ga;
-    if (parse_gated_act_region(&items[p], true, true, false, &ga, out_di8, out_ds)) {
+    if (parse_gated_act_region(&items[p], true, &ga, out_di8, out_ds)) {
         if (ga.count != gm || ga.gate != gy || ga.up != uy || (ga.y & 15ULL) != 0ULL) {
             return false;
         }
@@ -1194,7 +1179,7 @@ static bool match_fast_gated_quant(const velri_submit_item *items, uint32_t coun
         return true;
     }
     if (p + 1U < count &&
-        parse_gated_act_region(&items[p], true, false, true, &ga, nullptr, nullptr)) {
+        parse_gated_act_region(&items[p], false, &ga, nullptr, nullptr)) {
         if (ga.count != gm || ga.gate != gy || ga.up != uy || (ga.y & 15ULL) != 0ULL ||
             !match_fast_quant(&items[p + 1U], ga.y, gm, out_di8, out_ds)) {
             return false;
