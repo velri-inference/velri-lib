@@ -1273,7 +1273,7 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
     const uint32_t gx = velri_vk_clamp_gx(dev, rows);
     const bool has_w = (reg->num_inputs > 2U && reg->input_present[2]);
 
-    if (reg->raw.attr.add_rmsnorm.quantize_out) {
+    if (plan.pipe_id == PIPE_ADD_RMS_QUANT) {
         if (!has_w || ((ob[0] | ib[1] | ib[2] | ob[1]) & 15ULL) != 0ULL || (ob[2] & 3ULL) != 0ULL) {
             return VELRI_ERR_INVALID;
         }
@@ -1294,6 +1294,7 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
             .pad = 0U,
         };
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        out->num_stages = 1U;
     } else {
         vk_fused_add_rms_norm_args args = {
             .residual_inout = ob[0],
@@ -1312,8 +1313,24 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
             .pad = 0U,
         };
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        out->num_stages = 1U;
+        if (plan.stage2_quant_pipe_id >= 0) {
+            VkPipeline qpipe = velri_vk_get_pipe(dev, plan.stage2_quant_pipe_id);
+            if (!qpipe) return VELRI_ERR_UNSUPPORTED;
+            vk_quantize_row_args qargs = {
+                .x = ob[1],
+                .x_i8 = ob[2],
+                .scale_out = ob[3],
+                .rows = rows,
+                .k = dim,
+                .x_stride = ys,
+                .xi8_stride = (uint32_t)reg->outputs[2].strides[0],
+                .grid_x = gx,
+            };
+            set_dispatch_stage(&out->stages[1], qpipe, &qargs, sizeof(qargs), gx, 1U, 1U);
+            out->num_stages = 2U;
+        }
     }
-    out->num_stages = 1U;
     return VELRI_OK;
 }
 
@@ -1383,7 +1400,7 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
     VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
     if (!pipe) return VELRI_ERR_UNSUPPORTED;
 
-    if (reg->raw.attr.gated_act.quantize_out) {
+    if (plan.pipe_id == PIPE_GATED_SILU_QUANT) {
         uint32_t rows = 0U;
         velri_status st = velri_region_active_rows(reg, item->params, &rows);
         if (st != VELRI_OK) return st;
@@ -1406,6 +1423,7 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
             .pad = 0U,
         };
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        out->num_stages = 1U;
     } else {
         uint32_t count = 0U;
         velri_status st =
@@ -1423,8 +1441,28 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
             .pad = 0U,
         };
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        out->num_stages = 1U;
+        if (plan.stage2_quant_pipe_id >= 0) {
+            VkPipeline qpipe = velri_vk_get_pipe(dev, plan.stage2_quant_pipe_id);
+            if (!qpipe) return VELRI_ERR_UNSUPPORTED;
+            uint32_t rows = 0U;
+            st = velri_region_active_rows(reg, item->params, &rows);
+            if (st != VELRI_OK) return st;
+            const uint32_t qgx = velri_vk_clamp_gx(dev, rows);
+            vk_quantize_row_args qargs = {
+                .x = ob[0],
+                .x_i8 = ob[1],
+                .scale_out = ob[2],
+                .rows = rows,
+                .k = (uint32_t)reg->inputs[0].dims[1],
+                .x_stride = (uint32_t)reg->outputs[0].strides[0],
+                .xi8_stride = (uint32_t)reg->outputs[1].strides[0],
+                .grid_x = qgx,
+            };
+            set_dispatch_stage(&out->stages[1], qpipe, &qargs, sizeof(qargs), qgx, 1U, 1U);
+            out->num_stages = 2U;
+        }
     }
-    out->num_stages = 1U;
     return VELRI_OK;
 }
 

@@ -314,6 +314,7 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                 if (velri_region_validate(items[i].region) == VELRI_OK &&
                     velri_vk_resolve_region_pipes(dev, items[i].region, &plan) == VELRI_OK) {
                     push_unique_pipe(ids, seen, &n, plan.pipe_id);
+                    push_unique_pipe(ids, seen, &n, plan.stage2_quant_pipe_id);
                 }
             }
         } else if (items[i].op) {

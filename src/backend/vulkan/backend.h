@@ -332,6 +332,7 @@ struct velri_prepared_op {
     int alt_pipe_id;                   /* LINEAR: GEMV pipeline for dynamic active_rows <= 2 */
     int reduce_pipe_id;                /* LINEAR Split-K: PIPE_SPLITK_REDUCE */
     int stage2_decode_pipe_id;         /* SDPA: stage 2 decode/wide pipeline */
+    int stage2_quant_pipe_id;          /* ADD_RMSNORM/GATED_ACT quant 2-stage: PIPE_QUANTIZE_ROW_F32_I8 */
     velri_linear_mode linear_mode;     /* LINEAR: classified mode for unified CoopMat tile selection */
     bool short_w8a8;
     bool flash_prefill;                /* Eligible layout; final addresses checked when encoding. */
