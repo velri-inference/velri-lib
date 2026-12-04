@@ -1080,6 +1080,194 @@ static void verify_fast_w8_direct_case(velri_backend_device *dev, const char *la
         }
 
         velri_vk_destroy_captured_graph(dev, cg_reg);
+
+        /* Verify the 2-layer carry-residual form emitted by engine PreNorm blocks:
+         * Layer 0 omits trailing VEC_AXPBY (carrying B_DY into Layer 1's head
+         * ADD_RMSNORM(quant=true)), Layer 1 also carries B_DY into the final
+         * ADD_RMSNORM(quant=true) + W8A8 LM_HEAD suffix. */
+        {
+            const uint32_t vocab = 64U;
+            int8_t *h_lmw = (int8_t *)malloc((size_t)vocab * dim);
+            float *h_lms = (float *)malloc((size_t)vocab * sizeof(float));
+            float *log_fast = (float *)calloc((size_t)vocab, sizeof(float));
+            float *log_uncap = (float *)calloc((size_t)vocab, sizeof(float));
+            CHECK(h_lmw && h_lms && log_fast && log_uncap, "carry host allocs");
+            for (size_t i = 0U; i < (size_t)vocab * dim; ++i) {
+                h_lmw[i] = (int8_t)((int32_t)(next_rng(&rng) % 127ULL) - 63);
+            }
+            for (uint32_t i = 0U; i < vocab; ++i) h_lms[i] = s_dim;
+
+            vk_test_buf b_kc1 = alloc_dev_buf(dev, kv_elems * kv_elem_sz, h_kc);
+            vk_test_buf b_vc1 = alloc_dev_buf(dev, kv_elems * kv_elem_sz, h_vc);
+            vk_test_buf b_lmw = alloc_dev_buf(dev, (size_t)vocab * dim, h_lmw);
+            vk_test_buf b_lms = alloc_dev_buf(dev, (size_t)vocab * sizeof(float), h_lms);
+            vk_test_buf b_logits = alloc_dev_buf(dev, (size_t)vocab * sizeof(float), nullptr);
+
+            velri_resolved_region reg_ar_head = {0};
+            reg_ar_head.kind = VELRI_REGION_ADD_RMSNORM;
+            reg_ar_head.num_inputs = 3U;
+            reg_ar_head.input_present[0] = true;
+            reg_ar_head.input_present[1] = true;
+            reg_ar_head.input_present[2] = true;
+            reg_ar_head.num_outputs = 4U;
+            reg_ar_head.raw.attr.add_rmsnorm.eps = 1e-6f;
+            reg_ar_head.raw.attr.add_rmsnorm.quantize_out = true;
+            make_view_2d(&reg_ar_head.inputs[0], B_X, VELRI_DTYPE_F32, 1U, dim);
+            make_view_2d(&reg_ar_head.inputs[1], B_DY, VELRI_DTYPE_F32, 1U, dim);
+            make_view_1d(&reg_ar_head.inputs[2], B_NW0, VELRI_DTYPE_F32, dim);
+            make_view_2d(&reg_ar_head.outputs[0], B_X, VELRI_DTYPE_F32, 1U, dim);
+            make_view_2d(&reg_ar_head.outputs[1], B_R0, VELRI_DTYPE_F32, 1U, dim);
+            make_view_2d(&reg_ar_head.outputs[2], B_XI8_0, VELRI_DTYPE_I8, 1U, dim);
+            make_view_1d(&reg_ar_head.outputs[3], B_XS0, VELRI_DTYPE_F32, 1U);
+            velri_buffer_binding arh_in[3] = {
+                bind_tb(bufs[B_X]), bind_tb(bufs[B_DY]), bind_tb(bufs[B_NW0])};
+            velri_buffer_binding arh_out[4] = {
+                bind_tb(bufs[B_X]), bind_tb(bufs[B_R0]), bind_tb(bufs[B_XI8_0]),
+                bind_tb(bufs[B_XS0])};
+
+            velri_resolved_region reg_ar_final = reg_ar_head;
+            make_view_1d(&reg_ar_final.inputs[2], B_NW1, VELRI_DTYPE_F32, dim);
+            velri_buffer_binding arf_in[3] = {
+                bind_tb(bufs[B_X]), bind_tb(bufs[B_DY]), bind_tb(bufs[B_NW1])};
+
+            velri_resolved_region sdpa_reg1 = sdpa_reg;
+            make_view_3d(&sdpa_reg1.outputs[1], B_COUNT + 0U, kv_dt, MAX_CTX, nkvh, hd);
+            make_view_3d(&sdpa_reg1.outputs[2], B_COUNT + 1U, kv_dt, MAX_CTX, nkvh, hd);
+            velri_buffer_binding sdpa1_out[3] = {
+                bind_tb(bufs[B_ATTN]), bind_tb(b_kc1), bind_tb(b_vc1)};
+
+            velri_resolved_op lm_op = {0};
+            lm_op.kind = VELRI_OP_LINEAR;
+            lm_op.num_inputs = 5U;
+            lm_op.num_outputs = 1U;
+            lm_op.input_present[0] = true;
+            lm_op.input_present[1] = true;
+            lm_op.input_present[3] = true;
+            lm_op.input_present[4] = true;
+            lm_op.raw.attr.linear.desc = velri_desc_w8a8_f32();
+            make_view_2d(&lm_op.inputs[0], B_XI8_0, VELRI_DTYPE_I8, 1U, dim);
+            make_view_2d(&lm_op.inputs[1], B_COUNT + 2U, VELRI_DTYPE_I8, vocab, dim);
+            make_view_1d(&lm_op.inputs[3], B_XS0, VELRI_DTYPE_F32, 1U);
+            make_view_1d(&lm_op.inputs[4], B_COUNT + 3U, VELRI_DTYPE_F32, vocab);
+            make_view_2d(&lm_op.outputs[0], B_COUNT + 4U, VELRI_DTYPE_F32, 1U, vocab);
+            velri_buffer_binding lm_in[VELRI_OP_MAX_INPUTS] = {0};
+            lm_in[0] = bind_tb(bufs[B_XI8_0]);
+            lm_in[1] = bind_tb(b_lmw);
+            lm_in[3] = bind_tb(bufs[B_XS0]);
+            lm_in[4] = bind_tb(b_lms);
+            velri_buffer_binding lm_out[1] = {bind_tb(b_logits)};
+
+            velri_prepared_op *p_arh = nullptr, *p_arf = nullptr, *p_sdpa1 = nullptr,
+                              *p_lm = nullptr;
+            CHECK_OK(velri_vk_prepare_region(dev, &reg_ar_head, &p_arh), "prep carry head");
+            CHECK_OK(velri_vk_prepare_region(dev, &reg_ar_final, &p_arf), "prep carry final");
+            CHECK_OK(velri_vk_prepare_region(dev, &sdpa_reg1, &p_sdpa1), "prep carry sdpa1");
+            CHECK_OK(velri_vk_prepare_op(dev, &lm_op, &p_lm), "prep carry lm_head");
+
+            velri_submit_item citems[30];
+            memset(citems, 0, sizeof(citems));
+            /* Layer 0 (14 items, no trailing VEC_AXPBY -> carries B_DY into Layer 1). */
+            for (uint32_t k = 0U; k < 14U; ++k) citems[k] = ritems[k];
+            /* Layer 1 (14 items, head ADD_RMSNORM consumes B_DY, no trailing add). */
+            citems[14] = (velri_submit_item){
+                .region = &reg_ar_head, .prepared = p_arh, .inputs = arh_in, .num_inputs = 3U,
+                .outputs = arh_out, .num_outputs = 4U};
+            for (uint32_t k = 0U; k < 8U; ++k) citems[15U + k] = items[2U + k];
+            citems[20] = (velri_submit_item){
+                .region = &sdpa_reg1, .prepared = p_sdpa1, .inputs = in_b[7], .num_inputs = 3U,
+                .outputs = sdpa1_out, .num_outputs = 3U};
+            citems[23] = ritems[9];  /* post-attn ADD_RMSNORM(quant) */
+            citems[24] = items[13];  /* Gate */
+            citems[25] = items[14];  /* Up */
+            citems[26] = ritems[12]; /* GATED_ACT(quant) */
+            citems[27] = items[18];  /* Down -> B_DY */
+            /* Final suffix: ADD_RMSNORM(quant) consuming B_DY + W8A8 LM_HEAD. */
+            citems[28] = (velri_submit_item){
+                .region = &reg_ar_final, .prepared = p_arf, .inputs = arf_in, .num_inputs = 3U,
+                .outputs = arh_out, .num_outputs = 4U};
+            citems[29] = (velri_submit_item){
+                .op = &lm_op, .prepared = p_lm, .inputs = lm_in, .num_inputs = 5U,
+                .outputs = lm_out, .num_outputs = 1U};
+            for (uint32_t i = 0U; i < 30U; ++i) citems[i].params = nullptr;
+
+            velri_captured_graph *cg_carry = nullptr;
+            CHECK_OK(velri_vk_capture_graph(dev, citems, 30U, nullptr, nullptr, &cg_carry),
+                     "capture carry fast_w8");
+            CHECK(cg_carry->fast_meta_buf != nullptr,
+                  "2-layer carry fast-W8 batch fusion MUST match (fast_meta_buf non-null)");
+            CHECK(cg_carry->num_sdpa_layers == 2U, "2-layer carry fast-W8 matches 2 SDPA layers");
+            CHECK(cg_carry->cmd_long != VK_NULL_HANDLE, "2-layer carry fast-W8 long Split-KV");
+
+            const uint32_t carry_kvs[2] = {200U, 2048U};
+            velri_buffer_binding log_bind = bind_tb(b_logits);
+            for (size_t cki = 0U; cki < 2U; ++cki) {
+                const uint32_t ckv = carry_kvs[cki];
+                const uint32_t cpos = ckv - 1U;
+                velri_step_params csp = {
+                    .pos_offset_override = cpos, .has_pos_offset = true,
+                    .seq_len_override = 1U, .has_seq_len = true,
+                    .kv_len_override = cpos, .has_kv_len = true,
+                };
+                CHECK_OK(velri_vk_copy_from_ram(dev, &x_bind, h_x_init, (size_t)dim * sizeof(float)),
+                         "reset X carry fast");
+                velri_completion *c_cf = nullptr;
+                CHECK_OK(velri_vk_replay_graph(dev, cg_carry, &csp, &c_cf), "replay carry fast_w8");
+                if (c_cf) {
+                    CHECK_OK(velri_vk_wait(dev, c_cf), "wait carry fast_w8");
+                    velri_vk_destroy_completion(dev, c_cf);
+                }
+                CHECK_OK(velri_vk_copy_to_ram(dev, log_fast, &log_bind,
+                                              (size_t)vocab * sizeof(float)),
+                         "read logits carry fast");
+
+                CHECK_OK(velri_vk_copy_from_ram(dev, &x_bind, h_x_init, (size_t)dim * sizeof(float)),
+                         "reset X carry uncap");
+                for (uint32_t i = 0U; i < 30U; ++i) citems[i].params = &csp;
+                velri_completion *c_cu = nullptr;
+                CHECK_OK(velri_vk_submit_batch(dev, citems, 30U, &c_cu), "submit carry uncap");
+                if (c_cu) {
+                    CHECK_OK(velri_vk_wait(dev, c_cu), "wait carry uncap");
+                    velri_vk_destroy_completion(dev, c_cu);
+                }
+                CHECK_OK(velri_vk_copy_to_ram(dev, log_uncap, &log_bind,
+                                              (size_t)vocab * sizeof(float)),
+                         "read logits carry uncap");
+
+                float c_max_abs = 0.0f, c_max_ref = 0.0f;
+                for (uint32_t v = 0U; v < vocab; ++v) {
+                    CHECK(isfinite(log_fast[v]) && isfinite(log_uncap[v]), "finite carry logits");
+                    float d = fabsf(log_fast[v] - log_uncap[v]);
+                    if (d > c_max_abs) c_max_abs = d;
+                    float av = fabsf(log_uncap[v]);
+                    if (av > c_max_ref) c_max_ref = av;
+                }
+                /* Across 2 full layers + LM_HEAD (7 sequential W8A8 projections), a 1-ULP
+                 * accumulation-order tie flip in Layer 0's 4-slice F16KV SDPA can cascade
+                 * through Layer 1 + LM_HEAD (~0.26% worst case; 22/24 cases are bit-exact 0). */
+                if (c_max_abs > 5e-3f * (1.0f + c_max_ref)) {
+                    fprintf(stderr,
+                            "FAIL [%s carry-2layer kv=%u]: logits max_abs=%.6f (max_ref=%.6f)\n",
+                            label, ckv, c_max_abs, c_max_ref);
+                    exit(1);
+                }
+            }
+
+            velri_vk_destroy_captured_graph(dev, cg_carry);
+            velri_vk_destroy_prepared_op(dev, p_lm);
+            velri_vk_destroy_prepared_op(dev, p_sdpa1);
+            velri_vk_destroy_prepared_op(dev, p_arf);
+            velri_vk_destroy_prepared_op(dev, p_arh);
+            velri_vk_free(dev, b_logits.h);
+            velri_vk_free(dev, b_lms.h);
+            velri_vk_free(dev, b_lmw.h);
+            velri_vk_free(dev, b_vc1.h);
+            velri_vk_free(dev, b_kc1.h);
+            free(log_uncap);
+            free(log_fast);
+            free(h_lms);
+            free(h_lmw);
+        }
+
         velri_vk_destroy_prepared_op(dev, p_ga);
         velri_vk_destroy_prepared_op(dev, p_ar);
         velri_vk_destroy_prepared_op(dev, p_nq);
