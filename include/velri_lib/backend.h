@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v4.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v5.
  *
  * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
  *   1. Registration   (name, contract version, option validation, device enumeration)
@@ -18,7 +18,7 @@
  *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 4U
+#define VELRI_BACKEND_CONTRACT_VERSION 5U
 
 enum {
     VELRI_MAX_RANK = 4,

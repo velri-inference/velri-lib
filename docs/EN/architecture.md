@@ -4,7 +4,7 @@
 
 **Velri-lib** is the computation library living in the `velri-lib/` directory of the Velri repository. It provides mathematical operations, a unified kernel system, compute graphs, and device backends behind a common **C23 API** (`include/velri_lib/`). It is implemented in **C23** (`LANGUAGES C`) plus Khronos Slang kernels, and builds and runs tests standalone through CMake with no Python or PyTorch dependency.
 
-**Status:** the consolidated `VelriLib::velri` library is implemented and verified today: `Storage`/`TensorView`, operation graph, liveness memory planner, plan-shared weights, device-resident state, Backend Contract v4 with batched async execution, RAM transfer bus, and modular Lego-brick backends selected by `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`, see [kernels.md](kernels.md)). The earlier handwritten C23/SIMD backend is preserved on branch `archive/c23-cpu-legacy`.
+**Status:** the consolidated `VelriLib::velri` library is implemented and verified today: `Storage`/`TensorView`, operation graph, liveness memory planner, plan-shared weights, device-resident state, Backend Contract v5 with batched async execution, RAM transfer bus, and modular Lego-brick backends selected by `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`, see [kernels.md](kernels.md)). The earlier handwritten C23/SIMD backend is preserved on branch `archive/c23-cpu-legacy`.
 
 ---
 

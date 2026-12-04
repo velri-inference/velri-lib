@@ -2672,22 +2672,22 @@ static void test_core_audit_regressions(void) {
         velri_graph_destroy(g);
     }
 
-    /* 12. (R2-C1) Backend Contract v4 ABI: apply_program_options at end & v3 vtables rejected. */
+    /* 12. (R2-C1) Backend Contract v5 ABI: apply_program_options at end & stale vtables rejected. */
     {
-        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 4U,
-                      "Backend contract version must be bumped to 4");
+        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 5U,
+                      "Backend contract version must be bumped to 5");
         static_assert(offsetof(velri_backend_vtable, apply_program_options) >
                           offsetof(velri_backend_vtable, argmax_f32),
                       "apply_program_options must reside at the end of velri_backend_vtable");
-        velri_backend_vtable legacy_v3 = *velri_minimal_matops_backend_vtable();
-        legacy_v3.name = "legacy_v3_backend";
-        legacy_v3.contract_version = 3U;
-        CHECK(velri_context_register_backend(ctx, &legacy_v3) == VELRI_ERR_INVALID,
-              "vtable declaring contract_version=3 must be rejected");
+        velri_backend_vtable legacy_v4 = *velri_minimal_matops_backend_vtable();
+        legacy_v4.name = "legacy_v4_backend";
+        legacy_v4.contract_version = 4U;
+        CHECK(velri_context_register_backend(ctx, &legacy_v4) == VELRI_ERR_INVALID,
+              "vtable declaring contract_version=4 must be rejected");
         velri_device_id missing_dev = 0U;
-        CHECK(velri_context_find_device(ctx, "legacy_v3_backend", 0U, &missing_dev) ==
+        CHECK(velri_context_find_device(ctx, "legacy_v4_backend", 0U, &missing_dev) ==
                   VELRI_ERR_NOT_FOUND,
-              "rejected v3 backend must not register any devices");
+              "rejected v4 backend must not register any devices");
     }
 
     /* 13. (R2-C4 & R3-C1) UVA host-weight promotion, packed-weight UVA exclusivity, and
@@ -2968,7 +2968,7 @@ static void test_core_audit_regressions(void) {
     }
 
     velri_context_destroy(ctx);
-    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs, v4 ABI).\n");
+    printf("  [PASS] Core audit regressions (#1..#9, non-causal MASK, dry-run, skip_outputs, v5 ABI).\n");
 }
 
 /* ---- Wave 3 Core, Slab, Logical-ID, Disjointness, Telemetry & Ring-KV Regressions ---- */

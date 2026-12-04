@@ -1947,7 +1947,7 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
         return VELRI_ERR_INVALID;
     }
 
-    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v4),
+    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v5),
      * then assemble full `cpu_dispatch_ctx` at most ONCE lazily for non-fused items. */
     for (uint32_t k = 0U; k < count; ++k) {
         if (!validate_submit_item(&items[k])) {
