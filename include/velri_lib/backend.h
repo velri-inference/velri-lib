@@ -379,7 +379,9 @@ typedef struct {
     size_t direct_host_budget_bytes;  /* Max host-visible direct-access heap budget (0 => unknown) */
     bool supports_async_transfer;     /* Device supports async RAM -> device DMA overlapping compute */
     velri_backend_tier tier;          /* Highest conformance tier implemented by this device (T0..T2) */
-    uint32_t supported_regions_mask;  /* Bitmask of (1U << velri_region_kind) lowered natively */
+    uint32_t supported_regions_mask;  /* Bitmask of (1U << velri_region_kind) where at least one
+                                       * instance of the kind lowers natively; query_region decides
+                                       * per instance. */
 } velri_device_caps;
 
 typedef struct {

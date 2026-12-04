@@ -666,6 +666,9 @@ static inline const velri_tensor_view *velri_submit_item_output_view(const velri
     return item->region ? &item->region->outputs[o] : &item->op->outputs[o];
 }
 
+/* Bitmask helper and conformance-tier masks for `velri_device_caps.supported_regions_mask`
+ * (each bit indicates that at least one instance of that kind lowers natively; `query_region`
+ * decides per instance). */
 static inline uint32_t velri_region_bit(velri_region_kind kind) {
     return 1U << (uint32_t)kind;
 }

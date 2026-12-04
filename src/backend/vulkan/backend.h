@@ -940,6 +940,7 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
 velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                            const velri_resolved_region *reg,
                                            struct velri_prepared_op *out_plan);
+uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev);
 velri_status velri_vk_query_operation(const velri_backend_device *dev, const velri_resolved_op *op);
 velri_status velri_vk_query_region(const velri_backend_device *dev,
                                    const velri_resolved_region *reg);

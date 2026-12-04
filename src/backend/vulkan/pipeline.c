@@ -1042,6 +1042,26 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     return VELRI_OK;
 }
 
+uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev) {
+    uint32_t mask = 0U;
+    if (has_pipe_caps(dev, PIPE_KV_APPEND_F32) && has_pipe_caps(dev, PIPE_ATTENTION_DECODE_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_PREFILL_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_SPLITKV_F32) &&
+        has_pipe_caps(dev, PIPE_ATTENTION_SPLITKV_REDUCE_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_SDPA);
+    }
+    if (has_pipe_caps(dev, PIPE_FUSED_ADD_RMSNORM_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_ADD_RMSNORM);
+    }
+    if (dev->subgroup_size == 32U && has_pipe_caps(dev, PIPE_RMS_QUANT)) {
+        mask |= velri_region_bit(VELRI_REGION_NORM_QUANT);
+    }
+    if (has_pipe_caps(dev, PIPE_GATED_SILU_F32) || has_pipe_caps(dev, PIPE_GATED_GELU_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_GATED_ACT);
+    }
+    return mask;
+}
+
 static void collect_optional_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                       velri_prepared_op *plan, int *out_ids, size_t *out_n) {
     size_t n = *out_n;
