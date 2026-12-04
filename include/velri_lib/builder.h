@@ -136,13 +136,15 @@ typedef struct {
 } velri_add_rmsnorm_params;
 
 /* Emit in-place residual add (`residual += delta`) -> RMSNorm -> optional F32->I8 QUANTIZE_ROW,
- * wrapped in `VELRI_REGION_ADD_RMSNORM`. Updates `residual` in place, returns the normalized F32
- * tensor, and when `params->quantize_out` is true writes quantized I8 + F32 row scales into
- * `out_q` and `out_scale` (both required non-null). */
+ * wrapped in `VELRI_REGION_ADD_RMSNORM`. Updates `residual` in place (and writes the updated
+ * residual handle with merged `is_seq_dynamic` into optional `out_residual`), returns the
+ * normalized F32 tensor, and when `params->quantize_out` is true writes quantized I8 + F32 row
+ * scales into `out_q` and `out_scale` (both required non-null). */
 velri_tensor velri_region_add_rmsnorm(velri_builder *b, velri_tensor residual, velri_tensor delta,
                                       velri_tensor weight_or_none,
                                       const velri_add_rmsnorm_params *params,
-                                      velri_tensor *out_q, velri_tensor *out_scale);
+                                      velri_tensor *out_residual, velri_tensor *out_q,
+                                      velri_tensor *out_scale);
 
 typedef struct {
     bool is_layernorm; /* False => RMSNORM, true => LAYERNORM */

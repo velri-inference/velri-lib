@@ -368,7 +368,7 @@ static velri_graph *build_canonical_region_graph(velri_device_id dev, velri_regi
         velri_tensor d = velri_b_input(b, VELRI_DTYPE_F32, 2U, d2);
         velri_tensor w = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 1U, d1);
         const velri_add_rmsnorm_params p = {.eps = 1e-5f, .unit_offset = false, .quantize_out = false};
-        (void)velri_region_add_rmsnorm(b, r, d, w, &p, nullptr, nullptr);
+        (void)velri_region_add_rmsnorm(b, r, d, w, &p, nullptr, nullptr, nullptr);
         break;
     }
     case VELRI_REGION_NORM_QUANT: {
@@ -1459,7 +1459,7 @@ static void test_region_add_rmsnorm_conformance(velri_context *ctx, velri_device
             const velri_add_rmsnorm_params p = {
                 .eps = 1e-5f, .unit_offset = cases[ci].unit_off, .quantize_out = cases[ci].quant};
             velri_tensor qt = VELRI_TENSOR_NONE, st_t = VELRI_TENSOR_NONE;
-            velri_tensor nt = velri_region_add_rmsnorm(b, res, din, w, &p,
+            velri_tensor nt = velri_region_add_rmsnorm(b, res, din, w, &p, &res,
                                                        cases[ci].quant ? &qt : nullptr,
                                                        cases[ci].quant ? &st_t : nullptr);
             velri_tensor out_n = velri_b_state_ex(b, 2U, VELRI_DTYPE_F32, 2U, d2, 0U);

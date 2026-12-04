@@ -281,7 +281,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
         if (pending_delta.valid) {
             const velri_add_rmsnorm_params arp = {
                 .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
-            (void)velri_region_add_rmsnorm(b, x, pending_delta, nw1, &arp, &hq, &hs);
+            (void)velri_region_add_rmsnorm(b, x, pending_delta, nw1, &arp, &x, &hq, &hs);
             pending_delta = VELRI_TENSOR_NONE;
         } else {
             const velri_norm_quant_params nqp = {
@@ -324,7 +324,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
         velri_tensor mq = VELRI_TENSOR_NONE, ms = VELRI_TENSOR_NONE;
         const velri_add_rmsnorm_params arp2 = {
             .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
-        (void)velri_region_add_rmsnorm(b, x, o, nw2, &arp2, &mq, &ms);
+        (void)velri_region_add_rmsnorm(b, x, o, nw2, &arp2, &x, &mq, &ms);
 
         velri_tensor gate =
             vtest_w8_proj_into(b, dev, mq, ms, cfg->ff, VELRI_TENSOR_NONE, &io->weights, base + 20ULL);
@@ -350,7 +350,7 @@ static inline velri_status vtest_build_w8_decode_graph(velri_graph *g, velri_dev
     if (pending_delta.valid) {
         const velri_add_rmsnorm_params arpf = {
             .eps = 1e-6f, .unit_offset = false, .quantize_out = true};
-        hf = velri_region_add_rmsnorm(b, x, pending_delta, nw_f, &arpf, &fq, &fs);
+        hf = velri_region_add_rmsnorm(b, x, pending_delta, nw_f, &arpf, &x, &fq, &fs);
     } else {
         const velri_norm_quant_params nqpf = {
             .is_layernorm = false, .eps = 1e-6f, .unit_offset = false, .inplace = false};

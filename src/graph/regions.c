@@ -256,7 +256,9 @@ static bool emit_region_quant_epilogue(velri_builder *b, velri_device_id compute
 velri_tensor velri_region_add_rmsnorm(velri_builder *b, velri_tensor residual, velri_tensor delta,
                                       velri_tensor weight_or_none,
                                       const velri_add_rmsnorm_params *params,
-                                      velri_tensor *out_q, velri_tensor *out_scale) {
+                                      velri_tensor *out_residual, velri_tensor *out_q,
+                                      velri_tensor *out_scale) {
+    if (out_residual) *out_residual = VELRI_TENSOR_NONE;
     if (out_q) *out_q = VELRI_TENSOR_NONE;
     if (out_scale) *out_scale = VELRI_TENSOR_NONE;
     if (!b || b->err != VELRI_OK) {
@@ -338,6 +340,10 @@ velri_tensor velri_region_add_rmsnorm(velri_builder *b, velri_tensor residual, v
     if (st != VELRI_OK) {
         velri_b_set_error(b, st);
         return VELRI_TENSOR_NONE;
+    }
+    if (out_residual) {
+        residual.is_seq_dynamic = dyn;
+        *out_residual = residual;
     }
     if (params->quantize_out) {
         *out_q = q_out;

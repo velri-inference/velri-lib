@@ -5606,11 +5606,19 @@ static void test_p1_region_validators_and_emitters(velri_context *ctx) {
     delta_in.is_seq_dynamic = true;
     up_in.is_seq_dynamic = true;
 
-    /* Copy res_in into scratch so ADD_RMSNORM mutates scratch in-place */
+    /* Copy res_in into scratch so ADD_RMSNORM mutates scratch in-place; clear res.is_seq_dynamic
+     * before calling velri_region_add_rmsnorm to verify out_residual merges delta_in.is_seq_dynamic. */
     velri_tensor res = velri_b_add(b, res_in, delta_in); /* res = res_in + delta_in */
+    res.is_seq_dynamic = false;
+    velri_tensor res_updated = VELRI_TENSOR_NONE;
     velri_tensor q1 = VELRI_TENSOR_NONE, s1 = VELRI_TENSOR_NONE;
     const velri_add_rmsnorm_params p_ar = {.eps = 1e-5f, .unit_offset = true, .quantize_out = true};
-    velri_tensor n1 = velri_region_add_rmsnorm(b, res, delta_in, w_rms, &p_ar, &q1, &s1);
+    velri_tensor n1 = velri_region_add_rmsnorm(b, res, delta_in, w_rms, &p_ar, &res_updated, &q1,
+                                               &s1);
+    CHECK(res_updated.valid && res_updated.storage_id == res.storage_id &&
+              res_updated.is_seq_dynamic,
+          "velri_region_add_rmsnorm out_residual must merge is_seq_dynamic");
+    res = res_updated;
 
     velri_tensor q2 = VELRI_TENSOR_NONE, s2 = VELRI_TENSOR_NONE;
     const velri_norm_quant_params p_nq = {
