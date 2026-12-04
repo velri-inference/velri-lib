@@ -295,6 +295,8 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     out_caps->min_align_bytes = CPU_MIN_ALIGN_BYTES;
     out_caps->worker_count = (uint32_t)dev->workers;
     out_caps->preferred_prefill_chunk = dev->preferred_prefill_chunk;
+    out_caps->tier = VELRI_BACKEND_TIER_2;
+    out_caps->supported_regions_mask = VELRI_REGION_TIER2_MASK;
     return VELRI_OK;
 }
 

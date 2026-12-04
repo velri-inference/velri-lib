@@ -5713,7 +5713,37 @@ static void test_p1_region_validators_and_emitters(velri_context *ctx) {
     velri_slot_destroy(slot);
     velri_plan_destroy(plan);
     velri_graph_destroy(g);
-    printf("  [PASS] Phase-1 region validators & T0 emitters (ADD_RMSNORM, NORM_QUANT, GATED_ACT).\n");
+
+    /* 3. Backend tier capability reporting (T0 minimal_matops, T2 cpu, T1/T2 vulkan) */
+    {
+        velri_device_caps caps;
+        CHECK_OK(velri_context_device_caps(ctx, mm_dev, &caps), "mm caps");
+        CHECK(caps.tier == VELRI_BACKEND_TIER_0 && caps.supported_regions_mask == 0U,
+              "minimal_matops reports T0 with 0 regions");
+
+        velri_device_id d = 0U;
+        if (velri_context_find_device(ctx, "cpu", 0U, &d) == VELRI_OK) {
+            CHECK_OK(velri_context_device_caps(ctx, d, &caps), "cpu caps");
+            CHECK(caps.tier == VELRI_BACKEND_TIER_2 &&
+                      (caps.supported_regions_mask & VELRI_REGION_TIER2_MASK) ==
+                          VELRI_REGION_TIER2_MASK,
+                  "cpu reports T2 with all Phase-1 regions");
+        }
+        if (velri_context_find_device(ctx, "vulkan", 0U, &d) == VELRI_OK) {
+            CHECK_OK(velri_context_device_caps(ctx, d, &caps), "vk caps");
+            CHECK(caps.tier >= VELRI_BACKEND_TIER_1 &&
+                      (caps.supported_regions_mask & VELRI_REGION_TIER1_MASK) ==
+                          VELRI_REGION_TIER1_MASK,
+                  "vulkan reports >= T1");
+            if (caps.tier >= VELRI_BACKEND_TIER_2) {
+                CHECK((caps.supported_regions_mask & VELRI_REGION_TIER2_MASK) ==
+                          VELRI_REGION_TIER2_MASK,
+                      "vulkan T2 includes all Phase-1 regions");
+            }
+        }
+    }
+
+    printf("  [PASS] Phase-1 region validators, T0 emitters, and backend tier caps.\n");
 }
 
 int main(void) {

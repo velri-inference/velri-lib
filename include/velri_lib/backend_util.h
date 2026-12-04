@@ -666,4 +666,14 @@ static inline const velri_tensor_view *velri_submit_item_output_view(const velri
     return item->region ? &item->region->outputs[o] : &item->op->outputs[o];
 }
 
+static inline uint32_t velri_region_bit(velri_region_kind kind) {
+    return 1U << (uint32_t)kind;
+}
+
+enum {
+    VELRI_REGION_TIER1_MASK = (1U << VELRI_REGION_SDPA),
+    VELRI_REGION_TIER2_MASK = (1U << VELRI_REGION_SDPA) | (1U << VELRI_REGION_ADD_RMSNORM) |
+                              (1U << VELRI_REGION_NORM_QUANT) | (1U << VELRI_REGION_GATED_ACT)
+};
+
 #endif /* VELRI_LIB_BACKEND_UTIL_H */

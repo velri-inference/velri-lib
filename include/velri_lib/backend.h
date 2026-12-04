@@ -352,6 +352,12 @@ typedef struct {
     uint32_t stride;
 } velri_weight_packing;
 
+typedef enum {
+    VELRI_BACKEND_TIER_0 = 0, /* Pure 15 MatOps (+ optional VELRI_OP_CUSTOM provider) */
+    VELRI_BACKEND_TIER_1 = 1, /* T0 + VELRI_REGION_SDPA */
+    VELRI_BACKEND_TIER_2 = 2  /* T1 + ADD_RMSNORM, NORM_QUANT, GATED_ACT */
+} velri_backend_tier;
+
 typedef struct {
     char backend_name[32];
     char device_name[128];
@@ -372,6 +378,8 @@ typedef struct {
     size_t host_ptr_import_align;     /* Required alignment for host pointer import (0 => unsupported) */
     size_t direct_host_budget_bytes;  /* Max host-visible direct-access heap budget (0 => unknown) */
     bool supports_async_transfer;     /* Device supports async RAM -> device DMA overlapping compute */
+    velri_backend_tier tier;          /* Highest conformance tier implemented by this device (T0..T2) */
+    uint32_t supported_regions_mask;  /* Bitmask of (1U << velri_region_kind) lowered natively */
 } velri_device_caps;
 
 typedef struct {
