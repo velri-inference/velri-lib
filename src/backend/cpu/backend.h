@@ -271,31 +271,6 @@ static inline bool cpu_linear_output_overlaps_input(const velri_submit_item *ite
     return false;
 }
 
-typedef struct {
-    velri_backend_device *dev;
-    const velri_w8a8_kernel *w8a8;
-    const int8_t *x;
-    const float *xsc;
-    const uint32_t *pre_corr;
-    uint32_t rows;
-    uint32_t k;
-    uint32_t xs;
-    uint32_t n_ops;
-    uint32_t total_panels;
-    bool packed;
-    struct {
-        const int8_t *w;
-        const float *bias;
-        const float *wsc;
-        float *y;
-        uint32_t m;
-        uint32_t ws;
-        uint32_t ys;
-        uint32_t panel_start;
-        uint32_t n_panels;
-    } ops[3];
-} cpu_multi_w8a8_ctx;
-
 /* cpu_caps.c */
 const cpu_isa_info *velri_cpu_caps_info(void);
 bool velri_cpu_caps_variant_supported(cpu_isa_variant variant);
@@ -318,6 +293,9 @@ velri_status velri_cpu_copy_from_ram(velri_backend_device *dev, const velri_buff
 velri_status velri_cpu_zero_mem(velri_backend_device *dev, void *mem_handle, size_t bytes);
 bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
                                     uint32_t input_idx, velri_weight_packing *out);
+bool velri_cpu_describe_region_weight_pack(const velri_backend_device *dev,
+                                           const velri_resolved_region *region, uint32_t input_idx,
+                                           velri_weight_packing *out);
 void velri_cpu_pack_weight(const velri_backend_device *dev, const velri_weight_packing *packing,
                            const void *source, void *dst);
 
@@ -330,8 +308,6 @@ velri_status velri_cpu_prepare_region(velri_backend_device *dev,
                                       const velri_resolved_region *region,
                                       velri_prepared_op **out_prepared);
 void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared);
-uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
-                                  uint32_t rem, cpu_multi_w8a8_ctx *out);
 
 /* dispatch.c */
 velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item *item,

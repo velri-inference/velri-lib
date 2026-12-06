@@ -30,8 +30,6 @@ static inline uint32_t grid_x_vec4_256(uint32_t count) {
     return velri_div_ceil_u32(velri_div_ceil_u32(count, 4U), 256U);
 }
 
-static inline size_t align256_size(size_t n) { return (n + 255U) & ~(size_t)255U; }
-
 velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *cap, uint32_t count) {
     if (count <= *cap) {
         return VELRI_OK;
@@ -508,6 +506,46 @@ static velri_status encode_custom_op(velri_backend_device *dev, const velri_subm
     return VELRI_OK;
 }
 
+static void linear_grid_for_pipe(const velri_backend_device *dev, int active_pipe_id, uint32_t rows,
+                                 uint32_t m, uint32_t *out_gx, uint32_t *out_gy) {
+    const uint32_t warps_per_wg = VK_GEMV_WG_SIZE / dev->subgroup_size;
+    uint32_t gx = 1U, gy = 1U, tn = 128U, tm = 128U;
+    bool supports_grid_stride = false;
+    switch (active_pipe_id) {
+    case PIPE_GEMV_ROWS_F32:
+        gx = velri_div_ceil_u32(m, warps_per_wg);
+        gy = velri_div_ceil_u32(rows, 4U);
+        supports_grid_stride = true;
+        break;
+    case PIPE_GEMV_W8A8: case PIPE_GEMV_F32: case PIPE_GEMV_F16:
+    case PIPE_GEMV_BF16: case PIPE_GEMV_F32X_F16W: case PIPE_GEMV_F32X_BF16W:
+        gx = velri_div_ceil_u32(m, 2U * warps_per_wg);
+        gy = rows;
+        supports_grid_stride = true;
+        break;
+    case PIPE_GEMM_SHORT_W8A8:           tn = 32U;  tm = 64U;  break;
+    case PIPE_GEMM_COOPMAT_W8A8_128x64:  tn = 64U;  tm = 128U; break;
+    case PIPE_GEMM_F32_128x256:          tn = 256U; tm = 128U; break;
+    case PIPE_GEMM_F32: case PIPE_GEMM_COOPMAT_F16: case PIPE_GEMM_COOPMAT_BF16:
+    case PIPE_GEMM_F32X_F16W_128: case PIPE_GEMM_F32X_BF16W_128:
+        tn = 128U; tm = 64U; break;
+    case PIPE_GEMM_SHORT_F32: case PIPE_GEMM_F32_AS_F16:
+    case PIPE_GEMM_F32X_F16W: case PIPE_GEMM_F32X_BF16W:
+    case PIPE_GEMM_COOPMAT_F16_64: case PIPE_GEMM_COOPMAT_BF16_64:
+    case PIPE_GEMM_COOPMAT_W8A8_64: case PIPE_GEMM_COOPMAT_W8A8_64_K128:
+        tn = 64U; tm = 64U; break;
+    default: break;
+    }
+    if (supports_grid_stride) {
+        gx = velri_vk_clamp_gx(dev, gx);
+    } else {
+        gx = velri_div_ceil_u32(m, tn);
+        gy = velri_div_ceil_u32(rows, tm);
+    }
+    *out_gx = gx;
+    *out_gy = gy;
+}
+
 static velri_status encode_linear_op(velri_backend_device *dev, const velri_submit_item *item,
                                      const struct velri_prepared_op *plan, const uint64_t *ib,
                                      const uint64_t *ob, bool allow_splitk,
@@ -524,7 +562,6 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
     const uint32_t ws = (uint32_t)op->inputs[1].strides[0];
     const uint32_t ys = (uint32_t)op->outputs[0].strides[0];
     const uint32_t flags = velri_op_linear_epilogue_flags(op);
-    const uint32_t warps_per_wg = VK_GEMV_WG_SIZE / dev->subgroup_size;
 
     VkPipeline pipe0 = VK_NULL_HANDLE;
     int active_pipe_id = plan->pipe_id;
@@ -629,39 +666,8 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         args.bias = args.w;
     }
 
-    uint32_t gx = 1U, gy = 1U, gz = 1U, tn = 128U, tm = 128U;
-    bool supports_grid_stride = false;
-    switch (active_pipe_id) {
-    case PIPE_GEMV_ROWS_F32:
-        gx = velri_div_ceil_u32(m, warps_per_wg);
-        gy = velri_div_ceil_u32(rows, 4U);
-        supports_grid_stride = true;
-        break;
-    case PIPE_GEMV_W8A8: case PIPE_GEMV_F32: case PIPE_GEMV_F16:
-    case PIPE_GEMV_BF16: case PIPE_GEMV_F32X_F16W: case PIPE_GEMV_F32X_BF16W:
-        gx = velri_div_ceil_u32(m, 2U * warps_per_wg);
-        gy = rows;
-        supports_grid_stride = true;
-        break;
-    case PIPE_GEMM_SHORT_W8A8:           tn = 32U;  tm = 64U;  break;
-    case PIPE_GEMM_COOPMAT_W8A8_128x64:  tn = 64U;  tm = 128U; break;
-    case PIPE_GEMM_F32_128x256:          tn = 256U; tm = 128U; break;
-    case PIPE_GEMM_F32: case PIPE_GEMM_COOPMAT_F16: case PIPE_GEMM_COOPMAT_BF16:
-    case PIPE_GEMM_F32X_F16W_128: case PIPE_GEMM_F32X_BF16W_128:
-        tn = 128U; tm = 64U; break;
-    case PIPE_GEMM_SHORT_F32: case PIPE_GEMM_F32_AS_F16:
-    case PIPE_GEMM_F32X_F16W: case PIPE_GEMM_F32X_BF16W:
-    case PIPE_GEMM_COOPMAT_F16_64: case PIPE_GEMM_COOPMAT_BF16_64:
-    case PIPE_GEMM_COOPMAT_W8A8_64: case PIPE_GEMM_COOPMAT_W8A8_64_K128:
-        tn = 64U; tm = 64U; break;
-    default: break;
-    }
-    if (supports_grid_stride) {
-        gx = velri_vk_clamp_gx(dev, gx);
-    } else {
-        gx = velri_div_ceil_u32(m, tn);
-        gy = velri_div_ceil_u32(rows, tm);
-    }
+    uint32_t gx = 1U, gy = 1U, gz = 1U;
+    linear_grid_for_pipe(dev, active_pipe_id, rows, m, &gx, &gy);
     args.grid_x = gx;
 
     out->num_stages = 1U;
@@ -725,6 +731,89 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
     }
     set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, gy, gz);
     return VELRI_OK;
+}
+
+static velri_status validate_rope_table_bounds(const velri_tensor_view *cos_v,
+                                               const velri_tensor_view *sin_v, size_t rotary_dim,
+                                               size_t static_pos, uint32_t active_t,
+                                               const velri_step_params *params, uint32_t *out_pos) {
+    uint32_t pos = 0U;
+    size_t end_pos = 0U;
+    velri_status st = VELRI_OK;
+    if (velri_step_is_paged_batch(params)) {
+        st = velri_step_paged_max_pos_end(params, &end_pos);
+        if (st != VELRI_OK) return st;
+    } else {
+        st = velri_op_resolve_pos_offset(static_pos, params, &pos);
+        if (st != VELRI_OK) return st;
+        if (velri_add_overflow_size((size_t)pos, (size_t)active_t, &end_pos)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+    }
+    size_t need = 0U;
+    if (velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    size_t ct_n = 0U, st_n = 0U;
+    if (velri_tensor_view_num_elements(cos_v, &ct_n) != VELRI_OK ||
+        velri_tensor_view_num_elements(sin_v, &st_n) != VELRI_OK || ct_n < need || st_n < need) {
+        return VELRI_ERR_INVALID;
+    }
+    if (out_pos) *out_pos = pos;
+    return VELRI_OK;
+}
+
+static void encode_rope_stage(const velri_backend_device *dev, VkPipeline pipe,
+                              const velri_tensor_view *xv, const velri_tensor_view *yv,
+                              uint64_t x_bda, uint64_t cos_bda, uint64_t sin_bda, uint64_t y_bda,
+                              uint32_t nt, uint32_t pos, uint32_t rd, velri_rope_mode mode,
+                              uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
+                              bool no_barrier_before, vk_dispatch_stage *out_stage) {
+    uint32_t nh = (uint32_t)xv->dims[1];
+    uint32_t hd = (uint32_t)xv->dims[2];
+    uint32_t tsx = (uint32_t)xv->strides[0];
+    uint32_t hsx = (uint32_t)xv->strides[1];
+    uint32_t tsy = (uint32_t)yv->strides[0];
+    uint32_t hsy = (uint32_t)yv->strides[1];
+    uint32_t v_elems = (xv->dtype == VELRI_DTYPE_F32) ? 4U : 8U;
+    uint32_t half_rot = rd >> 1U;
+    bool flat_fast =
+        (mode == VELRI_ROPE_HALF) && (rd == hd) && (half_rot > 0U) &&
+        ((half_rot & (v_elems - 1U)) == 0U) && ((tsx & (v_elems - 1U)) == 0U) &&
+        ((hsx & (v_elems - 1U)) == 0U) && ((tsy & (v_elems - 1U)) == 0U) &&
+        ((hsy & (v_elems - 1U)) == 0U) && ((half_rot & 3U) == 0U) &&
+        ((x_bda & 15ULL) == 0ULL) && ((y_bda & 15ULL) == 0ULL) &&
+        ((cos_bda & 15ULL) == 0ULL) && ((sin_bda & 15ULL) == 0ULL);
+    uint64_t flat_gx = 0ULL;
+    if (flat_fast) {
+        uint64_t total_vec = (uint64_t)nt * (uint64_t)nh * (uint64_t)(half_rot / v_elems);
+        flat_gx = (total_vec + 255ULL) / 256ULL;
+        if (flat_gx == 0ULL || flat_gx > dev->max_wg_count[0]) {
+            flat_fast = false;
+        }
+    }
+    bool use_paged_pos = (paged && paged->active);
+    vk_rope_args args = {
+        .x = x_bda,
+        .cos_tbl = cos_bda,
+        .sin_tbl = sin_bda,
+        .y = y_bda,
+        .step_params = use_paged_pos ? paged->pos_ids_bda : step_params_bda,
+        .n_tokens = nt,
+        .n_heads = nh,
+        .head_dim = hd,
+        .rotary_dim = rd,
+        .pos_offset = pos,
+        .tok_sx = tsx,
+        .head_sx = hsx,
+        .tok_sy = tsy,
+        .head_sy = hsy,
+        .mode = (uint32_t)mode | (flat_fast ? 2U : 0U) | (use_paged_pos ? 4U : 0U),
+    };
+    uint32_t gx = flat_fast ? (uint32_t)flat_gx : velri_div_ceil_u32(nh, 8U);
+    uint32_t gy = flat_fast ? 1U : nt;
+    set_dispatch_stage(out_stage, pipe, &args, sizeof(args), gx, gy, 1U);
+    out_stage->no_barrier_before = no_barrier_before;
 }
 
 static velri_status encode_norm_rope_op(const velri_backend_device *dev,
@@ -807,52 +896,9 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
         uint32_t pos = 0U, nt = 0U;
         st = velri_op_resolve_rope_step(op, item->params, &nt, &pos);
         if (st != VELRI_OK) return st;
-        uint32_t nh = (uint32_t)op->inputs[0].dims[1];
-        uint32_t hd = (uint32_t)op->inputs[0].dims[2];
-        uint32_t rd = (uint32_t)op->raw.attr.rope.rotary_dim;
-        uint32_t tsx = (uint32_t)op->inputs[0].strides[0];
-        uint32_t hsx = (uint32_t)op->inputs[0].strides[1];
-        uint32_t tsy = (uint32_t)op->outputs[0].strides[0];
-        uint32_t hsy = (uint32_t)op->outputs[0].strides[1];
-        uint32_t v_elems = (op->inputs[0].dtype == VELRI_DTYPE_F32) ? 4U : 8U;
-        uint32_t half_rot = rd >> 1U;
-        bool flat_fast =
-            (op->raw.attr.rope.mode == VELRI_ROPE_HALF) && (rd == hd) && (half_rot > 0U) &&
-            ((half_rot & (v_elems - 1U)) == 0U) && ((tsx & (v_elems - 1U)) == 0U) &&
-            ((hsx & (v_elems - 1U)) == 0U) && ((tsy & (v_elems - 1U)) == 0U) &&
-            ((hsy & (v_elems - 1U)) == 0U) && ((half_rot & 3U) == 0U) &&
-            ((ib[0] & 15ULL) == 0ULL) && ((ob[0] & 15ULL) == 0ULL) &&
-            ((ib[1] & 15ULL) == 0ULL) && ((ib[2] & 15ULL) == 0ULL);
-        uint64_t flat_gx = 0ULL;
-        if (flat_fast) {
-            uint64_t total_vec = (uint64_t)nt * (uint64_t)nh * (uint64_t)(half_rot / v_elems);
-            flat_gx = (total_vec + 255ULL) / 256ULL;
-            if (flat_gx == 0ULL || flat_gx > dev->max_wg_count[0]) {
-                flat_fast = false;
-            }
-        }
-        bool use_paged_pos = (paged && paged->active);
-        vk_rope_args args = {
-            .x = ib[0],
-            .cos_tbl = ib[1],
-            .sin_tbl = ib[2],
-            .y = ob[0],
-            .step_params = use_paged_pos ? paged->pos_ids_bda : step_params_bda,
-            .n_tokens = nt,
-            .n_heads = nh,
-            .head_dim = hd,
-            .rotary_dim = rd,
-            .pos_offset = pos,
-            .tok_sx = tsx,
-            .head_sx = hsx,
-            .tok_sy = tsy,
-            .head_sy = hsy,
-            .mode = (uint32_t)op->raw.attr.rope.mode | (flat_fast ? 2U : 0U) |
-                    (use_paged_pos ? 4U : 0U),
-        };
-        uint32_t gx = flat_fast ? (uint32_t)flat_gx : velri_div_ceil_u32(nh, 8U);
-        uint32_t gy = flat_fast ? 1U : nt;
-        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, gy, 1U);
+        encode_rope_stage(dev, pipe0, &op->inputs[0], &op->outputs[0], ib[0], ib[1], ib[2], ob[0],
+                          nt, pos, (uint32_t)op->raw.attr.rope.rotary_dim, op->raw.attr.rope.mode,
+                          step_params_bda, paged, false, &out->stages[0]);
         break;
     }
     default:
@@ -1248,8 +1294,8 @@ static velri_status encode_fwht_op(velri_backend_device *dev, const velri_submit
 
 static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
                                               const velri_submit_item *item,
-                                              const uint64_t ib[VELRI_OP_MAX_INPUTS],
-                                              const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                              const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                              const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
                                               vk_encoded_dispatch *out) {
     const velri_resolved_region *reg = item->region;
     struct velri_prepared_op plan;
@@ -1273,10 +1319,10 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
     const uint32_t gx = velri_vk_clamp_gx(dev, rows);
     const bool has_w = (reg->num_inputs > 2U && reg->input_present[2]);
 
-    if (plan.pipe_id == PIPE_ADD_RMS_QUANT) {
-        if (!has_w || ((ob[0] | ib[1] | ib[2] | ob[1]) & 15ULL) != 0ULL || (ob[2] & 3ULL) != 0ULL) {
-            return VELRI_ERR_INVALID;
-        }
+    const bool use_fused_quant =
+        (plan.pipe_id == PIPE_ADD_RMS_QUANT) && has_w &&
+        (((ob[0] | ib[1] | ib[2] | ob[1]) & 15ULL) == 0ULL) && ((ob[2] & 3ULL) == 0ULL);
+    if (use_fused_quant) {
         vk_add_rms_quant_args args = {
             .residual = ob[0],
             .delta = ib[1],
@@ -1296,6 +1342,10 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
         out->num_stages = 1U;
     } else {
+        const bool fallback_2stage = (plan.pipe_id == PIPE_ADD_RMS_QUANT);
+        VkPipeline stage0_pipe =
+            fallback_2stage ? velri_vk_get_pipe(dev, PIPE_FUSED_ADD_RMSNORM_F32) : pipe;
+        if (!stage0_pipe) return VELRI_ERR_UNSUPPORTED;
         vk_fused_add_rms_norm_args args = {
             .residual_inout = ob[0],
             .x = ib[1],
@@ -1312,10 +1362,12 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
             .grid_x = gx,
             .pad = 0U,
         };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        set_dispatch_stage(&out->stages[0], stage0_pipe, &args, sizeof(args), gx, 1U, 1U);
         out->num_stages = 1U;
-        if (plan.stage2_quant_pipe_id >= 0) {
-            VkPipeline qpipe = velri_vk_get_pipe(dev, plan.stage2_quant_pipe_id);
+        const int quant_pid =
+            fallback_2stage ? PIPE_QUANTIZE_ROW_F32_I8 : plan.stage2_quant_pipe_id;
+        if (quant_pid >= 0) {
+            VkPipeline qpipe = velri_vk_get_pipe(dev, quant_pid);
             if (!qpipe) return VELRI_ERR_UNSUPPORTED;
             vk_quantize_row_args qargs = {
                 .x = ob[1],
@@ -1336,8 +1388,8 @@ static velri_status encode_add_rmsnorm_region(velri_backend_device *dev,
 
 static velri_status encode_norm_quant_region(velri_backend_device *dev,
                                              const velri_submit_item *item,
-                                             const uint64_t ib[VELRI_OP_MAX_INPUTS],
-                                             const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                             const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                             const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
                                              vk_encoded_dispatch *out) {
     const velri_resolved_region *reg = item->region;
     struct velri_prepared_op plan;
@@ -1384,8 +1436,8 @@ static velri_status encode_norm_quant_region(velri_backend_device *dev,
 
 static velri_status encode_gated_act_region(velri_backend_device *dev,
                                             const velri_submit_item *item,
-                                            const uint64_t ib[VELRI_OP_MAX_INPUTS],
-                                            const uint64_t ob[VELRI_OP_MAX_OUTPUTS],
+                                            const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                            const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
                                             vk_encoded_dispatch *out) {
     const velri_resolved_region *reg = item->region;
     struct velri_prepared_op plan;
@@ -1400,13 +1452,13 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
     VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
     if (!pipe) return VELRI_ERR_UNSUPPORTED;
 
-    if (plan.pipe_id == PIPE_GATED_SILU_QUANT) {
+    const bool use_fused_quant =
+        (plan.pipe_id == PIPE_GATED_SILU_QUANT) &&
+        (((ib[0] | ib[1] | ob[0]) & 15ULL) == 0ULL) && ((ob[1] & 3ULL) == 0ULL);
+    if (use_fused_quant) {
         uint32_t rows = 0U;
         velri_status st = velri_region_active_rows(reg, item->params, &rows);
         if (st != VELRI_OK) return st;
-        if (((ib[0] | ib[1] | ob[0]) & 15ULL) != 0ULL || (ob[1] & 3ULL) != 0ULL) {
-            return VELRI_ERR_INVALID;
-        }
         const uint32_t gx = velri_vk_clamp_gx(dev, rows);
         vk_gated_silu_quant_args args = {
             .gate = ib[0],
@@ -1425,6 +1477,14 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
         set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
         out->num_stages = 1U;
     } else {
+        const bool fallback_2stage = (plan.pipe_id == PIPE_GATED_SILU_QUANT);
+        VkPipeline stage0_pipe =
+            fallback_2stage
+                ? velri_vk_get_pipe(dev, (reg->raw.attr.gated_act.act_kind == VELRI_ACT_GELU_TANH)
+                                             ? PIPE_GATED_GELU_F32
+                                             : PIPE_GATED_SILU_F32)
+                : pipe;
+        if (!stage0_pipe) return VELRI_ERR_UNSUPPORTED;
         uint32_t count = 0U;
         velri_status st =
             velri_region_effective_elemwise_count(reg, &reg->inputs[0], item->params, &count);
@@ -1440,10 +1500,12 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
             .grid_x = gx,
             .pad = 0U,
         };
-        set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+        set_dispatch_stage(&out->stages[0], stage0_pipe, &args, sizeof(args), gx, 1U, 1U);
         out->num_stages = 1U;
-        if (plan.stage2_quant_pipe_id >= 0) {
-            VkPipeline qpipe = velri_vk_get_pipe(dev, plan.stage2_quant_pipe_id);
+        const int quant_pid =
+            fallback_2stage ? PIPE_QUANTIZE_ROW_F32_I8 : plan.stage2_quant_pipe_id;
+        if (quant_pid >= 0) {
+            VkPipeline qpipe = velri_vk_get_pipe(dev, quant_pid);
             if (!qpipe) return VELRI_ERR_UNSUPPORTED;
             uint32_t rows = 0U;
             st = velri_region_active_rows(reg, item->params, &rows);
@@ -1466,18 +1528,425 @@ static velri_status encode_gated_act_region(velri_backend_device *dev,
     return VELRI_OK;
 }
 
+static velri_status encode_multi_linear_region(velri_backend_device *dev,
+                                                 const velri_submit_item *item,
+                                                 const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                                 const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                                 vk_arg_writer *args_w,
+                                                 vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status vst = velri_region_validate(reg);
+        if (vst != VELRI_OK) return vst;
+        vst = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (vst != VELRI_OK) return vst;
+    }
+    uint32_t rows = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+
+    const velri_linear_mode lm = velri_linear_classify(&reg->raw.attr.multi_linear.desc);
+    const uint32_t np = reg->raw.attr.multi_linear.num_projs;
+    const uint32_t k = (uint32_t)reg->inputs[0].dims[1];
+    const uint32_t xs = (uint32_t)reg->inputs[0].strides[0];
+    const uint32_t ws0 = (uint32_t)reg->inputs[2].strides[0];
+
+    /* Prefill W8A8 CoopMat Multi (single merged dispatch across 2-3 projections). */
+    if (lm == VELRI_LIN_W8A8_F32 && args_w && rows >= 64U && k >= 128U && (k & 127U) == 0U &&
+        ((xs | ws0) & 15U) == 0U && (ib[0] & 15ULL) == 0ULL) {
+        bool aligned = true;
+        uint32_t gx128[3] = {0U, 0U, 0U}, total_gx128 = 0U;
+        for (uint32_t p = 0U; p < np; ++p) {
+            const uint32_t wi = velri_region_proj_w_idx(p);
+            const uint32_t mp = (uint32_t)reg->inputs[wi].dims[0];
+            if (mp < 64U || (uint32_t)reg->inputs[wi].strides[0] != ws0 ||
+                (ib[wi] & 15ULL) != 0ULL) {
+                aligned = false;
+                break;
+            }
+            gx128[p] = velri_div_ceil_u32(mp, 128U);
+            total_gx128 += gx128[p];
+        }
+        if (aligned) {
+            const uint32_t gy128 = velri_div_ceil_u32(rows, 128U);
+            const uint64_t tiles128 = (uint64_t)total_gx128 * (uint64_t)gy128;
+            uint64_t k128_ceil = ((uint64_t)dev->target_wgs * 2ULL) / 5ULL;
+            if (k128_ceil < 64ULL) k128_ceil = 64ULL;
+
+            int pipe_id = -1;
+            uint32_t gx = 0U, gy = 0U, off1 = 0U, off2 = 0U;
+            if (rows >= 128U && tiles128 >= k128_ceil &&
+                velri_vk_get_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI) != VK_NULL_HANDLE) {
+                pipe_id = PIPE_GEMM_COOPMAT_W8A8_MULTI;
+                gx = total_gx128; gy = gy128; off1 = gx128[0]; off2 = gx128[0] + gx128[1];
+            } else if (rows >= 128U && tiles128 >= 48ULL &&
+                       velri_vk_get_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI_K128) != VK_NULL_HANDLE) {
+                pipe_id = PIPE_GEMM_COOPMAT_W8A8_MULTI_K128;
+                gx = total_gx128; gy = gy128; off1 = gx128[0]; off2 = gx128[0] + gx128[1];
+            } else if (velri_vk_get_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128) !=
+                       VK_NULL_HANDLE) {
+                uint32_t gx64[3] = {0U, 0U, 0U}, total_gx64 = 0U;
+                for (uint32_t p = 0U; p < np; ++p) {
+                    gx64[p] = velri_div_ceil_u32(
+                        (uint32_t)reg->inputs[velri_region_proj_w_idx(p)].dims[0], 64U);
+                    total_gx64 += gx64[p];
+                }
+                uint32_t gy64 = velri_div_ceil_u32(rows, 64U);
+                if ((uint64_t)total_gx64 * (uint64_t)gy64 >= 48ULL) {
+                    pipe_id = PIPE_GEMM_COOPMAT_W8A8_MULTI_64_K128;
+                    gx = total_gx64; gy = gy64; off1 = gx64[0]; off2 = gx64[0] + gx64[1];
+                }
+            }
+            if (pipe_id >= 0 && gx > 0U && gy > 0U && gx <= dev->max_wg_count[0] &&
+                gy <= dev->max_wg_count[1]) {
+                uint64_t slab_bda = 0ULL;
+                vk_w8_prefill_multi_slab *sa = (vk_w8_prefill_multi_slab *)
+                    velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+                if (!sa) return VELRI_ERR_NOMEM;
+                memset(sa, 0, sizeof(*sa));
+                sa->x = ib[0];
+                sa->x_scale = ib[1];
+#define FILL_ML_PROJ(P)                                                                            \
+    do {                                                                                           \
+        const uint32_t wi_ = velri_region_proj_w_idx(P);                                           \
+        const uint32_t bi_ = velri_region_proj_b_idx(P);                                           \
+        const uint32_t wsi_ = velri_region_proj_ws_idx(P);                                         \
+        const bool hb_ = reg->input_present[bi_];                                                  \
+        sa->w##P = ib[wi_]; sa->ws##P = ib[wsi_]; sa->b##P = hb_ ? ib[bi_] : 0ULL;                 \
+        sa->y##P = ob[P]; sa->m##P = (uint32_t)reg->inputs[wi_].dims[0];                           \
+        sa->ys##P = (uint32_t)reg->outputs[P].strides[0];                                          \
+        sa->fl##P = 6U | (hb_ ? 1U : 0U);                                                          \
+    } while (0)
+                FILL_ML_PROJ(0);
+                FILL_ML_PROJ(1);
+                if (np > 2U) FILL_ML_PROJ(2);
+#undef FILL_ML_PROJ
+                sa->rows = rows;
+                sa->k = k;
+                sa->x_stride = xs;
+                sa->w_stride = ws0;
+                sa->n_proj = np;
+                sa->tile_off1 = off1;
+                sa->tile_off2 = off2;
+                sa->total_grid_x = gx;
+                vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+                set_dispatch_stage(&out->stages[0], velri_vk_get_pipe(dev, pipe_id), &push,
+                                   sizeof(push), gx, gy, 1U);
+                out->num_stages = 1U;
+                return VELRI_OK;
+            }
+        }
+    }
+
+    /* Concurrent single-stage projections across W8A8 and dense (F32 / F32xF16W / F32xBF16W). */
+    for (uint32_t p = 0U; p < np; ++p) {
+        const uint32_t wi = velri_region_proj_w_idx(p);
+        const uint32_t bi = velri_region_proj_b_idx(p);
+        const uint32_t wsi = velri_region_proj_ws_idx(p);
+        const uint32_t mp = (uint32_t)reg->inputs[wi].dims[0];
+        const uint32_t wsp = (uint32_t)reg->inputs[wi].strides[0];
+        const uint32_t ysp = (uint32_t)reg->outputs[p].strides[0];
+        const bool hb = reg->input_present[bi];
+        const bool is_w8 = (lm == VELRI_LIN_W8A8_F32);
+        const uint32_t fl = (is_w8 ? 6U : 0U) | (hb ? VELRI_EP_FLAG_BIAS : 0U);
+
+        VkPipeline pipe = VK_NULL_HANDLE;
+        int active_pipe_id = -1;
+        uint32_t gx = 1U, gy = 1U;
+        if (is_w8) {
+            if (rows >= 33U && k >= 64U && ((k | xs | wsp) & 15U) == 0U &&
+                ((ib[0] | ib[wi]) & 15ULL) == 0ULL &&
+                velri_div_ceil_u32(mp, 64U) <= dev->max_wg_count[0] &&
+                (pipe = velri_vk_get_pipe(dev, PIPE_GEMM_COOPMAT_W8A8_64)) != VK_NULL_HANDLE) {
+                active_pipe_id = PIPE_GEMM_COOPMAT_W8A8_64;
+            } else if (rows >= 2U && rows <= 32U && k >= 128U && (k & 127U) == 0U &&
+                       (mp & 31U) == 0U && ((xs | wsp) & 15U) == 0U &&
+                       ((ib[0] | ib[wi]) & 15ULL) == 0ULL &&
+                       velri_div_ceil_u32(mp, 32U) <= dev->max_wg_count[0] &&
+                       (pipe = velri_vk_get_pipe(dev, PIPE_GEMM_SHORT_W8A8)) != VK_NULL_HANDLE) {
+                active_pipe_id = PIPE_GEMM_SHORT_W8A8;
+            } else {
+                active_pipe_id = PIPE_GEMV_W8A8;
+                pipe = velri_vk_get_pipe(dev, PIPE_GEMV_W8A8);
+            }
+        } else if (lm == VELRI_LIN_F32) {
+            active_pipe_id = (rows <= 2U) ? PIPE_GEMV_F32 : plan.pipe_id;
+            if (active_pipe_id == PIPE_GEMM_F32 && dev->allow_f16_matmul &&
+                velri_vk_load_pipe(dev, PIPE_GEMM_F32_AS_F16) != VK_NULL_HANDLE &&
+                velri_vk_mixed_gemm_fits(dev, rows, mp)) {
+                active_pipe_id = PIPE_GEMM_F32_AS_F16;
+            }
+            if (active_pipe_id == PIPE_GEMM_F32 && rows >= 128U && (rows & 127U) == 0U &&
+                mp >= 256U && (mp & 255U) == 0U && (k & 15U) == 0U &&
+                ((ib[0] | ib[wi] | ob[p]) & 15ULL) == 0ULL && ((xs | wsp | ysp) & 3U) == 0U &&
+                velri_vk_load_pipe(dev, PIPE_GEMM_F32_128x256) != VK_NULL_HANDLE &&
+                (uint64_t)(mp / 256U) * (uint64_t)(rows / 128U) >= 64ULL) {
+                active_pipe_id = PIPE_GEMM_F32_128x256;
+            }
+            if (active_pipe_id == PIPE_GEMM_F32 && rows >= 3U && rows <= 32U) {
+                const bool vector_inputs = !((ib[0] | ib[wi]) & 15ULL) && !((k | xs | wsp) & 3U);
+                int prompt_pipe = active_pipe_id;
+                if (rows <= 16U) {
+                    prompt_pipe = vector_inputs ? PIPE_GEMV_ROWS_F32 : PIPE_GEMV_F32;
+                } else if (vector_inputs && k % 16U == 0U &&
+                           velri_div_ceil_u32(mp, 64U) <= dev->max_wg_count[0]) {
+                    prompt_pipe = PIPE_GEMM_SHORT_F32;
+                }
+                if (prompt_pipe != active_pipe_id) {
+                    pipe = velri_vk_load_pipe(dev, prompt_pipe);
+                    if (pipe) active_pipe_id = prompt_pipe;
+                }
+            }
+            if (!pipe) pipe = velri_vk_load_pipe(dev, active_pipe_id);
+            if (!pipe) pipe = velri_vk_get_pipe(dev, active_pipe_id);
+        } else if (lm == VELRI_LIN_F32X_F16W || lm == VELRI_LIN_F32X_BF16W) {
+            active_pipe_id =
+                velri_vk_select_coopmat_pipe(dev, lm, rows, mp, k, nullptr, nullptr, nullptr,
+                                             nullptr);
+            if (active_pipe_id >= 0) {
+                pipe = velri_vk_load_pipe(dev, active_pipe_id);
+                if (!pipe) pipe = velri_vk_get_pipe(dev, active_pipe_id);
+            }
+        } else {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        if (!pipe || active_pipe_id < 0) return VELRI_ERR_UNSUPPORTED;
+        linear_grid_for_pipe(dev, active_pipe_id, rows, mp, &gx, &gy);
+
+        vk_linear_args args = {
+            .x = ib[0], .w = ib[wi], .bias = hb ? ib[bi] : 0ULL,
+            .x_scale = is_w8 ? ib[1] : 0ULL, .w_scale = is_w8 ? ib[wsi] : 0ULL, .y = ob[p],
+            .rows = rows, .m = mp, .k = k, .x_stride = xs, .w_stride = wsp, .y_stride = ysp,
+            .flags = fl, .split_k = 1U, .residual = 0ULL, .grid_x = gx, .pad = 0U,
+        };
+        if (!args.bias &&
+            (active_pipe_id == PIPE_GEMV_ROWS_F32 || active_pipe_id == PIPE_GEMM_SHORT_F32)) {
+            args.bias = args.w;
+        }
+        set_dispatch_stage(&out->stages[p], pipe, &args, sizeof(args), gx, gy, 1U);
+        out->stages[p].no_barrier_before = (p > 0U);
+    }
+    out->num_stages = np;
+    return VELRI_OK;
+}
+
+static velri_status encode_rope_qk_region(velri_backend_device *dev, const velri_submit_item *item,
+                                          const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                          const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                          uint64_t step_params_bda,
+                                          const vk_paged_batch_bdas *paged,
+                                          vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status vst = velri_region_validate(reg);
+        if (vst != VELRI_OK) return vst;
+        vst = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (vst != VELRI_OK) return vst;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+    uint32_t nt = 0U, pos = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &nt);
+    if (st == VELRI_OK) {
+        st = validate_rope_table_bounds(&reg->inputs[2], &reg->inputs[3],
+                                        reg->raw.attr.rope_qk.rotary_dim,
+                                        reg->raw.attr.rope_qk.pos_offset, nt, item->params, &pos);
+    }
+    if (st != VELRI_OK) return st;
+    const uint32_t rd = (uint32_t)reg->raw.attr.rope_qk.rotary_dim;
+    const velri_rope_mode mode = reg->raw.attr.rope_qk.mode;
+    encode_rope_stage(dev, pipe, &reg->inputs[0], &reg->outputs[0], ib[0], ib[2], ib[3], ob[0], nt,
+                      pos, rd, mode, step_params_bda, paged, false, &out->stages[0]);
+    encode_rope_stage(dev, pipe, &reg->inputs[1], &reg->outputs[1], ib[1], ib[2], ib[3], ob[1], nt,
+                      pos, rd, mode, step_params_bda, paged, true, &out->stages[1]);
+    out->num_stages = 2U;
+    return VELRI_OK;
+}
+
+static velri_status encode_qkv_proj_region(velri_backend_device *dev, const velri_submit_item *item,
+                                           const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                           const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                           uint64_t step_params_bda,
+                                           const vk_paged_batch_bdas *paged, vk_arg_writer *args_w,
+                                           vk_encoded_dispatch *out) {
+    if (paged && paged->active) return VELRI_ERR_UNSUPPORTED;
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status vst = velri_region_validate(reg);
+        if (vst != VELRI_OK) return vst;
+        vst = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (vst != VELRI_OK) return vst;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe || !args_w) return VELRI_ERR_UNSUPPORTED;
+    uint32_t rows = 0U, pos = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+    if (rows != 1U) return VELRI_ERR_UNSUPPORTED;
+    if (((ib[0] | ib[2] | ib[5] | ib[8]) & 15ULL) != 0ULL) return VELRI_ERR_INVALID;
+    st = validate_rope_table_bounds(&reg->inputs[11], &reg->inputs[12],
+                                    reg->raw.attr.qkv_proj.rotary_dim,
+                                    reg->raw.attr.qkv_proj.pos_offset, rows, item->params, &pos);
+    if (st != VELRI_OK) return st;
+
+    const velri_linear_mode lm = velri_linear_classify(&reg->raw.attr.qkv_proj.desc);
+    const uint32_t w_fmt = (lm == VELRI_LIN_F32) ? 0U : ((lm == VELRI_LIN_F32X_F16W) ? 1U : 2U);
+    const uint32_t k = (uint32_t)reg->inputs[0].dims[1];
+    const uint32_t qh = reg->raw.attr.qkv_proj.n_heads;
+    const uint32_t kvh = reg->raw.attr.qkv_proj.n_kv_heads;
+    const uint32_t hd = reg->raw.attr.qkv_proj.head_dim;
+
+    const uint64_t pairs = ((uint64_t)qh + 2ULL * (uint64_t)kvh) * (uint64_t)(hd / 2U);
+    if (pairs == 0ULL || pairs > (uint64_t)UINT32_MAX) return VELRI_ERR_OVERFLOW;
+    const uint32_t gx = velri_vk_clamp_gx(
+        dev, velri_div_ceil_u32((uint32_t)pairs, VK_ROW_WG_SIZE / dev->subgroup_size));
+    uint64_t slab_bda = 0ULL;
+    vk_qkv_slab_args *sa =
+        (vk_qkv_slab_args *)velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+    if (!sa) return VELRI_ERR_NOMEM;
+    *sa = (vk_qkv_slab_args){
+        .x = ib[0], .qw = ib[2], .kw = ib[5], .vw = ib[8],
+        .q_bias = reg->input_present[3] ? ib[3] : 0ULL,
+        .k_bias = reg->input_present[6] ? ib[6] : 0ULL,
+        .v_bias = reg->input_present[9] ? ib[9] : 0ULL,
+        .q = ob[0], .k = ob[1], .v = ob[2],
+        .c = ib[11], .s = ib[12],
+        .k_cache = 0ULL, .v_cache = 0ULL,
+        .step = step_params_bda,
+        .norm_weight = 0ULL, .norm_y = 0ULL,
+        .k4 = k / 4U, .q_heads = qh, .kv_heads = kvh, .head_dim = hd,
+        .max_ctx = 0U, .pos = pos, .kv_pos = 0U,
+        .w_fmt = w_fmt, .flags = 0U, .eps = 0.0f,
+    };
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
+static velri_status encode_gated_mlp_region(velri_backend_device *dev,
+                                            const velri_submit_item *item,
+                                            const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                            const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                            vk_arg_writer *args_w, vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status vst = velri_region_validate(reg);
+        if (vst != VELRI_OK) return vst;
+        vst = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (vst != VELRI_OK) return vst;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe || !args_w) return VELRI_ERR_UNSUPPORTED;
+    uint32_t rows = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+    if (rows != 1U) return VELRI_ERR_UNSUPPORTED;
+    if (((ib[0] | ib[2] | ib[5]) & 15ULL) != 0ULL) return VELRI_ERR_INVALID;
+
+    const velri_linear_mode lm = velri_linear_classify(&reg->raw.attr.gated_mlp.desc);
+    const uint32_t w_fmt = (lm == VELRI_LIN_F32) ? 0U : ((lm == VELRI_LIN_F32X_F16W) ? 1U : 2U);
+    const uint32_t m = (uint32_t)reg->inputs[2].dims[0];
+    const uint32_t k = (uint32_t)reg->inputs[0].dims[1];
+    size_t ws_bytes_sz = 0U;
+    if (velri_mul_overflow_size(reg->inputs[2].strides[0], velri_dtype_bytes(reg->inputs[2].dtype),
+                                &ws_bytes_sz) ||
+        ws_bytes_sz > (size_t)UINT32_MAX) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    const uint32_t ws_bytes = (uint32_t)ws_bytes_sz;
+    const uint32_t gx =
+        velri_vk_clamp_gx(dev, velri_div_ceil_u32(m, VK_ROW_WG_SIZE / dev->subgroup_size));
+    uint64_t slab_bda = 0ULL;
+    vk_gated_gemv_slab_args *sa =
+        (vk_gated_gemv_slab_args *)velri_vk_arg_writer_alloc(args_w, sizeof(*sa), &slab_bda);
+    if (!sa) return VELRI_ERR_NOMEM;
+    *sa = (vk_gated_gemv_slab_args){
+        .x = ib[0], .gate_w = ib[2], .up_w = ib[5],
+        .gate_bias = reg->input_present[3] ? ib[3] : 0ULL,
+        .up_bias = reg->input_present[6] ? ib[6] : 0ULL,
+        .up = 0ULL, .y = ob[0],
+        .norm_weight = 0ULL, .norm_y = 0ULL,
+        .m = m, .k4 = k / 4U, .w_stride_bytes = ws_bytes,
+        .w_fmt = w_fmt,
+        .flags = (reg->raw.attr.gated_mlp.act_kind == VELRI_ACT_GELU_TANH) ? 2U : 0U,
+        .clamp_limit = reg->raw.attr.gated_mlp.clamp_limit,
+        .eps = 0.0f, .pad = 0U,
+    };
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
+static velri_status encode_linear_residual_region(velri_backend_device *dev,
+                                                  const velri_submit_item *item,
+                                                  const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                                  const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                                  vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    struct velri_prepared_op plan;
+    if (item->prepared) {
+        plan = *item->prepared;
+    } else {
+        velri_status vst = velri_region_validate(reg);
+        if (vst != VELRI_OK) return vst;
+        vst = velri_vk_resolve_region_pipes(dev, reg, &plan);
+        if (vst != VELRI_OK) return vst;
+    }
+    VkPipeline pipe = velri_vk_get_pipe(dev, plan.pipe_id);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+    uint32_t rows = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &rows);
+    if (st != VELRI_OK) return st;
+    if (rows != 1U) return VELRI_ERR_UNSUPPORTED;
+
+    const uint32_t m = (uint32_t)reg->inputs[1].dims[0];
+    const uint32_t k = (uint32_t)reg->inputs[0].dims[1];
+    const uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(m, 8U));
+    const bool has_b = reg->input_present[2];
+    const bool has_xs = reg->input_present[3];
+    const bool has_ws = reg->input_present[4];
+    const uint32_t flags = (has_b ? 1U : 0U) | (has_xs ? 2U : 0U) | (has_ws ? 4U : 0U);
+    vk_linear_args args = {
+        .x = ib[0], .w = ib[1], .bias = has_b ? ib[2] : 0ULL,
+        .x_scale = has_xs ? ib[3] : 0ULL, .w_scale = has_ws ? ib[4] : 0ULL,
+        .y = 0ULL, .rows = 1U, .m = m, .k = k,
+        .x_stride = (uint32_t)reg->inputs[0].strides[0],
+        .w_stride = (uint32_t)reg->inputs[1].strides[0],
+        .y_stride = (uint32_t)reg->outputs[0].strides[0],
+        .flags = flags, .grid_x = gx, .residual = ob[0],
+    };
+    set_dispatch_stage(&out->stages[0], pipe, &args, sizeof(args), gx, 1U, 1U);
+    out->num_stages = 1U;
+    return VELRI_OK;
+}
+
 static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit_item *item,
                                    uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
                                    bool allow_splitk, bool reject_wanted_splitk,
                                    uint64_t splitk_bda, size_t splitk_cap,
-                                   bool skip_kv_append, vk_encoded_dispatch *out) {
+                                   vk_arg_writer *args_w, bool skip_kv_append,
+                                   vk_encoded_dispatch *out) {
     memset(out, 0, sizeof(*out));
     out->consumed = 1U;
     if (!velri_submit_item_header_valid(item)) {
         return VELRI_ERR_INVALID;
     }
-    uint64_t ib[VELRI_OP_MAX_INPUTS] = {0};
-    uint64_t ob[VELRI_OP_MAX_OUTPUTS] = {0};
+    uint64_t ib[VELRI_REGION_MAX_INPUTS] = {0};
+    uint64_t ob[VELRI_REGION_MAX_OUTPUTS] = {0};
     for (uint32_t i = 0U; i < item->num_inputs; ++i) {
         if (velri_submit_item_input_present(item, i) &&
             (!item->inputs || !velri_vk_binding_bda(&item->inputs[i], &ib[i]))) {
@@ -1505,6 +1974,21 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
             break;
         case VELRI_REGION_GATED_ACT:
             st = encode_gated_act_region(dev, item, ib, ob, out);
+            break;
+        case VELRI_REGION_MULTI_LINEAR:
+            st = encode_multi_linear_region(dev, item, ib, ob, args_w, out);
+            break;
+        case VELRI_REGION_ROPE_QK:
+            st = encode_rope_qk_region(dev, item, ib, ob, step_params_bda, paged, out);
+            break;
+        case VELRI_REGION_QKV_PROJ:
+            st = encode_qkv_proj_region(dev, item, ib, ob, step_params_bda, paged, args_w, out);
+            break;
+        case VELRI_REGION_GATED_MLP:
+            st = encode_gated_mlp_region(dev, item, ib, ob, args_w, out);
+            break;
+        case VELRI_REGION_LINEAR_RESIDUAL:
+            st = encode_linear_residual_region(dev, item, ib, ob, out);
             break;
         default:
             st = VELRI_ERR_UNSUPPORTED;
@@ -1641,7 +2125,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
         }
         velri_status st = encode_item_ex(dev, &items[i], step_params_bda,
                                          paged.active ? &paged : nullptr, allow_splitk,
-                                         reject_wanted_splitk, item_sk_bda, item_sk_cap,
+                                         reject_wanted_splitk, item_sk_bda, item_sk_cap, args_w,
                                          skip_next_append, &out_enc[n]);
         if (st != VELRI_OK) return st;
         if (reject_wanted_splitk && out_enc[n].splitk_kind != VK_SPLITK_NONE) {
@@ -1650,7 +2134,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
         skip_next_append = false;
 
         if (out_enc[n].splitk_kind == VK_SPLITK_GEMM && out_enc[n].num_stages == 2U) {
-            size_t step_sz = align256_size(out_enc[n].splitk_bytes);
+            size_t step_sz = velri_align_up(out_enc[n].splitk_bytes, 256U);
             if (wave_sk_off + step_sz > max_sk) {
                 max_sk = wave_sk_off + step_sz;
             }
@@ -1754,14 +2238,16 @@ void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuff
             ((active->splitk_kind == VK_SPLITK_NONE && active->num_stages == 1U) ||
              (active->splitk_kind == VK_SPLITK_GEMM && active->num_stages == 2U))) {
             size_t total_sk =
-                (active->splitk_kind == VK_SPLITK_GEMM) ? align256_size(active->splitk_bytes) : 0U;
+                (active->splitk_kind == VK_SPLITK_GEMM)
+                    ? velri_align_up(active->splitk_bytes, 256U)
+                    : 0U;
             uint32_t sk_count = (active->splitk_kind == VK_SPLITK_GEMM) ? 1U : 0U;
             uint32_t end = e + 1U;
             uint32_t probe_item = item_idx + active->consumed;
             while (end < num_enc && probe_item < num_items && items[probe_item].no_barrier_before &&
                    !enc[end].fused) {
                 if (enc[end].splitk_kind == VK_SPLITK_GEMM && enc[end].num_stages == 2U) {
-                    size_t step = align256_size(enc[end].splitk_bytes);
+                    size_t step = velri_align_up(enc[end].splitk_bytes, 256U);
                     if (step > splitk_cap - total_sk) break;
                     total_sk += step;
                     sk_count++;
@@ -1992,55 +2478,37 @@ static size_t estimate_batch_splitk_bytes(const velri_backend_device *dev,
     return max_bytes;
 }
 
-static inline size_t align16_size(size_t n) { return (n + 15U) & ~(size_t)15U; }
-
 static size_t estimate_batch_arg_bytes(const velri_submit_item *items, uint32_t count) {
-    const size_t dense_slab = align16_size(sizeof(vk_qkv_slab_args) > sizeof(vk_gated_gemv_slab_args)
-                                               ? sizeof(vk_qkv_slab_args)
-                                               : sizeof(vk_gated_gemv_slab_args));
-    const size_t multi_slab = align16_size(sizeof(vk_w8_prefill_multi_slab));
+    const size_t dense_slab =
+        velri_align_up(sizeof(vk_qkv_slab_args) > sizeof(vk_gated_gemv_slab_args)
+                           ? sizeof(vk_qkv_slab_args)
+                           : sizeof(vk_gated_gemv_slab_args),
+                       16U);
+    const size_t multi_slab = velri_align_up(sizeof(vk_w8_prefill_multi_slab), 16U);
+    const size_t ml_need = (multi_slab > dense_slab) ? multi_slab : dense_slab;
     size_t need = 0U;
-    uint32_t i = 0U;
-    while (i < count) {
-        const velri_resolved_op *op = items[i].op;
-        if (!op || op->kind != VELRI_OP_LINEAR) {
-            ++i;
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (!items[i].region) {
             continue;
         }
-        const velri_linear_mode mode = items[i].prepared
-                                           ? items[i].prepared->linear_mode
-                                           : velri_linear_classify(&op->raw.attr.linear.desc);
-        if (mode == VELRI_LIN_W8A8_F32) {
-            uint32_t run = 1U;
-            while (i + run < count && items[i + run].op &&
-                   items[i + run].op->kind == VELRI_OP_LINEAR) {
-                const velri_linear_mode nm =
-                    items[i + run].prepared
-                        ? items[i + run].prepared->linear_mode
-                        : velri_linear_classify(&items[i + run].op->raw.attr.linear.desc);
-                if (nm != VELRI_LIN_W8A8_F32) break;
-                run++;
-            }
-            need += (size_t)(run / 2U) * multi_slab;
-            i += run;
-        } else {
-            uint32_t run = 1U;
-            while (i + run < count && items[i + run].op &&
-                   items[i + run].op->kind == VELRI_OP_LINEAR) {
-                run++;
-            }
-            if (run >= 2U) {
-                need += (size_t)(run / 2U) * dense_slab;
-            }
-            i += run;
+        switch (items[i].region->kind) {
+        case VELRI_REGION_MULTI_LINEAR:
+            need += ml_need;
+            break;
+        case VELRI_REGION_QKV_PROJ:
+        case VELRI_REGION_GATED_MLP:
+            need += dense_slab;
+            break;
+        default:
+            break;
         }
     }
     if (count > 0U && items[0].params && velri_step_is_paged_batch(items[0].params)) {
         size_t pt = items[0].params->seq_len_override;
         size_t bt = (size_t)items[0].params->block_table_len;
-        need += align16_size(pt * sizeof(uint32_t)) * 2U +
-                align16_size(pt * sizeof(vk_paged_tok_desc)) +
-                align16_size(bt * sizeof(uint32_t));
+        need += velri_align_up(pt * sizeof(uint32_t), 16U) * 2U +
+                velri_align_up(pt * sizeof(vk_paged_tok_desc), 16U) +
+                velri_align_up(bt * sizeof(uint32_t), 16U);
     }
     return need;
 }

@@ -18,6 +18,12 @@ static bool validate_vtable(const velri_backend_vtable *vt) {
     if ((vt->describe_weight_pack != nullptr) != (vt->pack_weight != nullptr)) {
         return false;
     }
+    if (vt->describe_region_weight_pack != nullptr && vt->pack_weight == nullptr) {
+        return false;
+    }
+    if ((vt->prepare_region != nullptr) != (vt->query_region != nullptr)) {
+        return false;
+    }
     if (((vt->prepare_op != nullptr) || (vt->prepare_region != nullptr)) !=
         (vt->destroy_prepared_op != nullptr)) {
         return false;

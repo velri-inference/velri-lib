@@ -6,7 +6,7 @@
 #include <stdatomic.h>
 
 /*
- * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v5.
+ * Storage/TensorView descriptors, Operation descriptors, and Backend Contract v6.
  *
  * Every backend brick (`src/backend/<name>/`) implements ONE unified `velri_backend_vtable`:
  *   1. Registration   (name, contract version, option validation, device enumeration)
@@ -18,7 +18,7 @@
  *   7. Capture        (optional persistent launch-graph capture with optional output readback)
  */
 
-#define VELRI_BACKEND_CONTRACT_VERSION 5U
+#define VELRI_BACKEND_CONTRACT_VERSION 6U
 
 enum {
     VELRI_MAX_RANK = 4,
@@ -215,7 +215,13 @@ typedef enum {
     VELRI_REGION_SDPA = 0,
     VELRI_REGION_ADD_RMSNORM = 1,
     VELRI_REGION_NORM_QUANT = 2,
-    VELRI_REGION_GATED_ACT = 3
+    VELRI_REGION_GATED_ACT = 3,
+    VELRI_REGION_MULTI_LINEAR = 4,
+    VELRI_REGION_ROPE_QK = 5,
+    VELRI_REGION_QKV_PROJ = 6,
+    VELRI_REGION_GATED_MLP = 7,
+    VELRI_REGION_LINEAR_RESIDUAL = 8,
+    VELRI_REGION_KIND_COUNT = 9
 } velri_region_kind;
 
 typedef struct {
@@ -224,8 +230,8 @@ typedef struct {
     velri_node_id last_node;  /* Last MatOp node covered by this semantic region (inclusive) */
     uint32_t num_inputs;
     uint32_t num_outputs;
-    velri_view_id inputs[VELRI_OP_MAX_INPUTS];
-    velri_view_id outputs[VELRI_OP_MAX_OUTPUTS];
+    velri_view_id inputs[VELRI_REGION_MAX_INPUTS];
+    velri_view_id outputs[VELRI_REGION_MAX_OUTPUTS];
     bool dynamic_seq;         /* True => axis-0 scales dynamically with seq_len_override */
     union {
         struct {
@@ -254,6 +260,34 @@ typedef struct {
             float clamp_limit;       /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] */
             bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
         } gated_act;
+        struct {
+            velri_linear_desc desc;  /* Shared linear dtype & scale config across projections */
+            uint32_t num_projs;      /* 2 or 3 parallel LINEAR projections sharing inputs[0..1] */
+        } multi_linear;
+        struct {
+            size_t rotary_dim;       /* Shared rotary dim across Q and K */
+            size_t pos_offset;       /* Shared static position offset */
+            velri_rope_mode mode;    /* VELRI_ROPE_HALF or VELRI_ROPE_INTERLEAVED */
+        } rope_qk;
+        struct {
+            velri_linear_desc desc;  /* Shared linear dtype & scale config across Q, K, V */
+            uint32_t n_heads;        /* Q heads */
+            uint32_t n_kv_heads;     /* K/V heads */
+            uint32_t head_dim;       /* Head dim D (q_dim = n_heads*D, kv_dim = n_kv_heads*D) */
+            size_t rotary_dim;       /* RoPE rotary dim (used when has_rope == true) */
+            size_t pos_offset;       /* Static RoPE position offset */
+            velri_rope_mode rope_mode;
+            bool has_rope;           /* True => includes in-place RoPE on Q and K */
+        } qkv_proj;
+        struct {
+            velri_linear_desc desc;  /* Shared linear dtype & scale config across Gate and Up */
+            velri_act_kind act_kind;
+            float clamp_limit;       /* 0.0f => unclamped; > 0 => symmetric [-limit, +limit] */
+            bool quantize_out;       /* True => trailing F32->I8 row-quant epilogue */
+        } gated_mlp;
+        struct {
+            velri_linear_desc desc;  /* Linear dtype & scale config for residual projection */
+        } linear_residual;
     } attr;
 } velri_graph_region;
 
@@ -261,9 +295,9 @@ typedef struct {
     velri_region_kind kind;
     uint32_t num_inputs;
     uint32_t num_outputs;
-    bool input_present[VELRI_OP_MAX_INPUTS];
-    velri_tensor_view inputs[VELRI_OP_MAX_INPUTS];
-    velri_tensor_view outputs[VELRI_OP_MAX_OUTPUTS];
+    bool input_present[VELRI_REGION_MAX_INPUTS];
+    velri_tensor_view inputs[VELRI_REGION_MAX_INPUTS];
+    velri_tensor_view outputs[VELRI_REGION_MAX_OUTPUTS];
     velri_graph_region raw;
 } velri_resolved_region;
 
@@ -384,14 +418,6 @@ typedef struct {
                                        * per instance. */
 } velri_device_caps;
 
-typedef struct {
-    bool is_region;
-    const velri_resolved_op *op;
-    const velri_resolved_region *region;
-    const uint32_t *in_storage_idx;
-    const uint32_t *out_storage_idx;
-} velri_lifetime_step;
-
 typedef struct velri_backend_device velri_backend_device;
 typedef struct velri_prepared_op velri_prepared_op;
 typedef struct velri_completion velri_completion;
@@ -411,6 +437,10 @@ typedef struct {
     bool no_barrier_before;
     /* True when one or more immutable weight inputs were packed via `pack_weight`. */
     bool uses_packed_weight;
+    /* Bitmask of input indices `i` whose bound weight storage was packed via `pack_weight`. */
+    uint32_t packed_inputs_mask;
+    /* Bitmask of output indices `o` backed by batch-local SCRATCH whose lifetime ends within the current batch (safe for backend capture elision when no later batch item reads it). */
+    uint32_t dead_outputs_mask;
 } velri_submit_item;
 
 /*
@@ -452,6 +482,9 @@ typedef struct velri_backend_vtable {
     uint64_t (*query_alloc_count)(const velri_backend_device *dev);                      /* opt */
     bool (*describe_weight_pack)(const velri_backend_device *dev, const velri_resolved_op *op,
                                  uint32_t input_idx, velri_weight_packing *out); /* opt pair */
+    bool (*describe_region_weight_pack)(const velri_backend_device *dev,
+                                        const velri_resolved_region *region, uint32_t input_idx,
+                                        velri_weight_packing *out); /* opt (requires pack_weight) */
     void (*pack_weight)(const velri_backend_device *dev, const velri_weight_packing *packing,
                         const void *source, void *dst); /* opt pair */
 
@@ -464,12 +497,6 @@ typedef struct velri_backend_vtable {
     velri_status (*prepare_region)(velri_backend_device *dev, const velri_resolved_region *region,
                                    velri_prepared_op **out_prepared);                   /* opt */
     void (*destroy_prepared_op)(velri_backend_device *dev, velri_prepared_op *prepared); /* opt */
-    /* Optional pre-scratch hook letting a backend extend scratch lifetimes for its own private
-     * batch fusions without leaking backend fusion rules into core `schedule.c`. */
-    void (*plan_extend_lifetimes)(const velri_backend_device *dev,
-                                  const velri_lifetime_step *steps, uint32_t num_steps,
-                                  uint32_t step_base, uint32_t *first_use,
-                                  uint32_t *last_use); /* opt */
 
     /* 5. Execution */
     velri_status (*submit)(velri_backend_device *dev, const velri_submit_item *item,

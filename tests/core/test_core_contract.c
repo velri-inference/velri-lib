@@ -2672,22 +2672,22 @@ static void test_core_audit_regressions(void) {
         velri_graph_destroy(g);
     }
 
-    /* 12. (R2-C1) Backend Contract v5 ABI: apply_program_options at end & stale vtables rejected. */
+    /* 12. (R2-C1) Backend Contract v6 ABI: apply_program_options at end & stale vtables rejected. */
     {
-        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 5U,
-                      "Backend contract version must be bumped to 5");
+        static_assert(VELRI_BACKEND_CONTRACT_VERSION == 6U,
+                      "Backend contract version must be bumped to 6");
         static_assert(offsetof(velri_backend_vtable, apply_program_options) >
                           offsetof(velri_backend_vtable, argmax_f32),
                       "apply_program_options must reside at the end of velri_backend_vtable");
-        velri_backend_vtable legacy_v4 = *velri_minimal_matops_backend_vtable();
-        legacy_v4.name = "legacy_v4_backend";
-        legacy_v4.contract_version = 4U;
-        CHECK(velri_context_register_backend(ctx, &legacy_v4) == VELRI_ERR_INVALID,
-              "vtable declaring contract_version=4 must be rejected");
+        velri_backend_vtable legacy_v5 = *velri_minimal_matops_backend_vtable();
+        legacy_v5.name = "legacy_v5_backend";
+        legacy_v5.contract_version = 5U;
+        CHECK(velri_context_register_backend(ctx, &legacy_v5) == VELRI_ERR_INVALID,
+              "vtable declaring contract_version=5 must be rejected");
         velri_device_id missing_dev = 0U;
-        CHECK(velri_context_find_device(ctx, "legacy_v4_backend", 0U, &missing_dev) ==
+        CHECK(velri_context_find_device(ctx, "legacy_v5_backend", 0U, &missing_dev) ==
                   VELRI_ERR_NOT_FOUND,
-              "rejected v4 backend must not register any devices");
+              "rejected v5 backend must not register any devices");
     }
 
     /* 13. (R2-C4 & R3-C1) UVA host-weight promotion, packed-weight UVA exclusivity, and
@@ -5488,6 +5488,18 @@ static velri_tensor_view make_test_view_1d(velri_storage_id sid, velri_dtype dt,
     };
 }
 
+static velri_tensor_view make_test_view_3d(velri_storage_id sid, velri_dtype dt, size_t d0,
+                                           size_t d1, size_t d2) {
+    return (velri_tensor_view){
+        .storage_id = sid,
+        .dtype = dt,
+        .rank = 3U,
+        .dims = {d0, d1, d2, 0U},
+        .strides = {d1 * d2, d2, 1U, 0U},
+        .byte_offset = 0U,
+    };
+}
+
 static void test_p1_region_validators_and_emitters(velri_context *ctx) {
     velri_device_id mm_dev = 0U;
     CHECK_OK(velri_context_find_device(ctx, "minimal_matops", 0U, &mm_dev),
@@ -5732,10 +5744,11 @@ static void test_p1_region_validators_and_emitters(velri_context *ctx) {
         velri_device_id d = 0U;
         if (velri_context_find_device(ctx, "cpu", 0U, &d) == VELRI_OK) {
             CHECK_OK(velri_context_device_caps(ctx, d, &caps), "cpu caps");
+            const uint32_t cpu_req_mask =
+                VELRI_REGION_TIER2_MASK | velri_region_bit(VELRI_REGION_MULTI_LINEAR);
             CHECK(caps.tier == VELRI_BACKEND_TIER_2 &&
-                      (caps.supported_regions_mask & VELRI_REGION_TIER2_MASK) ==
-                          VELRI_REGION_TIER2_MASK,
-                  "cpu reports T2 with all Phase-1 regions");
+                      (caps.supported_regions_mask & cpu_req_mask) == cpu_req_mask,
+                  "cpu reports T2 with Phase-1 regions + MULTI_LINEAR");
         }
         if (velri_context_find_device(ctx, "vulkan", 0U, &d) == VELRI_OK) {
             CHECK_OK(velri_context_device_caps(ctx, d, &caps), "vk caps");
@@ -5752,6 +5765,1289 @@ static void test_p1_region_validators_and_emitters(velri_context *ctx) {
     }
 
     printf("  [PASS] Phase-1 region validators, T0 emitters, and backend tier caps.\n");
+}
+
+/* ---- Phase-2 Hierarchical Regions & Region Weight Packing Contract Tests ---- */
+
+typedef struct {
+    uint32_t accept_region_mask;
+    bool enable_region_pack;
+    uint32_t pack_input_filter_mask; /* 0 => pack all weight inputs; non-zero => pack masked bits */
+    uint32_t num_region_submits;
+    velri_region_kind saw_region_kinds[16];
+    uint32_t last_packed_mask;
+    bool last_uses_packed;
+} p2_mock_ctrl;
+
+static p2_mock_ctrl g_p2_ctrl;
+
+typedef struct {
+    velri_backend_device *mm_dev;
+} p2_mock_dev;
+
+static velri_status p2_enum(uint32_t *out_count) {
+    *out_count = 1U;
+    return VELRI_OK;
+}
+static velri_status p2_open(uint32_t idx, const velri_backend_option *opts, uint32_t num_opts,
+                            velri_backend_device **out_dev) {
+    if (idx != 0U || !out_dev) return VELRI_ERR_NOT_FOUND;
+    p2_mock_dev *d = (p2_mock_dev *)calloc(1U, sizeof(*d));
+    if (!d) return VELRI_ERR_NOMEM;
+    velri_status st = velri_minimal_matops_backend_vtable()->open_device(0U, opts, num_opts, &d->mm_dev);
+    if (st != VELRI_OK) {
+        free(d);
+        return st;
+    }
+    *out_dev = (velri_backend_device *)d;
+    return VELRI_OK;
+}
+static velri_status p2_query_caps(const velri_backend_device *dev, velri_device_caps *out_caps) {
+    const p2_mock_dev *d = (const p2_mock_dev *)dev;
+    velri_status st = velri_minimal_matops_backend_vtable()->query_caps(d->mm_dev, out_caps);
+    if (st == VELRI_OK) {
+        snprintf(out_caps->backend_name, sizeof(out_caps->backend_name), "%s", "p2_region_mock");
+        snprintf(out_caps->device_name, sizeof(out_caps->device_name), "%s", "P2 Region Mock");
+        out_caps->supported_regions_mask = g_p2_ctrl.accept_region_mask;
+    }
+    return st;
+}
+static void p2_close(velri_backend_device *dev) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    if (!d) return;
+    velri_minimal_matops_backend_vtable()->close_device(d->mm_dev);
+    free(d);
+}
+static velri_status p2_alloc(velri_backend_device *dev, size_t bytes, size_t align,
+                             velri_arena_kind arena, void **out) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    return velri_minimal_matops_backend_vtable()->alloc(d->mm_dev, bytes, align, arena, out);
+}
+static void p2_free(velri_backend_device *dev, void *h) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    velri_minimal_matops_backend_vtable()->free(d->mm_dev, h);
+}
+static velri_status p2_to_ram(velri_backend_device *dev, void *dst,
+                              const velri_buffer_binding *src, size_t bytes) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    return velri_minimal_matops_backend_vtable()->copy_to_ram(d->mm_dev, dst, src, bytes);
+}
+static velri_status p2_from_ram(velri_backend_device *dev, const velri_buffer_binding *dst,
+                                const void *src, size_t bytes) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    return velri_minimal_matops_backend_vtable()->copy_from_ram(d->mm_dev, dst, src, bytes);
+}
+static velri_status p2_zero(velri_backend_device *dev, void *h, size_t bytes) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    return velri_minimal_matops_backend_vtable()->zero_mem(d->mm_dev, h, bytes);
+}
+static bool p2_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
+                                    uint32_t input_idx, velri_weight_packing *out) {
+    (void)dev; (void)op; (void)input_idx; (void)out;
+    return false;
+}
+static bool p2_describe_region_weight_pack(const velri_backend_device *dev,
+                                           const velri_resolved_region *reg, uint32_t input_idx,
+                                           velri_weight_packing *out) {
+    (void)dev;
+    if (!g_p2_ctrl.enable_region_pack || !reg || !out || reg->kind != VELRI_REGION_MULTI_LINEAR ||
+        !velri_region_is_weight_input(reg, input_idx) ||
+        velri_linear_classify(&reg->raw.attr.multi_linear.desc) != VELRI_LIN_F32) {
+        return false;
+    }
+    if (g_p2_ctrl.pack_input_filter_mask != 0U &&
+        (g_p2_ctrl.pack_input_filter_mask & (1U << input_idx)) == 0U) {
+        return false;
+    }
+    const velri_tensor_view *w = &reg->inputs[input_idx];
+    if (w->rank != 2U || w->dtype != VELRI_DTYPE_F32) {
+        return false;
+    }
+    *out = (velri_weight_packing){
+        .bytes = w->dims[0] * w->dims[1] * sizeof(float),
+        .channels = (uint32_t)w->dims[0],
+        .depth = (uint32_t)w->dims[1],
+        .stride = (uint32_t)w->strides[0],
+    };
+    return true;
+}
+static void p2_pack_weight(const velri_backend_device *dev, const velri_weight_packing *p,
+                           const void *src, void *dst) {
+    (void)dev;
+    /* Transpose W[channels, depth] -> W_T[depth, channels] to prove packed layout is consumed. */
+    const float *s = (const float *)src;
+    float *d = (float *)dst;
+    for (uint32_t c = 0U; c < p->channels; ++c) {
+        for (uint32_t k = 0U; k < p->depth; ++k) {
+            d[(size_t)k * p->channels + c] = s[(size_t)c * p->stride + k];
+        }
+    }
+}
+static velri_status p2_query_op(const velri_backend_device *dev, const velri_resolved_op *op) {
+    const p2_mock_dev *d = (const p2_mock_dev *)dev;
+    return velri_minimal_matops_backend_vtable()->query_operation(d->mm_dev, op);
+}
+static velri_status p2_query_region(const velri_backend_device *dev,
+                                    const velri_resolved_region *reg) {
+    (void)dev;
+    velri_status st = velri_region_validate(reg);
+    if (st != VELRI_OK) return st;
+    return ((g_p2_ctrl.accept_region_mask & velri_region_bit(reg->kind)) != 0U)
+               ? VELRI_OK
+               : VELRI_ERR_UNSUPPORTED;
+}
+static velri_status p2_prepare_region(velri_backend_device *dev, const velri_resolved_region *reg,
+                                      velri_prepared_op **out_prepared) {
+    if (out_prepared) *out_prepared = nullptr;
+    return p2_query_region(dev, reg);
+}
+static void p2_destroy_prepared(velri_backend_device *dev, velri_prepared_op *p) {
+    (void)dev; (void)p;
+}
+static void p2_f32_matmul(const float *x, const float *w, const float *b, float *y,
+                          size_t rows, size_t m, size_t k, bool packed_t) {
+    for (size_t r = 0U; r < rows; ++r) {
+        for (size_t c = 0U; c < m; ++c) {
+            double acc = b ? (double)b[c] : 0.0;
+            for (size_t j = 0U; j < k; ++j) {
+                float wv = packed_t ? w[j * m + c] : w[c * k + j];
+                acc += (double)x[r * k + j] * (double)wv;
+            }
+            y[r * m + c] = (float)acc;
+        }
+    }
+}
+static void p2_rope_half_f32(const float *x, float *y, const float *cos_tbl, const float *sin_tbl,
+                             size_t rows, size_t n_heads, size_t head_dim, size_t rotary_dim,
+                             size_t pos_offset) {
+    const size_t half = rotary_dim / 2U;
+    for (size_t t = 0U; t < rows; ++t) {
+        const float *c = cos_tbl + (pos_offset + t) * half;
+        const float *s = sin_tbl + (pos_offset + t) * half;
+        for (size_t h = 0U; h < n_heads; ++h) {
+            const float *xh = x + (t * n_heads + h) * head_dim;
+            float *yh = y + (t * n_heads + h) * head_dim;
+            for (size_t i = 0U; i < half; ++i) {
+                float a = xh[i];
+                float b = xh[i + half];
+                yh[i] = a * c[i] - b * s[i];
+                yh[i + half] = b * c[i] + a * s[i];
+            }
+            for (size_t i = rotary_dim; i < head_dim; ++i) {
+                yh[i] = xh[i];
+            }
+        }
+    }
+}
+static velri_status p2_submit(velri_backend_device *dev, const velri_submit_item *item,
+                              velri_completion **out_comp) {
+    p2_mock_dev *d = (p2_mock_dev *)dev;
+    if (out_comp) *out_comp = nullptr;
+    if (!item->region) {
+        return velri_minimal_matops_backend_vtable()->submit(d->mm_dev, item, out_comp);
+    }
+    const velri_resolved_region *reg = item->region;
+    if (g_p2_ctrl.num_region_submits < 16U) {
+        g_p2_ctrl.saw_region_kinds[g_p2_ctrl.num_region_submits] = reg->kind;
+    }
+    g_p2_ctrl.num_region_submits++;
+    g_p2_ctrl.last_packed_mask = item->packed_inputs_mask;
+    g_p2_ctrl.last_uses_packed = item->uses_packed_weight;
+
+    if (reg->kind == VELRI_REGION_MULTI_LINEAR) {
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const size_t rows = reg->inputs[0].dims[0], k = reg->inputs[0].dims[1];
+        const uint32_t np = reg->raw.attr.multi_linear.num_projs;
+        for (uint32_t p = 0U; p < np; ++p) {
+            const uint32_t wi = velri_region_proj_w_idx(p);
+            const uint32_t bi = velri_region_proj_b_idx(p);
+            const float *w = (const float *)velri_binding_cptr(&item->inputs[wi]);
+            const float *b = reg->input_present[bi]
+                                 ? (const float *)velri_binding_cptr(&item->inputs[bi])
+                                 : nullptr;
+            float *y = (float *)velri_binding_ptr(&item->outputs[p]);
+            const bool packed_t = (item->packed_inputs_mask & (1U << wi)) != 0U;
+            p2_f32_matmul(x, w, b, y, rows, reg->inputs[wi].dims[0], k, packed_t);
+        }
+        return VELRI_OK;
+    }
+    if (reg->kind == VELRI_REGION_GATED_ACT) {
+        const float *g = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const float *u = (const float *)velri_binding_cptr(&item->inputs[1]);
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
+        const size_t n = reg->inputs[0].dims[0] * reg->inputs[0].dims[1];
+        ref_gated_mlp_f32(reg->raw.attr.gated_act.act_kind, n, reg->raw.attr.gated_act.clamp_limit,
+                          g, u, y);
+        return VELRI_OK;
+    }
+    if (reg->kind == VELRI_REGION_ROPE_QK) {
+        uint32_t rows = 0U, pos = 0U;
+        velri_status st = velri_region_active_rows(reg, item->params, &rows);
+        if (st != VELRI_OK) return st;
+        st = velri_op_resolve_pos_offset(reg->raw.attr.rope_qk.pos_offset, item->params, &pos);
+        if (st != VELRI_OK) return st;
+        const float *q = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const float *k = (const float *)velri_binding_cptr(&item->inputs[1]);
+        const float *ct = (const float *)velri_binding_cptr(&item->inputs[2]);
+        const float *stbl = (const float *)velri_binding_cptr(&item->inputs[3]);
+        float *qo = (float *)velri_binding_ptr(&item->outputs[0]);
+        float *ko = (float *)velri_binding_ptr(&item->outputs[1]);
+        p2_rope_half_f32(q, qo, ct, stbl, rows, reg->inputs[0].dims[1], reg->inputs[0].dims[2],
+                         reg->raw.attr.rope_qk.rotary_dim, pos);
+        p2_rope_half_f32(k, ko, ct, stbl, rows, reg->inputs[1].dims[1], reg->inputs[1].dims[2],
+                         reg->raw.attr.rope_qk.rotary_dim, pos);
+        return VELRI_OK;
+    }
+    if (reg->kind == VELRI_REGION_QKV_PROJ) {
+        uint32_t rows = 0U, pos = 0U;
+        velri_status st = velri_region_active_rows(reg, item->params, &rows);
+        if (st != VELRI_OK) return st;
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const size_t k = reg->inputs[0].dims[1];
+        for (uint32_t p = 0U; p < 3U; ++p) {
+            const uint32_t wi = velri_region_proj_w_idx(p);
+            const uint32_t bi = velri_region_proj_b_idx(p);
+            const float *w = (const float *)velri_binding_cptr(&item->inputs[wi]);
+            const float *b = reg->input_present[bi]
+                                 ? (const float *)velri_binding_cptr(&item->inputs[bi])
+                                 : nullptr;
+            float *y = (float *)velri_binding_ptr(&item->outputs[p]);
+            p2_f32_matmul(x, w, b, y, rows, reg->inputs[wi].dims[0], k, false);
+        }
+        if (reg->raw.attr.qkv_proj.has_rope) {
+            st = velri_op_resolve_pos_offset(reg->raw.attr.qkv_proj.pos_offset, item->params, &pos);
+            if (st != VELRI_OK) return st;
+            const float *ct = (const float *)velri_binding_cptr(&item->inputs[11]);
+            const float *stbl = (const float *)velri_binding_cptr(&item->inputs[12]);
+            float *qo = (float *)velri_binding_ptr(&item->outputs[0]);
+            float *ko = (float *)velri_binding_ptr(&item->outputs[1]);
+            p2_rope_half_f32(qo, qo, ct, stbl, rows, reg->raw.attr.qkv_proj.n_heads,
+                             reg->raw.attr.qkv_proj.head_dim, reg->raw.attr.qkv_proj.rotary_dim,
+                             pos);
+            p2_rope_half_f32(ko, ko, ct, stbl, rows, reg->raw.attr.qkv_proj.n_kv_heads,
+                             reg->raw.attr.qkv_proj.head_dim, reg->raw.attr.qkv_proj.rotary_dim,
+                             pos);
+        }
+        return VELRI_OK;
+    }
+    if (reg->kind == VELRI_REGION_GATED_MLP) {
+        const float *x = (const float *)velri_binding_cptr(&item->inputs[0]);
+        const float *wg = (const float *)velri_binding_cptr(&item->inputs[2]);
+        const float *bg = reg->input_present[3] ? (const float *)velri_binding_cptr(&item->inputs[3])
+                                                : nullptr;
+        const float *wu = (const float *)velri_binding_cptr(&item->inputs[5]);
+        const float *bu = reg->input_present[6] ? (const float *)velri_binding_cptr(&item->inputs[6])
+                                                : nullptr;
+        float *y = (float *)velri_binding_ptr(&item->outputs[0]);
+        const size_t rows = reg->inputs[0].dims[0], k = reg->inputs[0].dims[1];
+        const size_t ff = reg->inputs[2].dims[0];
+        float *tg = (float *)calloc(rows * ff, sizeof(float));
+        float *tu = (float *)calloc(rows * ff, sizeof(float));
+        CHECK(tg && tu, "p2_mock gated_mlp tmp");
+        p2_f32_matmul(x, wg, bg, tg, rows, ff, k, false);
+        p2_f32_matmul(x, wu, bu, tu, rows, ff, k, false);
+        ref_gated_mlp_f32(reg->raw.attr.gated_mlp.act_kind, rows * ff,
+                          reg->raw.attr.gated_mlp.clamp_limit, tg, tu, y);
+        free(tg);
+        free(tu);
+        return VELRI_OK;
+    }
+    return VELRI_ERR_UNSUPPORTED;
+}
+
+static const velri_backend_vtable g_p2_mock_vt = {
+    .name = "p2_region_mock",
+    .contract_version = VELRI_BACKEND_CONTRACT_VERSION,
+    .enumerate_devices = p2_enum,
+    .open_device = p2_open,
+    .query_caps = p2_query_caps,
+    .close_device = p2_close,
+    .alloc = p2_alloc,
+    .free = p2_free,
+    .copy_to_ram = p2_to_ram,
+    .copy_from_ram = p2_from_ram,
+    .zero_mem = p2_zero,
+    .describe_weight_pack = p2_describe_weight_pack,
+    .describe_region_weight_pack = p2_describe_region_weight_pack,
+    .pack_weight = p2_pack_weight,
+    .query_operation = p2_query_op,
+    .query_region = p2_query_region,
+    .prepare_region = p2_prepare_region,
+    .destroy_prepared_op = p2_destroy_prepared,
+    .submit = p2_submit,
+};
+
+static void test_p2_hierarchical_regions_and_packing(velri_context *main_ctx,
+                                                     velri_device_id cpu_dev, bool has_cpu) {
+    const char *none_b[1] = {"__none__"};
+    velri_context_config cfg = {.enabled_backends = none_b, .num_enabled_backends = 1U};
+    velri_context *p2_ctx = nullptr;
+    CHECK_OK(velri_context_create(&cfg, &p2_ctx), "p2_ctx create");
+
+    /* 1. Reject invalid vtable hook combinations:
+     *    - describe_region_weight_pack != nullptr && pack_weight == nullptr
+     *    - prepare_region != nullptr && query_region == nullptr (and vice versa). */
+    {
+        velri_backend_vtable bad_vt = *velri_minimal_matops_backend_vtable();
+        bad_vt.name = "bad_region_pack_no_fn";
+        bad_vt.describe_region_weight_pack = p2_describe_region_weight_pack;
+        bad_vt.pack_weight = nullptr;
+        CHECK(velri_context_register_backend(p2_ctx, &bad_vt) == VELRI_ERR_INVALID,
+              "describe_region_weight_pack without pack_weight must be rejected");
+
+        bad_vt = *velri_minimal_matops_backend_vtable();
+        bad_vt.name = "bad_prepare_region_no_query";
+        bad_vt.query_region = nullptr;
+        bad_vt.prepare_region = p2_prepare_region;
+        bad_vt.destroy_prepared_op = p2_destroy_prepared;
+        CHECK(velri_context_register_backend(p2_ctx, &bad_vt) == VELRI_ERR_INVALID,
+              "prepare_region without query_region must be rejected");
+
+        bad_vt = *velri_minimal_matops_backend_vtable();
+        bad_vt.name = "bad_query_region_no_prepare";
+        bad_vt.query_region = p2_query_region;
+        bad_vt.prepare_region = nullptr;
+        CHECK(velri_context_register_backend(p2_ctx, &bad_vt) == VELRI_ERR_INVALID,
+              "query_region without prepare_region must be rejected");
+    }
+
+    /* 1b. Negative region validator checks for all 5 Phase-2 region kinds. */
+    {
+        /* MULTI_LINEAR */
+        velri_resolved_region r = {0};
+        r.kind = VELRI_REGION_MULTI_LINEAR;
+        r.num_inputs = 8U;
+        r.num_outputs = 2U;
+        r.input_present[0] = r.input_present[2] = r.input_present[5] = true;
+        r.inputs[0] = make_test_view_2d(1U, VELRI_DTYPE_F32, 2U, 8U);
+        r.inputs[2] = make_test_view_2d(2U, VELRI_DTYPE_F32, 6U, 8U);
+        r.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 4U, 8U);
+        r.outputs[0] = make_test_view_2d(4U, VELRI_DTYPE_F32, 2U, 6U);
+        r.outputs[1] = make_test_view_2d(5U, VELRI_DTYPE_F32, 2U, 4U);
+        r.raw.attr.multi_linear = (typeof(r.raw.attr.multi_linear)){
+            .desc = velri_desc_f32(), .num_projs = 2U};
+        CHECK_OK(velri_region_validate(&r), "valid MULTI_LINEAR");
+
+        velri_resolved_region bad = r;
+        bad.raw.attr.multi_linear.num_projs = 1U;
+        bad.num_inputs = 5U;
+        bad.num_outputs = 1U;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "MULTI_LINEAR num_projs=1 rejected");
+        bad = r;
+        bad.outputs[1] = r.outputs[0];
+        bad.inputs[5] = r.inputs[2];
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "MULTI_LINEAR overlapping outputs rejected");
+        bad = r;
+        bad.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 4U, 6U);
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "MULTI_LINEAR mismatched K rejected");
+
+        /* ROPE_QK */
+        memset(&r, 0, sizeof(r));
+        r.kind = VELRI_REGION_ROPE_QK;
+        r.num_inputs = 4U;
+        r.num_outputs = 2U;
+        r.input_present[0] = r.input_present[1] = r.input_present[2] = r.input_present[3] = true;
+        r.inputs[0] = make_test_view_3d(1U, VELRI_DTYPE_F32, 2U, 4U, 8U);
+        r.inputs[1] = make_test_view_3d(2U, VELRI_DTYPE_F32, 2U, 2U, 8U);
+        r.inputs[2] = make_test_view_2d(3U, VELRI_DTYPE_F32, 8U, 4U);
+        r.inputs[3] = make_test_view_2d(4U, VELRI_DTYPE_F32, 8U, 4U);
+        r.outputs[0] = r.inputs[0];
+        r.outputs[1] = r.inputs[1];
+        r.raw.attr.rope_qk = (typeof(r.raw.attr.rope_qk)){
+            .rotary_dim = 8U, .pos_offset = 0U, .mode = VELRI_ROPE_HALF};
+        CHECK_OK(velri_region_validate(&r), "valid ROPE_QK");
+
+        bad = r;
+        bad.raw.attr.rope_qk.rotary_dim = 7U;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "ROPE_QK odd rotary_dim rejected");
+        bad = r;
+        bad.raw.attr.rope_qk.rotary_dim = 10U;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "ROPE_QK rotary_dim > head_dim rejected");
+        bad = r;
+        bad.inputs[1] = make_test_view_3d(2U, VELRI_DTYPE_F32, 2U, 2U, 6U);
+        bad.outputs[1] = bad.inputs[1];
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "ROPE_QK Q/K head_dim mismatch rejected");
+
+        /* QKV_PROJ */
+        memset(&r, 0, sizeof(r));
+        r.kind = VELRI_REGION_QKV_PROJ;
+        r.num_inputs = 13U;
+        r.num_outputs = 3U;
+        r.input_present[0] = r.input_present[2] = r.input_present[5] = r.input_present[8] = true;
+        r.input_present[11] = r.input_present[12] = true;
+        r.inputs[0] = make_test_view_2d(1U, VELRI_DTYPE_F32, 2U, 16U);
+        r.inputs[2] = make_test_view_2d(2U, VELRI_DTYPE_F32, 32U, 16U);
+        r.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 16U, 16U);
+        r.inputs[8] = make_test_view_2d(4U, VELRI_DTYPE_F32, 16U, 16U);
+        r.inputs[11] = make_test_view_2d(5U, VELRI_DTYPE_F32, 8U, 4U);
+        r.inputs[12] = make_test_view_2d(6U, VELRI_DTYPE_F32, 8U, 4U);
+        r.outputs[0] = make_test_view_2d(7U, VELRI_DTYPE_F32, 2U, 32U);
+        r.outputs[1] = make_test_view_2d(8U, VELRI_DTYPE_F32, 2U, 16U);
+        r.outputs[2] = make_test_view_2d(9U, VELRI_DTYPE_F32, 2U, 16U);
+        r.raw.attr.qkv_proj = (typeof(r.raw.attr.qkv_proj)){
+            .desc = velri_desc_f32(), .n_heads = 4U, .n_kv_heads = 2U, .head_dim = 8U,
+            .rotary_dim = 8U, .pos_offset = 0U, .rope_mode = VELRI_ROPE_HALF, .has_rope = true};
+        CHECK_OK(velri_region_validate(&r), "valid QKV_PROJ");
+
+        bad = r;
+        bad.inputs[2] = make_test_view_2d(2U, VELRI_DTYPE_F32, 24U, 16U);
+        bad.outputs[0] = make_test_view_2d(7U, VELRI_DTYPE_F32, 2U, 24U);
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "QKV_PROJ q_dim mismatch rejected");
+        bad = r;
+        bad.raw.attr.qkv_proj.n_heads = 5U;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "QKV_PROJ non-divisible GQA head count rejected");
+        bad = r;
+        bad.input_present[11] = false;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "QKV_PROJ missing cos_tbl with has_rope rejected");
+
+        /* GATED_MLP */
+        memset(&r, 0, sizeof(r));
+        r.kind = VELRI_REGION_GATED_MLP;
+        r.num_inputs = 8U;
+        r.num_outputs = 1U;
+        r.input_present[0] = r.input_present[2] = r.input_present[5] = true;
+        r.inputs[0] = make_test_view_2d(1U, VELRI_DTYPE_F32, 2U, 8U);
+        r.inputs[2] = make_test_view_2d(2U, VELRI_DTYPE_F32, 6U, 8U);
+        r.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 6U, 8U);
+        r.outputs[0] = make_test_view_2d(4U, VELRI_DTYPE_F32, 2U, 6U);
+        r.raw.attr.gated_mlp = (typeof(r.raw.attr.gated_mlp)){
+            .desc = velri_desc_f32(), .act_kind = VELRI_ACT_SILU};
+        CHECK_OK(velri_region_validate(&r), "valid GATED_MLP");
+
+        bad = r;
+        bad.outputs[0].strides[0] = 8U; /* strided non-contiguous output */
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "GATED_MLP strided non-contiguous output rejected");
+        bad = r;
+        bad.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 8U, 8U);
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "GATED_MLP gate/up width mismatch rejected");
+        bad = r;
+        bad.raw.attr.gated_mlp.clamp_limit = -0.5f;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "GATED_MLP negative clamp_limit rejected");
+
+        /* LINEAR_RESIDUAL */
+        memset(&r, 0, sizeof(r));
+        r.kind = VELRI_REGION_LINEAR_RESIDUAL;
+        r.num_inputs = 6U;
+        r.num_outputs = 1U;
+        r.input_present[0] = r.input_present[1] = r.input_present[5] = true;
+        r.inputs[0] = make_test_view_2d(1U, VELRI_DTYPE_F32, 2U, 8U);
+        r.inputs[1] = make_test_view_2d(2U, VELRI_DTYPE_F32, 4U, 8U);
+        r.inputs[5] = make_test_view_2d(3U, VELRI_DTYPE_F32, 2U, 4U);
+        r.outputs[0] = r.inputs[5];
+        r.raw.attr.linear_residual.desc = velri_desc_f32();
+        CHECK_OK(velri_region_validate(&r), "valid LINEAR_RESIDUAL");
+
+        bad = r;
+        bad.inputs[5].strides[0] = 6U; /* strided non-contiguous residual */
+        bad.outputs[0].strides[0] = 6U;
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "LINEAR_RESIDUAL strided non-contiguous residual rejected");
+        bad = r;
+        bad.outputs[0] = make_test_view_2d(4U, VELRI_DTYPE_F32, 2U, 4U);
+        CHECK(velri_region_validate(&bad) == VELRI_ERR_INVALID,
+              "LINEAR_RESIDUAL out-of-place output rejected");
+    }
+
+    memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+    CHECK_OK(velri_context_register_backend(p2_ctx, &g_p2_mock_vt), "reg p2_region_mock");
+    velri_device_id p2_dev = 0U;
+    CHECK_OK(velri_context_find_device(p2_ctx, "p2_region_mock", 0U, &p2_dev), "find p2_mock");
+
+    /* 2. Graph strict nesting validation: reject identical-span and partial-overlap regions. */
+    {
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "p2 nest g");
+        velri_storage_id sx = add_f32_storage(g, VELRI_STORAGE_INPUT, 8U, p2_dev);
+        velri_storage_id sw0 = add_f32_storage(g, VELRI_STORAGE_WEIGHT, 4U * 8U, p2_dev);
+        velri_storage_id sw1 = add_f32_storage(g, VELRI_STORAGE_WEIGHT, 4U * 8U, p2_dev);
+        velri_storage_id sy0 = add_f32_storage(g, VELRI_STORAGE_SCRATCH, 4U, p2_dev);
+        velri_storage_id sy1 = add_f32_storage(g, VELRI_STORAGE_SCRATCH, 4U, p2_dev);
+        velri_storage_id so = add_f32_storage(g, VELRI_STORAGE_OUTPUT, 4U, p2_dev);
+        velri_view_id vx = add_2d_view(g, sx, 1U, 8U);
+        velri_view_id vw0 = add_2d_view(g, sw0, 4U, 8U);
+        velri_view_id vw1 = add_2d_view(g, sw1, 4U, 8U);
+        velri_view_id vy0 = add_2d_view(g, sy0, 1U, 4U);
+        velri_view_id vy1 = add_2d_view(g, sy1, 1U, 4U);
+        velri_view_id vo = add_2d_view(g, so, 1U, 4U);
+
+        velri_op_desc o0 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vw0}, .outputs = {vy0},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o1 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vw1}, .outputs = {vy1},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o2 = {.kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
+                            .inputs = {vy0}, .outputs = {vy0},
+                            .attr.activation = {.kind = VELRI_ACT_SILU}};
+        velri_op_desc o3 = {.kind = VELRI_OP_VEC_MUL, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vy0, vy1}, .outputs = {vo}};
+        velri_node_id n0 = 0U, n1 = 0U, n2 = 0U, n3 = 0U;
+        CHECK_OK(velri_graph_add_op(g, &o0, p2_dev, &n0), "nest n0");
+        CHECK_OK(velri_graph_add_op(g, &o1, p2_dev, &n1), "nest n1");
+        CHECK_OK(velri_graph_add_op(g, &o2, p2_dev, &n2), "nest n2");
+        CHECK_OK(velri_graph_add_op(g, &o3, p2_dev, &n3), "nest n3");
+
+        velri_graph_region r_ml = {
+            .kind = VELRI_REGION_MULTI_LINEAR, .first_node = n0, .last_node = n1,
+            .num_inputs = 8U, .num_outputs = 2U,
+            .inputs = {vx, VELRI_INVALID_ID, vw0, VELRI_INVALID_ID, VELRI_INVALID_ID,
+                       vw1, VELRI_INVALID_ID, VELRI_INVALID_ID},
+            .outputs = {vy0, vy1},
+            .attr.multi_linear = {.desc = velri_desc_f32(), .num_projs = 2U},
+        };
+        CHECK_OK(velri_graph_add_region(g, &r_ml), "add inner MULTI_LINEAR [0..1]");
+        CHECK(velri_graph_add_region(g, &r_ml) == VELRI_ERR_INVALID,
+              "identical-span region [0..1] must be rejected");
+
+        velri_graph_region r_partial = r_ml;
+        r_partial.first_node = n1;
+        r_partial.last_node = n2;
+        CHECK(velri_graph_add_region(g, &r_partial) == VELRI_ERR_INVALID,
+              "partially overlapping region [1..2] must be rejected");
+
+        velri_graph_region r_ga = {
+            .kind = VELRI_REGION_GATED_ACT, .first_node = n2, .last_node = n3,
+            .num_inputs = 2U, .num_outputs = 1U,
+            .inputs = {vy0, vy1}, .outputs = {vo},
+            .attr.gated_act = {.act_kind = VELRI_ACT_SILU},
+        };
+        CHECK_OK(velri_graph_add_region(g, &r_ga), "add disjoint inner GATED_ACT [2..3]");
+
+        velri_graph_region r_outer = {
+            .kind = VELRI_REGION_GATED_MLP, .first_node = n0, .last_node = n3,
+            .num_inputs = 8U, .num_outputs = 1U,
+            .inputs = {vx, VELRI_INVALID_ID, vw0, VELRI_INVALID_ID, VELRI_INVALID_ID,
+                       vw1, VELRI_INVALID_ID, VELRI_INVALID_ID},
+            .outputs = {vo},
+            .attr.gated_mlp = {.desc = velri_desc_f32(), .act_kind = VELRI_ACT_SILU},
+        };
+        CHECK_OK(velri_graph_add_region(g, &r_outer), "add strictly enclosing outer [0..3]");
+        CHECK(velri_graph_region_count(g) == 3U, "3 nested regions stored in preorder");
+        velri_graph_destroy(g);
+    }
+
+    /* 3. Hierarchical lowering: outer collapse -> inner descent -> T0 pure-MatOps parity. */
+    {
+        const size_t T = 2U, K = 8U, FF = 12U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "p2 hier g");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, p2_dev, p2_dev, &b), "p2 hier b");
+        const size_t dx[2] = {T, K}, dw[2] = {FF, K}, dy[2] = {T, FF};
+        velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, dx);
+        velri_tensor wg = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 2U, dw);
+        velri_tensor wu = velri_b_weight(b, 2U, VELRI_DTYPE_F32, 2U, dw);
+        const velri_linear_proj_arg gp = {.w = wg, .bias_or_none = VELRI_TENSOR_NONE,
+                                          .w_scale_or_none = VELRI_TENSOR_NONE};
+        const velri_linear_proj_arg up = {.w = wu, .bias_or_none = VELRI_TENSOR_NONE,
+                                          .w_scale_or_none = VELRI_TENSOR_NONE};
+        const velri_gated_mlp_params mp = {.act_kind = VELRI_ACT_SILU, .clamp_limit = 0.0f,
+                                           .quantize_out = false};
+        velri_tensor yt = velri_region_gated_mlp(b, x, VELRI_TENSOR_NONE, &gp, &up, &mp,
+                                                 nullptr, nullptr);
+        velri_tensor out = velri_b_output(b, VELRI_DTYPE_F32, 2U, dy);
+        velri_op_desc cp = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                            .inputs = {yt.view_id}, .outputs = {out.view_id},
+                            .attr.axpby = {.alpha = 1.0f, .beta = 0.0f}};
+        CHECK_OK(velri_graph_add_op(g, &cp, p2_dev, nullptr), "hier cp");
+        CHECK_OK(velri_b_status(b), "hier b status");
+        CHECK(velri_graph_region_count(g) == 3U, "gated_mlp emits outer + 2 inner regions");
+        velri_b_destroy(b);
+
+        float hx[2 * 8], hwg[12 * 8], hwu[12 * 8];
+        uint64_t rng = 0x51A2B3C4D5E6ULL;
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hx, T * K, &rng, 1.0f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hwg, FF * K, &rng, 0.5f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hwu, FF * K, &rng, 0.5f);
+
+        const uint32_t masks[3] = {
+            velri_region_bit(VELRI_REGION_GATED_MLP) | velri_region_bit(VELRI_REGION_MULTI_LINEAR) |
+                velri_region_bit(VELRI_REGION_GATED_ACT),
+            velri_region_bit(VELRI_REGION_MULTI_LINEAR) | velri_region_bit(VELRI_REGION_GATED_ACT),
+            0U,
+        };
+        const uint32_t exp_reg_steps[3] = {1U, 2U, 0U};
+        float outs[3][2 * 12];
+        size_t scratch_unpacked[3] = {0U, 0U, 0U};
+
+        for (int m = 0; m < 3; ++m) {
+            memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+            g_p2_ctrl.accept_region_mask = masks[m];
+
+            velri_plan *dry_plan = nullptr, *plan = nullptr;
+            CHECK_OK(velri_plan_prepare_ex(p2_ctx, g, nullptr, VELRI_PLAN_DRY_RUN, &dry_plan),
+                     "hier dry");
+            CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &plan), "hier real");
+            CHECK(velri_plan_region_step_count(dry_plan) == exp_reg_steps[m],
+                  "hier dry-run region step count matches");
+            CHECK(velri_plan_region_step_count(plan) == exp_reg_steps[m],
+                  "hier real region step count matches");
+            velri_memory_report rep;
+            CHECK_OK(velri_plan_memory_report(plan, &rep), "hier mem report");
+            scratch_unpacked[m] = rep.devices[p2_dev].scratch_unpacked_bytes;
+            velri_plan_destroy(dry_plan);
+
+            CHECK_OK(velri_plan_bind_weight_host(plan, wg.storage_id, hwg, sizeof(hwg)), "bind wg");
+            CHECK_OK(velri_plan_bind_weight_host(plan, wu.storage_id, hwu, sizeof(hwu)), "bind wu");
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "hier slot");
+            memset(outs[m], 0, sizeof(outs[m]));
+            CHECK_OK(velri_slot_bind_host(slot, x.storage_id, hx, sizeof(hx)), "bind x");
+            CHECK_OK(velri_slot_bind_host(slot, out.storage_id, outs[m], sizeof(outs[m])), "bind o");
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "hier run");
+
+            CHECK(g_p2_ctrl.num_region_submits == exp_reg_steps[m],
+                  "actual submitted region count matches lowering");
+            if (m == 0) {
+                CHECK(g_p2_ctrl.saw_region_kinds[0] == VELRI_REGION_GATED_MLP,
+                      "outer GATED_MLP collapsed to 1 step");
+            } else if (m == 1) {
+                CHECK(g_p2_ctrl.saw_region_kinds[0] == VELRI_REGION_MULTI_LINEAR &&
+                          g_p2_ctrl.saw_region_kinds[1] == VELRI_REGION_GATED_ACT,
+                      "declining outer descended to inner MULTI_LINEAR + GATED_ACT");
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+        }
+        CHECK(scratch_unpacked[0] + T * FF * sizeof(float) <= scratch_unpacked[2],
+              "outer GATED_MLP collapse eliminates internal up scratch");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, outs[0], outs[2], T, FF, FF) < 1e-5,
+              "outer GATED_MLP matches T0 pure MatOps");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, outs[1], outs[2], T, FF, FF) < 1e-5,
+              "inner MULTI_LINEAR+GATED_ACT descent matches T0 pure MatOps");
+        velri_graph_destroy(g);
+    }
+
+    /* 3b. Collapsed region undeclared-scratch leak rejection. */
+    {
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "p2 leak g");
+        velri_storage_id sx = add_f32_storage(g, VELRI_STORAGE_INPUT, 8U, p2_dev);
+        velri_storage_id swg = add_f32_storage(g, VELRI_STORAGE_WEIGHT, 4U * 8U, p2_dev);
+        velri_storage_id swu = add_f32_storage(g, VELRI_STORAGE_WEIGHT, 4U * 8U, p2_dev);
+        velri_storage_id sg = add_f32_storage(g, VELRI_STORAGE_SCRATCH, 4U, p2_dev);
+        velri_storage_id su = add_f32_storage(g, VELRI_STORAGE_SCRATCH, 4U, p2_dev);
+        velri_storage_id so = add_f32_storage(g, VELRI_STORAGE_OUTPUT, 4U, p2_dev);
+        velri_storage_id sleak = add_f32_storage(g, VELRI_STORAGE_OUTPUT, 4U, p2_dev);
+        velri_view_id vx = add_2d_view(g, sx, 1U, 8U);
+        velri_view_id vwg = add_2d_view(g, swg, 4U, 8U);
+        velri_view_id vwu = add_2d_view(g, swu, 4U, 8U);
+        velri_view_id vg = add_2d_view(g, sg, 1U, 4U);
+        velri_view_id vu = add_2d_view(g, su, 1U, 4U);
+        velri_view_id vo = add_2d_view(g, so, 1U, 4U);
+        velri_view_id vleak = add_2d_view(g, sleak, 1U, 4U);
+
+        velri_op_desc o0 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vwg}, .outputs = {vg},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o1 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vwu}, .outputs = {vu},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o2 = {.kind = VELRI_OP_ACTIVATION, .num_inputs = 1U, .num_outputs = 1U,
+                            .inputs = {vg}, .outputs = {vg},
+                            .attr.activation = {.kind = VELRI_ACT_SILU}};
+        velri_op_desc o3 = {.kind = VELRI_OP_VEC_MUL, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vg, vu}, .outputs = {vo}};
+        /* External node illegally reading undeclared internal SCRATCH `su` of collapsed region. */
+        velri_op_desc o4 = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                            .inputs = {vu}, .outputs = {vleak}, .attr.axpby = {.alpha = 1.0f}};
+        velri_node_id n0 = 0U, n3 = 0U;
+        CHECK_OK(velri_graph_add_op(g, &o0, p2_dev, &n0), "leak n0");
+        CHECK_OK(velri_graph_add_op(g, &o1, p2_dev, nullptr), "leak n1");
+        CHECK_OK(velri_graph_add_op(g, &o2, p2_dev, nullptr), "leak n2");
+        CHECK_OK(velri_graph_add_op(g, &o3, p2_dev, &n3), "leak n3");
+        CHECK_OK(velri_graph_add_op(g, &o4, p2_dev, nullptr), "leak n4");
+
+        velri_graph_region r_gm = {
+            .kind = VELRI_REGION_GATED_MLP, .first_node = n0, .last_node = n3,
+            .num_inputs = 8U, .num_outputs = 1U,
+            .inputs = {vx, VELRI_INVALID_ID, vwg, VELRI_INVALID_ID, VELRI_INVALID_ID,
+                       vwu, VELRI_INVALID_ID, VELRI_INVALID_ID},
+            .outputs = {vo},
+            .attr.gated_mlp = {.desc = velri_desc_f32(), .act_kind = VELRI_ACT_SILU},
+        };
+        CHECK_OK(velri_graph_add_region(g, &r_gm), "leak add GATED_MLP");
+
+        memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+        g_p2_ctrl.accept_region_mask = velri_region_bit(VELRI_REGION_GATED_MLP);
+        velri_plan *bad_plan = nullptr;
+        CHECK(velri_plan_prepare(p2_ctx, g, nullptr, &bad_plan) == VELRI_ERR_INVALID && !bad_plan,
+              "collapsed region undeclared-scratch leak must be rejected");
+        CHECK(velri_plan_prepare_ex(p2_ctx, g, nullptr, VELRI_PLAN_DRY_RUN, &bad_plan) ==
+                      VELRI_ERR_INVALID &&
+                  !bad_plan,
+              "collapsed region undeclared-scratch leak rejected in DRY_RUN");
+
+        /* Without collapse, internal node n1 survives and writes `su`, so prepare succeeds. */
+        g_p2_ctrl.accept_region_mask = 0U;
+        velri_plan *ok_plan = nullptr;
+        CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &ok_plan),
+                 "uncollapsed graph reading su prepares cleanly");
+        velri_plan_destroy(ok_plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 3c. Partial-subrange inner child fallback: outer [0..4] declines, inner [2..3] accepts,
+     *     nodes 0, 1, 4 remain individual MatOps. */
+    {
+        const size_t T = 2U, K = 8U, NH = 2U, NKVH = 1U, HD = 4U, MAX_POS = 8U;
+        const size_t QD = NH * HD, KVD = NKVH * HD;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "p2 partial g");
+        velri_storage_id sx = add_f32_storage(g, VELRI_STORAGE_INPUT, T * K, p2_dev);
+        velri_storage_id swq = add_f32_storage(g, VELRI_STORAGE_WEIGHT, QD * K, p2_dev);
+        velri_storage_id swk = add_f32_storage(g, VELRI_STORAGE_WEIGHT, KVD * K, p2_dev);
+        velri_storage_id swv = add_f32_storage(g, VELRI_STORAGE_WEIGHT, KVD * K, p2_dev);
+        velri_storage_id scos = add_f32_storage(g, VELRI_STORAGE_WEIGHT, MAX_POS * (HD / 2U), p2_dev);
+        velri_storage_id ssin = add_f32_storage(g, VELRI_STORAGE_WEIGHT, MAX_POS * (HD / 2U), p2_dev);
+        velri_storage_id soq = add_f32_storage(g, VELRI_STORAGE_OUTPUT, T * QD, p2_dev);
+        velri_storage_id sok = add_f32_storage(g, VELRI_STORAGE_OUTPUT, T * KVD, p2_dev);
+        velri_storage_id sov = add_f32_storage(g, VELRI_STORAGE_OUTPUT, T * KVD, p2_dev);
+
+        velri_view_id vx = add_2d_view(g, sx, T, K);
+        velri_view_id vwq = add_2d_view(g, swq, QD, K);
+        velri_view_id vwk = add_2d_view(g, swk, KVD, K);
+        velri_view_id vwv = add_2d_view(g, swv, KVD, K);
+        velri_view_id vcos = add_2d_view(g, scos, MAX_POS, HD / 2U);
+        velri_view_id vsin = add_2d_view(g, ssin, MAX_POS, HD / 2U);
+        velri_view_id voq2 = add_2d_view(g, soq, T, QD);
+        velri_view_id vok2 = add_2d_view(g, sok, T, KVD);
+        velri_view_id vov2 = add_2d_view(g, sov, T, KVD);
+        velri_tensor_view tv_q3 = make_test_view_3d(soq, VELRI_DTYPE_F32, T, NH, HD);
+        velri_tensor_view tv_k3 = make_test_view_3d(sok, VELRI_DTYPE_F32, T, NKVH, HD);
+        velri_view_id voq3 = 0U, vok3 = 0U;
+        CHECK_OK(velri_graph_add_view(g, &tv_q3, &voq3), "partial voq3");
+        CHECK_OK(velri_graph_add_view(g, &tv_k3, &vok3), "partial vok3");
+
+        velri_op_desc o0 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vwq}, .outputs = {voq2},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o1 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vwk}, .outputs = {vok2},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_op_desc o2 = {.kind = VELRI_OP_ROPE, .num_inputs = 3U, .num_outputs = 1U,
+                            .inputs = {voq3, vcos, vsin}, .outputs = {voq3},
+                            .attr.rope = {.rotary_dim = HD, .pos_offset = 1U,
+                                          .mode = VELRI_ROPE_HALF}};
+        velri_op_desc o3 = {.kind = VELRI_OP_ROPE, .num_inputs = 3U, .num_outputs = 1U,
+                            .inputs = {vok3, vcos, vsin}, .outputs = {vok3},
+                            .attr.rope = {.rotary_dim = HD, .pos_offset = 1U,
+                                          .mode = VELRI_ROPE_HALF}};
+        velri_op_desc o4 = {.kind = VELRI_OP_LINEAR, .num_inputs = 2U, .num_outputs = 1U,
+                            .inputs = {vx, vwv}, .outputs = {vov2},
+                            .attr.linear.desc = velri_desc_f32()};
+        velri_node_id n0 = 0U, n2 = 0U, n3 = 0U, n4 = 0U;
+        CHECK_OK(velri_graph_add_op(g, &o0, p2_dev, &n0), "partial n0");
+        CHECK_OK(velri_graph_add_op(g, &o1, p2_dev, nullptr), "partial n1");
+        CHECK_OK(velri_graph_add_op(g, &o2, p2_dev, &n2), "partial n2");
+        CHECK_OK(velri_graph_add_op(g, &o3, p2_dev, &n3), "partial n3");
+        CHECK_OK(velri_graph_add_op(g, &o4, p2_dev, &n4), "partial n4");
+
+        velri_graph_region r_inner = {
+            .kind = VELRI_REGION_ROPE_QK, .first_node = n2, .last_node = n3,
+            .num_inputs = 4U, .num_outputs = 2U,
+            .inputs = {voq3, vok3, vcos, vsin}, .outputs = {voq3, vok3},
+            .attr.rope_qk = {.rotary_dim = HD, .pos_offset = 1U, .mode = VELRI_ROPE_HALF},
+        };
+        velri_graph_region r_outer = {
+            .kind = VELRI_REGION_QKV_PROJ, .first_node = n0, .last_node = n4,
+            .num_inputs = 13U, .num_outputs = 3U,
+            .inputs = {vx, VELRI_INVALID_ID, vwq, VELRI_INVALID_ID, VELRI_INVALID_ID,
+                       vwk, VELRI_INVALID_ID, VELRI_INVALID_ID,
+                       vwv, VELRI_INVALID_ID, VELRI_INVALID_ID, vcos, vsin},
+            .outputs = {voq2, vok2, vov2},
+            .attr.qkv_proj = {.desc = velri_desc_f32(), .n_heads = (uint32_t)NH,
+                              .n_kv_heads = (uint32_t)NKVH, .head_dim = (uint32_t)HD,
+                              .rotary_dim = HD, .pos_offset = 1U, .rope_mode = VELRI_ROPE_HALF,
+                              .has_rope = true},
+        };
+        CHECK_OK(velri_graph_add_region(g, &r_inner), "partial add inner [2..3]");
+        CHECK_OK(velri_graph_add_region(g, &r_outer), "partial add outer [0..4]");
+
+        float hx[2 * 8], hwq[8 * 8], hwk[4 * 8], hwv[4 * 8], hcos[8 * 2], hsin[8 * 2];
+        uint64_t rng = 0x776655443322ULL;
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hx, T * K, &rng, 1.0f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hwq, QD * K, &rng, 0.5f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hwk, KVD * K, &rng, 0.5f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hwv, KVD * K, &rng, 0.5f);
+        for (size_t pos = 0U; pos < MAX_POS; ++pos) {
+            for (size_t d = 0U; d < HD / 2U; ++d) {
+                double ang = (double)pos * (0.25 * (double)(d + 1U));
+                hcos[pos * (HD / 2U) + d] = (float)cos(ang);
+                hsin[pos * (HD / 2U) + d] = (float)sin(ang);
+            }
+        }
+
+        float q_got[2][2 * 8], k_got[2][2 * 4], v_got[2][2 * 4];
+        const uint32_t pmasks[2] = {velri_region_bit(VELRI_REGION_ROPE_QK), 0U};
+        for (int pass = 0; pass < 2; ++pass) {
+            memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+            g_p2_ctrl.accept_region_mask = pmasks[pass];
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &plan), "partial prep");
+            if (pass == 0) {
+                CHECK(velri_plan_region_step_count(plan) == 1U,
+                      "partial fallback collapses only inner ROPE_QK [2..3]");
+                CHECK(velri_plan_launch_step_count(plan) == 4U,
+                      "partial fallback keeps nodes 0, 1, 4 as MatOps + 1 inner region = 4 steps");
+            } else {
+                CHECK(velri_plan_region_step_count(plan) == 0U &&
+                          velri_plan_launch_step_count(plan) == 5U,
+                      "partial T0 baseline runs all 5 MatOps");
+            }
+            CHECK_OK(velri_plan_bind_weight_host(plan, swq, hwq, sizeof(hwq)), "p wq");
+            CHECK_OK(velri_plan_bind_weight_host(plan, swk, hwk, sizeof(hwk)), "p wk");
+            CHECK_OK(velri_plan_bind_weight_host(plan, swv, hwv, sizeof(hwv)), "p wv");
+            CHECK_OK(velri_plan_bind_weight_host(plan, scos, hcos, sizeof(hcos)), "p cos");
+            CHECK_OK(velri_plan_bind_weight_host(plan, ssin, hsin, sizeof(hsin)), "p sin");
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "partial slot");
+            CHECK_OK(velri_slot_bind_host(slot, sx, hx, sizeof(hx)), "p x");
+            CHECK_OK(velri_slot_bind_host(slot, soq, q_got[pass], sizeof(q_got[pass])), "p oq");
+            CHECK_OK(velri_slot_bind_host(slot, sok, k_got[pass], sizeof(k_got[pass])), "p ok");
+            CHECK_OK(velri_slot_bind_host(slot, sov, v_got[pass], sizeof(v_got[pass])), "p ov");
+            CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "partial run");
+            if (pass == 0) {
+                CHECK(g_p2_ctrl.num_region_submits == 1U &&
+                          g_p2_ctrl.saw_region_kinds[0] == VELRI_REGION_ROPE_QK,
+                      "partial fallback submitted only inner ROPE_QK region");
+            }
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+        }
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, q_got[0], q_got[1], T, QD, QD) < 1e-5,
+              "partial fallback Q exact");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, k_got[0], k_got[1], T, KVD, KVD) < 1e-5,
+              "partial fallback K exact");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, v_got[0], v_got[1], T, KVD, KVD) < 1e-5,
+              "partial fallback V exact");
+        velri_graph_destroy(g);
+    }
+
+    /* 4. Region weight packing (`describe_region_weight_pack` + `packed_inputs_mask`). */
+    {
+        const size_t T = 2U, K = 8U, M0 = 6U, M1 = 10U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "p2 pack g");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, p2_dev, p2_dev, &b), "p2 pack b");
+        const size_t dx[2] = {T, K}, dw0[2] = {M0, K}, dw1[2] = {M1, K};
+        const size_t dy0[2] = {T, M0}, dy1[2] = {T, M1};
+        velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, dx);
+        velri_tensor w0 = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 2U, dw0);
+        velri_tensor w1 = velri_b_weight(b, 2U, VELRI_DTYPE_F32, 2U, dw1);
+        const velri_linear_proj_arg projs[2] = {
+            {.w = w0, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+            {.w = w1, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+        };
+        velri_tensor ys[2];
+        CHECK(velri_region_multi_linear(b, x, VELRI_TENSOR_NONE, projs, 2U, ys), "emit ml pack");
+        velri_tensor o0 = velri_b_output(b, VELRI_DTYPE_F32, 2U, dy0);
+        velri_tensor o1 = velri_b_output(b, VELRI_DTYPE_F32, 2U, dy1);
+        velri_op_desc cp0 = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                             .inputs = {ys[0].view_id}, .outputs = {o0.view_id},
+                             .attr.axpby = {.alpha = 1.0f}};
+        velri_op_desc cp1 = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                             .inputs = {ys[1].view_id}, .outputs = {o1.view_id},
+                             .attr.axpby = {.alpha = 1.0f}};
+        CHECK_OK(velri_graph_add_op(g, &cp0, p2_dev, nullptr), "ml cp0");
+        CHECK_OK(velri_graph_add_op(g, &cp1, p2_dev, nullptr), "ml cp1");
+        CHECK_OK(velri_b_status(b), "ml b status");
+        velri_b_destroy(b);
+
+        float hx[2 * 8], hw0[6 * 8], hw1[10 * 8];
+        float y0_pack[2 * 6] = {0}, y1_pack[2 * 10] = {0};
+        float y0_ref[2 * 6] = {0}, y1_ref[2 * 10] = {0};
+        uint64_t rng = 0x998877665544ULL;
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hx, T * K, &rng, 1.0f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hw0, M0 * K, &rng, 0.5f);
+        velri_test_fill_dtype(VELRI_DTYPE_F32, hw1, M1 * K, &rng, 0.5f);
+
+        memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+        g_p2_ctrl.accept_region_mask = velri_region_bit(VELRI_REGION_MULTI_LINEAR);
+        g_p2_ctrl.enable_region_pack = true;
+        velri_plan *plan_p = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(p2_ctx, g, nullptr, VELRI_PLAN_PACK_WEIGHTS, &plan_p),
+                 "prep packed ml");
+        CHECK(velri_plan_region_step_count(plan_p) == 1U, "packed ml collapsed");
+        CHECK(velri_plan_weight_is_packed(plan_p, w0.storage_id) &&
+                  velri_plan_weight_is_packed(plan_p, w1.storage_id),
+              "both MULTI_LINEAR weights marked packed");
+        CHECK_OK(velri_plan_bind_weight_host(plan_p, w0.storage_id, hw0, sizeof(hw0)), "bind w0");
+        CHECK_OK(velri_plan_bind_weight_host(plan_p, w1.storage_id, hw1, sizeof(hw1)), "bind w1");
+        velri_slot *sp = nullptr;
+        CHECK_OK(velri_slot_create(plan_p, &sp), "sp");
+        CHECK_OK(velri_slot_bind_host(sp, x.storage_id, hx, sizeof(hx)), "sp x");
+        CHECK_OK(velri_slot_bind_host(sp, o0.storage_id, y0_pack, sizeof(y0_pack)), "sp o0");
+        CHECK_OK(velri_slot_bind_host(sp, o1.storage_id, y1_pack, sizeof(y1_pack)), "sp o1");
+        CHECK_OK(velri_slot_run(sp, nullptr, nullptr), "run packed ml");
+        const uint32_t exp_mask = (1U << velri_region_proj_w_idx(0U)) |
+                                  (1U << velri_region_proj_w_idx(1U));
+        CHECK(g_p2_ctrl.last_uses_packed && g_p2_ctrl.last_packed_mask == exp_mask,
+              "submit item carries packed_inputs_mask for MULTI_LINEAR weights");
+        velri_slot_destroy(sp);
+        velri_plan_destroy(plan_p);
+
+        /* Compare against pure MatOps reference */
+        memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+        velri_plan *plan_r = nullptr;
+        CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &plan_r), "prep ref ml");
+        CHECK_OK(velri_plan_bind_weight_host(plan_r, w0.storage_id, hw0, sizeof(hw0)), "ref w0");
+        CHECK_OK(velri_plan_bind_weight_host(plan_r, w1.storage_id, hw1, sizeof(hw1)), "ref w1");
+        velri_slot *sr = nullptr;
+        CHECK_OK(velri_slot_create(plan_r, &sr), "sr");
+        CHECK_OK(velri_slot_bind_host(sr, x.storage_id, hx, sizeof(hx)), "sr x");
+        CHECK_OK(velri_slot_bind_host(sr, o0.storage_id, y0_ref, sizeof(y0_ref)), "sr o0");
+        CHECK_OK(velri_slot_bind_host(sr, o1.storage_id, y1_ref, sizeof(y1_ref)), "sr o1");
+        CHECK_OK(velri_slot_run(sr, nullptr, nullptr), "run ref ml");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y0_pack, y0_ref, T, M0, M0) < 1e-5,
+              "packed MULTI_LINEAR proj0 exact");
+        CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y1_pack, y1_ref, T, M1, M1) < 1e-5,
+              "packed MULTI_LINEAR proj1 exact");
+        velri_slot_destroy(sr);
+        velri_plan_destroy(plan_r);
+
+        /* 4b. Mixed packed + raw weights in MULTI_LINEAR + share_weights_from with
+         *     VELRI_PLAN_PACK_WEIGHTS (pack only proj0 w0, leave proj1 w1 raw). */
+        {
+            const size_t T_peer = 1U;
+            velri_graph *g_peer = nullptr;
+            CHECK_OK(velri_graph_create(&g_peer), "p2 mix peer g");
+            velri_builder *bp = nullptr;
+            CHECK_OK(velri_b_create(g_peer, p2_dev, p2_dev, &bp), "p2 mix peer b");
+            const size_t dxp[2] = {T_peer, K}, dy0p[2] = {T_peer, M0}, dy1p[2] = {T_peer, M1};
+            velri_tensor xp = velri_b_input(bp, VELRI_DTYPE_F32, 2U, dxp);
+            velri_tensor w0p = velri_b_weight(bp, 1U, VELRI_DTYPE_F32, 2U, dw0);
+            velri_tensor w1p = velri_b_weight(bp, 2U, VELRI_DTYPE_F32, 2U, dw1);
+            const velri_linear_proj_arg pp[2] = {
+                {.w = w0p, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+                {.w = w1p, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+            };
+            velri_tensor ysp[2];
+            CHECK(velri_region_multi_linear(bp, xp, VELRI_TENSOR_NONE, pp, 2U, ysp), "peer ml");
+            velri_tensor o0p = velri_b_output(bp, VELRI_DTYPE_F32, 2U, dy0p);
+            velri_tensor o1p = velri_b_output(bp, VELRI_DTYPE_F32, 2U, dy1p);
+            velri_op_desc cp0p = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                                  .inputs = {ysp[0].view_id}, .outputs = {o0p.view_id},
+                                  .attr.axpby = {.alpha = 1.0f}};
+            velri_op_desc cp1p = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                                  .inputs = {ysp[1].view_id}, .outputs = {o1p.view_id},
+                                  .attr.axpby = {.alpha = 1.0f}};
+            CHECK_OK(velri_graph_add_op(g_peer, &cp0p, p2_dev, nullptr), "peer cp0");
+            CHECK_OK(velri_graph_add_op(g_peer, &cp1p, p2_dev, nullptr), "peer cp1");
+            CHECK_OK(velri_b_status(bp), "peer b status");
+            velri_b_destroy(bp);
+
+            const uint32_t only_w0_mask = (1U << velri_region_proj_w_idx(0U));
+            memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+            g_p2_ctrl.accept_region_mask = velri_region_bit(VELRI_REGION_MULTI_LINEAR);
+            g_p2_ctrl.enable_region_pack = true;
+            g_p2_ctrl.pack_input_filter_mask = only_w0_mask;
+
+            velri_plan *plan_owner = nullptr, *plan_peer = nullptr;
+            CHECK_OK(velri_plan_prepare_ex(p2_ctx, g, nullptr, VELRI_PLAN_PACK_WEIGHTS, &plan_owner),
+                     "prep mixed owner");
+            CHECK(velri_plan_weight_is_packed(plan_owner, w0.storage_id) &&
+                      !velri_plan_weight_is_packed(plan_owner, w1.storage_id),
+                  "owner MULTI_LINEAR packs w0 and keeps w1 raw");
+
+            velri_plan_options share_opts = {.share_weights_from = plan_owner};
+            CHECK_OK(velri_plan_prepare_ex(p2_ctx, g_peer, &share_opts, VELRI_PLAN_PACK_WEIGHTS,
+                                           &plan_peer),
+                     "prep mixed shared peer");
+            CHECK(velri_plan_weight_is_packed(plan_peer, w0p.storage_id) &&
+                      !velri_plan_weight_is_packed(plan_peer, w1p.storage_id),
+                  "shared peer inherits mixed packed w0 + raw w1");
+
+            CHECK_OK(velri_plan_bind_weight_host(plan_owner, w0.storage_id, hw0, sizeof(hw0)),
+                     "mix bind w0");
+            CHECK_OK(velri_plan_bind_weight_host(plan_owner, w1.storage_id, hw1, sizeof(hw1)),
+                     "mix bind w1");
+
+            float y0_mix[2 * 6] = {0}, y1_mix[2 * 10] = {0};
+            velri_slot *so = nullptr;
+            CHECK_OK(velri_slot_create(plan_owner, &so), "mix so");
+            CHECK_OK(velri_slot_bind_host(so, x.storage_id, hx, sizeof(hx)), "mix so x");
+            CHECK_OK(velri_slot_bind_host(so, o0.storage_id, y0_mix, sizeof(y0_mix)), "mix so o0");
+            CHECK_OK(velri_slot_bind_host(so, o1.storage_id, y1_mix, sizeof(y1_mix)), "mix so o1");
+            CHECK_OK(velri_slot_run(so, nullptr, nullptr), "mix run owner");
+            CHECK(g_p2_ctrl.last_uses_packed && g_p2_ctrl.last_packed_mask == only_w0_mask,
+                  "owner submit carries mixed packed_inputs_mask (w0 only)");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y0_mix, y0_ref, T, M0, M0) < 1e-5 &&
+                      velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y1_mix, y1_ref, T, M1, M1) < 1e-5,
+                  "owner mixed packed+raw MULTI_LINEAR exact");
+
+            float y0_peer[1 * 6] = {0}, y1_peer[1 * 10] = {0};
+            velri_slot *speer = nullptr;
+            CHECK_OK(velri_slot_create(plan_peer, &speer), "mix speer");
+            CHECK_OK(velri_slot_bind_host(speer, xp.storage_id, hx, T_peer * K * sizeof(float)),
+                     "mix peer x");
+            CHECK_OK(velri_slot_bind_host(speer, o0p.storage_id, y0_peer, sizeof(y0_peer)),
+                     "mix peer o0");
+            CHECK_OK(velri_slot_bind_host(speer, o1p.storage_id, y1_peer, sizeof(y1_peer)),
+                     "mix peer o1");
+            g_p2_ctrl.last_packed_mask = 0U;
+            g_p2_ctrl.last_uses_packed = false;
+            CHECK_OK(velri_slot_run(speer, nullptr, nullptr), "mix run peer");
+            CHECK(g_p2_ctrl.last_uses_packed && g_p2_ctrl.last_packed_mask == only_w0_mask,
+                  "shared peer submit carries mixed packed_inputs_mask (w0 only)");
+            CHECK(velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y0_peer, y0_ref, T_peer, M0, M0) <
+                          1e-5 &&
+                      velri_test_max_abs_diff_2d(VELRI_DTYPE_F32, y1_peer, y1_ref, T_peer, M1, M1) <
+                          1e-5,
+                  "shared peer mixed packed+raw MULTI_LINEAR exact");
+
+            velri_slot_destroy(speer);
+            velri_slot_destroy(so);
+            velri_plan_destroy(plan_peer);
+            velri_plan_destroy(plan_owner);
+            velri_graph_destroy(g_peer);
+        }
+        velri_graph_destroy(g);
+    }
+
+    /* 5. Real CPU backend W8A8 MULTI_LINEAR region weight packing (when CPU is built). */
+    if (has_cpu) {
+        const size_t T = 1U, K = 64U, M = 64U;
+        velri_graph *g = nullptr;
+        CHECK_OK(velri_graph_create(&g), "cpu ml pack g");
+        velri_builder *b = nullptr;
+        CHECK_OK(velri_b_create(g, cpu_dev, cpu_dev, &b), "cpu ml pack b");
+        const size_t dx[2] = {T, K}, dxs[1] = {T}, dw[2] = {M, K}, dws[1] = {M}, dy[2] = {T, M};
+        velri_tensor x = velri_b_input(b, VELRI_DTYPE_I8, 2U, dx);
+        velri_tensor xs = velri_b_input(b, VELRI_DTYPE_F32, 1U, dxs);
+        velri_tensor w0 = velri_b_weight(b, 1U, VELRI_DTYPE_I8, 2U, dw);
+        velri_tensor ws0 = velri_b_weight(b, 2U, VELRI_DTYPE_F32, 1U, dws);
+        velri_tensor w1 = velri_b_weight(b, 3U, VELRI_DTYPE_I8, 2U, dw);
+        velri_tensor ws1 = velri_b_weight(b, 4U, VELRI_DTYPE_F32, 1U, dws);
+        const velri_linear_proj_arg projs[2] = {
+            {.w = w0, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = ws0},
+            {.w = w1, .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = ws1},
+        };
+        velri_tensor ys[2];
+        CHECK(velri_region_multi_linear(b, x, xs, projs, 2U, ys), "cpu emit w8a8 ml");
+        velri_tensor o0 = velri_b_output(b, VELRI_DTYPE_F32, 2U, dy);
+        velri_tensor o1 = velri_b_output(b, VELRI_DTYPE_F32, 2U, dy);
+        velri_op_desc cp0 = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                             .inputs = {ys[0].view_id}, .outputs = {o0.view_id},
+                             .attr.axpby = {.alpha = 1.0f}};
+        velri_op_desc cp1 = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                             .inputs = {ys[1].view_id}, .outputs = {o1.view_id},
+                             .attr.axpby = {.alpha = 1.0f}};
+        CHECK_OK(velri_graph_add_op(g, &cp0, cpu_dev, nullptr), "cpu ml cp0");
+        CHECK_OK(velri_graph_add_op(g, &cp1, cpu_dev, nullptr), "cpu ml cp1");
+        CHECK_OK(velri_b_status(b), "cpu ml b status");
+        velri_b_destroy(b);
+
+        velri_plan *plan = nullptr;
+        CHECK_OK(velri_plan_prepare_ex(main_ctx, g, nullptr, VELRI_PLAN_PACK_WEIGHTS, &plan),
+                 "cpu prep packed w8a8 ml");
+        CHECK(velri_plan_region_step_count(plan) == 1U, "cpu W8A8 MULTI_LINEAR collapses");
+        CHECK(velri_plan_weight_is_packed(plan, w0.storage_id) &&
+                  velri_plan_weight_is_packed(plan, w1.storage_id),
+              "cpu W8A8 MULTI_LINEAR weights packed via describe_region_weight_pack");
+
+        int8_t hx[64], hw0[64 * 64], hw1[64 * 64];
+        float hxs = 0.02f, hws0[64], hws1[64], ho0[64] = {0}, ho1[64] = {0};
+        uint64_t rng = 0x13572468ULL;
+        for (size_t i = 0U; i < K; ++i) hx[i] = (int8_t)((int)(rng = rng * 6364136223846793005ULL + 1ULL, (rng >> 33) % 127U) - 63);
+        for (size_t i = 0U; i < M * K; ++i) {
+            hw0[i] = (int8_t)((int)((rng = rng * 6364136223846793005ULL + 1ULL, rng >> 33) % 127U) - 63);
+            hw1[i] = (int8_t)((int)((rng = rng * 6364136223846793005ULL + 1ULL, rng >> 33) % 127U) - 63);
+        }
+        for (size_t i = 0U; i < M; ++i) { hws0[i] = 0.01f * (float)(1U + (i % 7U)); hws1[i] = 0.01f * (float)(1U + (i % 5U)); }
+
+        CHECK_OK(velri_plan_bind_weight_host(plan, w0.storage_id, hw0, sizeof(hw0)), "cpu bind w0");
+        CHECK_OK(velri_plan_bind_weight_host(plan, ws0.storage_id, hws0, sizeof(hws0)), "cpu bind ws0");
+        CHECK_OK(velri_plan_bind_weight_host(plan, w1.storage_id, hw1, sizeof(hw1)), "cpu bind w1");
+        CHECK_OK(velri_plan_bind_weight_host(plan, ws1.storage_id, hws1, sizeof(hws1)), "cpu bind ws1");
+        velri_slot *slot = nullptr;
+        CHECK_OK(velri_slot_create(plan, &slot), "cpu ml slot");
+        CHECK_OK(velri_slot_bind_host(slot, x.storage_id, hx, sizeof(hx)), "cpu bx");
+        CHECK_OK(velri_slot_bind_host(slot, xs.storage_id, &hxs, sizeof(hxs)), "cpu bxs");
+        CHECK_OK(velri_slot_bind_host(slot, o0.storage_id, ho0, sizeof(ho0)), "cpu bo0");
+        CHECK_OK(velri_slot_bind_host(slot, o1.storage_id, ho1, sizeof(ho1)), "cpu bo1");
+        CHECK_OK(velri_slot_run(slot, nullptr, nullptr), "cpu run packed w8a8 ml");
+        for (size_t c = 0U; c < M; ++c) {
+            int32_t d0 = 0, d1 = 0;
+            for (size_t j = 0U; j < K; ++j) {
+                d0 += (int32_t)hx[j] * (int32_t)hw0[c * K + j];
+                d1 += (int32_t)hx[j] * (int32_t)hw1[c * K + j];
+            }
+            float r0 = (float)d0 * hxs * hws0[c];
+            float r1 = (float)d1 * hxs * hws1[c];
+            CHECK(fabsf(ho0[c] - r0) < 1e-4f && fabsf(ho1[c] - r1) < 1e-4f,
+                  "cpu packed W8A8 MULTI_LINEAR exact");
+        }
+        velri_slot_destroy(slot);
+        velri_plan_destroy(plan);
+        velri_graph_destroy(g);
+    }
+
+    /* 6. Runtime pos_offset_override out-of-bounds rejection via dyn_bounds.pos_tbl
+     *    for collapsed ROPE_QK and QKV_PROJ regions (caught before backend submit). */
+    {
+        const size_t T = 2U, NH = 2U, NKVH = 1U, HD = 4U, K = 8U, MAX_POS = 8U;
+        const size_t QD = NH * HD, KVD = NKVH * HD;
+        float hcos[8 * 2] = {0}, hsin[8 * 2] = {0};
+        for (size_t i = 0U; i < MAX_POS * (HD / 2U); ++i) {
+            hcos[i] = 1.0f;
+            hsin[i] = 0.0f;
+        }
+
+        /* 6a. Collapsed ROPE_QK */
+        {
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "oob rqk g");
+            velri_builder *b = nullptr;
+            CHECK_OK(velri_b_create(g, p2_dev, p2_dev, &b), "oob rqk b");
+            const size_t dq[3] = {T, NH, HD}, dk[3] = {T, NKVH, HD}, dt[2] = {MAX_POS, HD / 2U};
+            velri_tensor q = velri_b_state_ex(b, 1U, VELRI_DTYPE_F32, 3U, dq, 0U);
+            velri_tensor k = velri_b_state_ex(b, 2U, VELRI_DTYPE_F32, 3U, dk, 0U);
+            q.is_seq_dynamic = k.is_seq_dynamic = true;
+            velri_tensor ct = velri_b_weight(b, 3U, VELRI_DTYPE_F32, 2U, dt);
+            velri_tensor st = velri_b_weight(b, 4U, VELRI_DTYPE_F32, 2U, dt);
+            velri_rope_qk_params rp = {
+                .rotary_dim = HD, .pos_offset = 0U, .mode = VELRI_ROPE_HALF, .inplace = true};
+            velri_tensor qo = VELRI_TENSOR_NONE, ko = VELRI_TENSOR_NONE;
+            CHECK(velri_region_rope_qk(b, q, k, ct, st, &rp, &qo, &ko), "oob emit rqk");
+            CHECK_OK(velri_b_status(b), "oob rqk b status");
+            velri_b_destroy(b);
+
+            memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+            g_p2_ctrl.accept_region_mask = velri_region_bit(VELRI_REGION_ROPE_QK);
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &plan), "oob rqk prep");
+            CHECK(velri_plan_region_step_count(plan) == 1U, "oob rqk collapsed");
+            CHECK_OK(velri_plan_bind_weight_host(plan, ct.storage_id, hcos, sizeof(hcos)), "rqk c");
+            CHECK_OK(velri_plan_bind_weight_host(plan, st.storage_id, hsin, sizeof(hsin)), "rqk s");
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "oob rqk slot");
+            float hq[2 * 2 * 4] = {0}, hk[2 * 1 * 4] = {0};
+            CHECK_OK(velri_slot_bind_host(slot, q.storage_id, hq, sizeof(hq)), "rqk q");
+            CHECK_OK(velri_slot_bind_host(slot, k.storage_id, hk, sizeof(hk)), "rqk k");
+
+            velri_step_params sp_ok = {
+                .has_pos_offset = true, .pos_offset_override = 6U,
+                .has_seq_len = true, .seq_len_override = 2U};
+            CHECK_OK(velri_slot_run(slot, &sp_ok, nullptr), "rqk pos=6,seq=2 in bounds");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "rqk in-bounds submitted");
+
+            velri_step_params sp_oob1 = {
+                .has_pos_offset = true, .pos_offset_override = 7U,
+                .has_seq_len = true, .seq_len_override = 2U};
+            CHECK(velri_slot_run(slot, &sp_oob1, nullptr) == VELRI_ERR_INVALID,
+                  "collapsed ROPE_QK pos=7,seq=2 > max_pos=8 rejected");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "OOB ROPE_QK rejected before submit");
+
+            velri_step_params sp_oob2 = {
+                .has_pos_offset = true, .pos_offset_override = 8U,
+                .has_seq_len = true, .seq_len_override = 1U};
+            CHECK(velri_slot_run(slot, &sp_oob2, nullptr) == VELRI_ERR_INVALID,
+                  "collapsed ROPE_QK pos=8,seq=1 > max_pos=8 rejected");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "OOB ROPE_QK pos=8 rejected before submit");
+
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+
+        /* 6b. Collapsed QKV_PROJ */
+        {
+            velri_graph *g = nullptr;
+            CHECK_OK(velri_graph_create(&g), "oob qkv g");
+            velri_builder *b = nullptr;
+            CHECK_OK(velri_b_create(g, p2_dev, p2_dev, &b), "oob qkv b");
+            const size_t dx[2] = {T, K}, dwq[2] = {QD, K}, dwkv[2] = {KVD, K};
+            const size_t dt[2] = {MAX_POS, HD / 2U};
+            velri_tensor x = velri_b_input(b, VELRI_DTYPE_F32, 2U, dx);
+            x.is_seq_dynamic = true;
+            velri_linear_proj_arg projs[3] = {
+                {.w = velri_b_weight(b, 1U, VELRI_DTYPE_F32, 2U, dwq),
+                 .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+                {.w = velri_b_weight(b, 2U, VELRI_DTYPE_F32, 2U, dwkv),
+                 .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+                {.w = velri_b_weight(b, 3U, VELRI_DTYPE_F32, 2U, dwkv),
+                 .bias_or_none = VELRI_TENSOR_NONE, .w_scale_or_none = VELRI_TENSOR_NONE},
+            };
+            velri_tensor ct = velri_b_weight(b, 4U, VELRI_DTYPE_F32, 2U, dt);
+            velri_tensor st = velri_b_weight(b, 5U, VELRI_DTYPE_F32, 2U, dt);
+            velri_qkv_proj_params qp = {
+                .n_heads = (uint32_t)NH, .n_kv_heads = (uint32_t)NKVH, .head_dim = (uint32_t)HD,
+                .has_rope = true, .rotary_dim = HD, .pos_offset = 0U,
+                .rope_mode = VELRI_ROPE_HALF};
+            velri_tensor q = VELRI_TENSOR_NONE, k = VELRI_TENSOR_NONE, v = VELRI_TENSOR_NONE;
+            CHECK(velri_region_qkv_proj(b, x, VELRI_TENSOR_NONE, projs, ct, st, &qp, &q, &k, &v),
+                  "oob emit qkv");
+            const size_t doq[2] = {T, QD};
+            velri_tensor oq = velri_b_output(b, VELRI_DTYPE_F32, 2U, doq);
+            velri_op_desc cp = {.kind = VELRI_OP_VEC_AXPBY, .num_inputs = 1U, .num_outputs = 1U,
+                                .inputs = {q.view_id}, .outputs = {oq.view_id},
+                                .dynamic_seq = true, .attr.axpby = {.alpha = 1.0f}};
+            CHECK_OK(velri_graph_add_op(g, &cp, p2_dev, nullptr), "oob qkv cp");
+            CHECK_OK(velri_b_status(b), "oob qkv b status");
+            velri_b_destroy(b);
+
+            memset(&g_p2_ctrl, 0, sizeof(g_p2_ctrl));
+            g_p2_ctrl.accept_region_mask = velri_region_bit(VELRI_REGION_QKV_PROJ);
+            velri_plan *plan = nullptr;
+            CHECK_OK(velri_plan_prepare(p2_ctx, g, nullptr, &plan), "oob qkv prep");
+            CHECK(velri_plan_region_step_count(plan) == 1U, "oob qkv collapsed");
+            float hwq[8 * 8] = {0}, hwk[4 * 8] = {0}, hwv[4 * 8] = {0};
+            CHECK_OK(velri_plan_bind_weight_host(plan, projs[0].w.storage_id, hwq, sizeof(hwq)),
+                     "qkv wq");
+            CHECK_OK(velri_plan_bind_weight_host(plan, projs[1].w.storage_id, hwk, sizeof(hwk)),
+                     "qkv wk");
+            CHECK_OK(velri_plan_bind_weight_host(plan, projs[2].w.storage_id, hwv, sizeof(hwv)),
+                     "qkv wv");
+            CHECK_OK(velri_plan_bind_weight_host(plan, ct.storage_id, hcos, sizeof(hcos)), "qkv c");
+            CHECK_OK(velri_plan_bind_weight_host(plan, st.storage_id, hsin, sizeof(hsin)), "qkv s");
+            velri_slot *slot = nullptr;
+            CHECK_OK(velri_slot_create(plan, &slot), "oob qkv slot");
+            float hx[2 * 8] = {0}, hoq[2 * 8] = {0};
+            CHECK_OK(velri_slot_bind_host(slot, x.storage_id, hx, sizeof(hx)), "qkv x");
+            CHECK_OK(velri_slot_bind_host(slot, oq.storage_id, hoq, sizeof(hoq)), "qkv oq");
+
+            velri_step_params sp_ok = {
+                .has_pos_offset = true, .pos_offset_override = 6U,
+                .has_seq_len = true, .seq_len_override = 2U};
+            CHECK_OK(velri_slot_run(slot, &sp_ok, nullptr), "qkv pos=6,seq=2 in bounds");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "qkv in-bounds submitted");
+
+            velri_step_params sp_oob1 = {
+                .has_pos_offset = true, .pos_offset_override = 7U,
+                .has_seq_len = true, .seq_len_override = 2U};
+            CHECK(velri_slot_run(slot, &sp_oob1, nullptr) == VELRI_ERR_INVALID,
+                  "collapsed QKV_PROJ pos=7,seq=2 > max_pos=8 rejected");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "OOB QKV_PROJ rejected before submit");
+
+            velri_step_params sp_oob2 = {
+                .has_pos_offset = true, .pos_offset_override = 8U,
+                .has_seq_len = true, .seq_len_override = 1U};
+            CHECK(velri_slot_run(slot, &sp_oob2, nullptr) == VELRI_ERR_INVALID,
+                  "collapsed QKV_PROJ pos=8,seq=1 > max_pos=8 rejected");
+            CHECK(g_p2_ctrl.num_region_submits == 1U, "OOB QKV_PROJ pos=8 rejected before submit");
+
+            velri_slot_destroy(slot);
+            velri_plan_destroy(plan);
+            velri_graph_destroy(g);
+        }
+    }
+
+    velri_context_destroy(p2_ctx);
+    printf("  [PASS] Phase-2 hierarchical region nesting, lowering descent, and region weight packing.\n");
 }
 
 int main(void) {
@@ -5796,6 +7092,7 @@ int main(void) {
     }
     test_minimal_matops_all_blocks(ctx, cpu_dev, has_cpu, vk_dev, has_vk);
     test_p1_region_validators_and_emitters(ctx);
+    test_p2_hierarchical_regions_and_packing(ctx, cpu_dev, has_cpu);
     test_core_audit_regressions();
     test_wave3_core_and_slabs();
     test_wave4_slice_transfers();

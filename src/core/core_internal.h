@@ -216,10 +216,12 @@ typedef struct {
                 velri_resolved_region region;
             };
             velri_prepared_op *prepared;
-            uint32_t in_storage_idx[VELRI_OP_MAX_INPUTS];
-            uint32_t out_storage_idx[VELRI_OP_MAX_OUTPUTS];
+            uint32_t in_storage_idx[VELRI_REGION_MAX_INPUTS];
+            uint32_t out_storage_idx[VELRI_REGION_MAX_OUTPUTS];
             velri_launch_batch batch;
             bool uses_packed_weight;
+            uint32_t packed_inputs_mask;
+            uint32_t dead_outputs_mask;
             bool no_barrier_before;
         } op;
         struct {

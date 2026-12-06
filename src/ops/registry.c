@@ -43,9 +43,14 @@ bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
     case VELRI_REGION_SDPA:
         return out_idx == 1U || out_idx == 2U;
     case VELRI_REGION_ADD_RMSNORM:
+    case VELRI_REGION_LINEAR_RESIDUAL:
         return out_idx == 0U;
     case VELRI_REGION_NORM_QUANT:
     case VELRI_REGION_GATED_ACT:
+    case VELRI_REGION_MULTI_LINEAR:
+    case VELRI_REGION_ROPE_QK:
+    case VELRI_REGION_QKV_PROJ:
+    case VELRI_REGION_GATED_MLP:
     default:
         return false;
     }
@@ -895,9 +900,276 @@ static velri_status validate_region_gated_act(const velri_resolved_region *reg) 
     return VELRI_OK;
 }
 
+static bool check_region_1d_param_typed(const velri_resolved_region *reg, uint32_t idx,
+                                        bool required, velri_dtype dtype, size_t len) {
+    if (idx >= reg->num_inputs || !reg->input_present[idx]) {
+        return !required;
+    }
+    const velri_tensor_view *p = &reg->inputs[idx];
+    if (!is_unit_1d(p) || p->dtype != dtype || p->dims[0] != len) {
+        return false;
+    }
+    for (uint32_t o = 0U; o < reg->num_outputs; ++o) {
+        if (velri_tensor_view_overlaps(p, &reg->outputs[o])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_region_rope_tables(const velri_tensor_view *ct, const velri_tensor_view *st,
+                                     size_t rotary_dim, size_t pos_offset, size_t rows,
+                                     size_t head_dim, velri_rope_mode mode,
+                                     const velri_resolved_region *reg, velri_status *out_err) {
+    if (mode != VELRI_ROPE_HALF && mode != VELRI_ROPE_INTERLEAVED) {
+        *out_err = VELRI_ERR_UNSUPPORTED;
+        return false;
+    }
+    if (rotary_dim == 0U || (rotary_dim & 1U) != 0U || rotary_dim > head_dim ||
+        !fits_u32(rotary_dim) || !velri_tensor_view_is_contiguous(ct) ||
+        !velri_tensor_view_is_contiguous(st) || ct->dtype != VELRI_DTYPE_F32 ||
+        st->dtype != VELRI_DTYPE_F32) {
+        *out_err = VELRI_ERR_INVALID;
+        return false;
+    }
+    size_t ct_n = 0U, st_n = 0U;
+    if (velri_tensor_view_num_elements(ct, &ct_n) != VELRI_OK ||
+        velri_tensor_view_num_elements(st, &st_n) != VELRI_OK) {
+        *out_err = VELRI_ERR_OVERFLOW;
+        return false;
+    }
+    size_t end_pos = 0U, need = 0U;
+    if (!fits_u32(pos_offset) || velri_add_overflow_size(pos_offset, rows, &end_pos) ||
+        velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
+        *out_err = VELRI_ERR_OVERFLOW;
+        return false;
+    }
+    if (need > ct_n || need > st_n) {
+        *out_err = VELRI_ERR_INVALID;
+        return false;
+    }
+    for (uint32_t o = 0U; o < reg->num_outputs; ++o) {
+        if (velri_tensor_view_overlaps(ct, &reg->outputs[o]) ||
+            velri_tensor_view_overlaps(st, &reg->outputs[o])) {
+            *out_err = VELRI_ERR_INVALID;
+            return false;
+        }
+    }
+    return true;
+}
+
+static velri_status validate_region_linear_group(const velri_resolved_region *reg,
+                                                 const velri_linear_desc *d, uint32_t num_projs,
+                                                 uint32_t num_y_outputs) {
+    if (velri_linear_classify(d) == VELRI_LIN_UNSUPPORTED) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (!reg->input_present[0] || reg->input_present[1] != d->has_x_scale) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *x = &reg->inputs[0];
+    if (!is_unit_inner_2d(x) || x->dtype != d->x_dtype) {
+        return VELRI_ERR_INVALID;
+    }
+    if (d->has_x_scale &&
+        !check_region_1d_param_typed(reg, 1U, true, VELRI_DTYPE_F32, x->dims[0])) {
+        return VELRI_ERR_INVALID;
+    }
+    for (uint32_t p = 0U; p < num_projs; ++p) {
+        const uint32_t wi = 2U + 3U * p;
+        const uint32_t bi = 3U + 3U * p;
+        const uint32_t wsi = 4U + 3U * p;
+        if (!reg->input_present[wi] || reg->input_present[wsi] != d->has_w_scale) {
+            return VELRI_ERR_INVALID;
+        }
+        const velri_tensor_view *w = &reg->inputs[wi];
+        if (!is_unit_inner_2d(w) || w->dtype != d->w_dtype || w->dims[1] != x->dims[1]) {
+            return VELRI_ERR_INVALID;
+        }
+        if (!check_region_1d_param_typed(reg, bi, false, d->y_dtype, w->dims[0]) ||
+            (d->has_w_scale &&
+             !check_region_1d_param_typed(reg, wsi, true, VELRI_DTYPE_F32, w->dims[0]))) {
+            return VELRI_ERR_INVALID;
+        }
+        if (p < num_y_outputs) {
+            const velri_tensor_view *y = &reg->outputs[p];
+            if (!is_unit_inner_2d(y) || y->dtype != d->y_dtype || y->dims[0] != x->dims[0] ||
+                y->dims[1] != w->dims[0]) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    }
+    for (uint32_t o = 0U; o < num_y_outputs; ++o) {
+        const velri_tensor_view *yo = &reg->outputs[o];
+        if (velri_tensor_view_overlaps(x, yo)) {
+            return VELRI_ERR_INVALID;
+        }
+        for (uint32_t p = 0U; p < num_projs; ++p) {
+            if (velri_tensor_view_overlaps(&reg->inputs[2U + 3U * p], yo)) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+        for (uint32_t o2 = o + 1U; o2 < num_y_outputs; ++o2) {
+            if (velri_tensor_view_overlaps(yo, &reg->outputs[o2])) {
+                return VELRI_ERR_INVALID;
+            }
+        }
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_multi_linear(const velri_resolved_region *reg) {
+    const uint32_t np = reg->raw.attr.multi_linear.num_projs;
+    if ((np != 2U && np != 3U) || reg->num_inputs != 2U + 3U * np || reg->num_outputs != np) {
+        return VELRI_ERR_INVALID;
+    }
+    return validate_region_linear_group(reg, &reg->raw.attr.multi_linear.desc, np, np);
+}
+
+static velri_status validate_region_rope_qk(const velri_resolved_region *reg) {
+    if (reg->num_inputs != 4U || reg->num_outputs != 2U || !reg->input_present[0] ||
+        !reg->input_present[1] || !reg->input_present[2] || !reg->input_present[3]) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *q = &reg->inputs[0];
+    const velri_tensor_view *k = &reg->inputs[1];
+    const velri_tensor_view *ct = &reg->inputs[2];
+    const velri_tensor_view *st = &reg->inputs[3];
+    const velri_tensor_view *qo = &reg->outputs[0];
+    const velri_tensor_view *ko = &reg->outputs[1];
+    if (q->dtype != VELRI_DTYPE_F32 || k->dtype != VELRI_DTYPE_F32 || !check_same_3d(q, qo) ||
+        !check_same_3d(k, ko) || q->dims[0] != k->dims[0] || q->dims[2] != k->dims[2]) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!velri_tensor_view_no_partial_overlap(q, qo) ||
+        !velri_tensor_view_no_partial_overlap(k, ko) || velri_tensor_view_overlaps(q, ko) ||
+        velri_tensor_view_overlaps(k, qo) || velri_tensor_view_overlaps(qo, ko)) {
+        return VELRI_ERR_INVALID;
+    }
+    velri_status err = VELRI_OK;
+    if (!check_region_rope_tables(ct, st, reg->raw.attr.rope_qk.rotary_dim,
+                                  reg->raw.attr.rope_qk.pos_offset, q->dims[0], q->dims[2],
+                                  reg->raw.attr.rope_qk.mode, reg, &err)) {
+        return err;
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_qkv_proj(const velri_resolved_region *reg) {
+    const uint32_t nh = reg->raw.attr.qkv_proj.n_heads;
+    const uint32_t nkvh = reg->raw.attr.qkv_proj.n_kv_heads;
+    const uint32_t hd = reg->raw.attr.qkv_proj.head_dim;
+    const bool has_rope = reg->raw.attr.qkv_proj.has_rope;
+    if (nh == 0U || nkvh == 0U || hd == 0U || (nh % nkvh) != 0U ||
+        reg->num_inputs != (has_rope ? 13U : 11U) || reg->num_outputs != 3U) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t q_dim = 0U, kv_dim = 0U;
+    if (velri_mul_overflow_size((size_t)nh, (size_t)hd, &q_dim) ||
+        velri_mul_overflow_size((size_t)nkvh, (size_t)hd, &kv_dim) || !fits_u32(q_dim) ||
+        !fits_u32(kv_dim)) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    velri_status st =
+        validate_region_linear_group(reg, &reg->raw.attr.qkv_proj.desc, 3U, 3U);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (reg->outputs[0].dims[1] != q_dim || reg->outputs[1].dims[1] != kv_dim ||
+        reg->outputs[2].dims[1] != kv_dim) {
+        return VELRI_ERR_INVALID;
+    }
+    if (has_rope) {
+        if (reg->raw.attr.qkv_proj.desc.y_dtype != VELRI_DTYPE_F32 ||
+            !reg->input_present[11] || !reg->input_present[12]) {
+            return VELRI_ERR_INVALID;
+        }
+        velri_status err = VELRI_OK;
+        if (!check_region_rope_tables(&reg->inputs[11], &reg->inputs[12],
+                                      reg->raw.attr.qkv_proj.rotary_dim,
+                                      reg->raw.attr.qkv_proj.pos_offset, reg->inputs[0].dims[0],
+                                      hd, reg->raw.attr.qkv_proj.rope_mode, reg, &err)) {
+            return err;
+        }
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_gated_mlp(const velri_resolved_region *reg) {
+    const velri_act_kind ak = reg->raw.attr.gated_mlp.act_kind;
+    const float lim = reg->raw.attr.gated_mlp.clamp_limit;
+    const bool quant = reg->raw.attr.gated_mlp.quantize_out;
+    if (ak != VELRI_ACT_SILU && ak != VELRI_ACT_GELU_TANH && ak != VELRI_ACT_RELU2 &&
+        ak != VELRI_ACT_IDENTITY && ak != VELRI_ACT_GELU_EXACT && ak != VELRI_ACT_RELU) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (!isfinite(lim) || lim < 0.0f ||
+        reg->raw.attr.gated_mlp.desc.y_dtype != VELRI_DTYPE_F32 || reg->num_inputs != 8U ||
+        reg->num_outputs != (quant ? 3U : 1U)) {
+        return VELRI_ERR_INVALID;
+    }
+    velri_status st =
+        validate_region_linear_group(reg, &reg->raw.attr.gated_mlp.desc, 2U, 1U);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    if (reg->inputs[2].dims[0] != reg->inputs[5].dims[0]) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t no = 0U;
+    st = check_elemwise_f32_view(&reg->outputs[0], &no);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    (void)no;
+    if (quant &&
+        !check_region_quant_outputs(&reg->outputs[0], &reg->outputs[1], &reg->outputs[2], reg,
+                                    1U)) {
+        return VELRI_ERR_INVALID;
+    }
+    return VELRI_OK;
+}
+
+static velri_status validate_region_linear_residual(const velri_resolved_region *reg) {
+    const velri_linear_desc *d = &reg->raw.attr.linear_residual.desc;
+    if (velri_linear_classify(d) == VELRI_LIN_UNSUPPORTED) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    if (d->y_dtype != VELRI_DTYPE_F32 || reg->num_inputs != 6U || reg->num_outputs != 1U ||
+        !reg->input_present[0] || !reg->input_present[1] || !reg->input_present[5] ||
+        reg->input_present[3] != d->has_x_scale || reg->input_present[4] != d->has_w_scale) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *x = &reg->inputs[0];
+    const velri_tensor_view *w = &reg->inputs[1];
+    const velri_tensor_view *res = &reg->inputs[5];
+    const velri_tensor_view *out = &reg->outputs[0];
+    size_t n_res = 0U;
+    velri_status st = check_elemwise_f32_view(res, &n_res);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    (void)n_res;
+    if (!is_unit_inner_2d(x) || !is_unit_inner_2d(w) || !is_unit_inner_2d(res) ||
+        x->dtype != d->x_dtype || w->dtype != d->w_dtype || res->dtype != VELRI_DTYPE_F32 ||
+        x->dims[1] != w->dims[1] || x->dims[0] != res->dims[0] || w->dims[0] != res->dims[1] ||
+        !velri_tensor_view_identical_layout(res, out)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!check_region_1d_param_typed(reg, 2U, false, VELRI_DTYPE_F32, w->dims[0]) ||
+        (d->has_x_scale &&
+         !check_region_1d_param_typed(reg, 3U, true, VELRI_DTYPE_F32, x->dims[0])) ||
+        (d->has_w_scale &&
+         !check_region_1d_param_typed(reg, 4U, true, VELRI_DTYPE_F32, w->dims[0])) ||
+        velri_tensor_view_overlaps(x, out) || velri_tensor_view_overlaps(w, out)) {
+        return VELRI_ERR_INVALID;
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_region_validate(const velri_resolved_region *reg) {
-    if (!reg || reg->num_inputs > VELRI_OP_MAX_INPUTS || reg->num_outputs == 0U ||
-        reg->num_outputs > VELRI_OP_MAX_OUTPUTS) {
+    if (!reg || reg->num_inputs > VELRI_REGION_MAX_INPUTS || reg->num_outputs == 0U ||
+        reg->num_outputs > VELRI_REGION_MAX_OUTPUTS) {
         return VELRI_ERR_INVALID;
     }
     switch (reg->kind) {
@@ -909,6 +1181,16 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         return validate_region_norm_quant(reg);
     case VELRI_REGION_GATED_ACT:
         return validate_region_gated_act(reg);
+    case VELRI_REGION_MULTI_LINEAR:
+        return validate_region_multi_linear(reg);
+    case VELRI_REGION_ROPE_QK:
+        return validate_region_rope_qk(reg);
+    case VELRI_REGION_QKV_PROJ:
+        return validate_region_qkv_proj(reg);
+    case VELRI_REGION_GATED_MLP:
+        return validate_region_gated_mlp(reg);
+    case VELRI_REGION_LINEAR_RESIDUAL:
+        return validate_region_linear_residual(reg);
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

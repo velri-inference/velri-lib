@@ -6,15 +6,13 @@
 #include <string.h>
 
 /*
- * CPU Backend Region Lowering and Multi-Projection Batch Fusion:
- *   - Semantic Regions:
- *       - VELRI_REGION_SDPA (F32 & F16 KV) -> tiled Flash SDPA & FlashDecoding Split-KV
- *       - VELRI_REGION_ADD_RMSNORM (+ optional quant) -> fused_add_rmsnorm / add_rms_quant
- *       - VELRI_REGION_NORM_QUANT (RMSNorm | LayerNorm) -> rms_quant / layernorm_quant
- *       - VELRI_REGION_GATED_ACT (SiLU | GeLU-Tanh, + optional clamp & quant) ->
- *         gated_silu / gated_gelu / gated_silu_quant / gated_gelu_quant
- *   - Batch Fusion:
- *       - Multi-projection W8A8 Linear (Q+K+V, Gate+Up) -> single parallel panel dispatch
+ * CPU Backend Semantic Region Lowering:
+ *   - VELRI_REGION_SDPA (F32 & F16 KV) -> tiled Flash SDPA & FlashDecoding Split-KV
+ *   - VELRI_REGION_ADD_RMSNORM (+ optional quant) -> fused_add_rmsnorm / add_rms_quant
+ *   - VELRI_REGION_NORM_QUANT (RMSNorm | LayerNorm) -> rms_quant / layernorm_quant
+ *   - VELRI_REGION_GATED_ACT (SiLU | GeLU-Tanh, + optional clamp & quant) ->
+ *     gated_silu / gated_gelu / gated_silu_quant / gated_gelu_quant
+ *   - VELRI_REGION_MULTI_LINEAR (W8A8) -> single parallel panel dispatch (Q+K+V, Gate+Up)
  */
 
 static void cpu_build_dct_table(uint32_t q, float *dct_tbl_buf) {
@@ -53,6 +51,11 @@ velri_status velri_cpu_query_region(const velri_backend_device *dev,
         return (ak == VELRI_ACT_SILU || ak == VELRI_ACT_GELU_TANH) ? VELRI_OK
                                                                    : VELRI_ERR_UNSUPPORTED;
     }
+    case VELRI_REGION_MULTI_LINEAR:
+        return (dev->w8a8 != nullptr &&
+                velri_linear_classify(&region->raw.attr.multi_linear.desc) == VELRI_LIN_W8A8_F32)
+                   ? VELRI_OK
+                   : VELRI_ERR_UNSUPPORTED;
     default:
         return VELRI_ERR_UNSUPPORTED;
     }
@@ -153,156 +156,4 @@ void velri_cpu_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op 
         velri_os_aligned_free(prepared->u.fwht_dct.dct_table);
     }
     free(prepared);
-}
-
-/* Match 2..3 consecutive W8A8 Linear ops sharing activation X (Q+K+V, Gate+Up). */
-static uint32_t try_fuse_multi_w8a8(velri_backend_device *dev, const velri_submit_item *items,
-                                    uint32_t rem, cpu_multi_w8a8_ctx *out) {
-    if (rem < 2U || !dev->pool || dev->workers <= 1U || !dev->w8a8 || !items[0].op ||
-        items[0].region || items[0].op->kind != VELRI_OP_LINEAR ||
-        velri_linear_classify(&items[0].op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32) {
-        return 0U;
-    }
-    const velri_resolved_op *op0 = items[0].op;
-    uint32_t rows = 0U;
-    if (velri_op_active_rows(op0, items[0].params, &rows) != VELRI_OK || rows == 0U) {
-        return 0U;
-    }
-    const void *x_ptr = velri_binding_cptr(&items[0].inputs[0]);
-    const float *xsc_ptr = (op0->num_inputs > 3U && op0->input_present[3])
-                               ? (const float *)velri_binding_cptr(&items[0].inputs[3])
-                               : nullptr;
-    const uint32_t k = (uint32_t)op0->inputs[0].dims[1];
-    const uint32_t xs = (uint32_t)op0->inputs[0].strides[0];
-    const uint32_t nr = (uint32_t)dev->w8a8->nr;
-    if (k == 0U || nr == 0U) {
-        return 0U;
-    }
-
-    cpu_span y_spans[3];
-    cpu_span read_spans[14];
-    size_t n_reads = 0U;
-    read_spans[n_reads++] = cpu_input_span(&items[0], 0U);
-    if (xsc_ptr) {
-        read_spans[n_reads++] = cpu_input_span(&items[0], 3U);
-    }
-
-    cpu_multi_w8a8_ctx mctx;
-    memset(&mctx, 0, sizeof(mctx));
-    mctx.dev = dev;
-    mctx.w8a8 = dev->w8a8;
-    mctx.x = (const int8_t *)x_ptr;
-    mctx.xsc = xsc_ptr;
-    mctx.rows = rows;
-    mctx.k = k;
-    mctx.xs = xs;
-    mctx.packed = items[0].uses_packed_weight;
-
-    const uint32_t max_n = (rem < 3U) ? rem : 3U;
-    for (uint32_t j = 0U; j < max_n; ++j) {
-        const velri_submit_item *it = &items[j];
-        if (!it->op || it->region || it->op->kind != VELRI_OP_LINEAR ||
-            velri_linear_classify(&it->op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32 ||
-            it->uses_packed_weight != mctx.packed) {
-            break;
-        }
-        uint32_t r_j = 0U;
-        if (velri_op_active_rows(it->op, it->params, &r_j) != VELRI_OK || r_j != rows ||
-            (uint32_t)it->op->inputs[0].dims[1] != k ||
-            (uint32_t)it->op->inputs[0].strides[0] != xs ||
-            velri_binding_cptr(&it->inputs[0]) != x_ptr) {
-            break;
-        }
-        const float *xsc_j = (it->op->num_inputs > 3U && it->op->input_present[3])
-                                 ? (const float *)velri_binding_cptr(&it->inputs[3])
-                                 : nullptr;
-        if (xsc_j != xsc_ptr) {
-            break;
-        }
-        velri_weight_packing pack_j = {0};
-        if (mctx.packed && (!velri_cpu_describe_weight_pack(dev, it->op, 1U, &pack_j) ||
-                            !velri_binding_range_valid(&it->inputs[1], pack_j.bytes))) {
-            break;
-        }
-        if (cpu_linear_output_overlaps_input(it, pack_j.bytes)) {
-            break;
-        }
-        cpu_span yj = cpu_output_span(it, 0U);
-        if (!yj.bytes) {
-            break;
-        }
-        bool conflict = false;
-        for (uint32_t p = 0U; p < mctx.n_ops; ++p) {
-            if (cpu_spans_overlap(yj, y_spans[p])) {
-                conflict = true;
-                break;
-            }
-        }
-        if (conflict) {
-            break;
-        }
-        cpu_span wj =
-            mctx.packed
-                ? (cpu_span){(uintptr_t)velri_binding_cptr(&it->inputs[1]), pack_j.bytes}
-                : cpu_input_span(it, 1U);
-        cpu_span new_reads[3];
-        size_t nnr = 0U;
-        new_reads[nnr++] = wj;
-        if (it->op->num_inputs > 2U && it->op->input_present[2]) {
-            new_reads[nnr++] = cpu_input_span(it, 2U);
-        }
-        if (it->op->num_inputs > 4U && it->op->input_present[4]) {
-            new_reads[nnr++] = cpu_input_span(it, 4U);
-        }
-        for (size_t r = 0U; r < n_reads && !conflict; ++r) {
-            if (cpu_spans_overlap(yj, read_spans[r])) {
-                conflict = true;
-            }
-        }
-        for (size_t r = 0U; r < nnr && !conflict; ++r) {
-            for (uint32_t p = 0U; p < mctx.n_ops; ++p) {
-                if (cpu_spans_overlap(y_spans[p], new_reads[r])) {
-                    conflict = true;
-                    break;
-                }
-            }
-        }
-        if (conflict) {
-            break;
-        }
-        y_spans[mctx.n_ops] = yj;
-        for (size_t r = 0U; r < nnr; ++r) {
-            read_spans[n_reads++] = new_reads[r];
-        }
-        const uint32_t mj = (uint32_t)it->op->inputs[1].dims[0];
-        const uint32_t np = (mj + nr - 1U) / nr;
-        mctx.ops[mctx.n_ops].w = (const int8_t *)velri_binding_cptr(&it->inputs[1]);
-        mctx.ops[mctx.n_ops].bias = (it->op->num_inputs > 2U && it->op->input_present[2])
-                                        ? (const float *)velri_binding_cptr(&it->inputs[2])
-                                        : nullptr;
-        mctx.ops[mctx.n_ops].wsc = (it->op->num_inputs > 4U && it->op->input_present[4])
-                                       ? (const float *)velri_binding_cptr(&it->inputs[4])
-                                       : nullptr;
-        mctx.ops[mctx.n_ops].y = (float *)velri_binding_ptr(&it->outputs[0]);
-        mctx.ops[mctx.n_ops].m = mj;
-        mctx.ops[mctx.n_ops].ws = (uint32_t)it->op->inputs[1].strides[0];
-        mctx.ops[mctx.n_ops].ys = (uint32_t)it->op->outputs[0].strides[0];
-        mctx.ops[mctx.n_ops].panel_start = mctx.total_panels;
-        mctx.ops[mctx.n_ops].n_panels = np;
-        mctx.total_panels += np;
-        mctx.n_ops++;
-    }
-
-    if (mctx.n_ops < 2U || mctx.total_panels == 0U ||
-        (rows >= VELRI_CPU_GEMV_ROW_THRESHOLD && (size_t)mctx.total_panels < dev->workers)) {
-        return 0U;
-    }
-    *out = mctx;
-    return mctx.n_ops;
-}
-
-uint32_t velri_cpu_try_fuse_batch(velri_backend_device *dev, const velri_submit_item *items,
-                                  uint32_t rem, cpu_multi_w8a8_ctx *out) {
-    if (rem < 2U) return 0U;
-    return try_fuse_multi_w8a8(dev, items, rem, out);
 }

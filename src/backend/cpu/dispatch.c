@@ -1300,6 +1300,31 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             }
             return VELRI_OK;
         }
+        case VELRI_REGION_MULTI_LINEAR: {
+            if (!dev->w8a8 ||
+                velri_linear_classify(&reg->raw.attr.multi_linear.desc) != VELRI_LIN_W8A8_F32) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
+            uint32_t rows = 0U;
+            velri_status st = velri_region_active_rows(reg, item->params, &rows);
+            if (st != VELRI_OK) return st;
+            const uint32_t np = reg->raw.attr.multi_linear.num_projs;
+            for (uint32_t p = 0U; p < np; ++p) {
+                const uint32_t wi = velri_region_proj_w_idx(p);
+                if ((item->packed_inputs_mask & (1U << wi)) != 0U) {
+                    velri_weight_packing packing = {0};
+                    if (!velri_cpu_describe_region_weight_pack(dev, reg, wi, &packing) ||
+                        !velri_binding_range_valid(&item->inputs[wi], packing.bytes)) {
+                        return VELRI_ERR_INVALID;
+                    }
+                }
+            }
+            if (out) {
+                out->linear_mode = VELRI_LIN_W8A8_F32;
+                out->active_rows = rows;
+            }
+            return VELRI_OK;
+        }
         default:
             return VELRI_ERR_UNSUPPORTED;
         }
@@ -1721,9 +1746,185 @@ static const uint32_t *cpu_w8a8_resolve_corr(velri_backend_device *dev, cpu_corr
     return corr_cache->values;
 }
 
+typedef struct {
+    velri_backend_device *dev;
+    const velri_w8a8_kernel *w8a8;
+    const int8_t *x;
+    const float *xsc;
+    const uint32_t *pre_corr;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t xs;
+    uint32_t n_ops;
+    uint64_t total_panels;
+    struct {
+        const int8_t *w;
+        const float *bias;
+        const float *wsc;
+        float *y;
+        uint32_t m;
+        uint32_t ws;
+        uint32_t ys;
+        uint64_t panel_start;
+        uint64_t n_panels;
+        bool packed;
+    } ops[3];
+} cpu_multi_w8a8_ctx;
+
+static void cpu_multi_w8a8_run_panels(const cpu_multi_w8a8_ctx *c, uint64_t p0, uint64_t p1,
+                                      uint32_t r0, uint32_t r1, void *scratch) {
+    if (p0 >= p1 || r0 >= r1) {
+        return;
+    }
+    const uint64_t nr = (uint64_t)c->w8a8->nr;
+    for (uint32_t o = 0U; o < c->n_ops; ++o) {
+        const uint64_t os = c->ops[o].panel_start;
+        const uint64_t oe = os + c->ops[o].n_panels;
+        const uint64_t lo = (p0 > os) ? p0 : os;
+        const uint64_t hi = (p1 < oe) ? p1 : oe;
+        if (lo >= hi) {
+            continue;
+        }
+        const uint64_t c0_64 = (lo - os) * nr;
+        uint64_t c1_64 = (hi - os) * nr;
+        if (c1_64 > (uint64_t)c->ops[o].m) {
+            c1_64 = (uint64_t)c->ops[o].m;
+        }
+        const uint32_t c0 = (uint32_t)c0_64;
+        const uint32_t c1 = (uint32_t)c1_64;
+        c->w8a8->run(c->x, c->xs, c->ops[o].w, c->ops[o].ws, c->ops[o].packed, c->ops[o].bias,
+                     c->xsc, c->ops[o].wsc, c->ops[o].y, c->ops[o].ys, r0, r1, c0, c1, c->k, false,
+                     c->pre_corr, scratch);
+    }
+}
+
+static void cpu_multi_w8a8_worker(void *vctx, size_t wid, size_t nw) {
+    const cpu_multi_w8a8_ctx *c = (const cpu_multi_w8a8_ctx *)vctx;
+    void *scratch = velri_pool_tls_scratch();
+
+    uint64_t hp0 = 0U, hp1 = 0U, hmid = 0U;
+    uint32_t mid_r0 = 0U, mid_r1 = 0U;
+    if (cpu_w8a8_split_half_panel(c->total_panels, c->rows, c->dev->gemm_mr, wid, nw, &hp0, &hp1,
+                                  &hmid, &mid_r0, &mid_r1)) {
+        cpu_multi_w8a8_run_panels(c, hp0, hp1, 0U, c->rows, scratch);
+        cpu_multi_w8a8_run_panels(c, hmid, hmid + 1ULL, mid_r0, mid_r1, scratch);
+    } else {
+        const uint64_t nw64 = (uint64_t)nw;
+        const uint64_t w64 = (uint64_t)wid;
+        const uint64_t q = c->total_panels / nw64;
+        const uint64_t rem = c->total_panels % nw64;
+        const uint64_t p0 = w64 * q + (w64 < rem ? w64 : rem);
+        const uint64_t p1 = p0 + q + (w64 < rem ? 1ULL : 0ULL);
+        cpu_multi_w8a8_run_panels(c, p0, p1, 0U, c->rows, scratch);
+    }
+}
+
+static void cpu_multi_w8a8_rows_worker(void *vctx, size_t wid, size_t nw) {
+    const cpu_multi_w8a8_ctx *c = (const cpu_multi_w8a8_ctx *)vctx;
+    void *scratch = velri_pool_tls_scratch();
+    uint32_t r0 = 0U, r1 = 0U;
+    cpu_split_1d(c->rows, wid, nw, &r0, &r1);
+    if (r0 < r1) {
+        for (uint32_t o = 0U; o < c->n_ops; ++o) {
+            c->w8a8->run(c->x, c->xs, c->ops[o].w, c->ops[o].ws, c->ops[o].packed, c->ops[o].bias,
+                         c->xsc, c->ops[o].wsc, c->ops[o].y, c->ops[o].ys, r0, r1, 0U, c->ops[o].m,
+                         c->k, false, c->pre_corr, scratch);
+        }
+    }
+}
+
+static void dispatch_multi_linear_region(velri_backend_device *dev, const velri_submit_item *item,
+                                         uint32_t rows, cpu_corr_cache *corr_cache) {
+    const velri_resolved_region *reg = item->region;
+    const uint64_t nr = (uint64_t)dev->w8a8->nr;
+    cpu_multi_w8a8_ctx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.dev = dev;
+    mctx.w8a8 = dev->w8a8;
+    mctx.x = (const int8_t *)velri_binding_cptr(&item->inputs[0]);
+    mctx.xsc = reg->input_present[1] ? (const float *)velri_binding_cptr(&item->inputs[1]) : nullptr;
+    mctx.rows = rows;
+    mctx.k = (uint32_t)reg->inputs[0].dims[1];
+    mctx.xs = (uint32_t)reg->inputs[0].strides[0];
+    mctx.n_ops = reg->raw.attr.multi_linear.num_projs;
+
+    bool overlaps = false;
+    cpu_span y_spans[3];
+    for (uint32_t p = 0U; p < mctx.n_ops; ++p) {
+        const uint32_t wi = velri_region_proj_w_idx(p);
+        const uint32_t bi = velri_region_proj_b_idx(p);
+        const uint32_t wsi = velri_region_proj_ws_idx(p);
+        const uint32_t mp = (uint32_t)reg->inputs[wi].dims[0];
+        const uint64_t np = (nr > 0ULL) ? (((uint64_t)mp + nr - 1ULL) / nr) : 0ULL;
+        mctx.ops[p].w = (const int8_t *)velri_binding_cptr(&item->inputs[wi]);
+        mctx.ops[p].bias = reg->input_present[bi]
+                               ? (const float *)velri_binding_cptr(&item->inputs[bi])
+                               : nullptr;
+        mctx.ops[p].wsc = reg->input_present[wsi]
+                              ? (const float *)velri_binding_cptr(&item->inputs[wsi])
+                              : nullptr;
+        mctx.ops[p].y = (float *)velri_binding_ptr(&item->outputs[p]);
+        mctx.ops[p].m = mp;
+        mctx.ops[p].ws = (uint32_t)reg->inputs[wi].strides[0];
+        mctx.ops[p].ys = (uint32_t)reg->outputs[p].strides[0];
+        mctx.ops[p].panel_start = mctx.total_panels;
+        mctx.ops[p].n_panels = np;
+        mctx.ops[p].packed = (item->packed_inputs_mask & (1U << wi)) != 0U;
+        if (np > UINT64_MAX - mctx.total_panels) {
+            overlaps = true;
+        } else {
+            mctx.total_panels += np;
+        }
+        y_spans[p] = cpu_output_span(item, p);
+        if (!y_spans[p].bytes) overlaps = true;
+    }
+    for (uint32_t p = 0U; p < mctx.n_ops && !overlaps; ++p) {
+        for (uint32_t q = p + 1U; q < mctx.n_ops; ++q) {
+            if (cpu_spans_overlap(y_spans[p], y_spans[q])) overlaps = true;
+        }
+        for (uint32_t i = 0U; i < reg->num_inputs && !overlaps; ++i) {
+            if (!reg->input_present[i]) continue;
+            cpu_span ispan = cpu_input_span(item, i);
+            if ((item->packed_inputs_mask & (1U << i)) != 0U) {
+                velri_weight_packing pk = {0};
+                if (velri_cpu_describe_region_weight_pack(dev, reg, i, &pk)) {
+                    ispan = (cpu_span){(uintptr_t)velri_binding_cptr(&item->inputs[i]), pk.bytes};
+                }
+            }
+            if (cpu_spans_overlap(y_spans[p], ispan)) overlaps = true;
+        }
+    }
+
+    if (overlaps || mctx.total_panels == 0ULL) {
+        for (uint32_t o = 0U; o < mctx.n_ops; ++o) {
+            mctx.w8a8->run(mctx.x, mctx.xs, mctx.ops[o].w, mctx.ops[o].ws, mctx.ops[o].packed,
+                           mctx.ops[o].bias, mctx.xsc, mctx.ops[o].wsc, mctx.ops[o].y,
+                           mctx.ops[o].ys, 0U, mctx.rows, 0U, mctx.ops[o].m, mctx.k, overlaps,
+                           nullptr, nullptr);
+        }
+        return;
+    }
+
+    mctx.pre_corr = cpu_w8a8_resolve_corr(dev, corr_cache, item, mctx.x, mctx.xs, mctx.rows, mctx.k,
+                                          UINT64_C(262144));
+    if (mctx.rows >= VELRI_CPU_GEMV_ROW_THRESHOLD && mctx.total_panels < (uint64_t)dev->workers) {
+        cpu_run_parallel(dev, (size_t)mctx.rows, cpu_multi_w8a8_rows_worker, &mctx);
+    } else {
+        const size_t work =
+            (mctx.total_panels > (uint64_t)dev->workers) ? dev->workers : (size_t)mctx.total_panels;
+        cpu_run_parallel(dev, work, cpu_multi_w8a8_worker, &mctx);
+    }
+}
+
 static velri_status dispatch_prepared_item(velri_backend_device *dev, const velri_submit_item *item,
                                            cpu_dispatch_ctx *ctx, size_t work_units,
                                            cpu_corr_cache *corr_cache) {
+    const velri_resolved_region *reg = item->region;
+    if (reg && reg->kind == VELRI_REGION_MULTI_LINEAR) {
+        dispatch_multi_linear_region(dev, item, ctx->active_rows, corr_cache);
+        return VELRI_OK;
+    }
+
     velri_pool *pool = dev->pool;
     size_t use_nw = (pool && dev->workers > 1U && work_units > 1U)
                         ? ((work_units < dev->workers) ? work_units : dev->workers)
@@ -1738,7 +1939,6 @@ static velri_status dispatch_prepared_item(velri_backend_device *dev, const velr
             UINT64_C(524288));
     }
 
-    const velri_resolved_region *reg = item->region;
     if (reg && reg->kind == VELRI_REGION_SDPA) {
         /* Stage 1: append K/V tokens into cache before any worker reads the cache. */
         const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
@@ -1875,51 +2075,6 @@ velri_status velri_cpu_submit(velri_backend_device *dev, const velri_submit_item
     return st;
 }
 
-/* ---- Multi-Projection W8A8 Batch-Fusion Worker (matched in lowering.c) ---- */
-
-static void cpu_multi_w8a8_run_panels(const cpu_multi_w8a8_ctx *c, uint32_t p0, uint32_t p1,
-                                      uint32_t r0, uint32_t r1, void *scratch) {
-    if (p0 >= p1 || r0 >= r1) {
-        return;
-    }
-    const uint32_t nr = (uint32_t)c->w8a8->nr;
-    for (uint32_t o = 0U; o < c->n_ops; ++o) {
-        const uint32_t os = c->ops[o].panel_start;
-        const uint32_t oe = os + c->ops[o].n_panels;
-        const uint32_t lo = (p0 > os) ? p0 : os;
-        const uint32_t hi = (p1 < oe) ? p1 : oe;
-        if (lo >= hi) {
-            continue;
-        }
-        const uint32_t c0 = (lo - os) * nr;
-        uint32_t c1 = (hi - os) * nr;
-        if (c1 > c->ops[o].m) {
-            c1 = c->ops[o].m;
-        }
-        c->w8a8->run(c->x, c->xs, c->ops[o].w, c->ops[o].ws, c->packed, c->ops[o].bias, c->xsc,
-                     c->ops[o].wsc, c->ops[o].y, c->ops[o].ys, r0, r1, c0, c1, c->k, false,
-                     c->pre_corr, scratch);
-    }
-}
-
-static void cpu_multi_w8a8_worker(void *vctx, size_t wid, size_t nw) {
-    const cpu_multi_w8a8_ctx *c = (const cpu_multi_w8a8_ctx *)vctx;
-    void *scratch = velri_pool_tls_scratch();
-
-    uint64_t hp0 = 0U, hp1 = 0U, hmid = 0U;
-    uint32_t mid_r0 = 0U, mid_r1 = 0U;
-    if (cpu_w8a8_split_half_panel((uint64_t)c->total_panels, c->rows, c->dev->gemm_mr, wid, nw,
-                                  &hp0, &hp1, &hmid, &mid_r0, &mid_r1)) {
-        cpu_multi_w8a8_run_panels(c, (uint32_t)hp0, (uint32_t)hp1, 0U, c->rows, scratch);
-        cpu_multi_w8a8_run_panels(c, (uint32_t)hmid, (uint32_t)(hmid + 1ULL), mid_r0, mid_r1,
-                                  scratch);
-    } else {
-        uint32_t p0 = 0U, p1 = 0U;
-        cpu_split_1d(c->total_panels, wid, nw, &p0, &p1);
-        cpu_multi_w8a8_run_panels(c, p0, p1, 0U, c->rows, scratch);
-    }
-}
-
 static void cpu_invalidate_corr_cache(cpu_corr_cache *corr_cache, const velri_submit_item *items,
                                       uint32_t count) {
     if (!corr_cache || !corr_cache->valid) {
@@ -1947,8 +2102,8 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
         return VELRI_ERR_INVALID;
     }
 
-    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v5),
-     * then assemble full `cpu_dispatch_ctx` at most ONCE lazily for non-fused items. */
+    /* Pre-validate every item cheaply before mutating any state or output (Backend Contract v6),
+     * then assemble full `cpu_dispatch_ctx` lazily per item. */
     for (uint32_t k = 0U; k < count; ++k) {
         if (!validate_submit_item(&items[k])) {
             return VELRI_ERR_INVALID;
@@ -1970,18 +2125,7 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
     velri_pool_batch_begin(dev->pool, &batch_guard);
 
     velri_status final_st = VELRI_OK;
-    for (uint32_t i = 0U; i < count;) {
-        cpu_multi_w8a8_ctx mctx;
-        uint32_t consumed = velri_cpu_try_fuse_batch(dev, items + i, count - i, &mctx);
-        if (consumed > 0U) {
-            mctx.pre_corr = cpu_w8a8_resolve_corr(dev, &corr_cache, &items[i], mctx.x, mctx.xs,
-                                                  mctx.rows, mctx.k, UINT64_C(262144));
-            cpu_run_parallel(dev, (size_t)mctx.total_panels, cpu_multi_w8a8_worker, &mctx);
-            cpu_invalidate_corr_cache(&corr_cache, items + i, consumed);
-            i += consumed;
-            continue;
-        }
-
+    for (uint32_t i = 0U; i < count; ++i) {
         cpu_dispatch_ctx local_ctx;
         size_t local_work = 1U;
         velri_status pst = prepare_dispatch_ctx(dev, &items[i], &local_ctx, &local_work);
@@ -1995,7 +2139,6 @@ velri_status velri_cpu_submit_batch(velri_backend_device *dev, const velri_submi
             break;
         }
         cpu_invalidate_corr_cache(&corr_cache, &items[i], 1U);
-        i += 1U;
     }
 
     velri_pool_batch_end(&batch_guard);

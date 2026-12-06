@@ -902,13 +902,31 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
         }
         if (step->u.op.is_region) {
             const velri_resolved_region *reg = &step->u.op.region;
-            if (velri_region_is_dynamic_seq(reg)) {
-                size_t max_t = reg->inputs[0].dims[0];
-                min_bound(&db->has_dyn_seq, &db->min_dyn_seq_rows, max_t);
+            const bool is_dyn = velri_region_is_dynamic_seq(reg);
+            const size_t srows = reg->inputs[0].dims[0];
+            if (is_dyn) {
+                min_bound(&db->has_dyn_seq, &db->min_dyn_seq_rows, srows);
                 if (reg->kind == VELRI_REGION_SDPA) {
                     size_t max_ctx = velri_region_sdpa_logical_max_ctx(reg);
-                    record_kv_bound(db, true, max_t, max_ctx);
+                    record_kv_bound(db, true, srows, max_ctx);
                 }
+            }
+            if (reg->kind == VELRI_REGION_ROPE_QK ||
+                (reg->kind == VELRI_REGION_QKV_PROJ && reg->raw.attr.qkv_proj.has_rope)) {
+                const uint32_t ci = (reg->kind == VELRI_REGION_ROPE_QK) ? 2U : 11U;
+                const uint32_t si = (reg->kind == VELRI_REGION_ROPE_QK) ? 3U : 12U;
+                const size_t rdim = (reg->kind == VELRI_REGION_ROPE_QK)
+                                        ? reg->raw.attr.rope_qk.rotary_dim
+                                        : reg->raw.attr.qkv_proj.rotary_dim;
+                const size_t poff = (reg->kind == VELRI_REGION_ROPE_QK)
+                                        ? reg->raw.attr.rope_qk.pos_offset
+                                        : reg->raw.attr.qkv_proj.pos_offset;
+                size_t ct_n = 0U, st_n = 0U;
+                (void)velri_tensor_view_num_elements(&reg->inputs[ci], &ct_n);
+                (void)velri_tensor_view_num_elements(&reg->inputs[si], &st_n);
+                size_t half = rdim / 2U;
+                size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
+                record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows, poff);
             }
             continue;
         }

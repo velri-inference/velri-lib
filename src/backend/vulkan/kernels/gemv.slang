@@ -170,11 +170,11 @@ void gemv_2row_impl<Dot : IGemvDot, Ep : IEpilogue>(
             EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
             uint64_t y_row = uint64_t(row) * uint64_t(a.y_stride);
             precise float y0 = Ep::apply(total.x, row, col0, ep);
-            a.y[y_row + col0] = y0;
+            if (a.y != nullptr) a.y[y_row + col0] = y0;
             if (a.residual != nullptr) a.residual[col0] += y0;
             if (has1) {
                 precise float y1 = Ep::apply(total.y, row, col1, ep);
-                a.y[y_row + col1] = y1;
+                if (a.y != nullptr) a.y[y_row + col1] = y1;
                 if (a.residual != nullptr) a.residual[col1] += y1;
             }
         }

@@ -4,7 +4,7 @@
 
 /*
  * Scratch Lifetime Analysis, O(N log N) Liveness-Packed Arena Allocation,
- * Backend-Delegated Pre-Scratch Lifetime Extension, and Post-Packing DAG Hazard Analysis.
+ * Async-Prefetch Lifetime Extension, and Post-Packing DAG Hazard Analysis.
  * Zero hardcoded backend fusion rules live here.
  */
 
@@ -37,59 +37,14 @@ static inline void touch_lifetime(uint32_t idx, uint32_t step, uint32_t *first_u
     if (step > last_use[idx]) last_use[idx] = step;
 }
 
-static velri_status apply_backend_lifetime_extensions(const velri_plan *plan, uint32_t *first_use,
-                                                      uint32_t *last_use) {
-    velri_lifetime_step *lsteps = nullptr;
-    uint32_t lcap = 0U;
-
-    uint32_t s = 0U;
-    while (s < plan->num_steps) {
-        if (plan->steps[s].kind != VELRI_STEP_OP) {
-            s++;
-            continue;
-        }
-        velri_device_id dev = plan->steps[s].u.op.device_id;
-        uint32_t run_end = s + 1U;
-        while (run_end < plan->num_steps && plan->steps[run_end].kind == VELRI_STEP_OP &&
-               plan->steps[run_end].u.op.device_id == dev) {
-            run_end++;
-        }
-        const velri_device_entry *de = &plan->ctx->devices[dev];
-        uint32_t run_len = run_end - s;
-        if (de->vt->plan_extend_lifetimes && run_len > 1U) {
-            void *nb = nullptr;
-            if (!velri_vec_ensure(lsteps, &nb, &lcap, 0U, run_len, sizeof(*lsteps))) {
-                free(lsteps);
-                return VELRI_ERR_NOMEM;
-            }
-            lsteps = (velri_lifetime_step *)nb;
-            for (uint32_t k = 0U; k < run_len; ++k) {
-                const velri_launch_step *st = &plan->steps[s + k];
-                lsteps[k] = (velri_lifetime_step){
-                    .is_region = st->u.op.is_region,
-                    .op = st->u.op.is_region ? nullptr : &st->u.op.resolved,
-                    .region = st->u.op.is_region ? &st->u.op.region : nullptr,
-                    .in_storage_idx = st->u.op.in_storage_idx,
-                    .out_storage_idx = st->u.op.out_storage_idx,
-                };
-            }
-            de->vt->plan_extend_lifetimes(de->dev, lsteps, run_len, s, first_use, last_use);
-        }
-        s = run_end;
-    }
-
-    free(lsteps);
-    return VELRI_OK;
-}
-
-static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_use,
-                                              uint32_t *last_use) {
+static void compute_raw_storage_lifetimes(const velri_plan *plan, uint32_t *first_use,
+                                          uint32_t *last_use) {
     for (uint32_t i = 0U; i < plan->num_storages; ++i) {
         first_use[i] = UINT32_MAX;
         last_use[i] = 0U;
     }
     for (uint32_t s = 0U; s < plan->num_steps; ++s) {
-        velri_launch_step *step = &plan->steps[s];
+        const velri_launch_step *step = &plan->steps[s];
         if (step->kind == VELRI_STEP_OP) {
             const uint32_t n_in = step->u.op.is_region ? step->u.op.region.num_inputs
                                                        : step->u.op.resolved.num_inputs;
@@ -108,6 +63,20 @@ static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_
         } else {
             touch_lifetime(step->u.transfer.src_plan_storage_idx, s, first_use, last_use);
             touch_lifetime(step->u.transfer.dst_plan_storage_idx, s, first_use, last_use);
+            if (step->u.transfer.indices_storage_idx != VELRI_INVALID_ID &&
+                step->u.transfer.indices_storage_idx < plan->num_storages) {
+                touch_lifetime(step->u.transfer.indices_storage_idx, s, first_use, last_use);
+            }
+        }
+    }
+}
+
+static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_use,
+                                              uint32_t *last_use) {
+    compute_raw_storage_lifetimes(plan, first_use, last_use);
+    for (uint32_t s = 0U; s < plan->num_steps; ++s) {
+        velri_launch_step *step = &plan->steps[s];
+        if (step->kind != VELRI_STEP_OP) {
             /* Double-buffered async weight prefetch: extend next weight shadow lifetime back
              * over the preceding compute batch on `dst_device_id` (walking across consecutive
              * async_prefetch transfers for the same batch) so scratch packing assigns disjoint
@@ -141,7 +110,7 @@ static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_
             }
         }
     }
-    return apply_backend_lifetime_extensions(plan, first_use, last_use);
+    return VELRI_OK;
 }
 
 static int cmp_scratch_cand_desc(const void *pa, const void *pb) {
@@ -357,6 +326,23 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
         return VELRI_OK;
     }
 
+    uint32_t *first_use = nullptr;
+    uint32_t *last_use = nullptr;
+    if (plan->num_storages > 0U) {
+        size_t u32_bytes = 0U;
+        if (velri_mul_overflow_size((size_t)plan->num_storages, sizeof(uint32_t), &u32_bytes)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        first_use = (uint32_t *)malloc(u32_bytes);
+        last_use = (uint32_t *)malloc(u32_bytes);
+        if (!first_use || !last_use) {
+            free(first_use);
+            free(last_use);
+            return VELRI_ERR_NOMEM;
+        }
+        compute_raw_storage_lifetimes(plan, first_use, last_use);
+    }
+
     phys_span *reads = nullptr;
     phys_span *writes = nullptr;
     uint32_t r_cnt = 0U, r_cap = 0U;
@@ -384,6 +370,8 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
 
         r_cnt = 0U;
         w_cnt = 0U;
+        uint32_t bstart = s;
+        uint32_t bend = run_end;
         velri_launch_batch *batch = nullptr;
         for (uint32_t idx = s; idx < run_end; ++idx) {
             velri_launch_step *step = &plan->steps[idx];
@@ -399,6 +387,8 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
 
             bool batch_head = (idx == s || !batched);
             if (batch_head) {
+                bstart = idx;
+                bend = idx + batch_len;
                 batch = &step->u.op.batch;
                 batch->count = batch_len;
                 batch->static_t1 = true;
@@ -416,13 +406,26 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
                 batch->static_t1 = false;
             }
 
+            uint32_t dead_mask = 0U;
+            if (first_use && last_use) {
+                for (uint32_t o = 0U; o < n_out && o < 32U; ++o) {
+                    uint32_t sid = step->u.op.out_storage_idx[o];
+                    if (sid < plan->num_storages &&
+                        plan->storages[sid].kind == VELRI_STORAGE_SCRATCH &&
+                        first_use[sid] >= bstart && last_use[sid] < bend) {
+                        dead_mask |= (1U << o);
+                    }
+                }
+            }
+            step->u.op.dead_outputs_mask = dead_mask;
+
             if (!batched) {
                 step->u.op.no_barrier_before = true;
                 continue;
             }
 
-            phys_span op_r[VELRI_OP_MAX_INPUTS];
-            phys_span op_w[VELRI_OP_MAX_OUTPUTS];
+            phys_span op_r[VELRI_REGION_MAX_INPUTS];
+            phys_span op_w[VELRI_REGION_MAX_OUTPUTS];
             uint32_t op_rc = 0U, op_wc = 0U;
             for (uint32_t i = 0U; i < n_in; ++i) {
                 if (!in_p[i]) {
@@ -529,6 +532,8 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
     plan->state_end_step = has_state_write ? (last_state_step + 1U) : plan->num_steps;
 
 done:
+    free(first_use);
+    free(last_use);
     free(reads);
     free(writes);
     return st;

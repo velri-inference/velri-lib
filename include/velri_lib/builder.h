@@ -174,4 +174,70 @@ velri_tensor velri_region_gated_act(velri_builder *b, velri_tensor gate, velri_t
                                     const velri_gated_act_params *params,
                                     velri_tensor *out_q, velri_tensor *out_scale);
 
+typedef struct {
+    velri_tensor w;
+    velri_tensor bias_or_none;
+    velri_tensor w_scale_or_none;
+} velri_linear_proj_arg;
+
+/* Emit 2 or 3 parallel LINEAR projections sharing `x` (and optional `x_scale_or_none`),
+ * wrapped in `VELRI_REGION_MULTI_LINEAR`. Writes outputs into `out_ys[0..num_projs-1]`. */
+bool velri_region_multi_linear(velri_builder *b, velri_tensor x, velri_tensor x_scale_or_none,
+                               const velri_linear_proj_arg *projs, uint32_t num_projs,
+                               velri_tensor *out_ys);
+
+typedef struct {
+    size_t rotary_dim;
+    size_t pos_offset;
+    velri_rope_mode mode;
+    bool inplace; /* Reuse `q`/`k` storages when on compute_dev */
+} velri_rope_qk_params;
+
+/* Emit RoPE(Q) + RoPE(K) sharing `cos_tbl`/`sin_tbl`, wrapped in `VELRI_REGION_ROPE_QK`.
+ * `q` and `k` are 3D `[T, heads, head_dim]` F32 views; writes outputs to `out_q`/`out_k`. */
+bool velri_region_rope_qk(velri_builder *b, velri_tensor q, velri_tensor k,
+                          velri_tensor cos_tbl, velri_tensor sin_tbl,
+                          const velri_rope_qk_params *params, velri_tensor *out_q,
+                          velri_tensor *out_k);
+
+typedef struct {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    bool has_rope;
+    size_t rotary_dim;
+    size_t pos_offset;
+    velri_rope_mode rope_mode;
+} velri_qkv_proj_params;
+
+/* Emit Q/K/V projections (+ optional in-place RoPE on Q and K when `params->has_rope`),
+ * wrapped in `VELRI_REGION_QKV_PROJ`. When `has_rope` is true, also wraps inner
+ * `VELRI_REGION_MULTI_LINEAR` + `VELRI_REGION_ROPE_QK` for hierarchical fallback. */
+bool velri_region_qkv_proj(velri_builder *b, velri_tensor x, velri_tensor x_scale_or_none,
+                           const velri_linear_proj_arg projs[3], velri_tensor cos_or_none,
+                           velri_tensor sin_or_none, const velri_qkv_proj_params *params,
+                           velri_tensor *out_q, velri_tensor *out_k, velri_tensor *out_v);
+
+typedef struct {
+    velri_act_kind act_kind;
+    float clamp_limit;
+    bool quantize_out;
+} velri_gated_mlp_params;
+
+/* Emit Gate + Up projections (inner `VELRI_REGION_MULTI_LINEAR`) + gated activation
+ * (inner `VELRI_REGION_GATED_ACT`), wrapped in outer `VELRI_REGION_GATED_MLP`. */
+velri_tensor velri_region_gated_mlp(velri_builder *b, velri_tensor x,
+                                    velri_tensor x_scale_or_none,
+                                    const velri_linear_proj_arg *gate_proj,
+                                    const velri_linear_proj_arg *up_proj,
+                                    const velri_gated_mlp_params *params,
+                                    velri_tensor *out_q, velri_tensor *out_scale);
+
+/* Emit `tmp = LINEAR(x, w, ...)` + in-place `residual += tmp`, wrapped in
+ * `VELRI_REGION_LINEAR_RESIDUAL`. Updates `residual` in place and returns it. */
+velri_tensor velri_region_linear_residual(velri_builder *b, velri_tensor x,
+                                          velri_tensor x_scale_or_none,
+                                          const velri_linear_proj_arg *proj,
+                                          velri_tensor residual);
+
 #endif /* VELRI_LIB_BUILDER_H */
