@@ -65,13 +65,11 @@ velri_status velri_cpu_zero_mem(velri_backend_device *dev, void *mem_handle, siz
     return VELRI_OK;
 }
 
-bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
-                                    uint32_t input_idx, velri_weight_packing *out) {
-    if (!dev || !dev->w8a8 || op->kind != VELRI_OP_LINEAR || input_idx != 1U ||
-        velri_linear_classify(&op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32) {
+static bool describe_w8a8_view_pack(const velri_backend_device *dev, const velri_tensor_view *w,
+                                    velri_weight_packing *out) {
+    if (!dev || !dev->w8a8 || !w || !out) {
         return false;
     }
-    const velri_tensor_view *w = &op->inputs[input_idx];
     size_t channels_pad = 0U;
     size_t depth_pad = 0U;
     if (w->byte_offset != 0U || w->strides[1] != 1U || w->strides[0] > UINT32_MAX ||
@@ -85,6 +83,26 @@ bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri
     out->depth = (uint32_t)w->dims[1];
     out->stride = (uint32_t)w->strides[0];
     return true;
+}
+
+bool velri_cpu_describe_weight_pack(const velri_backend_device *dev, const velri_resolved_op *op,
+                                    uint32_t input_idx, velri_weight_packing *out) {
+    if (!dev || !dev->w8a8 || !op || op->kind != VELRI_OP_LINEAR || input_idx != 1U ||
+        velri_linear_classify(&op->raw.attr.linear.desc) != VELRI_LIN_W8A8_F32) {
+        return false;
+    }
+    return describe_w8a8_view_pack(dev, &op->inputs[input_idx], out);
+}
+
+bool velri_cpu_describe_region_weight_pack(const velri_backend_device *dev,
+                                           const velri_resolved_region *region, uint32_t input_idx,
+                                           velri_weight_packing *out) {
+    if (!dev || !dev->w8a8 || !region || region->kind != VELRI_REGION_MULTI_LINEAR ||
+        velri_linear_classify(&region->raw.attr.multi_linear.desc) != VELRI_LIN_W8A8_F32 ||
+        !velri_region_is_weight_input(region, input_idx)) {
+        return false;
+    }
+    return describe_w8a8_view_pack(dev, &region->inputs[input_idx], out);
 }
 
 typedef struct {

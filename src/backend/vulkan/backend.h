@@ -735,60 +735,6 @@ uint64_t velri_vk_query_alloc_count(const velri_backend_device *dev);
 void velri_vk_note_host_alloc(void);
 
 /* lowering.c */
-typedef struct {
-    uint64_t address;
-    size_t bytes;
-} vk_device_span;
-
-typedef enum {
-    VK_RMS_ALIGN_ROW4  = 0, /* dim/xs/ys % 4 == 0, x/y/w BDA % 16 == 0 */
-    VK_RMS_ALIGN_DIM16 = 1, /* dim % 16 == 0, x/w BDA % 16 == 0 */
-} vk_rms_align_mode;
-
-typedef struct {
-    uint64_t x, w, y;
-    uint32_t rows, dim, x_stride, y_stride;
-    float eps;
-    bool has_weight, unit_offset;
-    vk_device_span sp_x, sp_w, sp_y;
-} vk_rms_info;
-
-typedef struct {
-    uint64_t x, x_i8, scale_out;
-    uint32_t rows, k, x_stride, xi8_stride;
-    vk_device_span sp_x, sp_xi8, sp_scale;
-} vk_quant_info;
-
-typedef struct {
-    uint64_t x, w, bias, x_scale, w_scale, y;
-    uint32_t rows, m, k, x_stride, w_stride, y_stride, flags;
-    bool has_bias;
-    vk_device_span sp_x, sp_w, sp_bias, sp_xs, sp_ws, sp_y;
-} vk_w8_lin_info;
-
-typedef struct {
-    uint64_t a, b, y;
-    uint32_t count;
-    float alpha, beta;
-    bool has_b;
-    vk_device_span sp_a, sp_b, sp_y;
-} vk_axpby_info;
-
-typedef struct {
-    uint64_t x, y, cos_tbl, sin_tbl;
-    uint32_t rows, n_heads, head_dim, pos_offset, x_stride, y_stride;
-    vk_device_span sp_cos, sp_sin;
-} vk_rope_info;
-
-bool velri_vk_parse_rms_f32(const velri_submit_item *it, vk_rms_align_mode align_mode,
-                            vk_rms_info *out);
-bool velri_vk_parse_quant_row(const velri_submit_item *it, vk_quant_info *out);
-bool velri_vk_parse_w8_linear(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
-                              vk_w8_lin_info *out);
-bool velri_vk_parse_axpby_add_inplace(const velri_submit_item *it, bool allow_commuted,
-                                      vk_axpby_info *out);
-bool velri_vk_parse_half_rope_f32(const velri_submit_item *it, uint32_t min_rows, uint32_t max_rows,
-                                  bool require_inplace, vk_rope_info *out);
 typedef enum {
     VK_SPLITKV_MODE_STD    = 0,
     VK_SPLITKV_MODE_TILE   = 1,
@@ -828,53 +774,93 @@ typedef struct {
     size_t max_bytes;
 } vk_splitkv_policy;
 
-typedef struct {
-    uint64_t in_norm_w, post_norm_w;
-    uint64_t qw, kw, vw, ow;
-    uint64_t q_scale, k_scale, v_scale, o_scale;
-    uint64_t q_bias, k_bias, v_bias, o_bias;
-    uint64_t gate_w, up_w, down_w;
-    uint64_t gate_scale, up_scale, down_scale;
-    uint64_t gate_bias, up_bias, down_bias;
-    uint64_t q_buf, attn_out, mlp_buf;
-    uint64_t k_cache, v_cache;
-    uint64_t cos_tbl, sin_tbl;
-    uint32_t k_head_stride, k_row_stride;
-    uint32_t v_head_stride, v_row_stride;
-    uint32_t sliding_window, causal_flags, layer_flags, max_ctx;
-    float clamp_limit, in_eps, post_eps, attn_scale;
-    vk_splitkv_policy splitkv_pol;
-    uint32_t max_splits;
-} vk_fast_w8_layer_info;
+typedef enum {
+    VK_PM_ACT_EMBED = 0,
+    VK_PM_ACT_QKV,
+    VK_PM_ACT_SDPA,
+    VK_PM_ACT_GEMV_RES,
+    VK_PM_ACT_GATED,
+    VK_PM_ACT_LM_HEAD,
+    VK_PM_ACT_GENERIC
+} vk_premeta_action_kind;
 
 typedef struct {
-    uint64_t token_ids, embed_w, x;
-    uint64_t final_norm_w, lm_head_w, lm_head_scale, lm_head_bias, logits;
-    uint32_t dim, q_dim, kv_dim, ff, vocab_size;
-    uint32_t n_heads, n_kv_heads, head_dim, half_rot_dim;
-    uint32_t embed_dtype, embed_stride, model_flags, lm_head_stride16;
-    float final_eps, embed_scale;
-} vk_fast_w8_model_info;
+    vk_premeta_action_kind kind;
+    uint32_t item_idx;      /* First item index in items[] (used by GENERIC & debug) */
+    uint32_t consumed;      /* Number of items[] represented by this action */
+    union {
+        struct {
+            uint64_t token_ids, embed_w, next_norm_w, x_out;
+            uint32_t dim, vocab_size, embed_stride, embed_dtype, norm_flags;
+            float embed_scale;
+            uint8_t out_slot;
+        } embed;
+        struct {
+            uint64_t x, norm_w, qw, kw, vw;
+            uint64_t q_scale, k_scale, v_scale, q_bias, k_bias, v_bias;
+            uint64_t q_buf, cos_tbl, sin_tbl, k_cache, v_cache;
+            uint32_t dim, n_heads, n_kv_heads, head_dim;
+            uint32_t k_head_stride, k_row_stride, v_head_stride, v_row_stride;
+            uint32_t max_ctx, causal_flags, norm_flags;
+            float eps;
+            uint32_t gx, in_meta_cnt, ep_slab_idx;
+            uint8_t in_slot;
+            bool kv_is_f16;
+        } qkv;
+        struct {
+            uint64_t q_buf, attn_out, k_cache, v_cache;
+            uint32_t n_heads, n_kv_heads, head_dim;
+            uint32_t k_head_stride, k_row_stride, v_head_stride, v_row_stride;
+            uint32_t sliding_window, causal_flags, max_ctx;
+            float attn_scale;
+            vk_splitkv_policy splitkv_pol;
+            uint32_t max_splits, sdpa_idx;
+            uint8_t out_slot;
+            bool kv_is_f16, use_gqa2_4slice;
+        } sdpa;
+        struct {
+            uint64_t x_in, w, w_scale, bias, res, next_norm_w, term_norm_y;
+            uint32_t m, k, gx, in_meta_cnt, next_norm_flags;
+            float term_eps;
+            uint8_t in_slot, out_slot;
+            bool has_bias, write_meta, emit_term_rms;
+        } gemv_res;
+        struct {
+            uint64_t x, norm_w, gate_w, up_w, gate_scale, up_scale, gate_bias, up_bias, mlp_buf;
+            uint32_t dim, ff, gx, in_meta_cnt, norm_flags;
+            float clamp_limit, eps;
+            uint8_t in_slot, out_slot;
+            bool is_gelu;
+        } gated;
+        struct {
+            uint64_t x, norm_w, w, w_scale, bias, logits;
+            uint32_t dim, vocab_size, w_stride, lm_gx, in_meta_cnt, norm_flags;
+            float eps;
+            uint8_t in_slot;
+            bool has_bias;
+        } lm_head;
+    } u;
+} vk_premeta_action;
 
 typedef struct {
-    vk_fast_w8_model_info md;
-    vk_fast_w8_layer_info *layers; /* Caller frees via free() when match returns true. */
-    uint32_t n_layers;
-    uint32_t qkv_gx, o_gx, d_gx, g_gx, lm_gx;
+    vk_premeta_action *actions; /* Caller frees via free() when plan succeeds. */
+    uint32_t num_actions;
+    uint32_t num_qkv_slabs;
+    uint32_t num_sdpa_layers;
+    uint32_t num_lm_heads;
     size_t meta_slot_bytes;
     size_t xi8_bytes;
     size_t fast_buf_bytes;
     size_t arg_slab_bytes;
     size_t max_skv_bytes;
     uint32_t long_kv_min;
-    bool kv_is_f16;
-    bool use_private_x;
-    bool use_gqa2_4slice;
     bool any_split_sdpa;
-} vk_fast_w8_match;
+} vk_premeta_plan;
 
 typedef struct {
-    const vk_fast_w8_match *match;
+    const vk_premeta_plan *plan;
+    const velri_submit_item *items;
+    uint32_t item_count;
     uint64_t step_bda;
     uint64_t fast_meta_bda;
     uint64_t splitkv_bda;
@@ -883,23 +869,20 @@ typedef struct {
     uint64_t indirect_bda;
     uint64_t qkv_ep_base_bda;
     size_t qkv_ep_stride;
+    vk_arg_writer *generic_args_w;
     bool is_long;
-} vk_fast_w8_emit_ctx;
+} vk_premeta_emit_ctx;
 
-bool velri_vk_match_fast_w8a8_decode(const velri_backend_device *dev,
-                                     const velri_submit_item *items, uint32_t count,
-                                     vk_fast_w8_match *out);
-bool velri_vk_write_fast_w8_ep_slabs(const vk_fast_w8_match *wm, uint64_t step_bda,
-                                     vk_arg_writer *args_w, uint64_t *out_base_bda,
-                                     size_t *out_stride);
-void velri_vk_fill_fast_w8_layer_descs(const vk_fast_w8_match *wm, void *out_descs);
-velri_status velri_vk_fuse_fast_w8a8_decode(const velri_backend_device *dev,
-                                            const vk_fast_w8_emit_ctx *emit,
-                                            vk_encoded_dispatch *out_enc, uint32_t out_cap,
-                                            uint32_t *out_num_enc);
-void velri_vk_plan_extend_lifetimes(const velri_backend_device *dev,
-                                    const velri_lifetime_step *steps, uint32_t num_steps,
-                                    uint32_t step_base, uint32_t *first_use, uint32_t *last_use);
+bool velri_vk_plan_premeta_capture(const velri_backend_device *dev, const velri_submit_item *items,
+                                   uint32_t count, vk_premeta_plan *out);
+bool velri_vk_write_premeta_slabs(const vk_premeta_plan *pm, uint64_t step_bda,
+                                  vk_arg_writer *args_w, uint64_t *out_base_bda,
+                                  size_t *out_stride);
+void velri_vk_fill_premeta_sdpa_descs(const vk_premeta_plan *pm, void *out_descs);
+velri_status velri_vk_emit_premeta_capture(velri_backend_device *dev,
+                                           const vk_premeta_emit_ctx *emit,
+                                           vk_encoded_dispatch *out_enc, uint32_t out_cap,
+                                           uint32_t *out_num_enc);
 uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
                                  uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
                                  vk_encoded_dispatch *out);

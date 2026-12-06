@@ -45,14 +45,14 @@ typedef struct {
     velri_device_id prev_dev;
     uint32_t prev_cnt;
     uint32_t prev_skip;
-    velri_storage_id prev_sids[VELRI_OP_MAX_INPUTS];
-    uint32_t prev_idxs[VELRI_OP_MAX_INPUTS];
+    velri_storage_id prev_sids[VELRI_REGION_MAX_INPUTS];
+    uint32_t prev_idxs[VELRI_REGION_MAX_INPUTS];
 } weight_shadow_cache;
 
 typedef struct {
     uint32_t cnt;
-    velri_storage_id sids[VELRI_OP_MAX_INPUTS];
-    uint32_t idxs[VELRI_OP_MAX_INPUTS];
+    velri_storage_id sids[VELRI_REGION_MAX_INPUTS];
+    uint32_t idxs[VELRI_REGION_MAX_INPUTS];
 } op_weight_shadows;
 
 static inline uint32_t *coherence_slot(coherence_state *cs, velri_storage_id sid,
@@ -299,7 +299,8 @@ static velri_status resolve_graph_units(const velri_plan *plan, const velri_grap
         while (reg_idx < graph->num_regions && graph->regions[reg_idx].last_node < n) {
             reg_idx++;
         }
-        if (reg_idx < graph->num_regions && graph->regions[reg_idx].first_node == n) {
+        bool lowered_region = false;
+        while (reg_idx < graph->num_regions && graph->regions[reg_idx].first_node == n) {
             const velri_graph_region *reg = &graph->regions[reg_idx];
             velri_device_id rdev = 0U;
             velri_status chk = region_check_single_dev(ctx, graph, reg, &rdev);
@@ -336,9 +337,22 @@ static velri_status resolve_graph_units(const velri_plan *plan, const velri_grap
                     u->prepared = prepared;
                     n = reg->last_node;
                     reg_idx++;
-                    continue;
+                    while (reg_idx < graph->num_regions &&
+                           graph->regions[reg_idx].last_node <= n) {
+                        reg_idx++;
+                    }
+                    lowered_region = true;
+                    break;
                 }
             }
+            /* Region declined (UNSUPPORTED) -> descend to any inner child region at `n`. */
+            reg_idx++;
+        }
+        if (st != VELRI_OK) {
+            break;
+        }
+        if (lowered_region) {
+            continue;
         }
 
         const velri_graph_node *node = &graph->nodes[n];
@@ -395,6 +409,73 @@ static velri_status resolve_graph_units(const velri_plan *plan, const velri_grap
     return VELRI_OK;
 }
 
+/* Verify that no surviving lowered unit reads a SCRATCH storage whose last writer was an
+ * undeclared internal node of a collapsed semantic region (would silently read stale/zero data). */
+static velri_status verify_region_encapsulation(const velri_graph *graph, const lowered_unit *units,
+                                                uint32_t num_units) {
+    if (graph->num_storages == 0U || num_units == 0U) {
+        return VELRI_OK;
+    }
+    bool *invalidated = (bool *)calloc(graph->num_storages, sizeof(*invalidated));
+    if (!invalidated) {
+        return VELRI_ERR_NOMEM;
+    }
+    velri_status st = VELRI_OK;
+    for (uint32_t ui = 0U; ui < num_units; ++ui) {
+        const lowered_unit *u = &units[ui];
+        const uint32_t n_in = u->is_region ? u->reg.num_inputs : u->op.num_inputs;
+        const uint32_t n_out = u->is_region ? u->reg.num_outputs : u->op.num_outputs;
+        const bool *in_p = u->is_region ? u->reg.input_present : u->op.input_present;
+        const velri_tensor_view *in_v = u->is_region ? u->reg.inputs : u->op.inputs;
+        const velri_tensor_view *out_v = u->is_region ? u->reg.outputs : u->op.outputs;
+
+        for (uint32_t i = 0U; i < n_in; ++i) {
+            if (in_p[i]) {
+                velri_storage_id sid = in_v[i].storage_id;
+                if (sid < graph->num_storages && invalidated[sid]) {
+                    st = VELRI_ERR_INVALID;
+                    goto done;
+                }
+            }
+        }
+        if (u->is_region) {
+            for (uint32_t n = u->first_node; n <= u->last_node; ++n) {
+                const velri_op_desc *d = &graph->nodes[n].desc;
+                for (uint32_t o = 0U; o < d->num_outputs; ++o) {
+                    velri_view_id vid = d->outputs[o];
+                    if (vid == VELRI_INVALID_ID) {
+                        continue;
+                    }
+                    velri_storage_id sid = graph->views[vid].storage_id;
+                    if (sid >= graph->num_storages ||
+                        graph->storages[sid].kind != VELRI_STORAGE_SCRATCH) {
+                        continue;
+                    }
+                    bool declared = false;
+                    for (uint32_t ro = 0U; ro < n_out; ++ro) {
+                        if (out_v[ro].storage_id == sid) {
+                            declared = true;
+                            break;
+                        }
+                    }
+                    if (!declared) {
+                        invalidated[sid] = true;
+                    }
+                }
+            }
+        }
+        for (uint32_t o = 0U; o < n_out; ++o) {
+            velri_storage_id sid = out_v[o].storage_id;
+            if (sid < graph->num_storages) {
+                invalidated[sid] = false;
+            }
+        }
+    }
+done:
+    free(invalidated);
+    return st;
+}
+
 /* Pre-analyze storage access patterns to classify dynamic-row IO/scratch, token-major KV caches,
  * and zero-copy UVA host STATE / WEIGHT eligibility from the resolved lowering units. */
 static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph *graph,
@@ -426,7 +507,8 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 bool ring = rr->raw.attr.sdpa.ring_kv;
                 for (uint32_t i = 0U; i < rr->num_inputs; ++i) {
                     if (rr->input_present[i]) {
-                        record_dyn_row_view(plan, meta, &rr->inputs[i], true, static_rows);
+                        record_dyn_row_view(plan, meta, &rr->inputs[i],
+                                            velri_region_input_is_seq_dynamic(rr, i), static_rows);
                         record_acc_use(plan, meta, rr->inputs[i].storage_id, u->dev, false, false);
                     }
                 }
@@ -441,14 +523,19 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 bool is_dyn = velri_region_is_dynamic_seq(rr);
                 size_t static_rows =
                     (rr->num_inputs > 0U && rr->input_present[0]) ? rr->inputs[0].dims[0] : 0U;
+                const uint32_t w_mask = velri_region_weight_input_mask(rr);
                 for (uint32_t i = 0U; i < rr->num_inputs; ++i) {
                     if (!rr->input_present[i]) {
                         continue;
                     }
-                    record_dyn_row_view(plan, meta, &rr->inputs[i], is_dyn, static_rows);
+                    const bool is_w = (w_mask & (1U << i)) != 0U;
+                    const bool high_reuse = is_w && (static_rows > 1U);
+                    record_dyn_row_view(plan, meta, &rr->inputs[i],
+                                        is_dyn && velri_region_input_is_seq_dynamic(rr, i),
+                                        static_rows);
                     record_kv_state_view(plan, meta, &rr->inputs[i], false, false, 0U, false, 0U,
                                          false);
-                    record_acc_use(plan, meta, rr->inputs[i].storage_id, u->dev, false, false);
+                    record_acc_use(plan, meta, rr->inputs[i].storage_id, u->dev, high_reuse, is_w);
                 }
                 for (uint32_t o = 0U; o < rr->num_outputs; ++o) {
                     record_dyn_row_view(plan, meta, &rr->outputs[o], is_dyn, static_rows);
@@ -473,7 +560,8 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                 continue;
             }
             const velri_tensor_view *iv = &op->inputs[i];
-            record_dyn_row_view(plan, meta, iv, is_dyn, srows);
+            record_dyn_row_view(plan, meta, iv, is_dyn && velri_op_input_is_seq_dynamic(op, i),
+                                srows);
             bool is_kv_read = (op->kind == VELRI_OP_BATCHED_MATMUL && i == 1U &&
                                op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
                                op->raw.attr.batched_matmul.dynamic_kv);
@@ -759,10 +847,10 @@ static velri_status lower_resolve_inputs(velri_plan_builder *pb, coherence_state
                                          const velri_resolved_op *op, uint32_t num_inputs,
                                          const bool *input_present, const velri_tensor_view *inputs,
                                          velri_device_id chosen_dev,
-                                         uint32_t out_in_idx[VELRI_OP_MAX_INPUTS],
+                                         uint32_t out_in_idx[VELRI_REGION_MAX_INPUTS],
                                          op_weight_shadows *cur_w) {
     memset(cur_w, 0, sizeof(*cur_w));
-    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) {
+    for (uint32_t i = 0U; i < VELRI_REGION_MAX_INPUTS; ++i) {
         out_in_idx[i] = UINT32_MAX;
     }
 
@@ -866,10 +954,10 @@ static velri_status lower_resolve_outputs(velri_plan_builder *pb, coherence_stat
                                           bool is_dynamic_seq, velri_op_kind op_kind,
                                           velri_region_kind region_kind, uint32_t sdpa_sw,
                                           velri_device_id chosen_dev,
-                                          velri_storage_id out_sids[VELRI_OP_MAX_OUTPUTS],
-                                          uint32_t out_dsts[VELRI_OP_MAX_OUTPUTS]) {
+                                          velri_storage_id out_sids[VELRI_REGION_MAX_OUTPUTS],
+                                          uint32_t out_dsts[VELRI_REGION_MAX_OUTPUTS]) {
     velri_plan *plan = pb->plan;
-    for (uint32_t o = 0U; o < VELRI_OP_MAX_OUTPUTS; ++o) {
+    for (uint32_t o = 0U; o < VELRI_REGION_MAX_OUTPUTS; ++o) {
         out_sids[o] = VELRI_INVALID_ID;
         out_dsts[o] = UINT32_MAX;
     }
@@ -1018,9 +1106,9 @@ static velri_status lower_step_common(velri_plan_builder *pb, coherence_state *c
     const velri_tensor_view *in_views = is_reg ? reg->inputs : op->inputs;
     const velri_tensor_view *out_views = is_reg ? reg->outputs : op->outputs;
 
-    uint32_t in_storage_idx[VELRI_OP_MAX_INPUTS];
-    velri_storage_id out_sids[VELRI_OP_MAX_OUTPUTS];
-    uint32_t out_storage_idx[VELRI_OP_MAX_OUTPUTS];
+    uint32_t in_storage_idx[VELRI_REGION_MAX_INPUTS];
+    velri_storage_id out_sids[VELRI_REGION_MAX_OUTPUTS];
+    uint32_t out_storage_idx[VELRI_REGION_MAX_OUTPUTS];
     op_weight_shadows cur_w;
 
     velri_status st = lower_resolve_inputs(pb, cs, wcache, op, n_in, in_present, in_views,
@@ -1163,6 +1251,11 @@ velri_status velri_plan_lower_graph(velri_plan_builder *pb, const velri_graph *g
     uint32_t num_units = 0U;
     velri_status st = resolve_graph_units(plan, graph, allow_host_fallback, &units, &num_units);
     if (st != VELRI_OK) {
+        return st;
+    }
+    st = verify_region_encapsulation(graph, units, num_units);
+    if (st != VELRI_OK) {
+        destroy_lowered_units(plan, units, num_units);
         return st;
     }
 

@@ -312,6 +312,8 @@ static bool populate_batch_items(velri_slot *slot, uint32_t first_step, uint32_t
             .params = params,
             .no_barrier_before = (k > 0U) ? step->u.op.no_barrier_before : true,
             .uses_packed_weight = step->u.op.uses_packed_weight,
+            .packed_inputs_mask = step->u.op.packed_inputs_mask,
+            .dead_outputs_mask = step->u.op.dead_outputs_mask,
         };
     }
     return true;

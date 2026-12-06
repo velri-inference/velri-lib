@@ -666,6 +666,12 @@ static inline const velri_tensor_view *velri_submit_item_output_view(const velri
     return item->region ? &item->region->outputs[o] : &item->op->outputs[o];
 }
 
+/* Slot indices for projection `p` inside `MULTI_LINEAR`, `QKV_PROJ`, and `GATED_MLP` regions:
+ * inputs[0]=x, inputs[1]=x_scale(opt), inputs[2+3*p]=w[p], inputs[3+3*p]=b[p], inputs[4+3*p]=ws[p]. */
+static inline uint32_t velri_region_proj_w_idx(uint32_t p) { return 2U + 3U * p; }
+static inline uint32_t velri_region_proj_b_idx(uint32_t p) { return 3U + 3U * p; }
+static inline uint32_t velri_region_proj_ws_idx(uint32_t p) { return 4U + 3U * p; }
+
 /* Bitmask helper and conformance-tier masks for `velri_device_caps.supported_regions_mask`
  * (each bit indicates that at least one instance of that kind lowers natively; `query_region`
  * decides per instance). */
@@ -678,5 +684,91 @@ enum {
     VELRI_REGION_TIER2_MASK = (1U << VELRI_REGION_SDPA) | (1U << VELRI_REGION_ADD_RMSNORM) |
                               (1U << VELRI_REGION_NORM_QUANT) | (1U << VELRI_REGION_GATED_ACT)
 };
+
+/* Bitmask of region input indices carrying dense weight matrices (for weight packing / DMA). */
+static inline uint32_t velri_region_weight_input_mask(const velri_resolved_region *reg) {
+    if (!reg) {
+        return 0U;
+    }
+    switch (reg->kind) {
+    case VELRI_REGION_MULTI_LINEAR: {
+        uint32_t m = 0U;
+        for (uint32_t p = 0U; p < reg->raw.attr.multi_linear.num_projs && p < 3U; ++p) {
+            m |= 1U << velri_region_proj_w_idx(p);
+        }
+        return m;
+    }
+    case VELRI_REGION_QKV_PROJ:
+        return (1U << 2U) | (1U << 5U) | (1U << 8U);
+    case VELRI_REGION_GATED_MLP:
+        return (1U << 2U) | (1U << 5U);
+    case VELRI_REGION_LINEAR_RESIDUAL:
+        return (1U << 1U);
+    default:
+        return 0U;
+    }
+}
+
+static inline bool velri_region_is_weight_input(const velri_resolved_region *reg,
+                                                uint32_t input_idx) {
+    return reg && input_idx < reg->num_inputs && reg->input_present[input_idx] &&
+           ((velri_region_weight_input_mask(reg) & (1U << input_idx)) != 0U);
+}
+
+/* True iff axis-0 of MatOp input `i` scales dynamically with `seq_len_override`. */
+static inline bool velri_op_input_is_seq_dynamic(const velri_resolved_op *op, uint32_t i) {
+    if (!op || i >= op->num_inputs) {
+        return false;
+    }
+    switch (op->kind) {
+    case VELRI_OP_LINEAR:
+        return i == 0U || i == 3U;
+    case VELRI_OP_BATCHED_MATMUL:
+    case VELRI_OP_RMSNORM:
+    case VELRI_OP_LAYERNORM:
+    case VELRI_OP_ROPE:
+    case VELRI_OP_ACTIVATION:
+    case VELRI_OP_SOFTMAX:
+    case VELRI_OP_MASK:
+    case VELRI_OP_FWHT:
+    case VELRI_OP_QUANTIZE_ROW:
+    case VELRI_OP_SLICE_READ:
+    case VELRI_OP_SLICE_WRITE:
+        return i == 0U;
+    case VELRI_OP_VEC_AXPBY:
+    case VELRI_OP_VEC_MUL:
+        return i == 0U || i == 1U;
+    case VELRI_OP_GATHER:
+        return i == 1U;
+    case VELRI_OP_CUSTOM:
+        return !op->ext_op || ((op->ext_op->weight_storage_mask & (1U << i)) == 0U);
+    default:
+        return false;
+    }
+}
+
+/* True iff axis-0 of region input `i` scales dynamically with `seq_len_override`. */
+static inline bool velri_region_input_is_seq_dynamic(const velri_resolved_region *rr, uint32_t i) {
+    if (!rr || i >= rr->num_inputs) {
+        return false;
+    }
+    switch (rr->kind) {
+    case VELRI_REGION_SDPA:
+        return i <= 2U;
+    case VELRI_REGION_ADD_RMSNORM:
+    case VELRI_REGION_GATED_ACT:
+    case VELRI_REGION_MULTI_LINEAR:
+    case VELRI_REGION_ROPE_QK:
+    case VELRI_REGION_QKV_PROJ:
+    case VELRI_REGION_GATED_MLP:
+        return i <= 1U;
+    case VELRI_REGION_NORM_QUANT:
+        return i == 0U;
+    case VELRI_REGION_LINEAR_RESIDUAL:
+        return i == 0U || i == 3U || i == 5U;
+    default:
+        return false;
+    }
+}
 
 #endif /* VELRI_LIB_BACKEND_UTIL_H */

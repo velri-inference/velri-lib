@@ -49,8 +49,8 @@ struct velri_slot {
 
     /* Pre-allocated batch scratch (sized to plan->max_batch_len => 0 B hot-path allocs). */
     velri_submit_item *batch_items;
-    velri_buffer_binding (*batch_in)[VELRI_OP_MAX_INPUTS];
-    velri_buffer_binding (*batch_out)[VELRI_OP_MAX_OUTPUTS];
+    velri_buffer_binding (*batch_in)[VELRI_REGION_MAX_INPUTS];
+    velri_buffer_binding (*batch_out)[VELRI_REGION_MAX_OUTPUTS];
     uint32_t batch_cap;
 
     /* Optional pre-recorded persistent decode launch graphs (captured in velri_slot_create). */

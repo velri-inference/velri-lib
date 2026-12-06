@@ -85,11 +85,11 @@ velri_status velri_graph_add_view(velri_graph *graph, const velri_tensor_view *v
     return VELRI_OK;
 }
 
-static velri_status validate_io_views(const velri_graph *graph, uint32_t num_inputs,
+static velri_status validate_io_views(const velri_graph *graph, uint32_t max_inputs,
+                                      uint32_t max_outputs, uint32_t num_inputs,
                                       const velri_view_id *inputs, uint32_t num_outputs,
                                       const velri_view_id *outputs) {
-    if (num_inputs > VELRI_OP_MAX_INPUTS || num_outputs == 0U ||
-        num_outputs > VELRI_OP_MAX_OUTPUTS) {
+    if (num_inputs > max_inputs || num_outputs == 0U || num_outputs > max_outputs) {
         return VELRI_ERR_INVALID;
     }
     for (uint32_t i = 0U; i < num_inputs; ++i) {
@@ -143,8 +143,8 @@ velri_status velri_graph_add_op(velri_graph *graph, const velri_op_desc *op,
     if (!graph || !op) {
         return VELRI_ERR_INVALID;
     }
-    velri_status st =
-        validate_io_views(graph, op->num_inputs, op->inputs, op->num_outputs, op->outputs);
+    velri_status st = validate_io_views(graph, VELRI_OP_MAX_INPUTS, VELRI_OP_MAX_OUTPUTS,
+                                        op->num_inputs, op->inputs, op->num_outputs, op->outputs);
     if (st != VELRI_OK) {
         return st;
     }
@@ -189,12 +189,28 @@ velri_status velri_graph_add_region(velri_graph *graph, const velri_graph_region
         region->last_node >= graph->num_nodes) {
         return VELRI_ERR_INVALID;
     }
-    if (graph->num_regions > 0U &&
-        region->first_node <= graph->regions[graph->num_regions - 1U].last_node) {
-        return VELRI_ERR_INVALID;
+    /* Enforce strict tree nesting (disjoint or strictly nested, never partially overlapping or
+     * identical span) and locate the preorder insertion slot (ascending first_node, descending
+     * last_node so outer enclosing regions precede their inner children). */
+    const velri_node_id a = region->first_node;
+    const velri_node_id b = region->last_node;
+    uint32_t ins = graph->num_regions;
+    for (uint32_t i = 0U; i < graph->num_regions; ++i) {
+        const velri_node_id ea = graph->regions[i].first_node;
+        const velri_node_id eb = graph->regions[i].last_node;
+        const bool disjoint = (b < ea || a > eb);
+        const bool r_encloses_e = (a <= ea && eb <= b && (a < ea || eb < b));
+        const bool e_encloses_r = (ea <= a && b <= eb && (ea < a || b < eb));
+        if (!disjoint && !r_encloses_e && !e_encloses_r) {
+            return VELRI_ERR_INVALID;
+        }
+        if (ins == graph->num_regions && (ea > a || (ea == a && eb < b))) {
+            ins = i;
+        }
     }
-    velri_status st = validate_io_views(graph, region->num_inputs, region->inputs,
-                                        region->num_outputs, region->outputs);
+    velri_status st =
+        validate_io_views(graph, VELRI_REGION_MAX_INPUTS, VELRI_REGION_MAX_OUTPUTS,
+                          region->num_inputs, region->inputs, region->num_outputs, region->outputs);
     if (st != VELRI_OK) {
         return st;
     }
@@ -251,7 +267,12 @@ velri_status velri_graph_add_region(velri_graph *graph, const velri_graph_region
         return VELRI_ERR_NOMEM;
     }
     graph->regions = (velri_graph_region *)buf;
-    graph->regions[graph->num_regions++] = *region;
+    if (ins < graph->num_regions) {
+        memmove(&graph->regions[ins + 1U], &graph->regions[ins],
+                (size_t)(graph->num_regions - ins) * sizeof(velri_graph_region));
+    }
+    graph->regions[ins] = *region;
+    graph->num_regions++;
     return VELRI_OK;
 }
 

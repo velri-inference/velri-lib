@@ -305,15 +305,38 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                 }
             }
         } else if (items[i].region) {
-            if (items[i].region->kind == VELRI_REGION_GATED_ACT &&
-                !items[i].region->raw.attr.gated_act.quantize_out && dev->subgroup_size == 32U) {
+            const velri_resolved_region *reg = items[i].region;
+            if (reg->kind == VELRI_REGION_MULTI_LINEAR) {
+                const velri_linear_mode lk = velri_linear_classify(&reg->raw.attr.multi_linear.desc);
+                if (lk == VELRI_LIN_W8A8_F32) {
+                    has_w8 = true;
+                } else if (dev->subgroup_size == 32U &&
+                           (lk == VELRI_LIN_F32 || lk == VELRI_LIN_F32X_F16W ||
+                            lk == VELRI_LIN_F32X_BF16W)) {
+                    if (reg->raw.attr.multi_linear.num_projs == 3U) {
+                        push_unique_pipe(ids, seen, &n, PIPE_RMS_QKV_F32);
+                        push_unique_pipe(ids, seen, &n, PIPE_RMS_QKV_F16KV);
+                    } else if (reg->raw.attr.multi_linear.num_projs == 2U) {
+                        push_unique_pipe(ids, seen, &n, PIPE_RMS_GATED_GEMV_F32);
+                    }
+                }
+            } else if (reg->kind == VELRI_REGION_LINEAR_RESIDUAL &&
+                       velri_linear_classify(&reg->raw.attr.linear_residual.desc) ==
+                           VELRI_LIN_W8A8_F32) {
+                has_w8 = true;
+            } else if (reg->kind == VELRI_REGION_QKV_PROJ && dev->subgroup_size == 32U) {
+                push_unique_pipe(ids, seen, &n, PIPE_RMS_QKV_F32);
+                push_unique_pipe(ids, seen, &n, PIPE_RMS_QKV_F16KV);
+            } else if (reg->kind == VELRI_REGION_GATED_MLP &&
+                       !reg->raw.attr.gated_mlp.quantize_out && dev->subgroup_size == 32U) {
                 push_unique_pipe(ids, seen, &n, PIPE_RMS_GATED_GEMV_F32);
             }
             if (!items[i].prepared) {
                 struct velri_prepared_op plan;
-                if (velri_region_validate(items[i].region) == VELRI_OK &&
-                    velri_vk_resolve_region_pipes(dev, items[i].region, &plan) == VELRI_OK) {
+                if (velri_region_validate(reg) == VELRI_OK &&
+                    velri_vk_resolve_region_pipes(dev, reg, &plan) == VELRI_OK) {
                     push_unique_pipe(ids, seen, &n, plan.pipe_id);
+                    push_unique_pipe(ids, seen, &n, plan.alt_pipe_id);
                     push_unique_pipe(ids, seen, &n, plan.stage2_quant_pipe_id);
                 }
             }
@@ -345,23 +368,27 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
             push_unique_pipe(ids, seen, &n, PIPE_ATTENTION_SPLITKV_F32);
         }
     }
-    if (has_w8 && has_sdpa) {
+    if (has_w8 && dev->subgroup_size == 32U) {
         const int common_w8[] = {
-            PIPE_W8_FAST_EMBED, PIPE_W8_FAST_PREMETA_RMS_QUANT, PIPE_W8_FAST_SDPA_REDUCE_F32,
+            PIPE_W8_FAST_EMBED, PIPE_W8_FAST_PREMETA_RMS_QUANT,
             PIPE_W8_FAST_GEMV_RES_S, PIPE_W8_FAST_GEMV_RES, PIPE_W8_FAST_GATED, PIPE_GEMV_W8A8,
+            PIPE_RMSNORM_F32,
         };
         for (size_t k = 0U; k < sizeof(common_w8) / sizeof(common_w8[0]); ++k) {
             push_unique_pipe(ids, seen, &n, common_w8[k]);
         }
-        if (has_f16_kv) {
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_QKV_F16KV);
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_GQA2_F16KV);
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_SHORT_F16KV);
-        }
-        if (has_f32_kv) {
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_QKV_F32);
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_GQA2_F32);
-            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_SHORT_F32);
+        if (has_sdpa) {
+            push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_REDUCE_F32);
+            if (has_f16_kv) {
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_QKV_F16KV);
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_GQA2_F16KV);
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_SHORT_F16KV);
+            }
+            if (has_f32_kv) {
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_QKV_F32);
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_GQA2_F32);
+                push_unique_pipe(ids, seen, &n, PIPE_W8_FAST_SDPA_SHORT_F32);
+            }
         }
     }
     if (n > 0U) {
@@ -369,13 +396,64 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
     }
 }
 
-static bool prepare_fast_w8_capture_locked(velri_backend_device *dev, velri_captured_graph *cg,
-                                           const vk_fast_w8_match *wm, uint64_t *out_ep_base,
-                                           size_t *out_ep_stride) {
-    if (velri_vk_alloc_buf_locked(dev, wm->fast_buf_bytes, 256U, &cg->fast_meta_buf) != VELRI_OK ||
-        velri_vk_ensure_arg_buf_locked(dev, &cg->arg_buf, wm->arg_slab_bytes) != VELRI_OK ||
-        (wm->any_split_sdpa &&
-         alloc_indirect_sdpa_bufs_locked(dev, cg, wm->max_skv_bytes, wm->n_layers) != VELRI_OK)) {
+static void update_capture_rope_pos_bounds(velri_captured_graph *cg, bool *seen_pos_op,
+                                           size_t def_pos, uint32_t nt, size_t rotary_dim,
+                                           const velri_tensor_view *cos_v,
+                                           const velri_tensor_view *sin_v) {
+    if (def_pos > (size_t)UINT32_MAX) {
+        cg->require_explicit_pos_offset = true;
+    } else if (!*seen_pos_op) {
+        cg->default_pos_offset = (uint32_t)def_pos;
+        *seen_pos_op = true;
+    } else if (cg->default_pos_offset != (uint32_t)def_pos) {
+        cg->require_explicit_pos_offset = true;
+    }
+    const size_t half = rotary_dim / 2U;
+    size_t ct_n = 0U, st_n = 0U;
+    if (half > 0U && velri_tensor_view_num_elements(cos_v, &ct_n) == VELRI_OK &&
+        velri_tensor_view_num_elements(sin_v, &st_n) == VELRI_OK) {
+        const size_t tbl_rows = (ct_n < st_n ? ct_n : st_n) / half;
+        const size_t rem = (tbl_rows >= (size_t)nt) ? (tbl_rows - (size_t)nt) : 0U;
+        const uint32_t lim = (rem > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)rem;
+        cg->has_pos_bound = true;
+        if (lim < cg->max_pos_offset) cg->max_pos_offset = lim;
+    }
+}
+
+static velri_status init_generic_indirect_sdpa_locked(velri_backend_device *dev,
+                                                      velri_captured_graph *cg,
+                                                      const vk_capture_sdpa_layer *sdpa_layers,
+                                                      uint32_t num_sdpa, size_t max_skv_bytes,
+                                                      VkPipeline *out_setup_pipe) {
+    *out_setup_pipe = VK_NULL_HANDLE;
+    if (num_sdpa == 0U || max_skv_bytes == 0U) {
+        return VELRI_OK;
+    }
+    VkPipeline sp = velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
+    if (!sp) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
+    velri_status st = alloc_indirect_sdpa_bufs_locked(dev, cg, max_skv_bytes, num_sdpa);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    vk_sdpa_layer_desc *desc_map = (vk_sdpa_layer_desc *)cg->layer_desc_buf->host_map;
+    for (uint32_t r = 0U; r < num_sdpa; ++r) {
+        desc_map[r] = sdpa_layers[r].desc;
+    }
+    cg->num_sdpa_layers = num_sdpa;
+    *out_setup_pipe = sp;
+    return VELRI_OK;
+}
+
+static bool prepare_premeta_capture_locked(velri_backend_device *dev, velri_captured_graph *cg,
+                                           const vk_premeta_plan *pm, uint64_t *out_ep_base,
+                                           size_t *out_ep_stride, size_t *out_arg_used) {
+    if (velri_vk_alloc_buf_locked(dev, pm->fast_buf_bytes, 256U, &cg->fast_meta_buf) != VELRI_OK ||
+        velri_vk_ensure_arg_buf_locked(dev, &cg->arg_buf, pm->arg_slab_bytes) != VELRI_OK ||
+        (pm->any_split_sdpa &&
+         alloc_indirect_sdpa_bufs_locked(dev, cg, pm->max_skv_bytes, pm->num_sdpa_layers) !=
+             VELRI_OK)) {
         free_fast_w8_bufs_locked(dev, cg);
         return false;
     }
@@ -385,20 +463,21 @@ static bool prepare_fast_w8_capture_locked(velri_backend_device *dev, velri_capt
         .cap = cg->arg_buf->size,
         .failed = false,
     };
-    if (!velri_vk_write_fast_w8_ep_slabs(wm, (uint64_t)cg->step_bda, &arg_w, out_ep_base,
-                                         out_ep_stride)) {
+    if (!velri_vk_write_premeta_slabs(pm, (uint64_t)cg->step_bda, &arg_w, out_ep_base,
+                                      out_ep_stride)) {
         free_fast_w8_bufs_locked(dev, cg);
         return false;
     }
-    if (wm->any_split_sdpa) {
+    *out_arg_used = arg_w.used;
+    if (pm->any_split_sdpa) {
         if (alloc_tail_cmd_locked(dev, cg->pool, &cg->cmd_long) != VELRI_OK) {
             free_fast_w8_bufs_locked(dev, cg);
             cg->cmd_long = VK_NULL_HANDLE;
             return false;
         }
-        velri_vk_fill_fast_w8_layer_descs(wm, cg->layer_desc_buf->host_map);
-        cg->num_sdpa_layers = wm->n_layers;
-        cg->long_kv_min = wm->long_kv_min;
+        velri_vk_fill_premeta_sdpa_descs(pm, cg->layer_desc_buf->host_map);
+        cg->num_sdpa_layers = pm->num_sdpa_layers;
+        cg->long_kv_min = pm->long_kv_min;
     } else {
         cg->num_sdpa_layers = 0U;
         cg->long_kv_min = 0U;
@@ -437,8 +516,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     vk_capture_sdpa_layer *sdpa_layers = nullptr;
     uint32_t num_sdpa = 0U;
     size_t max_skv_bytes = 0U;
-    vk_fast_w8_match fast_match;
-    memset(&fast_match, 0, sizeof(fast_match));
+    vk_premeta_plan pm_plan;
+    memset(&pm_plan, 0, sizeof(pm_plan));
     vk_encoded_dispatch *enc_arr = nullptr;
 
     velri_os_mutex_lock(dev->mtx);
@@ -478,10 +557,14 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 st = VELRI_ERR_UNSUPPORTED;
                 goto fail;
             }
-            if (op->kind == VELRI_OP_ROPE ||
-                (op->kind == VELRI_OP_GATHER && !velri_op_gather_has_indices(op))) {
-                size_t def_pos = (op->kind == VELRI_OP_ROPE) ? op->raw.attr.rope.pos_offset
-                                                             : op->raw.attr.gather.pos_offset;
+            if (op->kind == VELRI_OP_ROPE) {
+                uint32_t nt = 1U;
+                (void)velri_op_active_rows(op, items[i].params, &nt);
+                update_capture_rope_pos_bounds(cg, &seen_pos_op, op->raw.attr.rope.pos_offset, nt,
+                                               op->raw.attr.rope.rotary_dim, &op->inputs[1],
+                                               &op->inputs[2]);
+            } else if (op->kind == VELRI_OP_GATHER && !velri_op_gather_has_indices(op)) {
+                const size_t def_pos = op->raw.attr.gather.pos_offset;
                 if (def_pos > (size_t)UINT32_MAX) {
                     cg->require_explicit_pos_offset = true;
                 } else if (!seen_pos_op) {
@@ -492,27 +575,11 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 }
                 uint32_t nt = 1U;
                 (void)velri_op_active_rows(op, items[i].params, &nt);
-                size_t tbl_rows = 0U;
-                bool have_tbl = false;
-                if (op->kind == VELRI_OP_ROPE) {
-                    size_t half = op->raw.attr.rope.rotary_dim / 2U;
-                    size_t ct_n = 0U, st_n = 0U;
-                    if (half > 0U &&
-                        velri_tensor_view_num_elements(&op->inputs[1], &ct_n) == VELRI_OK &&
-                        velri_tensor_view_num_elements(&op->inputs[2], &st_n) == VELRI_OK) {
-                        tbl_rows = (ct_n < st_n ? ct_n : st_n) / half;
-                        have_tbl = true;
-                    }
-                } else {
-                    tbl_rows = op->inputs[0].dims[0];
-                    have_tbl = true;
-                }
-                if (have_tbl) {
-                    size_t rem = (tbl_rows >= (size_t)nt) ? (tbl_rows - (size_t)nt) : 0U;
-                    uint32_t lim = (rem > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)rem;
-                    cg->has_pos_bound = true;
-                    if (lim < cg->max_pos_offset) cg->max_pos_offset = lim;
-                }
+                const size_t tbl_rows = op->inputs[0].dims[0];
+                const size_t rem = (tbl_rows >= (size_t)nt) ? (tbl_rows - (size_t)nt) : 0U;
+                const uint32_t lim = (rem > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)rem;
+                cg->has_pos_bound = true;
+                if (lim < cg->max_pos_offset) cg->max_pos_offset = lim;
             } else if (op->kind == VELRI_OP_SLICE_WRITE) {
                 uint32_t nt = 1U;
                 (void)velri_op_active_rows(op, items[i].params, &nt);
@@ -523,68 +590,74 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 cg->has_kv_bound = true;
                 if (kv_lim < cg->max_kv_pos) cg->max_kv_pos = kv_lim;
             }
-        } else if (items[i].region && items[i].region->kind == VELRI_REGION_SDPA) {
+        } else if (items[i].region) {
             const velri_resolved_region *reg = items[i].region;
-            size_t logical_max = velri_region_sdpa_logical_max_ctx(reg);
-            uint32_t max_ctx =
-                (logical_max > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)logical_max;
-            uint32_t kv_lim = (max_ctx > 0U) ? (max_ctx - 1U) : 0U;
-            cg->has_kv_bound = true;
-            if (kv_lim < cg->max_kv_pos) cg->max_kv_pos = kv_lim;
+            if (reg->kind == VELRI_REGION_ROPE_QK) {
+                uint32_t nt = 1U;
+                (void)velri_region_active_rows(reg, items[i].params, &nt);
+                update_capture_rope_pos_bounds(cg, &seen_pos_op, reg->raw.attr.rope_qk.pos_offset,
+                                               nt, reg->raw.attr.rope_qk.rotary_dim,
+                                               &reg->inputs[2], &reg->inputs[3]);
+            } else if (reg->kind == VELRI_REGION_QKV_PROJ && reg->raw.attr.qkv_proj.has_rope) {
+                uint32_t nt = 1U;
+                (void)velri_region_active_rows(reg, items[i].params, &nt);
+                update_capture_rope_pos_bounds(cg, &seen_pos_op, reg->raw.attr.qkv_proj.pos_offset,
+                                               nt, reg->raw.attr.qkv_proj.rotary_dim,
+                                               &reg->inputs[11], &reg->inputs[12]);
+            } else if (reg->kind == VELRI_REGION_SDPA) {
+                size_t logical_max = velri_region_sdpa_logical_max_ctx(reg);
+                uint32_t max_ctx =
+                    (logical_max > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)logical_max;
+                uint32_t kv_lim = (max_ctx > 0U) ? (max_ctx - 1U) : 0U;
+                cg->has_kv_bound = true;
+                if (kv_lim < cg->max_kv_pos) cg->max_kv_pos = kv_lim;
 
-            vk_capture_sdpa_layer layer;
-            if (collect_indirect_sdpa_layer(dev, &items[i], i, &layer)) {
-                if (num_sdpa == sdpa_cap) {
-                    uint32_t ncap = sdpa_cap ? sdpa_cap * 2U : 32U;
-                    vk_capture_sdpa_layer *nl = (vk_capture_sdpa_layer *)realloc(
-                        sdpa_layers, (size_t)ncap * sizeof(*nl));
-                    if (!nl) {
-                        st = VELRI_ERR_NOMEM;
-                        goto fail;
+                vk_capture_sdpa_layer layer;
+                if (collect_indirect_sdpa_layer(dev, &items[i], i, &layer)) {
+                    if (num_sdpa == sdpa_cap) {
+                        uint32_t ncap = sdpa_cap ? sdpa_cap * 2U : 32U;
+                        vk_capture_sdpa_layer *nl = (vk_capture_sdpa_layer *)realloc(
+                            sdpa_layers, (size_t)ncap * sizeof(*nl));
+                        if (!nl) {
+                            st = VELRI_ERR_NOMEM;
+                            goto fail;
+                        }
+                        sdpa_layers = nl;
+                        sdpa_cap = ncap;
                     }
-                    sdpa_layers = nl;
-                    sdpa_cap = ncap;
-                }
-                sdpa_layers[num_sdpa++] = layer;
-                if (layer.max_bytes > max_skv_bytes) {
-                    max_skv_bytes = layer.max_bytes;
+                    sdpa_layers[num_sdpa++] = layer;
+                    if (layer.max_bytes > max_skv_bytes) {
+                        max_skv_bytes = layer.max_bytes;
+                    }
                 }
             }
         }
     }
 
-    /* Fast whole-batch W8A8 decode fusion (matched & emitted in lowering.c) vs generic capture. */
+    /* Region-driven W8A8 pre-meta capture stream (planned & emitted in lowering.c) vs generic. */
     uint64_t fast_ep_base = 0ULL;
     size_t fast_ep_stride = 0U;
-    bool use_fast_w8 = false;
-    if (velri_vk_match_fast_w8a8_decode(dev, items, count, &fast_match)) {
-        use_fast_w8 = prepare_fast_w8_capture_locked(dev, cg, &fast_match, &fast_ep_base,
-                                                     &fast_ep_stride);
-        if (!use_fast_w8) {
-            free(fast_match.layers);
-            fast_match.layers = nullptr;
+    size_t pm_arg_used = 0U;
+    bool use_premeta = false;
+    if (velri_vk_plan_premeta_capture(dev, items, count, &pm_plan)) {
+        use_premeta = prepare_premeta_capture_locked(dev, cg, &pm_plan, &fast_ep_base,
+                                                     &fast_ep_stride, &pm_arg_used);
+        if (!use_premeta) {
+            free(pm_plan.actions);
+            pm_plan.actions = nullptr;
         }
     }
 
     VkPipeline setup_pipe = VK_NULL_HANDLE;
-    if (!use_fast_w8 && num_sdpa > 0U && max_skv_bytes > 0U) {
-        setup_pipe = velri_vk_load_pipe(dev, PIPE_SDPA_INDIRECT_SETUP);
-        if (!setup_pipe) {
-            st = VELRI_ERR_UNSUPPORTED;
-            goto fail;
-        }
-        st = alloc_indirect_sdpa_bufs_locked(dev, cg, max_skv_bytes, num_sdpa);
+    if (!use_premeta) {
+        st = init_generic_indirect_sdpa_locked(dev, cg, sdpa_layers, num_sdpa, max_skv_bytes,
+                                               &setup_pipe);
         if (st != VELRI_OK) goto fail;
-        vk_sdpa_layer_desc *desc_map = (vk_sdpa_layer_desc *)cg->layer_desc_buf->host_map;
-        for (uint32_t r = 0U; r < num_sdpa; ++r) {
-            desc_map[r] = sdpa_layers[r].desc;
-        }
-        cg->num_sdpa_layers = num_sdpa;
     }
 
-    /* Emit dispatches (fast-W8 via lowering.c or generic via velri_vk_encode_batch) and record
+    /* Emit dispatches (pre-meta via lowering.c or generic via velri_vk_encode_batch) and record
      * through the single recorder (`velri_vk_record_encoded_dispatches`). */
-    const uint32_t enc_cap = count + 1U;
+    const uint32_t enc_cap = count + (use_premeta ? pm_plan.num_lm_heads : 0U) + 4U;
     enc_arr = (vk_encoded_dispatch *)malloc((size_t)enc_cap * sizeof(*enc_arr));
     if (!enc_arr) {
         st = VELRI_ERR_NOMEM;
@@ -594,14 +667,26 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = 0U,
     };
-    const uint32_t n_passes = (use_fast_w8 && cg->cmd_long != VK_NULL_HANDLE) ? 2U : 1U;
+    vk_arg_writer pm_generic_arg_w = {
+        .buf = cg->arg_buf,
+        .used = pm_arg_used,
+        .cap = cg->arg_buf ? cg->arg_buf->size : 0U,
+        .failed = false,
+    };
+    const size_t generic_arg_base = pm_generic_arg_w.used;
+    uint32_t n_passes = (use_premeta && cg->cmd_long != VK_NULL_HANDLE) ? 2U : 1U;
     for (uint32_t pass = 0U; pass < n_passes; ++pass) {
         const bool is_long = (pass == 1U);
         VkCommandBuffer cmd = is_long ? cg->cmd_long : cg->cmd;
         uint32_t num_enc = 0U;
-        if (use_fast_w8) {
-            vk_fast_w8_emit_ctx emit = {
-                .match = &fast_match,
+        if (use_premeta) {
+            /* Both passes emit identical GENERIC slabs; reuse the same slice of cg->arg_buf. */
+            pm_generic_arg_w.used = generic_arg_base;
+            pm_generic_arg_w.failed = false;
+            vk_premeta_emit_ctx emit = {
+                .plan = &pm_plan,
+                .items = items,
+                .item_count = count,
                 .step_bda = (uint64_t)cg->step_bda,
                 .fast_meta_bda = (uint64_t)cg->fast_meta_buf->bda,
                 .splitkv_bda = cg->splitkv_buf ? (uint64_t)cg->splitkv_buf->bda : 0ULL,
@@ -610,10 +695,26 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 .indirect_bda = cg->indirect_buf ? (uint64_t)cg->indirect_buf->bda : 0ULL,
                 .qkv_ep_base_bda = fast_ep_base,
                 .qkv_ep_stride = fast_ep_stride,
+                .generic_args_w = &pm_generic_arg_w,
                 .is_long = is_long,
             };
-            st = velri_vk_fuse_fast_w8a8_decode(dev, &emit, enc_arr, enc_cap, &num_enc);
-        } else {
+            st = velri_vk_emit_premeta_capture(dev, &emit, enc_arr, enc_cap, &num_enc);
+            if (st != VELRI_OK && pass == 0U) {
+                /* Cleanly fall back to generic capture before any command buffer is recorded. */
+                free_fast_w8_bufs_locked(dev, cg);
+                cg->cmd_long = VK_NULL_HANDLE;
+                cg->num_sdpa_layers = 0U;
+                cg->long_kv_min = 0U;
+                free(pm_plan.actions);
+                pm_plan.actions = nullptr;
+                use_premeta = false;
+                n_passes = 1U;
+                st = init_generic_indirect_sdpa_locked(dev, cg, sdpa_layers, num_sdpa,
+                                                       max_skv_bytes, &setup_pipe);
+                if (st != VELRI_OK) goto fail;
+            }
+        }
+        if (!use_premeta) {
             vk_arg_writer arg_w = {
                 .buf = cg->arg_buf,
                 .used = 0U,
@@ -661,8 +762,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     }
     free(enc_arr);
     enc_arr = nullptr;
-    free(fast_match.layers);
-    fast_match.layers = nullptr;
+    free(pm_plan.actions);
+    pm_plan.actions = nullptr;
 
     /* Record optional tiny tail command buffers: full logits readback (<= 4 MiB) & GPU argmax. */
     const vk_buf *source = (const vk_buf *)io_arena;
@@ -736,7 +837,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
 
 fail:
     free(enc_arr);
-    free(fast_match.layers);
+    free(pm_plan.actions);
     free(sdpa_layers);
     free_captured_graph_locked(dev, cg);
     velri_os_mutex_unlock(dev->mtx);

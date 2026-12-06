@@ -56,10 +56,10 @@ static inline velri_graph_region velri_b_int_init_region_desc(velri_region_kind 
     reg.num_inputs = num_inputs;
     reg.num_outputs = num_outputs;
     reg.dynamic_seq = dynamic_seq;
-    for (uint32_t i = 0U; i < VELRI_OP_MAX_INPUTS; ++i) {
+    for (uint32_t i = 0U; i < VELRI_REGION_MAX_INPUTS; ++i) {
         reg.inputs[i] = VELRI_INVALID_ID;
     }
-    for (uint32_t o = 0U; o < VELRI_OP_MAX_OUTPUTS; ++o) {
+    for (uint32_t o = 0U; o < VELRI_REGION_MAX_OUTPUTS; ++o) {
         reg.outputs[o] = VELRI_INVALID_ID;
     }
     return reg;

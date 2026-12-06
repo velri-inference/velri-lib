@@ -81,7 +81,7 @@ void fill_norm_tile(Ptr<float4, Access.Read> x, Ptr<float4, Access.Read> weight,
             v *= (load_a16(weight + g) + float4(uoff));
         }
         normalized_input[i] = v;
-        if (publish) store_a16(output + g, v);
+        if (publish && output != nullptr) store_a16(output + g, v);
     }
     GroupMemoryBarrierWithGroupSync();
 }
@@ -297,7 +297,7 @@ struct GatedPairOp : IDecodePairOp {
     void write(uint job, float2 projected) {
         if (a.gate_bias != nullptr) projected.x += a.gate_bias[job];
         if (a.up_bias != nullptr) projected.y += a.up_bias[job];
-        a.up[job] = projected.y;
+        if (a.up != nullptr) a.up[job] = projected.y;
         float g = apply_symmetric_clamp(projected.x, a.clamp_limit);
         float u = apply_symmetric_clamp(projected.y, a.clamp_limit);
         float ag = ((a.flags & 2u) != 0u) ? ActGeluTanh::apply(g) : ActSiLU::apply(g);

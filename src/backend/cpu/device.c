@@ -296,7 +296,9 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     out_caps->worker_count = (uint32_t)dev->workers;
     out_caps->preferred_prefill_chunk = dev->preferred_prefill_chunk;
     out_caps->tier = VELRI_BACKEND_TIER_2;
-    out_caps->supported_regions_mask = VELRI_REGION_TIER2_MASK;
+    out_caps->supported_regions_mask =
+        VELRI_REGION_TIER2_MASK |
+        (dev->w8a8 ? velri_region_bit(VELRI_REGION_MULTI_LINEAR) : 0U);
     return VELRI_OK;
 }
 
@@ -373,13 +375,13 @@ static const velri_backend_vtable g_cpu_vtable = {
     .zero_mem = velri_cpu_zero_mem,
     .query_alloc_count = nullptr,
     .describe_weight_pack = velri_cpu_describe_weight_pack,
+    .describe_region_weight_pack = velri_cpu_describe_region_weight_pack,
     .pack_weight = velri_cpu_pack_weight,
     .query_operation = velri_cpu_query_operation,
     .query_region = velri_cpu_query_region,
     .prepare_op = velri_cpu_prepare_op,
     .prepare_region = velri_cpu_prepare_region,
     .destroy_prepared_op = velri_cpu_destroy_prepared_op,
-    .plan_extend_lifetimes = nullptr,
     .submit = velri_cpu_submit,
     .submit_batch = velri_cpu_submit_batch,
     .wait = nullptr,
