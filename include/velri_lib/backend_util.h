@@ -19,12 +19,12 @@
  */
 
 enum {
-    /* Cross-language (C <-> Slang) epilogue bitflags for Linear & BatchedMatmul. */
+    /* Cross-language (C23 <-> GLSL) epilogue bitflags for Linear & BatchedMatmul. */
     VELRI_EP_FLAG_BIAS    = 1U << 0,
     VELRI_EP_FLAG_X_SCALE = 1U << 1,
     VELRI_EP_FLAG_W_SCALE = 1U << 2,
 
-    /* Cross-language (C <-> Slang) FWHT sign-vector modes & odd-DCT cap. */
+    /* Cross-language (C23 <-> GLSL) FWHT sign-vector modes & odd-DCT cap. */
     VELRI_FWHT_SUH_NONE  = 0U,
     VELRI_FWHT_SUH_F32   = 1U,
     VELRI_FWHT_SUH_F16   = 2U,

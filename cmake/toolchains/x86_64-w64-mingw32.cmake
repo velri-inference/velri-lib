@@ -19,7 +19,6 @@ if(NOT DEFINED CMAKE_RC_COMPILER)
     endif()
 endif()
 
-set(VELRI_SLANG_TARGET_TRIPLE "x86_64-w64-windows-gnu" CACHE STRING "" FORCE)
 if(EXISTS "/usr/x86_64-w64-mingw32/include")
     set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32)
 endif()

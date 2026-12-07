@@ -3,7 +3,8 @@
 
 set(_vk_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/vulkan")
 set(_vk_kernels "${_vk_dir}/kernels")
-set(_vk_gen "${VELRI_SLANG_GEN_DIR}/vulkan")
+set(VELRI_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan")
+set(_vk_gen "${VELRI_VK_GEN_DIR}")
 file(MAKE_DIRECTORY "${_vk_gen}")
 
 include("${_vk_dir}/cmake/spirv_helpers.cmake")
@@ -55,8 +56,8 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
         string(REPLACE "|" ";" _parts "${_spec}")
         list(LENGTH _parts _nparts)
         list(GET _parts 0 _src_path)
-        list(GET _parts 1 _entry)
-        list(GET _parts 2 _slang_entry)
+        list(GET _parts 1 _spv_name)
+        list(GET _parts 2 _entry)
         set(_extra_caps)
         if(_nparts GREATER 3)
             list(GET _parts 3 _flags_str)
@@ -65,15 +66,15 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
             endif()
         endif()
 
-        set(_spv "${spv_dir}/${_entry}.spv")
+        set(_spv "${spv_dir}/${_spv_name}.spv")
         velri_add_glsl_spv_command(
             SOURCE "${_src_path}"
             OUTPUT "${_spv}"
             INCLUDE_DIRS ${_glsl_incs}
-            DEFINES "VK_ENTRY_${_slang_entry}=1" ${_extra_caps}
+            DEFINES "VK_ENTRY_${_entry}=1" ${_extra_caps}
             DEPENDS ${_vk_glsl_deps}
         )
-        list(APPEND _entries "${_entry}")
+        list(APPEND _entries "${_spv_name}")
         list(APPEND _spvs "${_spv}")
     endforeach()
 
@@ -103,7 +104,7 @@ function(velri_compile_vk_shaders out_header spv_dir header_path spec_list abi_h
 endfunction()
 
 # ---- Single-Source Production Pipeline Catalogue ----
-# Every entry defines (ENUM_NAME, src, spv_suffix, req_caps, slang_entry, extra_flags) ONCE.
+# Every entry defines (ENUM_NAME, src, spv_suffix, req_caps, entry, extra_flags) ONCE.
 # Generates `velri_vk_pipelines.h` (`VK_PIPELINES(X)`), `velri_vk_shaders.h`, and `velri_vk_abi.h`.
 
 set(VELRI_VK_PROD_SPECS)
@@ -322,7 +323,6 @@ install(FILES
     "${_vk_dir}/cmake/spirv_helpers.cmake"
     "${_vk_dir}/cmake/embed_spv.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)
-set(VELRI_VK_GEN_DIR "${_vk_gen}")
 
 function(velri_backend_vulkan_register_targets)
     if(VELRI_LIB_BUILD_TESTS)

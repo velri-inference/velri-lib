@@ -1,130 +1,92 @@
-# Kernel Architecture: Slang-First (`slangc` AOT for GPU and CPU)
+# Kernel Architecture: Multi-ISA C23 (CPU) & GLSL 460 / SPIR-V 1.6 (Vulkan)
 
 [Русский](../RU/kernels.md)
 
-Rather than maintaining separate GLSL shaders, `#ifdef` matrices, and duplicated handwritten SIMD files for every CPU ISA, `Velri-lib`'s target kernel system is built around **Khronos Slang** (`Apache-2.0 WITH LLVM-exception`) with **pure build-time AOT compilation via `slangc`**.
+`Velri-lib`'s kernel layer pairs **portable multi-ISA C23 kernels on CPU** with **ahead-of-time compiled GLSL 460 → SPIR-V 1.6 compute shaders on Vulkan**, sharing a single cross-language math constants header (`velri-lib/src/math/math_constants.h`) and verified against common FP64/F32 C23 reference implementations (`velri-lib/tests/reference/reference.c`).
 
-**Status:** active implementation across `velri-lib/src/math/slang/` (shared hardware-agnostic primitives) and each backend brick's `kernels/` directory (`src/backend/cpu/kernels/`, `src/backend/vulkan/kernels/`). Backends are toggled via `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`); `slangc` is required at build time only when a Slang-based backend is enabled, and `VELRI_BUILD_BENCHMARKS=ON` builds optional `bench_slang_cpu` / `bench_vulkan` (plus ceiling calibration shaders). The earlier handwritten C23/SIMD backend is preserved for historical reference on branch `archive/c23-cpu-legacy`.
+**Status:** active implementation across `velri-lib/src/math/math_constants.h` (shared hardware-agnostic C23/GLSL constants) and each backend brick's `kernels/` directory (`src/backend/cpu/kernels/`, `src/backend/vulkan/kernels/`). Backends are toggled via `-DVELRI_BACKENDS` (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`):
+- CPU-only builds (`-DVELRI_BACKENDS="cpu"`) require **only a C23 compiler** (Clang 18+ or GCC 14+) — zero external shader compilers, LLVM tools, or Vulkan SDKs.
+- Vulkan builds (`vulkan` in `VELRI_BACKENDS`) compile GLSL 460 compute shaders AOT at build time via `glslc` (preferred) or `glslangValidator` (+ optional `spirv-opt`) and validate every emitted `.spv` with `spirv-val --target-env vulkan1.3`.
+- `-DVELRI_BUILD_BENCHMARKS=ON` builds optional `bench_cpu` and (with Vulkan) `bench_vulkan` + ceiling calibration shaders.
+- The earlier prototype C23/SIMD backend is preserved for historical reference on branch `archive/c23-cpu-legacy`.
 
 ---
 
-## 1. Core Principles: Reusable Components and Zero Duplication
+## 1. Core Principles: Single Source, Multi-ISA, Zero Runtime Compilers
 
-1. **Small composable components instead of monolithic copies:** shared math is factored into Slang interfaces and generics (`IElement`, `IActivation`, `IEpilogue`, `IKVSource`, shared reductions). One `RMSNorm`, `RoPE`, `GatedMLP`, or `Linear` implementation reuses those building blocks instead of copy-pasting.
-2. **Do not multiply near-identical kernels:**
-   - **No separate kernel sources for AVX2 vs. AVX-512** (or per-dtype copy-paste): one parameterized `.slang` module compiles AOT via `slangc` for all target profiles (`base`, `avx2`, `avx512`, `aarch64`, `riscv64`, `spirv`).
-   - Hardware differences (such as GPU subgroup reductions vs. CPU loops, or GPU `CoopMat`) stay isolated inside thin low-level primitives rather than duplicating whole kernels.
-3. **Pure AOT (`slangc` at build time) — zero compiler at runtime:** the shipped Velri binary has no runtime dependency on `libslang`, LLVM, `shaderc`, Python, or PyTorch.
+1. **Shared cross-language constants & single-source ABIs:**
+   - `velri-lib/src/math/math_constants.h` defines epilogue bitflags, FWHT modes, softmax/attention sentinels, symmetric INT8 quantization bounds, and polynomial constants (`fast_exp2f`, `SiLU`, `GELU`, `erf`) using pure preprocessor macros valid in both C23 and GLSL 460 (statically asserted in `velri-lib/src/ops/ops_internal.h`).
+   - `velri-lib/src/backend/vulkan/vk_abi_types.h` defines all 44 Vulkan push-constant and BDA descriptor structs once via X-macros, expanding into C23 `typedef struct` (with `static_assert(sizeof(...) <= 128)`) and GLSL `layout(push_constant, scalar)` / `layout(buffer_reference, scalar)` byte-for-byte.
+2. **No per-ISA copy-paste on CPU:**
+   - One set of portable C23 kernel files (`src/backend/cpu/kernels/*.c`) compiles into `OBJECT` libraries `velri_cpu_kernels_{base,avx2,avx512}` using compiler vector types (`__attribute__((vector_size(N)))`) and zero `<immintrin.h>` intrinsics.
+   - The single intentional ISA-intrinsics exception is the canonical `w8a8.c` / `w8a8_vnni.h` panel GEMM/GEMV engine for AVX-512 VNNI (`vpdpbusd`).
+3. **Pure build-time AOT — zero compiler at runtime:** the shipped Velri binary has no runtime dependency on `glslc`, `glslang`, `shaderc`, LLVM, Python, or PyTorch.
 
 ```text
-src/math/slang/          (numeric, activations, epilogue, key_iter, reductions)
-src/backend/cpu/kernels/ (entry_cpu, linear, norm, rope, attention, elementwise, ...)
-src/backend/vulkan/kernels/ (SPIR-V 1.6 compute shaders)
-        │
-        ├──► slangc -target spirv      ──► .spv (+ spirv-val)       ──► Vulkan backend
-        ├──► slangc -target llvm-ir/o  ──► .o (CPU ISA variants)     ──► CPU backend (velri_pool)
-        └──► slangc reflection         ──► generated CMake dispatch/binding headers
+velri-lib/src/math/math_constants.h               (shared C23 + GLSL 460 math constants)
+velri-lib/src/backend/cpu/kernels/*.c + w8a8.c    ──► Clang/GCC C23 (base / avx2 / avx512) ──► CPU backend (velri_pool)
+velri-lib/src/backend/vulkan/kernels/**/*.comp    ──► glslc / glslangValidator (+ spirv-val) ──► embedded .spv ──► Vulkan backend
+velri-lib/src/backend/vulkan/vk_abi_types.h       ──► C23 + GLSL single-source ABI + vk_abi.cmake (SMEM & <=128B PC checks)
 ```
 
 ---
 
-## 2. Modular Composition in Slang
+## 2. CPU Path: Portable Multi-ISA C23 Kernels (`src/backend/cpu/`)
 
-Velri's composition invariants are expressed directly in Slang types with zero model-family branches:
+### Multi-ISA compilation of a single C23 source tree
+Each family in `velri-lib/src/backend/cpu/kernels/` (`norm.c`, `rope.c`, `elementwise.c`, `batch_fusion.c`, `gather_copy.c`, `linear.c`, `batched_linear.c`, `flash_sdpa.c`, plus headers `common.h` and `linear_shared.h`) is compiled by `velri_add_cpu_kernel_variant` into target-specific `OBJECT` libraries (`VELRI_CPU_FN(name)` → `velri_cpu_<isa>_<name>`, 59 vtable symbols):
 
-- **`IElement` (`common/numeric.slang`):** uniform access to `F32`, `F64`, `FP16`, `BF16`, and `INT8` (load/convert to accumulator and store back) so operations are not duplicated per dtype.
-- **`IActivation` (`common/activations.slang`):** `SiLU`, `GELU_tanh`, `ReLU2`, `Identity` (+ optional symmetric `clamp`) — reused simultaneously by standalone activations, `GatedMLP`, and `Linear` epilogues.
-- **`IEpilogue` (`common/epilogue.slang`):** bias addition, scaling (`W8A8` / `W8A32`), and optional activation — shared by `GEMV` and `GEMM` across CPU and GPU.
-- **`IKVSource`:** key/value source for attention — separate buffers, one shared buffer, or on-the-fly reconstruction `K = RoPE(V * w_k)` (Gemma 4) without allocating a temporary `K` buffer.
-- **AOT fusions:** hot sequences (`Residual + RMSNorm`, `GatedMLP`, `Linear + Epilogue`, `K=V + Attention`) are instantiated as AOT specializations of the same interfaces from a controlled CMake manifest.
-- **Autodiff (`bwd_diff`):** built-in Slang capability available when needed for future quantization/calibration tools without rewriting math.
+| Variant | `MR` | `NR_F32` / `NR_F64` | F16 Path | Compiler Target Flags |
+| :--- | :---: | :---: | :--- | :--- |
+| `base` | `3` (`4` on AArch64) | `16` / `8` | IEEE-754 RNE `soft_f16` on x86-64 (`_Float16` on AArch64) | `${VELRI_BASE_FLAGS}` (`-march=x86-64` on x86-64) |
+| `avx2` | `3` | `32` / `16` | Native `_Float16` (F16C) | `-mavx2 -mfma -mf16c` (`/arch:AVX2` on clang-cl) |
+| `avx512` | `6` | `64` / `32` | Native `_Float16` (F16C) | `-mavx2 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mprefer-vector-width=512` |
+
+- **Strict ISA isolation:** host runtime files (`device.c`, `dispatch.c`, `pipeline.c`, `memory.c`, `lowering.c`, `pool.c`, `cpu_caps.c`) compile strictly with `${VELRI_BASE_FLAGS}` so the same binary safely dispatches on baseline x86-64, AVX2, or AVX-512 CPUs via runtime CPUID.
+- **Compiler flags:** strict C23 (`-std=c23 -Wall -Wextra -Wpedantic -Werror -fno-fast-math`), plus `-ffp-contract=fast -fno-math-errno` on kernel `OBJECT` libraries so Clang and GCC emit native `vfmadd`, `vcvtph2ps`, and `vcvtps2ph` without `-ffast-math`.
+- **Portable SIMD with zero UB:** fixed-width vector types (`vf32_t` / `vf64_t` via `__attribute__((vector_size(N)))` with `N = 16/32/64` bytes) and `memcpy` for unaligned loads/stores. Software IEEE-754 RNE `soft_f16` on baseline x86-64 eliminates external `__extendhfsf2` / `__truncsfhf2` libcalls across Linux, Windows MSVC ABI, and RISC-V `rv64gc`.
+
+### Dense Linear, Flash SDPA, and Canonical W8A8
+- **Dense float GEMM/GEMV (`linear.c`, `linear_shared.h`, `batched_linear.c`):** streaming single-row GEMV (`rows < 4`, streaming one weight row at a time from depth 256 on vectorized x86 when input and output do not overlap), L1-packed BLIS `MR×NR` microkernels (`12`/`12`/`24` vector accumulators with zero register spills), a 5-loop L2-resident BLIS path (`MR == 6 && nrows > 264`) backed by a 256 KiB pre-allocated per-worker scratch buffer, and 2D / sequence-strided batched matmul.
+- **Flash SDPA (`flash_sdpa.c`):** small-head (`MAX_D = 256`, `BK = 64/32/16`) and wide-head (`MAX_D = 2048`, `BK = 32`) online-softmax Flash SDPA, Split-KV + reduction, ring-buffered sliding-window KV, and paged-KV batch attention across all ISA variants.
+- **Canonical CPU W8A8 panel engine (`w8a8.c` / `w8a8_vnni.h`):** compiled into `velri_w8a8_{portable,avx2,vnni}` with `-ffp-contract=off`. Portable/AVX2 compute tiled GEMM over signed 32-channel panels (`ROW_BLOCK = 128`). AVX-512 VNNI uses biased (`+128`) weights interleaved in depth quartets across 64 channels, a `6 × 64` (plus `4×64`/`2×64`/`1×64`) 4× quartet (16-byte) K-unrolled `vpdpbusd` microkernel (`ROW_BLOCK = 256`), and reserves exactly `M × K` bytes before allocator alignment; packed decode and narrow slices (`rows < 4`) read the same packed bytes.
+- **Core-pinned thread pool (`velri_pool`):** coordinates 1-to-1 physical-core pinning across pools on symmetric Linux topologies (skipping heterogeneous CPUs and oversubscribed pools) while excluding worker cores from the caller thread's affinity mask during parallel sections.
 
 ---
 
-## 3. GPU Path: Vulkan / SPIR-V and Multi-GPU Portability
+## 3. GPU Path: GLSL 460 → Vulkan 1.3 / SPIR-V 1.6 (`src/backend/vulkan/`)
 
-- **Baseline profile:** Vulkan 1.1 compute with standard storage buffers and explicit device capability queries prior to kernel selection.
-- **Accelerated paths (SPIR-V 1.5/1.6):** `linalg::CoopMat` (`SPV_KHR_cooperative_matrix`, FP16/BF16/INT8), `VK_KHR_shader_bfloat16`, `VK_KHR_shader_float16_int8`, `VK_KHR_shader_integer_dot_product`, and subgroup ops are enabled **only when confirmed supported by the device**.
-- **Independent capability checks:** storage, arithmetic, and accumulation capabilities are queried separately; no fixed subgroup size (32 or 64) is assumed.
-- **Build-time validation:** every emitted `.spv` is validated by `spirv-val` for the target Vulkan profile in CMake and CI.
+### Build-time GLSL → SPIR-V toolchain (`spirv_helpers.cmake`, `vk_abi.cmake`, `embed_spv.cmake`)
+- **Compiler discovery (`velri_find_glsl_compiler`, override via `-DVELRI_GLSL_COMPILER=...`):**
+  1. `glslc` (preferred): `glslc -fshader-stage=compute --target-env=vulkan1.3 --target-spv=spv1.6 -O -I... -D... <src> -o <out.spv>`.
+  2. `glslangValidator` (fallback): `glslangValidator -V --target-env vulkan1.3 --target-env spirv1.6 -S comp -I... -D... <src> -o <out.spv>`, followed by `spirv-opt -O` when available.
+- **Mandatory validation:** every emitted `.spv` (114 production pipelines + 6 benchmark calibration shaders + 3 VTQ format plugin shaders) is validated by `spirv-val --target-env vulkan1.3` at build time and embedded into C `uint32_t` arrays via `embed_spv.cmake`.
+- **Single-source ABI & SMEM verification (`vk_abi_types.h` + `vk_abi.cmake`):** `vk_abi.cmake` parses every compiled `.spv` binary directly to emit exact `VK_SPV_SMEM_BYTES_<stem>` workgroup shared-memory budgets (checked by `static_assert` in `pipeline.c`) and verifies every shader's `PushConstant` block fits within 128 bytes.
+- **Shader organization:** shared GLSL helpers live in `src/backend/vulkan/kernels/common/` (`vk_common.glsl`, `activations.glsl`, `epilogue.glsl`, `key_iter.glsl`, `reductions.glsl`, `reductions_wide.glsl`), pure MatOp shaders at `kernels/*.comp` (`norm`, `rope`, `gather_copy`, `elementwise`, `ortho`, `batched_linear`, `gemv`, `gemm_short`, `gemm_f32`, `gemm_coopmat`), and fused subgraph kernels under `kernels/fused/` (`batch_fusion`, `decode_fusion`, `sdpa_args.glsl`, `sdpa_decode`, `sdpa_prefill`, `w8_fast_decode`). Multi-entry `.comp` files compile each variant via `-DVK_ENTRY_<name>=1` with `shared` arrays strictly guarded per variant so workgroup SMEM stays minimal.
+
+### Capabilities, Memory Access, and Kernel Selection
+- **Baseline & accelerated extensions:** all production SPIR-V modules require `shaderInt64` for 64-bit buffer device address (BDA) arithmetic (`buffer_reference` with `buffer_reference_align = 16` for 128-bit `LDG.128`/`STG.128` vector loads/stores). Accelerated paths (`GL_KHR_cooperative_matrix`, `GL_EXT_bfloat16`, `GL_EXT_shader_16bit_storage`, `GL_EXT_integer_dot_product`, `GL_KHR_memory_scope_semantics`, subgroup vote/control) are queried independently per device and enabled **only when confirmed supported**.
 - **Pipeline management:** AOT specialization selection and `VkPipeline` creation happen in `prepare`; on-disk pipeline cache compatibility is checked against device and driver identity.
-- **Portability to future GPU APIs:** the same `.slang` modules can compile to **Metal (MSL)**, **CUDA**, **DXIL**, and **WGSL** behind thin device backends in `src/backend/<name>/` without rewriting math.
-
-All production SPIR-V modules require `shaderInt64` for device-address arithmetic. Device enumeration checks this feature and device creation enables it. The Vulkan build emits Slang reflection for each production entry point. CMake uses it to generate the C push-constant structs and compile-time checks for size and every field offset.
-
-For F32 prompt chunks of 3–16 rows, the aligned matrix-vector kernel reuses a weight vector across up to four input rows. For 17–64 rows, aligned inputs with K divisible by 16 use a 64×64 output tile and a double-buffered 16-element K tile. Split-K can distribute the inner dimension and applies bias after reduction.
-
-Prefill attention (`rows >= 2`) selects its Stage-2 kernel in strict priority order — **KHR cooperative FA2 → scalar FlashAttention → generic prefill / wide fallback** — with identical selection across captured and uncaptured execution:
-
-- **KHR cooperative FlashAttention-2 (`vk_prefill_fa2_d{64,128,256}`):** selected starting from 32 query rows for out-of-place (`Q != O`), non-ring-KV, 16-byte-aligned dense prefill (`d_k == d_v ∈ {64, 128, 256}`) on 32-lane subgroup devices supporting `VK_KHR_cooperative_matrix` (FP16 with F32 accumulation) and subgroup vote. Four warps process 64 queries per workgroup (four 16-row tiles) sharing a 32-key KV tile for `D = 64/128` (16 keys for `D = 256`) in at most 27 KiB of workgroup memory. By default, queries and softmax weights are decomposed into two binary16 halves so a second matrix product restores the rounding residual; with F16 KV, setting `backends.vulkan.prefill-attention-bits = 16` permits uncompensated binary16 operands while keeping QK/PV accumulation, softmax, and normalization in F32.
-- **Subgroup-size-independent scalar FlashAttention (`vk_flash_attention_f32`):** selected starting from 2 query rows (`VK_FLASH_PREFILL_MIN_ROWS = 2`) for 16-byte-aligned dense and ring-buffered sliding-window KV caches (`d_k == d_v ∈ {32, 64, 128, 256}`) on subgroup sizes 16, 32, or 64 (pinned per pipeline via Vulkan 1.3 `subgroupSizeControl` / `computeFullSubgroups` where supported), covering `t ∈ [2, 31]`, `D = 32`, `Q == O`, `ring_kv` sliding-window layers, and devices without KHR cooperative matrices. Each K/V load is reused across four queries for `D = 32/64`, two queries for `D = 128`, and one query for `D = 256` (key tiles of 256, 64, and 32 keys), merging partial maxima, masses, and values in 2–8 KiB of shared memory with no sequence-by-sequence score buffer. [FlashAttention, Dao et al.](https://arxiv.org/abs/2205.14135)
-- **Fallback kernels (`vk_attention_prefill_f32` / `vk_attention_wide_f32`):** non-wide shapes (`d_k, d_v <= 256`) that neither KHR FA2 nor scalar flash can take — odd head dimensions (e.g., `D = 80, 96`), asymmetric `d_k != d_v`, unaligned addresses or strides, and unsupported subgroup sizes — fall back to the vendor-neutral 4-partition online-softmax prefill kernel (`vk_attention_prefill_f32`). Wide head dimensions (`d_k > 256` or `d_v > 256`, up to 2048) use the 4-key tiled wide online-softmax kernel (`vk_attention_wide_f32`). All prefill paths honor causal masking, sliding windows, and ring-buffered KV caches.
-
-For single-token F32 attention on 32-lane subgroups, aligned K/V layouts with equal head dimensions of 32, 64, or 128 can assign eight output channels to each workgroup. For up to 256 keys, each workgroup computes scores for its head and its slice of the value sum. If Q aliases the output, the backend selects an implementation with one writer group per head or a separate Split-KV reduction. At longer contexts Split-KV computes partial maxima, masses, and value sums and merges them with stable softmax rescaling. Prefill and other layouts retain their own selection rules.
-
-For a long single-token decode with a binary16 cache, 64-dimensional Q/K/V heads and a group of three or four Q heads sharing one KV head, a Vulkan workgroup can read each K/V row once for the whole group. The encoder selects 64 partitions at 4096 or more visible keys if the grid would otherwise be underfilled. It checks 32-lane subgroups, 16-byte addresses and strides, shader availability and scratch capacity. An independent F32 reduction merges the 64 partials. Shorter contexts reuse the smaller recorded command buffers.
-
-The Vulkan encoder recognizes adjacent dense F32 projections in a single-token graph. It can combine Q/K/V with full, half-layout RoPE and KV append, gate/up with SiLU and multiplication, and a projection with residual addition. A preceding weighted RMSNorm on an aligned row of up to 2048 elements can run in the projection workgroup. Group zero writes the normalized row, and the projections materialize all outputs visible in the original graph. Physical buffer-span checks exclude cross-workgroup aliases. Unsupported strides, shapes, and subgroups use the original operations.
-
-For single-token W8A8, adjacent weighted FP32 RMSNorm and row quantization can share a workgroup. A quantization followed by a bias-free W8A8 GEMV can also share a dispatch for aligned rows up to 2048 elements. Both forms publish the intermediate results for other graph consumers. At 64 active rows, eligible cooperative-matrix projections use 64 × 32 output tiles and read 128 input bytes per channel per depth step.
+- **Dense GEMV / GEMM:** for F32 prompt chunks of 3–16 rows, the aligned kernel reuses a weight vector across up to four input rows; for 17–64 rows with K divisible by 16, a 64×64 output tile uses a double-buffered 16-element K tile (`Split-K` distributes the inner dimension and applies bias after reduction). Cooperative-matrix GEMM supports FP16, BF16, mixed F32×F16 / F32×BF16, and W8A8 (`dotPacked4x8EXT` / `CoopMat` INT8).
+- **Prefill attention (`rows >= 2`)** selects its kernel in strict priority order — **KHR cooperative FA2 → scalar FlashAttention → generic prefill / wide fallback** — identically across captured and uncaptured execution:
+  - **KHR cooperative FlashAttention-2 (`vk_prefill_fa2_d{64,128,256}`):** selected starting from 32 query rows for out-of-place (`Q != O`), non-ring-KV, 16-byte-aligned dense prefill (`d_k == d_v ∈ {64, 128, 256}`) on 32-lane subgroup devices supporting `VK_KHR_cooperative_matrix` (FP16 with F32 accumulation) and subgroup vote. Four warps process 64 queries per workgroup sharing a 32-key KV tile for `D = 64/128` (16 keys for `D = 256`) in at most 27 KiB of shared memory. By default, queries and softmax weights are decomposed into two binary16 halves so a second matrix product restores the rounding residual; with F16 KV, setting `backends.vulkan.prefill-attention-bits = 16` permits uncompensated binary16 operands while keeping QK/PV accumulation, softmax, and normalization in F32.
+  - **Subgroup-size-independent scalar FlashAttention (`vk_flash_attention_f32`):** selected starting from 2 query rows (`VK_FLASH_PREFILL_MIN_ROWS = 2`) for 16-byte-aligned dense and ring-buffered sliding-window KV caches (`d_k == d_v ∈ {32, 64, 128, 256}`) on subgroup sizes 16, 32, or 64 (pinned via Vulkan 1.3 `subgroupSizeControl` / `computeFullSubgroups` where supported), covering `t ∈ [2, 31]`, `D = 32`, `Q == O`, `ring_kv`, and devices without KHR cooperative matrices. [FlashAttention, Dao et al.](https://arxiv.org/abs/2205.14135)
+  - **Fallback kernels (`vk_attention_prefill_f32` / `vk_attention_wide_f32`):** non-wide shapes (`d_k, d_v <= 256`) outside FA2/flash criteria use the 4-partition online-softmax prefill kernel; wide head dimensions (`d_k > 256` or `d_v > 256`, up to 2048) use the 4-key tiled wide online-softmax kernel.
+- **Single-token decode attention & Split-KV:** on 32-lane subgroups, aligned K/V layouts (`D ∈ {32, 64, 128}`) assign eight output channels per workgroup for short contexts (up to 256 keys) and switch to Split-KV with stable softmax reduction at longer contexts. For long single-token decode with F16 KV (`D = 64`) and GQA groups of 3–4 Q heads per KV head, one workgroup reads each K/V row once for the whole group (up to 64 partitions at 4096+ keys).
+- **Single-token decode fusions:** the Vulkan encoder fuses adjacent dense F32 projections (Q/K/V + RoPE + KV append, gate/up + SiLU + mul, projection + residual, and aligned RMSNorm up to 2048 elements) and provides a dedicated fast W8A8 T=1 decode suite (`w8_fast_decode.comp`: fused RMSNorm+quant, QKV+RoPE+KV, grouped/short SDPA + reduce, residual GEMV, and gated MLP) while preserving physical buffer-alias safety.
 
 ---
 
-## 4. CPU Path: Slang-First and Slang CPU Backend Improvement Plan
+## 4. Numerical Contracts, Acceptance Rules, and Verification
 
-### Role of Slang and C23 on CPU
-The target CPU strategy is **Slang-first for all optimized kernels** from the shared modular codebase. Pure **C23** retains:
-- the public API, graph, memory planner, and backend registry;
-- the persistent worker pool `velri_pool` and L3-aware scheduler;
-- **simple independent C23 reference implementations** for correctness checks without involving the Slang compiler.
-
-The temporary CPU W8A8 GEMM path is enabled by default. Set `-DVELRI_C23_W8A8=OFF` to build the Slang-only path. For batched matrices (`rows >= 4`) with channel count divisible by 64 and depth divisible by 64 and at least 256, C23 computes tiled GEMM over signed 32-channel panels (`ROW_BLOCK = 128`) on every supported CPU. The x86 dispatcher can also select AVX2 or AVX-512 VNNI. VNNI uses biased (+128) weights interleaved in depth quartets across 64 channels, a 6 × 64 (plus 4 × 64 / 2 × 64 / 1 × 64) 4× quartet (16-byte) K-unrolled microkernel, `ROW_BLOCK = 256`, and reserves exactly M × K bytes for prepared weights before allocator alignment. It uses the same packed bytes for decode and narrow slices (`rows < 4`). Other shapes and all raw narrow-slice/decode (`rows < 4`) projections run directly in portable Slang.
-
-All dense single-row float projections (`F32`, `F64`, `F16->F32`, `BF16->F32`, `F32xBF16`) on vectorized x86 targets stream one weight row at a time from depth 256, and narrow-slice raw W8A8 projections (`rows < 4`) in Slang (`w8a8_dot.slang` and `linear_cpu.slang`) stream one channel at a time for large matrices (`K >= 1024`, slice > 128 KiB) when input and output buffers do not overlap. The dispatcher checks physical output overlap for all W8A8 projections and streaming float GEMV before changing traversal order, and `velri_pool` coordinates 1-to-1 physical-core pinning across pools on symmetric Linux topologies (skipping heterogeneous CPUs and oversubscribed pools) while excluding worker cores from the caller thread's affinity mask during parallel sections.
-
-### Out-of-the-box Slang CPU limits and improvement strategy
-Slang supports CPU emission via LLVM (`slang-llvm`: LLVM IR / `.o`) and C++. We account for its practical limits explicitly:
-1. The C++ backend lacks workgroup barriers (`GroupMemoryBarrierWithGroupSync`) and general user atomics — `groupshared`-synchronized GPU shaders do not port directly to CPU.
-2. Default C++ output carries wrapper overhead unsuitable for short `velri_pool` dispatches; CPU targets need direct **LLVM IR / `.o` lowering with a clean C-ABI** and `0 B` heap allocations.
-3. One Slang source compiles to target LLVM IR, and **compiler target flags** (`-march=x86-64`, `-mavx2 -mfma -mf16c`, `-mavx512f -mavx512bw ...`, `aarch64`, `riscv64`) emit ISA variants — **without duplicating kernel code for AVX2 vs. AVX-512**.
-4. Write CPU compute kernels in portable Slang. Express tiling, packing and arithmetic in the shared source. The compiler selects machine instructions for each target. Outside the temporary C23 W8A8 path, CPU kernels exclude handwritten assembly, embedded LLVM IR and ISA-specific intrinsics.
-
-### Verified Slang `2026.22.1` findings and limits
-Each backend brick builds its own Slang kernels when included in `-DVELRI_BACKENDS` (`cpu` → `src/backend/cpu/kernels/entry_cpu.slang`; `vulkan` → `src/backend/vulkan/kernels/*.slang`), and both backends are verified end-to-end by `test_kernels` (with optional `bench_slang_cpu`/`bench_vulkan` under `-DVELRI_BUILD_BENCHMARKS=ON`). With `slangc 2026.22.1`, both targets are verified from shared `src/math/slang/` modules:
-- **CPU (`VELRI_SLANG_CPU_MODE=AUTO|LLVM_IR|OBJECT`):** zero-runtime C-ABI emission (`[DllExport] export __extern_cpp`); one parameterized `linear_cpu.slang` compiles across all OSes and CPU architectures with zero per-ISA source duplication.
-  - **Primary path (`LLVM_IR`, default for compatible Clang):** `slangc -target llvm-ir -O0 -fp-mode fast` emits target-neutral LLVM IR, [strip_ll_target.cmake](../../cmake/strip_ll_target.cmake) removes host `target datalayout` / `target triple` metadata, and CMake's own `Clang` lowers `.ll` → `.o`/`.obj` with the active toolchain's target/ABI/PIC flags. This removes OS/CPU triple hardcoding and supports **Linux (x86-64, AArch64, RISC-V 64 / RVV 1.0)**, **Windows (x86-64, ARM64)**, **Android (`arm64-v8a`, `x86_64`)**, and **macOS** from one source.
-  - **Automatic fallback (`OBJECT`, for GCC and older Clang):** CMake runs a quick `.ll` configure probe; if the C compiler cannot parse `slangc`'s LLVM IR version (e.g., GCC or Clang 18 against `slang-llvm` based on LLVM 21), `AUTO` seamlessly falls back to `slangc -target host-object-code -llvm-target-triple` (covering x86-64 and AArch64 in official prebuilt `libslang-llvm.so`).
-  - Key LLVM codegen practices:
-    - `pack_b` via `IElement::load4F32Aligned` + 8×8 `Ptr<float4>`/`Ptr<double4>` transposes (eliminates `vgather`/`vscatter` on aligned weights), zero-copy `A` reads for native `F32`/`F64` (eliminates `LoopIdiomRecognize` `call memcpy`), precomputed row pointers with 4× K-unrolled `6×64` F32 microkernels, `4×NR` tails, direct-to-`Y` final-K stores, and a 5-loop L2-resident BLIS path (`rows > 264`) that packs multi-tile `B` panels once per `MB` block and converts non-native `F16`/`BF16` `A` panels once across `NC` column strips;
-    - software IEEE-754 `ElemF16` (`-DVELRI_SOFT_F16=1`) on baseline profiles without mandatory F16C/fcvt — eliminates external `__extendhfsf2`/`__truncsfhf2` libcalls (critical for Windows MSVC and RISC-V `rv64gc`);
-    - the default LLVM W8A8 GEMM accumulates exact sums modulo $2^{32}$ using the `F32` outer-product microkernel at `KC=128` ($|\sum| \le 2^{21} \ll 2^{24}$);
-    - single-loop `select(v > m, v, m)` reductions (scalar `max()` and `?:` emit `vucomiss` and block vectorization; `select` yields 4-way ZMM `vmaxps`), Radix-4 Stockham ping-pong FWHT without in-place aliasing, and writing local arrays through `Ptr`.
-- **Vulkan (`-target spirv -profile spirv_1_6 -fvk-use-c-layout -O3`):** under C layout Slang defaults BDA accesses to `Aligned 4` (`4× LDG.32`), so explicit `OpLoad`/`OpStore Aligned 16` helpers (`LDG.128`/`STG.128`), `ks=0 / BAR / STS.128 + ks=1` overlap on single-buffered `CoopMat` (`20 KiB` -> `2 WGs/SM`), and `Split-K` (`vk_splitk_reduce`) for small-batch `F32` are essential.
-- **Remaining upstream `slang-llvm` `2026.22.1` gaps (scope for future Slang CPU backend work):**
-  1. **`BFloat16` is unsupported on the LLVM target** (`InternalError: Unsupported type for LLVM target!`) — bit-shift `ElemBF16` (`uint16_t`) is used instead, preventing `vdpbf16ps` (`AVX512_BF16`) emission.
-  2. With this compiler version, portable integer dot expressions on CPU can lower to separate multiplies and adds. The generic W8A8 GEMV uses signed byte products and unsigned 32-bit accumulation. Its packed implementation scans all 32 channels of a panel together. The generic GEMM reuses the shared floating-point microkernel for bounded, exactly representable K-block sums and combines those sums modulo $2^{32}$.
-
-  3. **Official prebuilt `libslang-llvm.so` bundles only `X86` and `AArch64` LLVM backends:** in `OBJECT` mode (with GCC), targets such as `RISC-V 64` are unavailable; use the standard `LLVM_IR -> Clang` pipeline ([riscv64-linux-gnu.cmake](../../cmake/toolchains/riscv64-linux-gnu.cmake)), where Clang compiles `.ll` directly to `rv64gc` or `rv64gcv` (RVV 1.0).
-
-On native Linux x86-64 multiversion builds, `VELRI_SLANG_CPU_DOT` probes compilers for `ops/w8a8_dot.slang`. It first tries Slang LLVM IR with Clang, requesting vectorization over 64 consecutive input bytes. If that compiler cannot produce a 512-bit byte dot, it tries the Slang C++ target with G++. Each probe verifies the generated instruction and links the object with the project C compiler. Set `VELRI_SLANG_DOT_CLANG` to select a separate native Clang for this kernel, or set it to `OFF` to try G++ directly. The CPU device selects the kernel for the AVX-512 profile on hardware with AVX-512 VNNI. The batched kernel computes 3 × 8 outputs per full tile for both prepared and raw weights (converting each signed weight byte to an unsigned byte by adding 128 and subtracting `128 * sum(x)` per row modulo $2^{32}$, with raw weights XOR-packed one L1-resident tile at a time up to `KC = 4096` so both paths share the same microkernel). Narrowing each exact byte product (`[-32640, 32385]`) through `int16_t` and separating the 64-byte-aligned main loop from the scalar remainder ensures GCC emits 24/24 `vpdpbusd` instructions with zero `vpdpwssd` fallback and zero epilogue spills. With the temporary C23 path disabled, `-DVELRI_SLANG_CPU_DOT=OFF` selects the standard Slang AOT pipeline for W8A8. Arithmetic in this Slang profile is written in portable Slang.
-
-The byte-dot GEMM collects integer sums for up to 128 rows × 32 channels (16 KiB) in a private panel per active worker, then applies the row correction and output scales in a vectorized pass over consecutive output channels. Slices smaller than three rows or four channels, zero depth, and overlapping input/output bindings use the direct single-row tile traversal (`1 × 8`, `1 × 4`, `1 × 1`).
-
-Pass `VELRI_PLAN_PACK_CPU_WEIGHTS` to `velri_plan_prepare_ex` to pack eligible CPU W8A8 matrices at bind time. For shapes handled by Slang, the generic CPU kernels store signed bytes in panels of 32 output channels. The byte-dot profile stores each weight row as unsigned bytes with a bias of 128. It rounds the row stride up to 64 bytes when the padding is at most 1/32 of K and the rounded stride fits in 32 bits, and adds a further 64 bytes when the rounded stride is a multiple of 512 bytes (while still staying within 1/32 of K) to avoid power-of-two L1D set aliasing. The padding contains zeros. With contiguous activations (`xs == k`, `k >= 64`), a tile can include the 64-byte-rounded depth in its reduction when the next activation row belongs to the same slice. The last tile uses the logical K. For an M × K matrix the generic plan reserves `round_up(M, 32) * K` bytes. The byte-dot plan reserves the larger of this amount and `M * packed_stride`, plus allocator alignment. Check `velri_plan_weight_is_packed` before releasing the source after a successful bind. Slots and compatible plans share the packed storage. Weights used by a transfer or through incompatible views retain the original layout.
-
-### Acceptance rules for new Slang kernels
-Every new or optimized Slang kernel is accepted only after it:
-- passes numerical verification against the independent C23 reference (`tests/cpu/typed/reference.c`), ASan/UBSan, and ISA dispatch checks (`Nehalem`/`Haswell` under QEMU; `spirv-val` for GPU shaders);
+Every new or optimized CPU or Vulkan kernel is accepted only after it:
+- passes numerical verification against the independent FP64/F32 C23 reference (`velri-lib/tests/reference/reference.c`) via `test_kernels` and `backend_conformance`;
+- passes strict C23 `-Werror`, GCC Debug ASan/UBSan + `guard pages` on CPU, ISA dispatch checks (`Nehalem`/`Haswell` under QEMU), and `spirv-val --target-env vulkan1.3` + Vulkan validation layers on GPU;
 - reports measured throughput against physical device ceilings under [performance.md](https://github.com/velri-inference/velri/blob/main/docs/EN/performance.md).
 
----
-
-## 5. Numerical Contracts and Verification
-
+Core numerical invariants:
 - **Validate before the first write:** dimensions, strides, overflow, alignment, and forbidden overlaps are rejected before touching outputs; `rows == 0` performs zero writes.
-- **Zero heap allocations on the hot path:** `scratch` is queried during `prepare`.
+- **Zero heap allocations on the hot path (`0 B`):** `scratch` is sized and allocated during `prepare`.
 - **Floating-point ops (`F64`, `FP32`, `FP16`, `BF16`):** FMA, multiple accumulators, blocked reductions, and polynomial approximations are permitted; bitwise equality across ISAs or CPU/GPU is not required — explicit tolerances are verified against C23 references.
 - **Integer and exact ops (`INT8`, indexing):** exact deterministic contracts (`INT8 Linear` accumulates modulo $2^{32}$ without signed-overflow UB).
-- **Memory safety and validation:** independent C23 references + ASan/UBSan + `guard pages` on CPU; `spirv-val` + Vulkan API/sync validation layers on GPU.
-
-A linear operation with F32 tensors can opt into binary16 operands with `attr.linear.allow_f16_matmul`. On a supported Vulkan device, projections with at least 64 active rows use a 64 × 64 cooperative matrix tile. The kernel converts values while loading the tile, accumulates in F32 and writes F32 output. This requires no persistent half-precision weight copy. Omitting the flag preserves full F32 arithmetic.
+- **Optional F16 matmul hint:** on a supported Vulkan device, F32 linear projections with `attr.linear.allow_f16_matmul` and at least 64 active rows may use a 64×64 cooperative matrix tile converting operands on load while accumulating and writing in F32 (requiring no persistent half-precision weight copy).

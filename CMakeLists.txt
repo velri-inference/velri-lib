@@ -79,9 +79,6 @@ if(VELRI_TARGET_X86_64)
     endif()
 endif()
 
-# Shared Slang math discovery (slangc is only required if a selected backend brick requests it).
-include(cmake/slang_common.cmake)
-
 # Load each requested Lego backend brick symmetrically from src/backend/<name>/CMakeLists.txt.
 set(VELRI_BACKEND_SOURCES)
 set(VELRI_BACKEND_INCLUDES)
@@ -167,7 +164,6 @@ target_include_directories(velri
         "${CMAKE_CURRENT_SOURCE_DIR}/src/ops"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/graph"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/math"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/math/slang"
         ${VELRI_BACKEND_INCLUDES}
 )
 if(VELRI_BACKEND_DEFS)
@@ -283,5 +279,4 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfigVers
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfig.cmake"
               "${CMAKE_CURRENT_BINARY_DIR}/VelriLibConfigVersion.cmake"
               cmake/velri_strict.cmake
-              cmake/slang_common.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)

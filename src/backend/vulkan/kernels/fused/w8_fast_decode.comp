@@ -939,7 +939,7 @@ void write_fast_gemv_one(uint col, int tot, float scale,
 
 #if defined(VK_ENTRY_vk_w8_fast_gemv_res_s)
 
-/* 256-thread (8-warp, 2 rows/warp) straight-line O-proj (K<=2048, end-start<=16, SM-balanced!). */
+/* 256-thread (8-warp, 2 rows/warp) straight-line O-proj (K<=4096, end-start<=16, SM-balanced!). */
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint lane = gl_SubgroupInvocationID;
