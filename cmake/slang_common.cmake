@@ -4,8 +4,10 @@
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../src/math/slang")
     get_filename_component(VELRI_SLANG_MATH_DIR "${CMAKE_CURRENT_LIST_DIR}/../src/math/slang" ABSOLUTE)
+    get_filename_component(_velri_math_constants_h "${CMAKE_CURRENT_LIST_DIR}/../src/math/math_constants.h" ABSOLUTE)
     set(VELRI_SLANG_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/slang")
     set(VELRI_SLANG_MATH_DEPS
+        "${_velri_math_constants_h}"
         "${VELRI_SLANG_MATH_DIR}/math_constants.h"
         "${VELRI_SLANG_MATH_DIR}/numeric.slang"
         "${VELRI_SLANG_MATH_DIR}/activations.slang"

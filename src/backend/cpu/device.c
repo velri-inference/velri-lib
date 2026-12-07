@@ -202,7 +202,7 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         }
     }
 
-    const slang_cpu_vtable *vt = velri_cpu_resolve_slang_vt(cfg.req_var);
+    const cpu_kernel_vtable *vt = velri_cpu_resolve_kernel_vt(cfg.req_var);
     if (!vt) {
         return VELRI_ERR_UNSUPPORTED;
     }
@@ -283,7 +283,7 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     }
     memset(out_caps, 0, sizeof(*out_caps));
     snprintf(out_caps->backend_name, sizeof(out_caps->backend_name), "%s", "cpu");
-    snprintf(out_caps->device_name, sizeof(out_caps->device_name), "Slang AOT CPU (workers=%zu)",
+    snprintf(out_caps->device_name, sizeof(out_caps->device_name), "CPU (workers=%zu)",
              dev->workers);
     snprintf(out_caps->variant_info, sizeof(out_caps->variant_info), "%s",
              velri_cpu_caps_variant_name(dev->resolved_variant));
