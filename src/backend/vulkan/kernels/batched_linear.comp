@@ -1,0 +1,214 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Vulkan Grouped Batched Matmul kernels (PACKED_2D NT/NN + 3D SEQ_NT/SEQ_NN, F32/F16KV). */
+
+#if defined(VK_ENTRY_vk_batched_linear_nt_f32) || defined(VK_ENTRY_vk_bmm_seq_nt_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+#endif
+#ifdef VELRI_F16_KV
+#define VK_NEED_F16 1
+#endif
+
+#include "vk_common.glsl"
+#if defined(VK_ENTRY_vk_batched_linear_nt_f32) || defined(VK_ENTRY_vk_bmm_seq_nt_f32)
+#include "reductions_wide.glsl"
+#endif
+
+#if defined(VK_ENTRY_vk_batched_linear_nt_f32)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_batched_linear_args, a);
+
+/* Non-transposed weight layout W [G * out_dim, in_dim]: Y = X @ W^T * scale + bias.
+ * Fixed 4 x 32-thread partitions per 128-thread WG (immune to varying Vulkan 1.3 subgroup sizes;
+ * 0 barriers / single subgroupAdd on Wave32; vectorized vec4 loads when 16B-aligned). */
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.z;
+    if (t >= a.rows || h >= a.n_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint part = tid >> 5u;
+    uint lane = tid & 31u;
+    uint m = gl_WorkGroupID.x * 4u + part;
+    bool valid = (m < a.out_dim);
+
+    uint g = h / (a.n_heads / a.n_groups);
+    float acc = 0.0f;
+    if (valid) {
+        uint64_t x_ptr =
+            a.x + (uint64_t(t) * uint64_t(a.x_stride) + uint64_t(h) * uint64_t(a.in_dim)) * 4ul;
+        uint64_t w_row =
+            a.w + (uint64_t(g) * uint64_t(a.out_dim) + uint64_t(m)) * uint64_t(a.w_stride) * 4ul;
+
+        uint k4 = a.in_dim >> 2u;
+        if (k4 > 0u && is_ptr_aligned16(x_ptr) && is_ptr_aligned16(w_row)) {
+            PtrF32v4RO x4 = PtrF32v4RO(x_ptr);
+            PtrF32v4RO w4 = PtrF32v4RO(w_row);
+            for (uint i = lane; i < k4; i += 32u) {
+                acc += dot(x4.v[i], w4.v[i]);
+            }
+            uint tail_k = (k4 << 2u) + lane;
+            if (tail_k < a.in_dim) {
+                acc = fma(PtrF32RO(x_ptr).v[tail_k], PtrF32RO(w_row).v[tail_k], acc);
+            }
+        } else {
+            PtrF32RO xp = PtrF32RO(x_ptr);
+            PtrF32RO wp = PtrF32RO(w_row);
+            for (uint64_t k = uint64_t(lane); k < uint64_t(a.in_dim); k += 32ul) {
+                acc = fma(xp.v[uint(k)], wp.v[uint(k)], acc);
+            }
+        }
+    }
+
+    float sum = part32_reduce_sum(acc, tid, part, lane);
+    if (valid && lane == 0u) {
+        sum *= a.scale;
+        if ((a.flags & VELRI_MATH_EP_FLAG_BIAS) != 0u) {
+            uint64_t bias_off = (uint64_t(g) * uint64_t(a.out_dim) + uint64_t(m)) * 4ul;
+            sum += PtrF32RO(a.bias + bias_off).v[0];
+        }
+        uint64_t y_off = (uint64_t(t) * uint64_t(a.y_stride) +
+                          uint64_t(h) * uint64_t(a.out_dim) + uint64_t(m)) * 4ul;
+        PtrF32(a.y + y_off).v[0] = sum;
+    }
+}
+
+#elif defined(VK_ENTRY_vk_batched_linear_nn_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_batched_linear_args, a);
+
+/* Transposed weight layout W [G * in_dim, out_dim]: Y = X @ W * scale + bias.
+ * One thread per output element m; 100% coalesced reads of W and writes of Y, 0 barriers, 0 smem. */
+void main() {
+    uint m = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.z;
+    if (t >= a.rows || h >= a.n_heads || m >= a.out_dim) return;
+
+    uint g = h / (a.n_heads / a.n_groups);
+    PtrF32RO x_ptr = PtrF32RO(
+        a.x + (uint64_t(t) * uint64_t(a.x_stride) + uint64_t(h) * uint64_t(a.in_dim)) * 4ul);
+    uint64_t ws_bytes = uint64_t(a.w_stride) * 4ul;
+    uint64_t w_col = a.w + (uint64_t(g) * uint64_t(a.in_dim)) * ws_bytes + uint64_t(m) * 4ul;
+
+    float acc = 0.0f;
+    uint in_dim4 = a.in_dim & ~3u;
+    uint k = 0u;
+    for (; k < in_dim4; k += 4u) {
+        acc = fma(x_ptr.v[k + 0u], PtrF32RO(w_col + uint64_t(k + 0u) * ws_bytes).v[0], acc);
+        acc = fma(x_ptr.v[k + 1u], PtrF32RO(w_col + uint64_t(k + 1u) * ws_bytes).v[0], acc);
+        acc = fma(x_ptr.v[k + 2u], PtrF32RO(w_col + uint64_t(k + 2u) * ws_bytes).v[0], acc);
+        acc = fma(x_ptr.v[k + 3u], PtrF32RO(w_col + uint64_t(k + 3u) * ws_bytes).v[0], acc);
+    }
+    for (; k < a.in_dim; ++k) {
+        acc = fma(x_ptr.v[k], PtrF32RO(w_col + uint64_t(k) * ws_bytes).v[0], acc);
+    }
+    acc *= a.scale;
+    if ((a.flags & VELRI_MATH_EP_FLAG_BIAS) != 0u) {
+        uint64_t bias_off = (uint64_t(g) * uint64_t(a.out_dim) + uint64_t(m)) * 4ul;
+        acc += PtrF32RO(a.bias + bias_off).v[0];
+    }
+    uint64_t y_off = (uint64_t(t) * uint64_t(a.y_stride) +
+                      uint64_t(h) * uint64_t(a.out_dim) + uint64_t(m)) * 4ul;
+    PtrF32(a.y + y_off).v[0] = acc;
+}
+
+#elif defined(VK_ENTRY_vk_bmm_seq_nt_f32)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_bmm_seq_args, p);
+
+#ifdef VELRI_F16_KV
+const uint64_t kCacheElemBytes = 2ul;
+float load_cache_elem(uint64_t base, uint k) {
+    return float(PtrF16RO(base).v[k]);
+}
+#else
+const uint64_t kCacheElemBytes = 4ul;
+float load_cache_elem(uint64_t base, uint k) {
+    return PtrF32RO(base).v[k];
+}
+#endif
+
+/* 3D sequence NT matmul: A [T, B*K] x B [G, L, K]^T * scale -> Y [T, B, L]. */
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.z;
+    if (t >= p.rows || h >= p.n_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint part = tid >> 5u;
+    uint lane = tid & 31u;
+    uint l = gl_WorkGroupID.x * 4u + part;
+    bool valid = (l < p.out_dim);
+
+    uint g = h / (p.n_heads / p.n_groups);
+    float acc = 0.0f;
+    if (valid) {
+        PtrF32RO a_ptr = PtrF32RO(
+            p.a + (uint64_t(t) * uint64_t(p.a_t_stride) + uint64_t(h) * uint64_t(p.a_h_stride)) * 4ul);
+        uint64_t b_row = p.b +
+            (uint64_t(g) * uint64_t(p.b_h_stride) + uint64_t(l) * uint64_t(p.b_r_stride)) *
+            kCacheElemBytes;
+        for (uint k = lane; k < p.inner_dim; k += 32u) {
+            acc = fma(a_ptr.v[k], load_cache_elem(b_row, k), acc);
+        }
+    }
+    float sum = part32_reduce_sum(acc, tid, part, lane);
+    if (valid && lane == 0u) {
+        uint64_t y_off = (uint64_t(t) * uint64_t(p.y_t_stride) +
+                          uint64_t(h) * uint64_t(p.y_h_stride) + uint64_t(l)) * 4ul;
+        PtrF32(p.y + y_off).v[0] = sum * p.scale;
+    }
+}
+
+#elif defined(VK_ENTRY_vk_bmm_seq_nn_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_bmm_seq_args, p);
+
+#ifdef VELRI_F16_KV
+const uint64_t kCacheElemBytes = 2ul;
+float load_cache_at(uint64_t addr) {
+    return float(PtrF16RO(addr).v[0]);
+}
+#else
+const uint64_t kCacheElemBytes = 4ul;
+float load_cache_at(uint64_t addr) {
+    return PtrF32RO(addr).v[0];
+}
+#endif
+
+/* 3D sequence NN matmul: A [T, B, L] x B [G, L, M] * scale -> Y [T, B*M]. */
+void main() {
+    uint m = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.z;
+    if (t >= p.rows || h >= p.n_heads || m >= p.out_dim) return;
+
+    uint g = h / (p.n_heads / p.n_groups);
+    PtrF32RO a_ptr = PtrF32RO(
+        p.a + (uint64_t(t) * uint64_t(p.a_t_stride) + uint64_t(h) * uint64_t(p.a_h_stride)) * 4ul);
+    uint64_t brs_bytes = uint64_t(p.b_r_stride) * kCacheElemBytes;
+    uint64_t b_col =
+        p.b + (uint64_t(g) * uint64_t(p.b_h_stride) + uint64_t(m)) * kCacheElemBytes;
+
+    float acc = 0.0f;
+    for (uint l = 0u; l < p.inner_dim; ++l) {
+        acc = fma(a_ptr.v[l], load_cache_at(b_col + uint64_t(l) * brs_bytes), acc);
+    }
+    uint64_t y_off = (uint64_t(t) * uint64_t(p.y_t_stride) +
+                      uint64_t(h) * uint64_t(p.y_h_stride) + uint64_t(m)) * 4ul;
+    PtrF32(p.y + y_off).v[0] = acc * p.scale;
+}
+
+#else
+#error "Unknown batched_linear.comp entry macro"
+#endif

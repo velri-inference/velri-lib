@@ -1,0 +1,965 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Vulkan Cooperative Matrix Shared-Memory GEMM for FP16, BF16, F32->F16/BF16,
+ * and W8A8 (single-projection + multi-projection QKV/Gate+Up slab).
+ * Requires 32-lane subgroups (gated on subgroup_size == 32 in device.c).
+ *
+ * Capability & shared-memory discipline:
+ *   - Only the single active entry point's tile dimensions, extensions, and
+ *     `shared uvec4 s_ab[...]` buffer are compiled into each `.spv`.
+ *   - `GL_EXT_bfloat16` is required ONLY on the 4 BF16 pipelines.
+ *   - `GL_EXT_shader_explicit_arithmetic_types_float16` is required ONLY on
+ *     the 5 F16/F32-as-F16/F32xF16W pipelines.
+ *   - `GL_EXT_shader_explicit_arithmetic_types_int8` + `GL_EXT_shader_8bit_storage`
+ *     are required ONLY on the 9 W8A8 pipelines.
+ */
+
+#define VK_NEED_COOPMAT 1
+
+#if defined(VK_ENTRY_vk_gemm_coopmat_f16)
+#define VK_NEED_F16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 4
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 2
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE float16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_bf16)
+#define VK_NEED_BF16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 4
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 2
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE bfloat16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 128
+#define CM_WG_N 128
+#define CM_WARP_M 4
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_128_k128)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 512
+#define CM_WG_M 128
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 1
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_128x64)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 128
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_64_k128)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 1
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 1
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_f16_64)
+#define VK_NEED_F16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 2
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE float16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_bf16_64)
+#define VK_NEED_BF16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 2
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE bfloat16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_64)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_f32_as_f16)
+#define VK_NEED_F16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 4
+#define CM_STORAGE_B_BYTES 4
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE float16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_f32x_f16w)
+#define VK_NEED_F16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 4
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE float16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_f32x_f16w_128)
+#define VK_NEED_F16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 4
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 4
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE float16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_f32x_bf16w)
+#define VK_NEED_BF16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 4
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 1
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE bfloat16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_f32x_bf16w_128)
+#define VK_NEED_BF16 1
+#define VK_NEED_INT16 1
+#define CM_NTHREADS 128
+#define CM_WG_M 64
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 4
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 16
+#define CM_ELEM_BYTES 2
+#define CM_STORAGE_A_BYTES 4
+#define CM_STORAGE_B_BYTES 2
+#define CM_IS_QUANT 0
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 1
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE bfloat16_t
+#define CM_ACC_TYPE float
+#define CM_ZERO_ACC 0.0f
+
+#elif defined(VK_ENTRY_vk_gemm_short_w8a8)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 64
+#define CM_WG_N 32
+#define CM_WARP_M 1
+#define CM_WARP_N 1
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 1
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 8u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 0
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_multi)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 128
+#define CM_WG_N 128
+#define CM_WARP_M 4
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 5
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 2
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 1
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_multi_k128)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 512
+#define CM_WG_M 128
+#define CM_WG_N 128
+#define CM_WARP_M 2
+#define CM_WARP_N 2
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 1
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#elif defined(VK_ENTRY_vk_gemm_coopmat_w8a8_multi_64_k128)
+#define VK_NEED_INT8 1
+#define CM_NTHREADS 256
+#define CM_WG_M 64
+#define CM_WG_N 64
+#define CM_WARP_M 2
+#define CM_WARP_N 1
+#define CM_STRIDE_U4 9
+#define CM_K_STEP 32
+#define CM_ELEM_BYTES 1
+#define CM_STORAGE_A_BYTES 1
+#define CM_STORAGE_B_BYTES 1
+#define CM_IS_QUANT 1
+#define CM_SHORT_W8A8 0
+#define CM_EP_BATCH 1
+#define CM_SWIZ_ROWS 4u
+#define CM_ALLOW_SPLITK 0
+#define CM_PACK_BF16 0
+#define CM_IS_MULTI 1
+#define CM_MAT_TYPE int8_t
+#define CM_ACC_TYPE int
+#define CM_ZERO_ACC 0
+
+#else
+#error "gemm_coopmat.comp requires one of the 18 VK_ENTRY_vk_gemm_* defines"
+#endif
+
+#include "vk_common.glsl"
+#include "epilogue.glsl"
+
+layout(local_size_x = CM_NTHREADS, local_size_y = 1, local_size_z = 1) in;
+
+VK_GLSL_STRUCT(LinearArgsLocal, VK_FIELDS_linear_args);
+
+#if CM_IS_MULTI
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, pc_slab);
+VK_BDA_RO_STRUCT(PtrW8MultiSlabRO, 8, VK_FIELDS_w8_prefill_multi_slab);
+#else
+VK_PUSH_CONST(VK_FIELDS_linear_args, pc_a);
+#endif
+
+const uint kStrideU4 = uint(CM_STRIDE_U4);
+const uint kDepthU4 = kStrideU4 - 1u;
+const uint kBaseB = uint(CM_WG_M) * kStrideU4;
+const uint kElemsPerU4 = uint(16 / CM_ELEM_BYTES);
+const uint kVecA = uint((CM_WG_M * (CM_STRIDE_U4 - 1)) / CM_NTHREADS);
+const uint kVecB = uint((CM_WG_N * (CM_STRIDE_U4 - 1)) / CM_NTHREADS);
+const uint kRowStep = uint(CM_NTHREADS / (CM_STRIDE_U4 - 1));
+
+/* Unified A+B shared-memory tile (one extra uvec4 per row avoids bank conflicts
+ * in subgroup cooperative matrix loads and hosts staged epilogue tiles). */
+shared uvec4 s_ab[(CM_WG_M + CM_WG_N) * CM_STRIDE_U4];
+
+/* ---- Global Tile Load Helpers ---- */
+
+#if CM_STORAGE_A_BYTES == 4 || CM_STORAGE_B_BYTES == 4
+uvec4 load_coop_tile_f32(uint64_t base, uint64_t tile) {
+    uint64_t addr = base + tile * 32ul;
+    vec4 lo = load_f32x4_a16(addr);
+    vec4 hi = load_f32x4_a16(addr + 16ul);
+#if CM_PACK_BF16
+    return pack_bf16x8_u4(lo, hi);
+#else
+    return pack_f16x8_u4(lo, hi);
+#endif
+}
+
+uvec4 load_u4_safe_f32(uint64_t base_b, uint row, uint row_lim,
+                       uint k_elem, uint k_lim, uint stride_elems) {
+    if (row >= row_lim || k_elem >= k_lim) return uvec4(0u);
+    uint64_t addr = base_b + (uint64_t(row) * uint64_t(stride_elems) + uint64_t(k_elem)) * 4ul;
+    PtrF32RO p = PtrF32RO(addr);
+    uint rem = k_lim - k_elem;
+    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        if (i < rem) {
+#if CM_PACK_BF16
+            uint bits16 = f32_to_bf16_u32(p.v[i]);
+#else
+            uint bits16 = f32_to_f16_bits(p.v[i]);
+#endif
+            uint shifted = bits16 << ((i & 1u) * 16u);
+            if (i < 2u) w0 |= shifted;
+            else if (i < 4u) w1 |= shifted;
+            else if (i < 6u) w2 |= shifted;
+            else w3 |= shifted;
+        }
+    }
+    return uvec4(w0, w1, w2, w3);
+}
+#endif
+
+#if CM_STORAGE_A_BYTES == 2 || CM_STORAGE_B_BYTES == 2
+uvec4 load_u4_safe_16b(uint64_t base_b, uint row, uint row_lim,
+                       uint k_elem, uint k_lim, uint stride_elems, bool aligned16) {
+    if (row >= row_lim || k_elem >= k_lim) return uvec4(0u);
+    uint64_t byte_off = (uint64_t(row) * uint64_t(stride_elems) + uint64_t(k_elem)) * 2ul;
+    if (aligned16 && (k_elem + 8u <= k_lim)) {
+        return load_u32x4_a16(base_b + byte_off);
+    }
+    PtrU16RO p = PtrU16RO(base_b + byte_off);
+    uint rem = min(8u, k_lim - k_elem);
+    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        if (i < rem) {
+            uint shifted = uint(p.v[i]) << ((i & 1u) * 16u);
+            if (i < 2u) w0 |= shifted;
+            else if (i < 4u) w1 |= shifted;
+            else if (i < 6u) w2 |= shifted;
+            else w3 |= shifted;
+        }
+    }
+    return uvec4(w0, w1, w2, w3);
+}
+#endif
+
+#if CM_STORAGE_A_BYTES == 1 || CM_STORAGE_B_BYTES == 1
+uvec4 load_u4_safe_8b(uint64_t base_b, uint row, uint row_lim,
+                      uint k_elem, uint k_lim, uint stride_elems, bool aligned16) {
+    if (row >= row_lim || k_elem >= k_lim) return uvec4(0u);
+    uint64_t byte_off = uint64_t(row) * uint64_t(stride_elems) + uint64_t(k_elem);
+    if (aligned16 && (k_elem + 16u <= k_lim)) {
+        return load_u32x4_a16(base_b + byte_off);
+    }
+    PtrU8RO p = PtrU8RO(base_b + byte_off);
+    uint max_bytes = min(16u, k_lim - k_elem);
+    uint w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+    [[unroll]] for (uint b = 0u; b < 16u; ++b) {
+        if (b < max_bytes) {
+            uint v = uint(p.v[b]) << ((b & 3u) << 3u);
+            if (b < 4u) w0 |= v;
+            else if (b < 8u) w1 |= v;
+            else if (b < 12u) w2 |= v;
+            else w3 |= v;
+        }
+    }
+    return uvec4(w0, w1, w2, w3);
+}
+#endif
+
+uvec4 load_coop_tile_a(uint64_t base, uint64_t tile) {
+#if CM_STORAGE_A_BYTES == 4
+    return load_coop_tile_f32(base, tile);
+#else
+    return load_u32x4_a16(base + tile * 16ul);
+#endif
+}
+
+uvec4 load_coop_tile_b(uint64_t base, uint64_t tile) {
+#if CM_STORAGE_B_BYTES == 4
+    return load_coop_tile_f32(base, tile);
+#else
+    return load_u32x4_a16(base + tile * 16ul);
+#endif
+}
+
+uvec4 load_u4_safe_a(uint64_t base_b, uint row, uint row_lim,
+                     uint k_elem, uint k_lim, uint stride_elems, bool aligned16) {
+#if CM_STORAGE_A_BYTES == 4
+    return load_u4_safe_f32(base_b, row, row_lim, k_elem, k_lim, stride_elems);
+#elif CM_STORAGE_A_BYTES == 2
+    return load_u4_safe_16b(base_b, row, row_lim, k_elem, k_lim, stride_elems, aligned16);
+#else
+    return load_u4_safe_8b(base_b, row, row_lim, k_elem, k_lim, stride_elems, aligned16);
+#endif
+}
+
+uvec4 load_u4_safe_b(uint64_t base_b, uint row, uint row_lim,
+                     uint k_elem, uint k_lim, uint stride_elems, bool aligned16) {
+#if CM_STORAGE_B_BYTES == 4
+    return load_u4_safe_f32(base_b, row, row_lim, k_elem, k_lim, stride_elems);
+#elif CM_STORAGE_B_BYTES == 2
+    return load_u4_safe_16b(base_b, row, row_lim, k_elem, k_lim, stride_elems, aligned16);
+#else
+    return load_u4_safe_8b(base_b, row, row_lim, k_elem, k_lim, stride_elems, aligned16);
+#endif
+}
+
+/* ---- Staged Epilogue Tile Write ---- */
+
+void write_staged_ep_tile(
+    uint base_u4, uint64_t y, uint y_stride, uint rows, uint m,
+    uint tr, uint tc, uint lane_id, bool y_aligned4, bool raw_splitk, EpilogueParams ep)
+{
+    if (tr >= rows || tc >= m) return;
+    [[unroll]] for (uint u = 0u; u < 2u; ++u) {
+        uint idx_u4 = u * 32u + lane_id;
+        uint gr = tr + (idx_u4 >> 2u);
+        uint gc = tc + ((idx_u4 & 3u) << 2u);
+        if (gr >= rows) continue;
+        uvec4 raw = s_ab[base_u4 + idx_u4];
+        uint64_t yr = y + uint64_t(gr) * uint64_t(y_stride) * 4ul;
+#if CM_ALLOW_SPLITK
+        if (raw_splitk) {
+            if (y_aligned4 && (gc + 4u <= m)) {
+                store_u32x4_a16(yr + uint64_t(gc) * 4ul, raw);
+            } else {
+                PtrU32 yu = PtrU32(yr);
+                if (gc + 0u < m) yu.v[gc + 0u] = raw.x;
+                if (gc + 1u < m) yu.v[gc + 1u] = raw.y;
+                if (gc + 2u < m) yu.v[gc + 2u] = raw.z;
+                if (gc + 3u < m) yu.v[gc + 3u] = raw.w;
+            }
+            continue;
+        }
+#endif
+#if CM_IS_QUANT
+        vec4 fv = vec4(ivec4(raw));
+        if (y_aligned4 && (gc + 4u <= m)) {
+            vec4 outv = vec4(
+                ep_apply_quant_scale(fv.x, gr, gc + 0u, ep),
+                ep_apply_quant_scale(fv.y, gr, gc + 1u, ep),
+                ep_apply_quant_scale(fv.z, gr, gc + 2u, ep),
+                ep_apply_quant_scale(fv.w, gr, gc + 3u, ep));
+            store_f32x4_a16(yr + uint64_t(gc) * 4ul, outv);
+        } else {
+            PtrF32 yp = PtrF32(yr);
+            if (gc + 0u < m) yp.v[gc + 0u] = ep_apply_quant_scale(fv.x, gr, gc + 0u, ep);
+            if (gc + 1u < m) yp.v[gc + 1u] = ep_apply_quant_scale(fv.y, gr, gc + 1u, ep);
+            if (gc + 2u < m) yp.v[gc + 2u] = ep_apply_quant_scale(fv.z, gr, gc + 2u, ep);
+            if (gc + 3u < m) yp.v[gc + 3u] = ep_apply_quant_scale(fv.w, gr, gc + 3u, ep);
+        }
+#else
+        vec4 fv = uintBitsToFloat(raw);
+        if (y_aligned4 && (gc + 4u <= m)) {
+            vec4 outv = vec4(
+                ep_apply_bias(fv.x, gc + 0u, ep),
+                ep_apply_bias(fv.y, gc + 1u, ep),
+                ep_apply_bias(fv.z, gc + 2u, ep),
+                ep_apply_bias(fv.w, gc + 3u, ep));
+            store_f32x4_a16(yr + uint64_t(gc) * 4ul, outv);
+        } else {
+            PtrF32 yp = PtrF32(yr);
+            if (gc + 0u < m) yp.v[gc + 0u] = ep_apply_bias(fv.x, gc + 0u, ep);
+            if (gc + 1u < m) yp.v[gc + 1u] = ep_apply_bias(fv.y, gc + 1u, ep);
+            if (gc + 2u < m) yp.v[gc + 2u] = ep_apply_bias(fv.z, gc + 2u, ep);
+            if (gc + 3u < m) yp.v[gc + 3u] = ep_apply_bias(fv.w, gc + 3u, ep);
+        }
+#endif
+    }
+}
+
+/* ---- Cooperative Matrix Tile Core ---- */
+
+void coopmat_load_ab(
+    out coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA[CM_WARP_M],
+    out coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB[CM_WARP_N],
+    uint wr, uint wc, uint kk_u4)
+{
+    [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+        coopMatLoad(mA[i], s_ab,
+                    (wr * uint(CM_WARP_M * 16) + i * 16u) * kStrideU4 + kk_u4,
+                    kStrideU4, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+        coopMatLoad(mB[j], s_ab,
+                    kBaseB + (wc * uint(CM_WARP_N * 16) + j * 16u) * kStrideU4 + kk_u4,
+                    kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+}
+
+void coopmat_fma(
+    inout coopmat<CM_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[CM_WARP_M][CM_WARP_N],
+    coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA[CM_WARP_M],
+    coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB[CM_WARP_N])
+{
+    [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+        [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+            acc[i][j] = coopMatMulAdd(mA[i], mB[j], acc[i][j]);
+        }
+    }
+}
+
+void coopmat_mma_step(
+    inout coopmat<CM_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[CM_WARP_M][CM_WARP_N],
+    uint wr, uint wc, uint kk_u4)
+{
+    coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA[CM_WARP_M];
+    coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB[CM_WARP_N];
+    coopmat_load_ab(mA, mB, wr, wc, kk_u4);
+    coopmat_fma(acc, mA, mB);
+}
+
+void coopmat_gemm_smem_tile(LinearArgsLocal a, uvec3 gtid, uvec2 tile, uint split_z) {
+    uint tid = gtid.x;
+    uint warp_id = tid >> 5u;
+    uint lane_id = tid & 31u;
+    uint n_col_warps = uint(CM_WG_N / (CM_WARP_N * 16));
+    uint wr = warp_id / n_col_warps;
+    uint wc = warp_id - wr * n_col_warps;
+
+    uint wg_m_u = uint(CM_WG_M);
+    uint wg_n_u = uint(CM_WG_N);
+    uint row0 = tile.y * wg_m_u;
+    uint col0 = tile.x * wg_n_u;
+    if (row0 >= a.rows || col0 >= a.m) return;
+
+    coopmat<CM_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[CM_WARP_M][CM_WARP_N];
+    [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+        [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+            acc[i][j] = coopmat<CM_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(CM_ZERO_ACC);
+        }
+    }
+
+    uint bk_elems = kElemsPerU4 * kDepthU4;
+    uint num_k_tiles = (a.k + bk_elems - 1u) / bk_elems;
+#if CM_ALLOW_SPLITK
+    uint sk = max(a.split_k, 1u);
+    uint kt0 = 0u, kt1 = num_k_tiles;
+    if (sk > 1u) {
+        uint kt_per = (num_k_tiles + sk - 1u) / sk;
+        kt0 = split_z * kt_per;
+        kt1 = min(num_k_tiles, kt0 + kt_per);
+    }
+#else
+    uint sk = 1u;
+    uint kt0 = 0u, kt1 = num_k_tiles;
+#endif
+    bool aligned16 = is_ptr_aligned16(a.x) && is_ptr_aligned16(a.w) &&
+                     (((a.x_stride * uint(CM_STORAGE_A_BYTES)) & 15u) == 0u) &&
+                     (((a.w_stride * uint(CM_STORAGE_B_BYTES)) & 15u) == 0u);
+    bool fast_aligned = aligned16 && ((a.k & (bk_elems - 1u)) == 0u);
+
+    uint lr0 = tid / kDepthU4;
+    uint lu0 = tid % kDepthU4;
+
+    /* Precomputing clamped row/col pointers xp[v]/wp[v] keeps BOTH interior tiles AND
+     * border tiles (e.g. rows=448) on the register-prefetched Tensor Core path while
+     * eliminating per-iteration v*step multiplies inside the K-loop. */
+    if (kt0 < kt1) {
+        if ((CM_SHORT_W8A8 != 0) || fast_aligned) {
+            uint64_t xp[kVecA];
+            uint64_t wp[kVecB];
+            [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                uint ra = min(row0 + lr0 + v * kRowStep, a.rows - 1u);
+                uint64_t x_off = (uint64_t(ra) * uint64_t(a.x_stride) + uint64_t(lu0 * kElemsPerU4)) *
+                                 uint64_t(CM_STORAGE_A_BYTES);
+                xp[v] = a.x + x_off;
+            }
+            [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                uint cb = min(col0 + lr0 + v * kRowStep, a.m - 1u);
+                uint64_t w_off = (uint64_t(cb) * uint64_t(a.w_stride) + uint64_t(lu0 * kElemsPerU4)) *
+                                 uint64_t(CM_STORAGE_B_BYTES);
+                wp[v] = a.w + w_off;
+            }
+            bool split_slice = (CM_ALLOW_SPLITK != 0) && (sk > 1u);
+            /* Spread simultaneous reads across K panels for integer projections (exact int32 sum). */
+            uint first_tile = split_slice ? kt0 : ((CM_SHORT_W8A8 != 0) ? ((tile.x * 5u) % num_k_tiles) : 0u);
+            uint n_iters = kt1 - kt0;
+            uint64_t first_u4 = uint64_t(first_tile) * uint64_t(kDepthU4);
+            uint s0 = lr0 * kStrideU4 + lu0;
+
+            [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                s_ab[s0 + v * (kRowStep * kStrideU4)] = load_coop_tile_a(xp[v], first_u4);
+            }
+            [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                s_ab[kBaseB + s0 + v * (kRowStep * kStrideU4)] = load_coop_tile_b(wp[v], first_u4);
+            }
+            wg_barrier();
+
+            for (uint kt = 0u; kt < n_iters; ++kt) {
+                uvec4 pA[kVecA];
+                uvec4 pB[kVecB];
+                [[unroll]] for (uint v = 0u; v < kVecA; ++v) pA[v] = uvec4(0u);
+                [[unroll]] for (uint v = 0u; v < kVecB; ++v) pB[v] = uvec4(0u);
+                bool has_next = (kt + 1u < n_iters);
+                if (has_next) {
+                    uint next_tile = kt + 1u + first_tile;
+                    if (!split_slice && (CM_SHORT_W8A8 != 0) && next_tile >= num_k_tiles) {
+                        next_tile -= num_k_tiles;
+                    }
+                    uint64_t k_u4 = uint64_t(next_tile) * uint64_t(kDepthU4);
+                    [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                        pA[v] = load_coop_tile_a(xp[v], k_u4);
+                    }
+                    [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                        pB[v] = load_coop_tile_b(wp[v], k_u4);
+                    }
+                }
+                [[unroll]] for (uint offset = 0u; offset < kDepthU4 - 2u; offset += 2u) {
+                    coopmat_mma_step(acc, wr, wc, offset);
+                }
+                coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA1[CM_WARP_M];
+                coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB1[CM_WARP_N];
+                coopmat_load_ab(mA1, mB1, wr, wc, kDepthU4 - 2u);
+                if (has_next) {
+                    wg_barrier();
+                    [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                        s_ab[s0 + v * (kRowStep * kStrideU4)] = pA[v];
+                    }
+                    [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                        s_ab[kBaseB + s0 + v * (kRowStep * kStrideU4)] = pB[v];
+                    }
+                }
+                coopmat_fma(acc, mA1, mB1);
+                if (has_next) {
+                    wg_barrier();
+                }
+            }
+        } else {
+            for (uint kt = kt0; kt < kt1; ++kt) {
+                uint k0 = kt * bk_elems;
+                [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                    uint lr = lr0 + v * kRowStep;
+                    s_ab[lr * kStrideU4 + lu0] = load_u4_safe_a(
+                        a.x, row0 + lr, a.rows, k0 + lu0 * kElemsPerU4, a.k, a.x_stride, aligned16);
+                }
+                [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                    uint lr = lr0 + v * kRowStep;
+                    s_ab[kBaseB + lr * kStrideU4 + lu0] = load_u4_safe_b(
+                        a.w, col0 + lr, a.m, k0 + lu0 * kElemsPerU4, a.k, a.w_stride, aligned16);
+                }
+                wg_barrier();
+                [[unroll]] for (uint offset = 0u; offset < kDepthU4; offset += 2u) {
+                    coopmat_mma_step(acc, wr, wc, offset);
+                }
+                wg_barrier();
+            }
+        }
+    }
+
+    bool raw_splitk = (CM_ALLOW_SPLITK != 0) && (CM_IS_QUANT != 0) && (sk > 1u);
+    uint64_t y_out = raw_splitk
+        ? (a.y + uint64_t(split_z) * uint64_t(a.rows) * uint64_t(a.y_stride) * 4ul)
+        : a.y;
+    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
+    bool y_aligned4 = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
+
+#if CM_IS_QUANT == 0
+    if ((a.flags == 0u) && y_aligned4 && (row0 + wg_m_u <= a.rows) && (col0 + wg_n_u <= a.m)) {
+        [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+            [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+                uint tr = row0 + wr * uint(CM_WARP_M * 16) + i * 16u;
+                uint tc = col0 + wc * uint(CM_WARP_N * 16) + j * 16u;
+                uint64_t y_tile = y_out + (uint64_t(tr) * uint64_t(a.y_stride) + uint64_t(tc)) * 4ul;
+                coopMatStore(acc[i][j], PtrF32(y_tile).v, 0u, a.y_stride,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        return;
+    }
+#endif
+
+#if CM_EP_BATCH == 2
+    wg_barrier();
+    uint warp_ep_base = warp_id * 128u;
+    [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+        uint tr = row0 + wr * uint(CM_WARP_M * 16) + i * 16u;
+        [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+            uint tc = col0 + wc * uint(CM_WARP_N * 16) + j * 16u;
+            if (tr < a.rows && tc < a.m) {
+                coopMatStore(acc[i][j], s_ab, warp_ep_base + j * 64u, 4u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        subgroup_smem_barrier();
+        [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+            uint tc = col0 + wc * uint(CM_WARP_N * 16) + j * 16u;
+            if (tr < a.rows && tc < a.m) {
+                write_staged_ep_tile(
+                    warp_ep_base + j * 64u, y_out, a.y_stride, a.rows, a.m,
+                    tr, tc, lane_id, y_aligned4, raw_splitk, ep);
+            }
+        }
+        if (i + 1u < uint(CM_WARP_M)) subgroup_smem_barrier();
+    }
+#else
+    wg_barrier();
+    uint warp_ep_base = warp_id * 64u;
+    [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
+        uint tr = row0 + wr * uint(CM_WARP_M * 16) + i * 16u;
+        [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
+            uint tc = col0 + wc * uint(CM_WARP_N * 16) + j * 16u;
+            if (tr < a.rows && tc < a.m) {
+                coopMatStore(acc[i][j], s_ab, warp_ep_base, 4u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+                subgroup_smem_barrier();
+                write_staged_ep_tile(
+                    warp_ep_base, y_out, a.y_stride, a.rows, a.m,
+                    tr, tc, lane_id, y_aligned4, raw_splitk, ep);
+                if (i + 1u < uint(CM_WARP_M) || j + 1u < uint(CM_WARP_N)) {
+                    subgroup_smem_barrier();
+                }
+            }
+        }
+    }
+#endif
+}
+
+void main() {
+#if CM_IS_MULTI
+    PtrW8MultiSlabRO s = PtrW8MultiSlabRO(pc_slab.slab);
+    uint rows = s.rows;
+    uint grid_y = (rows + uint(CM_WG_M) - 1u) / uint(CM_WG_M);
+    uvec2 tile = swizzle_tile_rows(gl_WorkGroupID, s.total_grid_x, grid_y, CM_SWIZ_ROWS);
+    uint local_tx = tile.x;
+    LinearArgsLocal la;
+    la.x = s.x;
+    la.x_scale = s.x_scale;
+    la.rows = rows;
+    la.k = s.k;
+    la.x_stride = s.x_stride;
+    la.w_stride = s.w_stride;
+    la.split_k = 1u;
+    la.residual = 0ul;
+    la.grid_x = 0u;
+    la.pad = 0u;
+    if (s.n_proj > 2u && tile.x >= s.tile_off2) {
+        local_tx = tile.x - s.tile_off2;
+        la.w = s.w2; la.w_scale = s.ws2; la.bias = s.b2; la.y = s.y2;
+        la.m = s.m2; la.y_stride = s.ys2; la.flags = s.fl2;
+    } else if (tile.x >= s.tile_off1) {
+        local_tx = tile.x - s.tile_off1;
+        la.w = s.w1; la.w_scale = s.ws1; la.bias = s.b1; la.y = s.y1;
+        la.m = s.m1; la.y_stride = s.ys1; la.flags = s.fl1;
+    } else {
+        la.w = s.w0; la.w_scale = s.ws0; la.bias = s.b0; la.y = s.y0;
+        la.m = s.m0; la.y_stride = s.ys0; la.flags = s.fl0;
+    }
+    coopmat_gemm_smem_tile(la, gl_LocalInvocationID, uvec2(local_tx, tile.y), 0u);
+#else
+    LinearArgsLocal la;
+    la.x = pc_a.x;
+    la.w = pc_a.w;
+    la.bias = pc_a.bias;
+    la.x_scale = pc_a.x_scale;
+    la.w_scale = pc_a.w_scale;
+    la.y = pc_a.y;
+    la.rows = pc_a.rows;
+    la.m = pc_a.m;
+    la.k = pc_a.k;
+    la.x_stride = pc_a.x_stride;
+    la.w_stride = pc_a.w_stride;
+    la.y_stride = pc_a.y_stride;
+    la.flags = pc_a.flags;
+    la.split_k = pc_a.split_k;
+    la.residual = pc_a.residual;
+    la.grid_x = pc_a.grid_x;
+    la.pad = pc_a.pad;
+    uint grid_x = (la.m + uint(CM_WG_N) - 1u) / uint(CM_WG_N);
+    uint grid_y = (la.rows + uint(CM_WG_M) - 1u) / uint(CM_WG_M);
+    uvec2 tile = swizzle_tile_rows(gl_WorkGroupID, grid_x, grid_y, CM_SWIZ_ROWS);
+    coopmat_gemm_smem_tile(la, gl_LocalInvocationID, tile, gl_WorkGroupID.z);
+#endif
+}

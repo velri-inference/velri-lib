@@ -1,0 +1,173 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Hardware Ceiling Calibration Shaders (compiled ONLY when VELRI_BUILD_BENCHMARKS=ON).
+ * Matches `ceil_bw_args` (24 B) and `ceil_comp_args` (16 B) in `tools/bench_vulkan.c`.
+ */
+
+#if defined(VK_ENTRY_vk_ceiling_bw_f32x4)
+/* Baseline F32 bandwidth copy: no extra capabilities. */
+
+#elif defined(VK_ENTRY_vk_ceiling_bw_read_f32x4) || defined(VK_ENTRY_vk_ceiling_fma_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+
+#elif defined(VK_ENTRY_vk_ceiling_coopmat_f16)
+#define VK_NEED_SUBGROUP 1
+#define VK_NEED_COOPMAT 1
+#define VK_NEED_F16 1
+
+#elif defined(VK_ENTRY_vk_ceiling_coopmat_bf16)
+#define VK_NEED_SUBGROUP 1
+#define VK_NEED_COOPMAT 1
+#define VK_NEED_BF16 1
+
+#elif defined(VK_ENTRY_vk_ceiling_coopmat_i8)
+#define VK_NEED_SUBGROUP 1
+#define VK_NEED_COOPMAT 1
+#define VK_NEED_INT8 1
+
+#else
+#error "vk_ceilings.comp requires one of the 6 VK_ENTRY_vk_ceiling_* defines"
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(VK_ENTRY_vk_ceiling_bw_f32x4)
+
+layout(push_constant, scalar) uniform CeilingBwArgs {
+    uint64_t src;
+    uint64_t dst;
+    uint count_vec4;
+    uint pad;
+} a;
+
+void main() {
+    uint base = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+        uint i = base + u * 256u;
+        if (i < a.count_vec4) {
+            store_f32x4_a16(a.dst + uint64_t(i) * 16ul,
+                            load_f32x4_a16(a.src + uint64_t(i) * 16ul));
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_ceiling_bw_read_f32x4)
+
+layout(push_constant, scalar) uniform CeilingBwArgs {
+    uint64_t src;
+    uint64_t dst;
+    uint count_vec4;
+    uint pad;
+} a;
+
+void main() {
+    uint stride = 2048u * 256u;
+    vec4 s = vec4(0.0f);
+    for (uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x; i < a.count_vec4; i += stride) {
+        s += load_f32x4_a16(a.src + uint64_t(i) * 16ul);
+    }
+    float r = subgroupAdd(s.x + s.y + s.z + s.w);
+    if (gl_SubgroupInvocationID == 0u) {
+        uint lane_cnt = gl_SubgroupSize;
+        uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
+        PtrF32(a.dst).v[warp_global & 16383u] = r;
+    }
+}
+
+#elif defined(VK_ENTRY_vk_ceiling_fma_f32)
+
+layout(push_constant, scalar) uniform CeilingComputeArgs {
+    uint64_t sink;
+    uint iters;
+    float seed;
+} a;
+
+void main() {
+    float base = a.seed + float(gl_LocalInvocationID.x) * 1e-4f;
+    vec4 c0 = vec4(base + 0.01f), c1 = vec4(base + 0.02f);
+    vec4 c2 = vec4(base + 0.03f), c3 = vec4(base + 0.04f);
+    vec4 m0 = vec4(0.999991f), m1 = vec4(0.000013f);
+    for (uint i = 0u; i < a.iters; ++i) {
+        [[unroll]] for (uint u = 0u; u < 16u; ++u) {
+            c0 = fma(c0, m0, m1);
+            c1 = fma(c1, m0, m1);
+            c2 = fma(c2, m0, m1);
+            c3 = fma(c3, m0, m1);
+        }
+    }
+    vec4 s = c0 + c1 + c2 + c3;
+    float r = subgroupAdd(s.x + s.y + s.z + s.w);
+    if (gl_SubgroupInvocationID == 0u) {
+        uint lane_cnt = gl_SubgroupSize;
+        uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
+        PtrF32(a.sink).v[warp_global & 4095u] = r;
+    }
+}
+
+#elif defined(VK_ENTRY_vk_ceiling_coopmat_f16) ||                                                  \
+      defined(VK_ENTRY_vk_ceiling_coopmat_bf16) ||                                                 \
+      defined(VK_ENTRY_vk_ceiling_coopmat_i8)
+
+layout(push_constant, scalar) uniform CeilingComputeArgs {
+    uint64_t sink;
+    uint iters;
+    float seed;
+} a;
+
+#if defined(VK_ENTRY_vk_ceiling_coopmat_f16)
+#define CEIL_MAT_TYPE float16_t
+#define CEIL_ACC_TYPE float
+#define CEIL_K_STEP 16
+#define CEIL_ZERO_ACC 0.0f
+#elif defined(VK_ENTRY_vk_ceiling_coopmat_bf16)
+#define CEIL_MAT_TYPE bfloat16_t
+#define CEIL_ACC_TYPE float
+#define CEIL_K_STEP 16
+#define CEIL_ZERO_ACC 0.0f
+#else
+#define CEIL_MAT_TYPE int8_t
+#define CEIL_ACC_TYPE int
+#define CEIL_K_STEP 32
+#define CEIL_ZERO_ACC 0
+#endif
+
+void main() {
+#if defined(VK_ENTRY_vk_ceiling_coopmat_i8)
+    int s = int(a.seed);
+    CEIL_MAT_TYPE va = int8_t(s);
+    CEIL_MAT_TYPE vb = int8_t(s + 1);
+#else
+    CEIL_MAT_TYPE va = CEIL_MAT_TYPE(a.seed);
+    CEIL_MAT_TYPE vb = CEIL_MAT_TYPE(0.999f);
+#endif
+    coopmat<CEIL_MAT_TYPE, gl_ScopeSubgroup, 16, CEIL_K_STEP, gl_MatrixUseA> mA =
+        coopmat<CEIL_MAT_TYPE, gl_ScopeSubgroup, 16, CEIL_K_STEP, gl_MatrixUseA>(va);
+    coopmat<CEIL_MAT_TYPE, gl_ScopeSubgroup, CEIL_K_STEP, 16, gl_MatrixUseB> mB =
+        coopmat<CEIL_MAT_TYPE, gl_ScopeSubgroup, CEIL_K_STEP, 16, gl_MatrixUseB>(vb);
+    coopmat<CEIL_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        c[j] = coopmat<CEIL_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(CEIL_ZERO_ACC);
+    }
+    for (uint i = 0u; i < a.iters; ++i) {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            c[j] = coopMatMulAdd(mA, mB, c[j]);
+        }
+    }
+    uint lane_cnt = gl_SubgroupSize;
+    uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint off = ((warp_global & 15u) * 8u + j) * 256u;
+#if defined(VK_ENTRY_vk_ceiling_coopmat_i8)
+        coopMatStore(c[j], PtrI32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatStore(c[j], PtrF32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+    }
+}
+
+#endif

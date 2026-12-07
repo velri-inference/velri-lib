@@ -1,0 +1,325 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Optional fused Vulkan T=1 dense decode projection shaders:
+ * unified [RMS+]QKV+RoPE+KV & [RMS+]GatedGEMV.
+ * Supports arbitrary dim/K via tiled shared-memory caching (16 KiB + 256 B reduce = 16,640 B),
+ * F32/F16/BF16 weights (capability-free unpack), bias, unit_offset, SiLU/GeGLU, clamp_limit,
+ * ring KV, and full 64-bit BDA via persistent host-BDA argument slabs. */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+#if defined(VK_ENTRY_vk_rms_qkv_f32) && defined(VELRI_F16_KV)
+#define VK_NEED_F16 1
+#endif
+
+#include "vk_common.glsl"
+#ifdef VK_ENTRY_vk_rms_gated_gemv_f32
+#include "activations.glsl"
+#endif
+#include "reductions.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint kNormTile4 = 1024u; /* 16 KiB SMEM = 4096 F32 elements per tile */
+shared vec4 normalized_input[kNormTile4];
+
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
+
+#if defined(VK_ENTRY_vk_rms_qkv_f32)
+VK_BDA_RO_STRUCT(PtrQkvSlabRO, 8, VK_FIELDS_qkv_slab_args);
+#elif defined(VK_ENTRY_vk_rms_gated_gemv_f32)
+VK_BDA_RO_STRUCT(PtrGatedGemvSlabRO, 8, VK_FIELDS_gated_gemv_slab_args);
+#else
+#error "Unknown decode_fusion.comp entry macro"
+#endif
+
+float compute_rms_scale(uint64_t x, uint k4, float eps, uint tid) {
+    float partial = 0.0f;
+    PtrF32v4RO xp = PtrF32v4RO(x);
+    for (uint i = tid; i < k4; i += kRowWgSize) {
+        vec4 v = xp.v[i];
+        partial += dot(v, v);
+    }
+    return inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(k4 * 4u) + eps);
+}
+
+void fill_norm_tile(uint64_t x, uint64_t weight, uint64_t output_ptr,
+                    uint tile_start, uint tile_len,
+                    float scale, bool has_weight, float uoff, bool publish, uint tid)
+{
+    PtrF32v4RO xp = PtrF32v4RO(x);
+    for (uint i = tid; i < tile_len; i += kRowWgSize) {
+        uint g = tile_start + i;
+        vec4 v = xp.v[g] * scale;
+        if (has_weight) {
+            v *= (PtrF32v4RO(weight).v[g] + vec4(uoff));
+        }
+        normalized_input[i] = v;
+        if (publish && output_ptr != 0ul) {
+            PtrF32v4(output_ptr).v[g] = v;
+        }
+    }
+    wg_barrier();
+}
+
+void unpack_w8_typed(uvec4 r, uint w_fmt, out vec4 lo, out vec4 hi) {
+    if (w_fmt == 1u) {
+        unpack_f16x8_u4(r, lo, hi);
+    } else {
+        unpack_bf16x8_u4(r, lo, hi);
+    }
+}
+
+#define DEFINE_DOT_PAIR_TILE(FN_NAME, X_DECL, LOAD_X)                                              \
+    void FN_NAME(X_DECL, uint64_t first, uint64_t second,                                          \
+                 uint tile_start, uint tile_len, uint w_fmt,                                       \
+                 uint lane, uint lanes, inout vec2 sums)                                           \
+    {                                                                                              \
+        if (w_fmt == 0u) {                                                                         \
+            PtrF32v4RO f4 = PtrF32v4RO(first + uint64_t(tile_start) * 16ul);                       \
+            PtrF32v4RO s4 = PtrF32v4RO(second + uint64_t(tile_start) * 16ul);                      \
+            uint i = lane;                                                                         \
+            for (; i + lanes < tile_len; i += 2u * lanes) {                                        \
+                vec4 x0 = LOAD_X(i), x1 = LOAD_X(i + lanes);                                       \
+                vec4 fa0 = f4.v[i], fa1 = f4.v[i + lanes];                                         \
+                vec4 sa0 = s4.v[i], sa1 = s4.v[i + lanes];                                         \
+                sums.x += dot(x0, fa0) + dot(x1, fa1);                                             \
+                sums.y += dot(x0, sa0) + dot(x1, sa1);                                             \
+            }                                                                                      \
+            for (; i < tile_len; i += lanes) {                                                     \
+                vec4 inp = LOAD_X(i);                                                              \
+                sums.x += dot(inp, f4.v[i]);                                                       \
+                sums.y += dot(inp, s4.v[i]);                                                       \
+            }                                                                                      \
+        } else {                                                                                   \
+            uint tile_len8 = tile_len >> 1u;                                                       \
+            PtrU32v4RO f8 = PtrU32v4RO(first + uint64_t(tile_start >> 1u) * 16ul);                 \
+            PtrU32v4RO s8 = PtrU32v4RO(second + uint64_t(tile_start >> 1u) * 16ul);                \
+            uint i = lane;                                                                         \
+            for (; i + lanes < tile_len8; i += 2u * lanes) {                                       \
+                uint i1 = i + lanes;                                                               \
+                vec4 x0lo = LOAD_X(i << 1u), x0hi = LOAD_X((i << 1u) + 1u);                        \
+                vec4 x1lo = LOAD_X(i1 << 1u), x1hi = LOAD_X((i1 << 1u) + 1u);                      \
+                uvec4 f0r = f8.v[i], f1r = f8.v[i1];                                               \
+                uvec4 s0r = s8.v[i], s1r = s8.v[i1];                                               \
+                vec4 f0lo, f0hi, f1lo, f1hi, s0lo, s0hi, s1lo, s1hi;                               \
+                unpack_w8_typed(f0r, w_fmt, f0lo, f0hi);                                           \
+                unpack_w8_typed(f1r, w_fmt, f1lo, f1hi);                                           \
+                unpack_w8_typed(s0r, w_fmt, s0lo, s0hi);                                           \
+                unpack_w8_typed(s1r, w_fmt, s1lo, s1hi);                                           \
+                sums.x += dot(x0lo, f0lo) + dot(x0hi, f0hi) + dot(x1lo, f1lo) + dot(x1hi, f1hi);   \
+                sums.y += dot(x0lo, s0lo) + dot(x0hi, s0hi) + dot(x1lo, s1lo) + dot(x1hi, s1hi);   \
+            }                                                                                      \
+            for (; i < tile_len8; i += lanes) {                                                    \
+                vec4 xlo = LOAD_X(i << 1u), xhi = LOAD_X((i << 1u) + 1u);                          \
+                vec4 flo, fhi, slo, shi;                                                           \
+                unpack_w8_typed(f8.v[i], w_fmt, flo, fhi);                                         \
+                unpack_w8_typed(s8.v[i], w_fmt, slo, shi);                                         \
+                sums.x += dot(xlo, flo) + dot(xhi, fhi);                                           \
+                sums.y += dot(xlo, slo) + dot(xhi, shi);                                           \
+            }                                                                                      \
+            if ((tile_len & 1u) != 0u && lane == 0u) {                                             \
+                uint last = tile_len - 1u;                                                         \
+                vec4 inp = LOAD_X(last);                                                           \
+                sums.x += dot(inp, load_w4_typed(first, tile_start + last, w_fmt));                \
+                sums.y += dot(inp, load_w4_typed(second, tile_start + last, w_fmt));               \
+            }                                                                                      \
+        }                                                                                          \
+    }
+
+#define LOAD_GLOBAL(idx) gsrc.v[idx]
+DEFINE_DOT_PAIR_TILE(dot_pair_tile_global, PtrF32v4RO gsrc, LOAD_GLOBAL)
+#undef LOAD_GLOBAL
+#define LOAD_SMEM(idx) normalized_input[idx]
+DEFINE_DOT_PAIR_TILE(dot_pair_tile_smem, uint unused_tag, LOAD_SMEM)
+#undef LOAD_SMEM
+#undef DEFINE_DOT_PAIR_TILE
+
+#if defined(VK_ENTRY_vk_rms_qkv_f32)
+
+struct QkvCtx {
+    PtrQkvSlabRO a;
+    uint half_dim;
+    uint q_pairs;
+    uint kv_pairs;
+    uint64_t row_bytes;
+};
+
+void qkv_decode(QkvCtx ctx, uint job, bool valid,
+                out bool cache, out bool value, out uint head, out uint dim, out uint col)
+{
+    cache = job >= ctx.q_pairs;
+    value = job >= ctx.q_pairs + ctx.kv_pairs;
+    uint pair = value ? (job - ctx.q_pairs - ctx.kv_pairs)
+                      : (cache ? (job - ctx.q_pairs) : job);
+    head = valid ? (pair / ctx.half_dim) : 0u;
+    dim = valid ? (pair % ctx.half_dim) : 0u;
+    col = head * ctx.a.head_dim + dim;
+}
+
+void op_resolve(QkvCtx ctx, uint job, bool valid, out uint64_t first, out uint64_t second) {
+    bool cache, value;
+    uint head, dim, col;
+    qkv_decode(ctx, job, valid, cache, value, head, dim, col);
+    uint64_t w = value ? ctx.a.vw : (cache ? ctx.a.kw : ctx.a.qw);
+    first = w + uint64_t(col) * ctx.row_bytes;
+    second = first + uint64_t(ctx.half_dim) * ctx.row_bytes;
+}
+
+void op_write(QkvCtx ctx, uint job, vec2 projected) {
+    bool cache, value;
+    uint head, dim, col;
+    qkv_decode(ctx, job, true, cache, value, head, dim, col);
+
+    uint64_t bias = value ? ctx.a.v_bias : (cache ? ctx.a.k_bias : ctx.a.q_bias);
+    if (bias != 0ul) {
+        PtrF32RO bp = PtrF32RO(bias);
+        projected.x += bp.v[col];
+        projected.y += bp.v[col + ctx.half_dim];
+    }
+    if (!value) {
+        uint pos = step_word_or(ctx.a.step, 1u, ctx.a.pos, ctx.a.c);
+        uint64_t index = uint64_t(pos) * uint64_t(ctx.half_dim) + uint64_t(dim);
+        float lo, hi;
+        rope_rotate_pair(projected.x, projected.y,
+                         PtrF32RO(ctx.a.c + index * 4ul).v[0],
+                         PtrF32RO(ctx.a.s + index * 4ul).v[0],
+                         lo, hi);
+        projected = vec2(lo, hi);
+    }
+    uint64_t dst = value ? ctx.a.v : (cache ? ctx.a.k : ctx.a.q);
+    PtrF32(dst + uint64_t(col) * 4ul).v[0] = projected.x;
+    PtrF32(dst + uint64_t(col + ctx.half_dim) * 4ul).v[0] = projected.y;
+
+    uint kv_pos = step_word_or(ctx.a.step, 2u, ctx.a.kv_pos, ctx.a.c);
+    if (cache && ctx.a.max_ctx > 0u) {
+        bool ring_kv = (ctx.a.flags & 2u) != 0u;
+        uint slot = ring_kv ? (kv_pos % ctx.a.max_ctx) : kv_pos;
+        if (ring_kv || kv_pos < ctx.a.max_ctx) {
+            uint64_t kv = value ? ctx.a.v_cache : ctx.a.k_cache;
+            uint64_t offset = (uint64_t(slot) * uint64_t(ctx.a.kv_heads) + uint64_t(head)) *
+                                  uint64_t(ctx.a.head_dim) +
+                              uint64_t(dim);
+#ifdef VELRI_F16_KV
+            PtrF16(kv + offset * 2ul).v[0] = float16_t(projected.x);
+            PtrF16(kv + (offset + uint64_t(ctx.half_dim)) * 2ul).v[0] = float16_t(projected.y);
+#else
+            PtrF32(kv + offset * 4ul).v[0] = projected.x;
+            PtrF32(kv + (offset + uint64_t(ctx.half_dim)) * 4ul).v[0] = projected.y;
+#endif
+        }
+    }
+}
+
+#define PAIR_OP_CTX QkvCtx
+
+#elif defined(VK_ENTRY_vk_rms_gated_gemv_f32)
+
+struct GatedCtx {
+    PtrGatedGemvSlabRO a;
+};
+
+void op_resolve(GatedCtx ctx, uint job, bool valid, out uint64_t first, out uint64_t second) {
+    uint64_t offset = uint64_t(valid ? job : 0u) * uint64_t(ctx.a.w_stride_bytes);
+    first = ctx.a.gate_w + offset;
+    second = ctx.a.up_w + offset;
+}
+
+void op_write(GatedCtx ctx, uint job, vec2 projected) {
+    if (ctx.a.gate_bias != 0ul) projected.x += PtrF32RO(ctx.a.gate_bias).v[job];
+    if (ctx.a.up_bias != 0ul) projected.y += PtrF32RO(ctx.a.up_bias).v[job];
+    if (ctx.a.up != 0ul) PtrF32(ctx.a.up).v[job] = projected.y;
+    float g = apply_symmetric_clamp(projected.x, ctx.a.clamp_limit);
+    float u = apply_symmetric_clamp(projected.y, ctx.a.clamp_limit);
+    float ag = ((ctx.a.flags & 2u) != 0u) ? act_gelu_tanh(g) : act_silu(g);
+    PtrF32(ctx.a.y).v[job] = ag * u;
+}
+
+#define PAIR_OP_CTX GatedCtx
+
+#endif
+
+void rms_pair_gemv_impl(PAIR_OP_CTX ctx, uint total_jobs,
+                        uint64_t x, uint64_t norm_w, uint64_t norm_y,
+                        uint k4, uint w_fmt, uint flags, float eps, uint grid_x)
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint lanes = gl_SubgroupSize;
+    uint warps_per_wg = kRowWgSize / lanes;
+    uint total_wgs = (total_jobs + warps_per_wg - 1u) / warps_per_wg;
+    uint gx = grid_x > 0u ? grid_x : total_wgs;
+
+    if ((flags & 8u) == 0u) {
+        PtrF32v4RO gsrc = PtrF32v4RO(x);
+        uint stride_jobs = gx * warps_per_wg;
+        for (uint job = gl_WorkGroupID.x * warps_per_wg + gl_SubgroupID;
+             job < total_jobs; job += stride_jobs) {
+            uint64_t first, second;
+            op_resolve(ctx, job, true, first, second);
+            vec2 sums = vec2(0.0f);
+            dot_pair_tile_global(gsrc, first, second, 0u, k4, w_fmt, lane, lanes, sums);
+            sums = subgroupAdd(sums);
+            if (lane == 0u) op_write(ctx, job, sums);
+        }
+        return;
+    }
+
+    bool has_weight = (flags & 4u) != 0u;
+    float uoff = ((flags & 1u) != 0u) ? 1.0f : 0.0f;
+    float scale = compute_rms_scale(x, k4, eps, tid);
+
+    if (k4 <= kNormTile4) {
+        fill_norm_tile(x, norm_w, norm_y, 0u, k4, scale, has_weight, uoff, gl_WorkGroupID.x == 0u, tid);
+        for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gx) {
+            uint job = wg * warps_per_wg + gl_SubgroupID;
+            if (job >= total_jobs) continue;
+            uint64_t first, second;
+            op_resolve(ctx, job, true, first, second);
+            vec2 sums = vec2(0.0f);
+            dot_pair_tile_smem(0u, first, second, 0u, k4, w_fmt, lane, lanes, sums);
+            sums = subgroupAdd(sums);
+            if (lane == 0u) op_write(ctx, job, sums);
+        }
+        return;
+    }
+
+    /* Tiled arbitrary-dim path (dim > 4096, e.g. 5120 / 8192). */
+    for (uint wg = gl_WorkGroupID.x; wg < total_wgs; wg += gx) {
+        uint job = wg * warps_per_wg + gl_SubgroupID;
+        bool valid = job < total_jobs;
+        uint64_t first, second;
+        op_resolve(ctx, job, valid, first, second);
+        vec2 sums = vec2(0.0f);
+        for (uint tile = 0u; tile < k4; tile += kNormTile4) {
+            uint tile_len = min(kNormTile4, k4 - tile);
+            fill_norm_tile(x, norm_w, norm_y, tile, tile_len, scale, has_weight, uoff, wg == 0u, tid);
+            if (valid) {
+                dot_pair_tile_smem(0u, first, second, tile, tile_len, w_fmt, lane, lanes, sums);
+            }
+            wg_barrier();
+        }
+        if (valid) {
+            sums = subgroupAdd(sums);
+            if (lane == 0u) op_write(ctx, job, sums);
+        }
+    }
+}
+
+void main() {
+#if defined(VK_ENTRY_vk_rms_qkv_f32)
+    PtrQkvSlabRO a = PtrQkvSlabRO(push.slab);
+    uint half_dim = a.head_dim >> 1u;
+    uint q_pairs = a.q_heads * half_dim;
+    uint kv_pairs = a.kv_heads * half_dim;
+    QkvCtx ctx = QkvCtx(a, half_dim, q_pairs, kv_pairs,
+                        uint64_t(a.k4) * ((a.w_fmt == 0u) ? 16ul : 8ul));
+    rms_pair_gemv_impl(ctx, q_pairs + 2u * kv_pairs,
+                       a.x, a.norm_weight, a.norm_y, a.k4, a.w_fmt, a.flags, a.eps, push.grid_x);
+#elif defined(VK_ENTRY_vk_rms_gated_gemv_f32)
+    PtrGatedGemvSlabRO a = PtrGatedGemvSlabRO(push.slab);
+    GatedCtx ctx = GatedCtx(a);
+    rms_pair_gemv_impl(ctx, a.m,
+                       a.x, a.norm_weight, a.norm_y, a.k4, a.w_fmt, a.flags, a.eps, push.grid_x);
+#endif
+}
