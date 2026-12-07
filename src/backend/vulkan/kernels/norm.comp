@@ -1,0 +1,291 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Vulkan Normalization pure MatOp kernels: RMSNorm (F32/BF16/F16), LayerNorm (F32). */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+#ifdef VK_ENTRY_vk_rmsnorm_bf16
+#define VK_NEED_INT16 1
+#endif
+#ifdef VK_ENTRY_vk_rmsnorm_f16
+#define VK_NEED_F16 1
+#endif
+
+#include "vk_common.glsl"
+#include "reductions.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(VK_ENTRY_vk_rmsnorm_f32) || defined(VK_ENTRY_vk_rmsnorm_bf16) || defined(VK_ENTRY_vk_rmsnorm_f16)
+
+VK_PUSH_CONST(VK_FIELDS_rms_norm_args, a);
+
+#if defined(VK_ENTRY_vk_rmsnorm_f32)
+const uint64_t kElemBytes = 4ul;
+const uint kVecElems = 4u;
+const uint kWide = 0u;
+const uint kSteps = 4u;
+
+void unpack_vec(uvec4 raw, out vec4 lo, out vec4 hi) {
+    lo = uintBitsToFloat(raw);
+    hi = vec4(0.0f);
+}
+uvec4 pack_vec(vec4 lo, vec4 hi) {
+    return floatBitsToUint(lo);
+}
+float load_scalar(uint64_t base, uint d) {
+    return PtrF32RO(base).v[d];
+}
+void store_scalar(uint64_t base, uint d, float v) {
+    PtrF32(base).v[d] = v;
+}
+#elif defined(VK_ENTRY_vk_rmsnorm_bf16)
+const uint64_t kElemBytes = 2ul;
+const uint kVecElems = 8u;
+const uint kWide = 1u;
+const uint kSteps = 2u;
+
+void unpack_vec(uvec4 raw, out vec4 lo, out vec4 hi) {
+    unpack_bf16x8_u4(raw, lo, hi);
+}
+uvec4 pack_vec(vec4 lo, vec4 hi) {
+    return pack_bf16x8_u4(lo, hi);
+}
+float load_scalar(uint64_t base, uint d) {
+    return bf16_to_f32(uint(PtrU16RO(base).v[d]));
+}
+void store_scalar(uint64_t base, uint d, float v) {
+    PtrU16(base).v[d] = uint16_t(f32_to_bf16_u32(v));
+}
+#elif defined(VK_ENTRY_vk_rmsnorm_f16)
+const uint64_t kElemBytes = 2ul;
+const uint kVecElems = 8u;
+const uint kWide = 1u;
+const uint kSteps = 2u;
+
+void unpack_vec(uvec4 raw, out vec4 lo, out vec4 hi) {
+    unpack_f16x8_u4(raw, lo, hi);
+}
+uvec4 pack_vec(vec4 lo, vec4 hi) {
+    return pack_f16x8_u4(lo, hi);
+}
+float load_scalar(uint64_t base, uint d) {
+    return float(PtrF16RO(base).v[d]);
+}
+void store_scalar(uint64_t base, uint d, float v) {
+    PtrF16(base).v[d] = float16_t(v);
+}
+#endif
+
+void rmsnorm_store_vec(uint64_t w_addr, uint64_t y_addr, uint idx,
+                       vec4 lo, vec4 hi, float inv_rms, float uoff, uint has_weight)
+{
+    vec4 wlo = vec4(1.0f), whi = vec4(1.0f);
+    if (has_weight != 0u) {
+        unpack_vec(PtrU32v4RO(w_addr).v[idx], wlo, whi);
+        wlo += vec4(uoff);
+        if (kWide != 0u) whi += vec4(uoff);
+    }
+    PtrU32v4(y_addr).v[idx] = pack_vec(lo * (inv_rms * wlo),
+                                       (kWide != 0u) ? (hi * (inv_rms * whi)) : vec4(0.0f));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid_x = gl_WorkGroupID.x;
+    uint step = a.grid_x > 0u ? a.grid_x : a.rows;
+
+    for (uint row = gid_x; row < a.rows; row += step) {
+        uint64_t xoff, yoff;
+        if (a.n_heads > 0u) {
+            uint t = row / a.n_heads;
+            uint h = row - t * a.n_heads;
+            xoff = uint64_t(t) * uint64_t(a.x_tok_stride) + uint64_t(h) * uint64_t(a.x_stride);
+            yoff = uint64_t(t) * uint64_t(a.y_tok_stride) + uint64_t(h) * uint64_t(a.y_stride);
+        } else {
+            xoff = uint64_t(row) * uint64_t(a.x_stride);
+            yoff = uint64_t(row) * uint64_t(a.y_stride);
+        }
+        uint64_t xr = a.x + xoff * kElemBytes;
+        uint64_t yr = a.y + yoff * kElemBytes;
+
+        bool aligned_vec = ((a.dim & (kVecElems - 1u)) == 0u) &&
+                           is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
+                           ((a.has_weight == 0u) || is_ptr_aligned16(a.w));
+
+        if (aligned_vec) {
+            uint n_vec = a.dim / kVecElems;
+            float uoff = (a.unit_offset != 0u) ? 1.0f : 0.0f;
+
+            if (a.dim <= kRowRegCacheMaxDim) {
+                vec4 reg[4];
+                reg[0] = vec4(0.0f);
+                reg[1] = vec4(0.0f);
+                reg[2] = vec4(0.0f);
+                reg[3] = vec4(0.0f);
+                float partial = 0.0f;
+                for (uint s = 0u; s < kSteps; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n_vec) {
+                        vec4 lo, hi;
+                        unpack_vec(PtrU32v4RO(xr).v[idx], lo, hi);
+                        partial += dot(lo, lo);
+                        if (kWide != 0u) {
+                            partial += dot(hi, hi);
+                            reg[s * 2u] = lo;
+                            reg[s * 2u + 1u] = hi;
+                        } else {
+                            reg[s] = lo;
+                        }
+                    }
+                }
+                float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
+                for (uint s = 0u; s < kSteps; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n_vec) {
+                        vec4 lo = (kWide != 0u) ? reg[s * 2u] : reg[s];
+                        vec4 hi = (kWide != 0u) ? reg[s * 2u + 1u] : vec4(0.0f);
+                        rmsnorm_store_vec(a.w, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
+                    }
+                }
+                continue;
+            }
+
+            float partial = 0.0f;
+            for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
+                vec4 lo, hi;
+                unpack_vec(PtrU32v4RO(xr).v[idx], lo, hi);
+                partial += dot(lo, lo);
+                if (kWide != 0u) partial += dot(hi, hi);
+            }
+            float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
+            for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
+                vec4 lo, hi;
+                unpack_vec(PtrU32v4RO(xr).v[idx], lo, hi);
+                rmsnorm_store_vec(a.w, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
+            }
+            continue;
+        }
+
+        float partial = 0.0f;
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float v = load_scalar(xr, d);
+            partial += v * v;
+        }
+        float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float val = load_scalar(xr, d);
+            float wv = 1.0f;
+            if (a.has_weight != 0u) {
+                float w_raw = load_scalar(a.w, d);
+                wv = (a.unit_offset != 0u) ? (w_raw + 1.0f) : w_raw;
+            }
+            store_scalar(yr, d, val * inv_rms * wv);
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_layernorm_f32)
+
+VK_PUSH_CONST(VK_FIELDS_layer_norm_args, a);
+
+void layernorm_store4(uint64_t yr, uint64_t w, uint64_t b,
+                      uint idx, vec4 diff, float inv_std, uint has_weight, uint has_bias)
+{
+    vec4 outv = diff * inv_std;
+    if (has_weight != 0u) outv *= PtrF32v4RO(w).v[idx];
+    if (has_bias != 0u) outv += PtrF32v4RO(b).v[idx];
+    PtrF32v4(yr).v[idx] = outv;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float inv_n = 1.0f / float(a.dim);
+    uint step = a.grid_x > 0u ? a.grid_x : a.rows;
+
+    for (uint row = gl_WorkGroupID.x; row < a.rows; row += step) {
+        uint64_t xr = a.x + uint64_t(row) * uint64_t(a.x_stride) * 4ul;
+        uint64_t yr = a.y + uint64_t(row) * uint64_t(a.y_stride) * 4ul;
+
+        bool aligned = ((a.dim & 3u) == 0u) && is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
+                       ((a.has_weight == 0u) || is_ptr_aligned16(a.w)) &&
+                       ((a.has_bias == 0u) || is_ptr_aligned16(a.b));
+        if (aligned) {
+            uint n4 = a.dim >> 2u;
+
+            if (a.dim <= kRowRegCacheMaxDim) {
+                vec4 reg[4];
+                reg[0] = vec4(0.0f);
+                reg[1] = vec4(0.0f);
+                reg[2] = vec4(0.0f);
+                reg[3] = vec4(0.0f);
+                float psum = 0.0f;
+                float pvar = 0.0f;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        reg[s] = PtrF32v4RO(xr).v[idx];
+                        psum += dot(reg[s], vec4(1.0f));
+                    }
+                }
+                float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        reg[s] -= vec4(mean);
+                        pvar += dot(reg[s], reg[s]);
+                    }
+                }
+                float inv_std = inversesqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+                for (uint s = 0u; s < 4u; ++s) {
+                    uint idx = s * kRowWgSize + tid;
+                    if (idx < n4) {
+                        layernorm_store4(yr, a.w, a.b, idx, reg[s], inv_std, a.has_weight, a.has_bias);
+                    }
+                }
+                continue;
+            }
+
+            float psum = 0.0f;
+            float pvar = 0.0f;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                psum += dot(PtrF32v4RO(xr).v[idx], vec4(1.0f));
+            }
+            float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                vec4 d = PtrF32v4RO(xr).v[idx] - vec4(mean);
+                pvar += dot(d, d);
+            }
+            float inv_std = inversesqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                layernorm_store4(yr, a.w, a.b, idx, PtrF32v4RO(xr).v[idx] - vec4(mean),
+                                 inv_std, a.has_weight, a.has_bias);
+            }
+            continue;
+        }
+
+        PtrF32RO xrp = PtrF32RO(xr);
+        PtrF32 yrp = PtrF32(yr);
+        float psum = 0.0f;
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            psum += xrp.v[d];
+        }
+        float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+        float pvar = 0.0f;
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float diff = xrp.v[d] - mean;
+            pvar += diff * diff;
+        }
+        float inv_std = inversesqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+        for (uint d = tid; d < a.dim; d += kRowWgSize) {
+            float v = (xrp.v[d] - mean) * inv_std;
+            if (a.has_weight != 0u) v *= PtrF32RO(a.w).v[d];
+            if (a.has_bias != 0u) v += PtrF32RO(a.b).v[d];
+            yrp.v[d] = v;
+        }
+    }
+}
+
+#else
+#error "Unknown norm.comp entry macro"
+#endif

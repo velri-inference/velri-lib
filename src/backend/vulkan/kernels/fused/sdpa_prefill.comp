@@ -1,0 +1,692 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Optional fused Vulkan GLSL 460 SDPA Prefill shaders for VELRI_REGION_SDPA lowering:
+ *   1. Subgroup Flash SDPA (d_k = 32/64/128/256, SG in {16, 32, 64}, F32 & F16KV)
+ *   2. Per-head-dim Q-tiled FlashAttention-2 (KHR CooperativeMatrix, D=64/128/256,
+ *      F32, F16KV, and compensated F16KV)
+ *
+ * Capability & shared-memory discipline:
+ *   - Scalar flash pipelines emit ZERO CooperativeMatrixKHR / Float16 (for F32) / Vote caps.
+ *   - FA2 pipelines allocate ONLY the active head-dim's shared-memory KV staging buffers.
+ */
+
+#if defined(VK_ENTRY_vk_flash_attention_f32)
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#define VK_NEED_SUBGROUP_ARITH 1
+#include "sdpa_args.glsl"
+
+#elif defined(VK_ENTRY_vk_prefill_fa2_d64_f32) || defined(VK_ENTRY_vk_prefill_fa2_d128_f32) ||     \
+      defined(VK_ENTRY_vk_prefill_fa2_d256_f32)
+#define VK_NEED_COOPMAT 1
+#define VK_NEED_F16 1
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#define VK_NEED_SUBGROUP_VOTE 1
+#include "sdpa_args.glsl"
+
+#else
+#error "Unknown sdpa_prefill.comp entry macro"
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_attention_args, a);
+
+/* ============================================================================
+ * 1. Subgroup Flash SDPA (d_k = 32/64/128/256, subgroup size SG in {16, 32, 64})
+ * ============================================================================ */
+
+#if defined(VK_ENTRY_vk_flash_attention_f32)
+
+#ifndef VELRI_FLASH_SG
+#define VELRI_FLASH_SG 32
+#endif
+
+const uint kFlashWg = 128u;
+const uint kFlashSg = uint(VELRI_FLASH_SG);
+const uint kFlashWaves = kFlashWg / kFlashSg;
+
+shared float partial_high[4][kFlashWaves];
+shared float partial_mass[4][kFlashWaves];
+/* 8/4/2 KiB for SG=16/32/64: fits 4*Waves*16 (d=64), 2*Waves*32 (d=128), 1*Waves*64 (d=256). */
+shared vec4 partial_values[64u * kFlashWaves];
+
+#define DEFINE_UPDATE_FLASH_TILE(FN_NAME, D_VAL, ROWS, LANES, ROUNDS, MASKED)                      \
+void FN_NAME(uint64_t k, uint64_t v, DenseRangeIter tile_iter, uint base, uint remaining,          \
+             uint start[ROWS], uint end[ROWS], vec4 q[ROWS][(D_VAL) / (4u * (LANES))],             \
+             float scale_log2, inout float high[ROWS], inout float mass[ROWS],                     \
+             inout vec4 values[ROWS][(D_VAL) / (4u * (LANES))])                                    \
+{                                                                                                  \
+    const uint waves = kFlashWg / kFlashSg;                                                        \
+    const uint keys_per_wave = kFlashSg / (LANES);                                                 \
+    const uint vectors = (D_VAL) / (4u * (LANES));                                                 \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint channel = lane % (LANES);                                                                 \
+    uint key = lane / (LANES);                                                                     \
+    float scores[ROWS][ROUNDS];                                                                    \
+    float maxima[ROWS];                                                                            \
+    [[unroll]] for (uint r = 0u; r < (ROWS); ++r) maxima[r] = high[r];                             \
+    [[unroll]] for (uint i = 0u; i < (ROUNDS); ++i) {                                              \
+        uint index = (waves * i + wave) * keys_per_wave + key;                                     \
+        uint off = ((MASKED) != 0) ? min(index, remaining - 1u) : index;                           \
+        uint t = base + off;                                                                       \
+        uint phys = ((MASKED) != 0) ? dense_iter_key_index(tile_iter, off)                         \
+                                    : (tile_iter.start + index);                                   \
+        uint64_t row = k + uint64_t(phys) * uint64_t(a.k_row_stride) * kCacheElemBytes;            \
+        float dots[ROWS];                                                                          \
+        [[unroll]] for (uint r = 0u; r < (ROWS); ++r) dots[r] = 0.0f;                              \
+        [[unroll]] for (uint j = 0u; j < vectors; ++j) {                                           \
+            vec4 key_vec = load_cache4(row + uint64_t(channel + j * (LANES)) * kCacheVec4Bytes);   \
+            [[unroll]] for (uint r = 0u; r < (ROWS); ++r) dots[r] += dot(q[r][j], key_vec);        \
+        }                                                                                          \
+        [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                            \
+            [[unroll]] for (uint mask = (LANES) / 2u; mask > 0u; mask >>= 1u) {                    \
+                dots[r] += subgroupShuffleXor(dots[r], mask);                                      \
+            }                                                                                      \
+            bool valid = ((MASKED) == 0) || (index < remaining && t >= start[r] && t < end[r]);    \
+            scores[r][i] = valid ? (dots[r] * scale_log2) : kNegInf;                               \
+            maxima[r] = max(maxima[r], scores[r][i]);                                              \
+        }                                                                                          \
+    }                                                                                              \
+    [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                                \
+        float next_high = subgroupMax(maxima[r]);                                                  \
+        if (next_high > high[r]) {                                                                 \
+            float factor = !is_neg_inf(high[r]) ? exp2(high[r] - next_high) : 0.0f;                \
+            mass[r] *= factor;                                                                     \
+            [[unroll]] for (uint j = 0u; j < vectors; ++j) values[r][j] *= factor;                 \
+            high[r] = next_high;                                                                   \
+        }                                                                                          \
+    }                                                                                              \
+    [[unroll]] for (uint i = 0u; i < (ROUNDS); ++i) {                                              \
+        uint index = (waves * i + wave) * keys_per_wave + key;                                     \
+        uint off = ((MASKED) != 0) ? min(index, remaining - 1u) : index;                           \
+        uint t = base + off;                                                                       \
+        uint phys = ((MASKED) != 0) ? dense_iter_key_index(tile_iter, off)                         \
+                                    : (tile_iter.start + index);                                   \
+        uint64_t row = v + uint64_t(phys) * uint64_t(a.v_row_stride) * kCacheElemBytes;            \
+        float weights[ROWS];                                                                       \
+        [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                            \
+            bool valid = ((MASKED) == 0) || (index < remaining && t >= start[r] && t < end[r]);    \
+            bool h_neginf = is_neg_inf(high[r]);                                                   \
+            weights[r] = (valid && !h_neginf)                                                      \
+                             ? exp2(scores[r][i] - high[r])                                        \
+                             : ((valid && (scores[r][i] != scores[r][i])) ? scores[r][i] : 0.0f);  \
+            mass[r] += weights[r];                                                                 \
+        }                                                                                          \
+        [[unroll]] for (uint j = 0u; j < vectors; ++j) {                                           \
+            vec4 value = load_cache4(row + uint64_t(channel + j * (LANES)) * kCacheVec4Bytes);     \
+            [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                        \
+                if (((MASKED) == 0) || (index < remaining && t >= start[r] && t < end[r])) {       \
+                    values[r][j] = fma(vec4(weights[r]), value, values[r][j]);                     \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+}
+
+#define DEFINE_FLASH_ATTENTION(SUFFIX, D_VAL, ROWS, LANES, ROUNDS)                                 \
+DEFINE_UPDATE_FLASH_TILE(update_flash_tile_##SUFFIX##_unmasked, D_VAL, ROWS, LANES, ROUNDS, 0)     \
+DEFINE_UPDATE_FLASH_TILE(update_flash_tile_##SUFFIX##_masked,   D_VAL, ROWS, LANES, ROUNDS, 1)     \
+void flash_attention_##SUFFIX(uint first_row, uint head, uint tid) {                               \
+    const uint waves = kFlashWg / kFlashSg;                                                        \
+    const uint keys_per_wave = kFlashSg / (LANES);                                                 \
+    const uint vectors = (D_VAL) / (4u * (LANES));                                                 \
+    const uint tile_keys = waves * keys_per_wave * (ROUNDS);                                       \
+    const uint d4 = (D_VAL) / 4u;                                                                  \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint channel = lane % (LANES);                                                                 \
+    uint key = lane / (LANES);                                                                     \
+    uint kv_head = head / (a.n_heads / a.n_kv_heads);                                              \
+    uint64_t k = a.k_cache + uint64_t(kv_head) * uint64_t(a.k_head_stride) * kCacheElemBytes;      \
+    uint64_t v = a.v_cache + uint64_t(kv_head) * uint64_t(a.v_head_stride) * kCacheElemBytes;      \
+    vec4 q[ROWS][vectors];                                                                         \
+    vec4 values[ROWS][vectors];                                                                    \
+    float high[ROWS], mass[ROWS];                                                                  \
+    uint start[ROWS], end[ROWS];                                                                   \
+    uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);                                     \
+    float scale_log2 = a.scale * kLog2E;                                                           \
+    [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                                \
+        uint row = first_row + min(r, a.rows - 1u - first_row);                                    \
+        LogicalKeyRange range = make_logical_key_range(                                            \
+            pos, row, a.rows, a.max_ctx, a.sliding_window, a.causal);                              \
+        start[r] = range.start;                                                                    \
+        end[r] = range.start + range.len;                                                          \
+        uint64_t query = a.q + (uint64_t(row) * uint64_t(a.q_stride) +                             \
+                                uint64_t(head) * uint64_t(D_VAL)) * 4ul;                           \
+        [[unroll]] for (uint j = 0u; j < vectors; ++j) {                                           \
+            q[r][j] = load_f32x4_a16(query + uint64_t(channel + j * (LANES)) * 16ul);              \
+            values[r][j] = vec4(0.0f);                                                             \
+        }                                                                                          \
+        high[r] = kNegInf;                                                                         \
+        mass[r] = 0.0f;                                                                            \
+    }                                                                                              \
+                                                                                                   \
+    uint base = start[0];                                                                          \
+    uint remaining = end[(ROWS) - 1u] - base;                                                      \
+    uint ring_mod = ((a.causal & 2u) != 0u && a.max_ctx > 0u) ? a.max_ctx : 0u;                    \
+    DenseRangeIter tile_iter;                                                                      \
+    tile_iter.start = (ring_mod != 0u) ? (base % ring_mod) : base;                                 \
+    tile_iter.len = remaining;                                                                     \
+    tile_iter.wrap_mod = ring_mod;                                                                 \
+    while (remaining != 0u) {                                                                      \
+        uint tile_len = min(remaining, tile_keys);                                                 \
+        bool wraps = (ring_mod != 0u) && (tile_iter.start + tile_len > ring_mod);                  \
+        bool interior = !wraps && base >= start[(ROWS) - 1u] && remaining >= tile_keys &&          \
+                        end[0] - base >= tile_keys && base < end[0];                               \
+        if (interior) {                                                                            \
+            update_flash_tile_##SUFFIX##_unmasked(k, v, tile_iter, base, remaining, start, end,    \
+                                                  q, scale_log2, high, mass, values);              \
+        } else {                                                                                   \
+            update_flash_tile_##SUFFIX##_masked(k, v, tile_iter, base, remaining, start, end,      \
+                                                q, scale_log2, high, mass, values);                \
+        }                                                                                          \
+        if (remaining <= tile_keys) break;                                                         \
+        remaining -= tile_keys;                                                                    \
+        base += tile_keys;                                                                         \
+        tile_iter = dense_iter_sub_range(tile_iter, tile_keys, remaining);                         \
+    }                                                                                              \
+                                                                                                   \
+    [[unroll]] for (uint r = 0u; r < (ROWS); ++r) {                                                \
+        [[unroll]] for (uint mask = (LANES); mask < kFlashSg; mask <<= 1u) {                       \
+            mass[r] += subgroupShuffleXor(mass[r], mask);                                          \
+            [[unroll]] for (uint j = 0u; j < vectors; ++j) {                                       \
+                values[r][j] += subgroupShuffleXor(values[r][j], mask);                            \
+            }                                                                                      \
+        }                                                                                          \
+        if (lane == 0u) {                                                                          \
+            partial_high[r][wave] = high[r];                                                       \
+            partial_mass[r][wave] = mass[r];                                                       \
+        }                                                                                          \
+        if (key == 0u) {                                                                           \
+            [[unroll]] for (uint j = 0u; j < vectors; ++j) {                                       \
+                partial_values[(r * waves + wave) * d4 + channel + j * (LANES)] = values[r][j];    \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+    uint r = tid / d4;                                                                             \
+    uint vec_idx = tid % d4;                                                                       \
+    if (r < (ROWS) && r < a.rows - first_row) {                                                    \
+        float largest = partial_high[r][0];                                                        \
+        [[unroll]] for (uint w = 1u; w < waves; ++w) {                                             \
+            largest = max(largest, partial_high[r][w]);                                            \
+        }                                                                                          \
+        float total = 0.0f;                                                                        \
+        vec4 value = vec4(0.0f);                                                                   \
+        [[unroll]] for (uint w = 0u; w < waves; ++w) {                                             \
+            float factor = (partial_mass[r][w] == 0.0f)                                            \
+                               ? 0.0f                                                              \
+                               : exp2(partial_high[r][w] - largest);                               \
+            total += partial_mass[r][w] * factor;                                                  \
+            value += partial_values[(r * waves + w) * d4 + vec_idx] * factor;                      \
+        }                                                                                          \
+        uint64_t out_row = a.y + (uint64_t(first_row + r) * uint64_t(a.o_stride) +                 \
+                                  uint64_t(head) * uint64_t(D_VAL)) * 4ul;                         \
+        store_f32x4_maybe_a16(out_row + uint64_t(vec_idx * 4u) * 4ul,                              \
+                              (start[r] < end[r] && total != 0.0f) ? (value / total) : vec4(0.0f)); \
+    }                                                                                              \
+}
+
+DEFINE_FLASH_ATTENTION(d32,  32u,  4u, 4u,  8u)
+DEFINE_FLASH_ATTENTION(d64,  64u,  4u, 4u,  8u)
+DEFINE_FLASH_ATTENTION(d128, 128u, 2u, 8u,  4u)
+DEFINE_FLASH_ATTENTION(d256, 256u, 1u, 16u, 4u)
+
+void main() {
+    if (a.d_k == 32u) flash_attention_d32(gl_WorkGroupID.x * 4u, gl_WorkGroupID.y, gl_LocalInvocationID.x);
+    else if (a.d_k == 64u) flash_attention_d64(gl_WorkGroupID.x * 4u, gl_WorkGroupID.y, gl_LocalInvocationID.x);
+    else if (a.d_k == 128u) flash_attention_d128(gl_WorkGroupID.x * 2u, gl_WorkGroupID.y, gl_LocalInvocationID.x);
+    else flash_attention_d256(gl_WorkGroupID.x, gl_WorkGroupID.y, gl_LocalInvocationID.x);
+}
+
+/* ============================================================================
+ * 2. Parameterized Q-tiled FlashAttention-2 (KHR CoopMat, D in {64, 128, 256})
+ *    Four warps own four disjoint 16-row query tiles (64 queries/WG) and share
+ *    one KV tile (32 keys for d=64/128, 16 keys for d=256) in <= 27 KiB smem.
+ * ============================================================================ */
+
+#else
+
+#if defined(VK_ENTRY_vk_prefill_fa2_d64_f32)
+#define FA2_D         64u
+#define FA2_TILE_K    32u
+#define FA2_STRIDE_U  36u
+#define FA2_KV_SMEM_U (32u * 36u)
+#define FA2_CACHE_Q   1
+#elif defined(VK_ENTRY_vk_prefill_fa2_d128_f32)
+#define FA2_D         128u
+#define FA2_TILE_K    32u
+#define FA2_STRIDE_U  68u
+#define FA2_KV_SMEM_U (32u * 68u)
+#define FA2_CACHE_Q   0
+#elif defined(VK_ENTRY_vk_prefill_fa2_d256_f32)
+#define FA2_D         256u
+#define FA2_TILE_K    16u
+#define FA2_STRIDE_U  132u
+#define FA2_KV_SMEM_U (16u * 132u)
+#define FA2_CACHE_Q   0
+#endif
+
+#if defined(VELRI_F16_KV) && !defined(VELRI_F16_KV_COMP)
+#define FA2_COMPENSATED 0
+#else
+#define FA2_COMPENSATED 1
+#endif
+
+const uint kDTiles = FA2_D / 16u;
+const uint kHalves = FA2_D / 32u;
+const uint kKTiles = FA2_TILE_K / 16u;
+const uint kScoreStride = 36u;
+const uint kProbStrideU = 20u;
+const uint kProbWaveU = 16u * kProbStrideU;
+const uint kWaveScratchU = (FA2_COMPENSATED != 0) ? (2u * kProbWaveU) : (16u * kScoreStride);
+
+shared uint s_kv_hi[FA2_KV_SMEM_U];
+shared uint s_kv_aux[FA2_KV_SMEM_U];
+shared uint s_scratch[4u * kWaveScratchU];
+
+DEFINE_REPAIR_ROW_TO_OUT(repair_row_to_out_fa2, FA2_D)
+
+void stage_q_half_tile(uint64_t q4, uint half_idx, uint side, uint row,
+                       float inv_q_scale, uint prob_hi_base, uint prob_lo_base)
+{
+    [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+        vec4 v = load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + u) * 16ul) * inv_q_scale;
+        uint slot = row * kProbStrideU + side * 8u + u * 2u;
+        uint h0 = pack_half2_hi(v.x, v.y);
+        uint h1 = pack_half2_hi(v.z, v.w);
+        s_scratch[prob_hi_base + slot] = h0;
+        s_scratch[prob_hi_base + slot + 1u] = h1;
+#if FA2_COMPENSATED
+        s_scratch[prob_lo_base + slot] = pack_half2_lo(v.x, v.y, h0);
+        s_scratch[prob_lo_base + slot + 1u] = pack_half2_lo(v.z, v.w, h1);
+#endif
+    }
+}
+
+void accum_qk_tile(
+    uint i,
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qh,
+#if FA2_COMPENSATED
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ql,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_hi[kKTiles],
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_lo[kKTiles]
+#else
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_hi[kKTiles]
+#endif
+)
+{
+    [[unroll]] for (uint t = 0u; t < kKTiles; ++t) {
+        uint kv_off = (t * 16u) * FA2_STRIDE_U + i * 8u;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kh;
+        coopMatLoad(kh, s_kv_hi, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutColumnMajor);
+        dot_hi[t] = coopMatMulAdd(qh, kh, dot_hi[t]);
+#if FA2_COMPENSATED
+#ifndef VELRI_F16_KV
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kl;
+        coopMatLoad(kl, s_kv_aux, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutColumnMajor);
+        dot_lo[t] = coopMatMulAdd(qh, kl, dot_lo[t]);
+#endif
+        dot_lo[t] = coopMatMulAdd(ql, kh, dot_lo[t]);
+#endif
+    }
+}
+
+vec4 read_scratch_f4(uint s_off, uint u) {
+    uint base = s_off + u * 4u;
+    return vec4(uintBitsToFloat(s_scratch[base + 0u]),
+                uintBitsToFloat(s_scratch[base + 1u]),
+                uintBitsToFloat(s_scratch[base + 2u]),
+                uintBitsToFloat(s_scratch[base + 3u]));
+}
+
+#ifdef VELRI_F16_KV
+void stage_kv_pair_f16(uint64_t k_src, uint k_row_stride,
+                       uint64_t v_src, uint v_row_stride,
+                       uint base, uint count, uint tid)
+{
+    const uint kThreadsPerRow = 128u / FA2_TILE_K;
+    const uint kU4PerThread = (FA2_D / 8u) / kThreadsPerRow;
+    uint r = tid / kThreadsPerRow;
+    uint c = tid % kThreadsPerRow;
+    uint dst = r * FA2_STRIDE_U + c * (kU4PerThread * 4u);
+    if (r < count) {
+        uint64_t pk = k_src + uint64_t(base + r) * uint64_t(k_row_stride) * 2ul +
+                      uint64_t(c * kU4PerThread) * 16ul;
+        uint64_t pv = v_src + uint64_t(base + r) * uint64_t(v_row_stride) * 2ul +
+                      uint64_t(c * kU4PerThread) * 16ul;
+        [[unroll]] for (uint u = 0u; u < kU4PerThread; ++u) {
+            uvec4 kv = load_u32x4_a16(pk + uint64_t(u) * 16ul);
+            uvec4 vv = load_u32x4_a16(pv + uint64_t(u) * 16ul);
+            uint off = dst + u * 4u;
+            s_kv_hi[off + 0u]  = kv.x; s_kv_hi[off + 1u]  = kv.y;
+            s_kv_hi[off + 2u]  = kv.z; s_kv_hi[off + 3u]  = kv.w;
+            s_kv_aux[off + 0u] = vv.x; s_kv_aux[off + 1u] = vv.y;
+            s_kv_aux[off + 2u] = vv.z; s_kv_aux[off + 3u] = vv.w;
+        }
+    } else {
+        [[unroll]] for (uint u = 0u; u < kU4PerThread * 4u; ++u) {
+            s_kv_hi[dst + u] = 0u;
+            s_kv_aux[dst + u] = 0u;
+        }
+    }
+}
+#else
+void stage_kv_tile(uint64_t src, uint row_stride, uint base, uint count, uint tid) {
+    const uint kThreadsPerRow = 128u / FA2_TILE_K;
+    const uint kF4PerThread = (FA2_D / 4u) / kThreadsPerRow;
+    uint r = tid / kThreadsPerRow;
+    uint c = tid % kThreadsPerRow;
+    uint dst = r * FA2_STRIDE_U + c * (kF4PerThread * 2u);
+    if (r < count) {
+        uint64_t p = src + uint64_t(base + r) * uint64_t(row_stride) * 4ul +
+                     uint64_t(c * kF4PerThread) * 16ul;
+        [[unroll]] for (uint u = 0u; u < kF4PerThread; ++u) {
+            vec4 v = load_f32x4_a16(p + uint64_t(u) * 16ul);
+            uint h0 = pack_half2_hi(v.x, v.y);
+            uint h1 = pack_half2_hi(v.z, v.w);
+            s_kv_hi[dst + u * 2u] = h0;
+            s_kv_hi[dst + u * 2u + 1u] = h1;
+            s_kv_aux[dst + u * 2u] = pack_half2_lo(v.x, v.y, h0);
+            s_kv_aux[dst + u * 2u + 1u] = pack_half2_lo(v.z, v.w, h1);
+        }
+    } else {
+        [[unroll]] for (uint u = 0u; u < kF4PerThread * 2u; ++u) {
+            s_kv_hi[dst + u] = 0u;
+            s_kv_aux[dst + u] = 0u;
+        }
+    }
+}
+#endif
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint tid = wave * 32u + lane;
+    uint num_q_blocks = (a.rows + 63u) >> 6u;
+    uint bx = (a.causal != 0u) ? (num_q_blocks - 1u - gl_WorkGroupID.x) : gl_WorkGroupID.x;
+    uint wg_first = bx * 64u;
+    uint head = gl_WorkGroupID.y;
+    uint kv_head = head / (a.n_heads / a.n_kv_heads);
+    uint warp_first = wg_first + wave * 16u;
+    uint row = lane >> 1u;  /* 0..15 within warp's 16 query rows */
+    uint side = lane & 1u;  /* 0 -> cols 0..15, 1 -> cols 16..31 */
+    uint q_row = min(warp_first + row, a.rows - 1u);
+    uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+
+    DenseRangeIter range = make_dense_range_iter(
+        pos, q_row, a.rows, a.max_ctx, a.sliding_window, a.causal);
+    DenseRangeIter wg_first_range = make_dense_range_iter(
+        pos, min(wg_first, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
+    DenseRangeIter wg_last_range = make_dense_range_iter(
+        pos, min(wg_first + 63u, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
+    DenseRangeIter w_first_range = make_dense_range_iter(
+        pos, min(warp_first, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
+    DenseRangeIter w_last_range = make_dense_range_iter(
+        pos, min(warp_first + 15u, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
+    uint wg_start = wg_first_range.start;
+    uint wg_end = wg_last_range.start + wg_last_range.len;
+    uint w_start = w_first_range.start;
+    uint w_end = w_last_range.start + w_last_range.len;
+
+    uint64_t q4 = a.q + (uint64_t(q_row) * uint64_t(a.q_stride) +
+                         uint64_t(head) * uint64_t(FA2_D)) * 4ul;
+    uint64_t k_cache = a.k_cache + uint64_t(kv_head) * uint64_t(a.k_head_stride) * kCacheElemBytes;
+    uint64_t v_cache = a.v_cache + uint64_t(kv_head) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+
+    /* Pass 1: find per-row max abs across all D query channels. */
+    float q_scale = 0.0f;
+    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            vec4 av = abs(load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + i) * 16ul));
+            q_scale = max(q_scale, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+    }
+    q_scale = max(q_scale, subgroupShuffleXor(q_scale, 1u));
+    if (q_scale == 0.0f) q_scale = 1.0f;
+    float inv_q_scale = 1.0f / q_scale;
+
+    uint wave_base = wave * kWaveScratchU;
+    uint prob_hi_base = wave_base;
+    uint prob_lo_base = wave_base + kProbWaveU;
+
+#if FA2_CACHE_Q
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_tile[kDTiles];
+#if FA2_COMPENSATED
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_lo[kDTiles];
+#endif
+    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+        stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
+        subgroup_smem_barrier();
+        coopMatLoad(q_tile[half_idx * 2u + 0u], s_scratch, prob_hi_base + 0u,
+                    kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(q_tile[half_idx * 2u + 1u], s_scratch, prob_hi_base + 8u,
+                    kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+#if FA2_COMPENSATED
+        coopMatLoad(q_lo[half_idx * 2u + 0u], s_scratch, prob_lo_base + 0u,
+                    kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(q_lo[half_idx * 2u + 1u], s_scratch, prob_lo_base + 8u,
+                    kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        subgroup_smem_barrier();
+    }
+#endif
+
+    float score_mul = q_scale * (a.scale * kLog2E);
+    float high = kNegInf, mass = 0.0f;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out_acc[kDTiles];
+    [[unroll]] for (uint c = 0u; c < kDTiles; ++c) {
+        out_acc[c] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+    }
+
+    for (uint base = wg_start; base < wg_end; base += FA2_TILE_K) {
+        uint count = min(FA2_TILE_K, wg_end - base);
+#ifdef VELRI_F16_KV
+        stage_kv_pair_f16(k_cache, a.k_row_stride, v_cache, a.v_row_stride, base, count, tid);
+#else
+        stage_kv_tile(k_cache, a.k_row_stride, base, count, tid);
+#endif
+        wg_barrier();
+
+        bool warp_active = (base + count > w_start) && (base < w_end);
+        if (warp_active) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_hi[kKTiles];
+#if FA2_COMPENSATED
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_lo[kKTiles];
+#endif
+            [[unroll]] for (uint t = 0u; t < kKTiles; ++t) {
+                dot_hi[t] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+#if FA2_COMPENSATED
+                dot_lo[t] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+#endif
+            }
+#if FA2_CACHE_Q
+            [[unroll]] for (uint i = 0u; i < kDTiles; ++i) {
+#if FA2_COMPENSATED
+                accum_qk_tile(i, q_tile[i], q_lo[i], dot_hi, dot_lo);
+#else
+                accum_qk_tile(i, q_tile[i], dot_hi);
+#endif
+            }
+#else
+            /* Stream 32-column Q pairs (2 LeftTiles) through s_scratch for D=128/256 (<=152 regs). */
+            for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+                stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
+                subgroup_smem_barrier();
+                [[unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qh;
+                    coopMatLoad(qh, s_scratch, prob_hi_base + sub * 8u,
+                                kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+#if FA2_COMPENSATED
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ql;
+                    coopMatLoad(ql, s_scratch, prob_lo_base + sub * 8u,
+                                kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+                    accum_qk_tile(half_idx * 2u + sub, qh, ql, dot_hi, dot_lo);
+#else
+                    accum_qk_tile(half_idx * 2u + sub, qh, dot_hi);
+#endif
+                }
+                subgroup_smem_barrier();
+            }
+#endif
+            [[unroll]] for (uint t = 0u; t < kKTiles; ++t) {
+#if FA2_COMPENSATED
+                dot_hi[t] = dot_hi[t] + dot_lo[t] * (1.0f / 2048.0f);
+#endif
+                coopMatStore(dot_hi[t], s_scratch, wave_base + t * 16u,
+                             kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            subgroup_smem_barrier();
+
+            bool interior = (count == FA2_TILE_K) && (base >= w_last_range.start) &&
+                            (base + FA2_TILE_K <= w_first_range.start + w_first_range.len);
+            bool side_active = (FA2_TILE_K == 32u) || (side == 0u);
+            float sc[16];
+            float next_high = high;
+            uint r_lo = range.start, r_hi = range.start + range.len;
+            uint s_row_off = wave_base + row * kScoreStride + side * 16u;
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                uint key = base + side * 16u + j;
+                bool vis = side_active && (interior || (key >= r_lo && key < r_hi));
+                sc[j] = vis ? (uintBitsToFloat(s_scratch[s_row_off + j]) * score_mul) : kNegInf;
+                next_high = max(next_high, sc[j]);
+            }
+            subgroup_smem_barrier();
+
+            next_high = max(next_high, subgroupShuffleXor(next_high, 1u));
+            bool neg_inf_max = is_neg_inf(next_high);
+            float carry = (mass == 0.0f) ? 1.0f : (neg_inf_max ? 1.0f : exp2(high - next_high));
+
+            if (!subgroupAll(carry == 1.0f)) {
+                if (side == 0u) s_scratch[wave_base + row] = floatBitsToUint(carry);
+                subgroup_smem_barrier();
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> alpha;
+                coopMatLoad(alpha, s_scratch, wave_base, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint c = 0u; c < kDTiles; ++c) {
+                    out_acc[c] = out_acc[c] * alpha;
+                }
+                subgroup_smem_barrier();
+            }
+
+            float tile_mass = 0.0f;
+            uint p_slot = row * kProbStrideU + side * 8u;
+            [[unroll]] for (uint pair = 0u; pair < 8u; ++pair) {
+                uint j = pair * 2u;
+                uint k0 = base + side * 16u + j;
+                float p0 = (side_active && (interior || (k0 >= r_lo && k0 < r_hi)))
+                               ? (!neg_inf_max ? exp2(sc[j] - next_high)
+                                               : ((sc[j] != sc[j]) ? sc[j] : 0.0f))
+                               : 0.0f;
+                float p1 = (side_active && (interior || (k0 + 1u >= r_lo && k0 + 1u < r_hi)))
+                               ? (!neg_inf_max ? exp2(sc[j + 1u] - next_high)
+                                               : ((sc[j + 1u] != sc[j + 1u]) ? sc[j + 1u] : 0.0f))
+                               : 0.0f;
+                uint h = pack_half2_hi(p0, p1);
+                s_scratch[prob_hi_base + p_slot + pair] = h;
+#if FA2_COMPENSATED
+                s_scratch[prob_lo_base + p_slot + pair] = pack_half2_lo(p0, p1, h);
+#endif
+                tile_mass += p0 + p1;
+            }
+            mass = mass * carry + (tile_mass + subgroupShuffleXor(tile_mass, 1u));
+            high = next_high;
+#ifdef VELRI_F16_KV
+            subgroup_smem_barrier();
+#endif
+        }
+#ifndef VELRI_F16_KV
+        wg_barrier();
+        stage_kv_tile(v_cache, a.v_row_stride, base, count, tid);
+        wg_barrier();
+#endif
+
+        if (warp_active) {
+            [[unroll]] for (uint c = 0u; c < kDTiles; ++c) {
+#if FA2_COMPENSATED
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> corr_c =
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+#endif
+                [[unroll]] for (uint t = 0u; t < kKTiles; ++t) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ph;
+                    coopMatLoad(ph, s_scratch, prob_hi_base + t * 8u,
+                                kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+#if FA2_COMPENSATED
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pl;
+                    coopMatLoad(pl, s_scratch, prob_lo_base + t * 8u,
+                                kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+                    uint kv_off = (t * 16u) * FA2_STRIDE_U + c * 8u;
+#ifdef VELRI_F16_KV
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                    coopMatLoad(vh, s_kv_aux, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
+                    out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
+#if FA2_COMPENSATED
+                    corr_c = coopMatMulAdd(pl, vh, corr_c);
+#endif
+#else
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                    coopMatLoad(vh, s_kv_hi, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
+                    out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vl;
+                    coopMatLoad(vl, s_kv_aux, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
+                    corr_c = coopMatMulAdd(ph, vl, corr_c);
+                    corr_c = coopMatMulAdd(pl, vh, corr_c);
+#endif
+                }
+#if FA2_COMPENSATED
+                out_acc[c] = out_acc[c] + corr_c * (1.0f / 2048.0f);
+#endif
+            }
+            subgroup_smem_barrier();
+        }
+        if (base + FA2_TILE_K < wg_end) wg_barrier();
+    }
+
+    /* Two-pass zero-register-array epilogue: verify finiteness before touching y_row
+     * (preserves Q when y == q if a masked non-finite V triggered repair). */
+    float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);
+    bool valid_row = (warp_first + row < a.rows);
+    uint64_t y_row = a.y + (uint64_t(q_row) * uint64_t(a.o_stride) +
+                            uint64_t(head) * uint64_t(FA2_D)) * 4ul;
+
+    bool need_repair = !is_finite_f32(inv_mass) || !is_finite_f32(mass);
+    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+        coopMatStore(out_acc[half_idx * 2u + 0u], s_scratch, wave_base + 0u,
+                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(out_acc[half_idx * 2u + 1u], s_scratch, wave_base + 16u,
+                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
+        subgroup_smem_barrier();
+        uint s_off = wave_base + row * kScoreStride + side * 16u;
+        [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+            if (!is_finite_vec4(read_scratch_f4(s_off, u) * inv_mass)) need_repair = true;
+        }
+        subgroup_smem_barrier();
+    }
+    bool other_repair = subgroupShuffleXor(need_repair, 1u);
+    bool row_repair = need_repair || other_repair;
+    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+        coopMatStore(out_acc[half_idx * 2u + 0u], s_scratch, wave_base + 0u,
+                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(out_acc[half_idx * 2u + 1u], s_scratch, wave_base + 16u,
+                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
+        subgroup_smem_barrier();
+        if (valid_row && !row_repair) {
+            uint s_off = wave_base + row * kScoreStride + side * 16u;
+            uint base_col = half_idx * 32u + side * 16u;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                store_f32x4_maybe_a16(y_row + uint64_t(base_col + u * 4u) * 4ul,
+                                      read_scratch_f4(s_off, u) * inv_mass);
+            }
+        }
+        if (half_idx + 1u < kHalves) subgroup_smem_barrier();
+    }
+    if (valid_row && row_repair) {
+        repair_row_to_out_fa2(q4, y_row, k_cache, v_cache, a.k_row_stride, a.v_row_stride,
+                              a.scale, range, side);
+    }
+}
+
+#endif

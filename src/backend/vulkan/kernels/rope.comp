@@ -1,0 +1,108 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Vulkan Rotary Position Embedding (RoPE) kernels (F32 & BF16, HALF & INTERLEAVED). */
+
+#ifdef VK_ENTRY_vk_rope_bf16
+#define VK_NEED_INT16 1
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_rope_args, a);
+
+#if defined(VK_ENTRY_vk_rope_f32)
+const uint64_t kElemBytes = 4ul;
+const uint kVecElems = 4u;
+#elif defined(VK_ENTRY_vk_rope_bf16)
+const uint64_t kElemBytes = 2ul;
+const uint kVecElems = 8u;
+#else
+#error "Unknown rope.comp entry macro"
+#endif
+
+void main() {
+    uint half_rot = a.rotary_dim >> 1u;
+    bool per_tok_pos = (a.mode & 4u) != 0u;
+    uint eff_pos = per_tok_pos ? 0u : step_word_or(a.step_params, 1u, a.pos_offset, a.cos_tbl);
+
+    if ((a.mode & 2u) != 0u) {
+        uint n_vec = half_rot / kVecElems;
+        uint idx = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x;
+        uint pair = idx / n_vec;
+        uint i = idx - pair * n_vec;
+        uint t = pair / a.n_heads;
+        if (t >= a.n_tokens) return;
+        uint h = pair - t * a.n_heads;
+        uint64_t tok_pos =
+            per_tok_pos ? uint64_t(PtrU32RO(a.step_params).v[t]) : (uint64_t(eff_pos) + uint64_t(t));
+        uint64_t cs_off_bytes = tok_pos * uint64_t(half_rot) * 4ul;
+        uint64_t xh = a.x + (uint64_t(t) * uint64_t(a.tok_sx) + uint64_t(h) * uint64_t(a.head_sx)) * kElemBytes;
+        uint64_t yh = a.y + (uint64_t(t) * uint64_t(a.tok_sy) + uint64_t(h) * uint64_t(a.head_sy)) * kElemBytes;
+        uint64_t x1 = xh + uint64_t(half_rot) * kElemBytes;
+        uint64_t y1 = yh + uint64_t(half_rot) * kElemBytes;
+        uint64_t cos_addr = a.cos_tbl + cs_off_bytes;
+        uint64_t sin_addr = a.sin_tbl + cs_off_bytes;
+
+#if defined(VK_ENTRY_vk_rope_f32)
+        vec4 x0l = PtrF32v4RO(xh).v[i];
+        vec4 x1l = PtrF32v4RO(x1).v[i];
+        vec4 y0l, y1l;
+        rope_rotate_pair4(x0l, x1l, PtrF32v4RO(cos_addr).v[i], PtrF32v4RO(sin_addr).v[i], y0l, y1l);
+        PtrF32v4(yh).v[i] = y0l;
+        PtrF32v4(y1).v[i] = y1l;
+#elif defined(VK_ENTRY_vk_rope_bf16)
+        vec4 x0l, x0h, x1l, x1h;
+        unpack_bf16x8_u4(PtrU32v4RO(xh).v[i], x0l, x0h);
+        unpack_bf16x8_u4(PtrU32v4RO(x1).v[i], x1l, x1h);
+        vec4 y0l, y1l, y0h, y1h;
+        rope_rotate_pair4(x0l, x1l, PtrF32v4RO(cos_addr).v[i * 2u + 0u],
+                          PtrF32v4RO(sin_addr).v[i * 2u + 0u], y0l, y1l);
+        rope_rotate_pair4(x0h, x1h, PtrF32v4RO(cos_addr).v[i * 2u + 1u],
+                          PtrF32v4RO(sin_addr).v[i * 2u + 1u], y0h, y1h);
+        PtrU32v4(yh).v[i] = pack_bf16x8_u4(y0l, y0h);
+        PtrU32v4(y1).v[i] = pack_bf16x8_u4(y1l, y1h);
+#endif
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint grp = gl_LocalInvocationID.x >> 5u;
+    uint t = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x * 8u + grp;
+    if (t >= a.n_tokens || h >= a.n_heads) return;
+    uint64_t tok_pos =
+        per_tok_pos ? uint64_t(PtrU32RO(a.step_params).v[t]) : (uint64_t(eff_pos) + uint64_t(t));
+    uint64_t cs_off_bytes = tok_pos * uint64_t(half_rot) * 4ul;
+    uint64_t cos_addr = a.cos_tbl + cs_off_bytes;
+    uint64_t sin_addr = a.sin_tbl + cs_off_bytes;
+    uint64_t xh = a.x + (uint64_t(t) * uint64_t(a.tok_sx) + uint64_t(h) * uint64_t(a.head_sx)) * kElemBytes;
+    uint64_t yh = a.y + (uint64_t(t) * uint64_t(a.tok_sy) + uint64_t(h) * uint64_t(a.head_sy)) * kElemBytes;
+
+    for (uint i = lane; i < half_rot; i += 32u) {
+        float c = PtrF32RO(cos_addr).v[i];
+        float s = PtrF32RO(sin_addr).v[i];
+        uint i0 = ((a.mode & 1u) == 0u) ? i : (i << 1u);
+        uint i1 = ((a.mode & 1u) == 0u) ? (i + half_rot) : ((i << 1u) + 1u);
+        float y0, y1;
+#if defined(VK_ENTRY_vk_rope_f32)
+        rope_rotate_pair(PtrF32RO(xh).v[i0], PtrF32RO(xh).v[i1], c, s, y0, y1);
+        PtrF32(yh).v[i0] = y0;
+        PtrF32(yh).v[i1] = y1;
+#elif defined(VK_ENTRY_vk_rope_bf16)
+        rope_rotate_pair(bf16_to_f32(uint(PtrU16RO(xh).v[i0])),
+                         bf16_to_f32(uint(PtrU16RO(xh).v[i1])), c, s, y0, y1);
+        PtrU16(yh).v[i0] = uint16_t(f32_to_bf16_u32(y0));
+        PtrU16(yh).v[i1] = uint16_t(f32_to_bf16_u32(y1));
+#endif
+    }
+    for (uint i = a.rotary_dim + lane; i < a.head_dim; i += 32u) {
+#if defined(VK_ENTRY_vk_rope_f32)
+        PtrF32(yh).v[i] = PtrF32RO(xh).v[i];
+#elif defined(VK_ENTRY_vk_rope_bf16)
+        PtrU16(yh).v[i] = PtrU16RO(xh).v[i];
+#endif
+    }
+}

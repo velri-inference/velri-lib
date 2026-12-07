@@ -1,0 +1,1298 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Optional fused Vulkan GLSL 460 SDPA Decode, Prefill (non-Flash fallback), Wide (d <= 2048),
+ * FlashDecoding Split-KV (d=32/64/128/256), Split-KV Reduce, Grouped F16-KV 64-Split Decode
+ * (d=64/128/256), Block-Paged Continuous-Batch SDPA, and GPU Indirect Dispatch Setup.
+ *
+ * Capability & shared-memory discipline:
+ *   - Only the active entry point's extensions, shared arrays, and `reductions_wide.glsl`
+ *     are compiled into each `.spv`.
+ *   - `vk_sdpa_indirect_setup` uses baseline capabilities only (0 B smem, zero subgroup/F16).
+ */
+
+#if defined(VK_ENTRY_vk_sdpa_indirect_setup)
+#include "vk_common.glsl"
+
+#elif defined(VK_ENTRY_vk_attention_wide_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+#include "sdpa_args.glsl"
+#include "reductions_wide.glsl"
+
+#elif defined(VK_ENTRY_vk_attention_splitkv_reduce_f32) || defined(VK_ENTRY_vk_attention_grouped_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#include "sdpa_args.glsl"
+
+#elif defined(VK_ENTRY_vk_attention_decode_f32) || defined(VK_ENTRY_vk_attention_prefill_f32) ||   \
+      defined(VK_ENTRY_vk_attention_splitkv_f32) || defined(VK_ENTRY_vk_attention_paged_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#include "sdpa_args.glsl"
+#include "reductions_wide.glsl"
+
+#else
+#error "Unknown sdpa_decode.comp entry macro"
+#endif
+
+/* ============================================================================
+ * 1. Unified Online-Softmax SDPA (Decode, Prefill, Split-KV, Paged)
+ * ============================================================================ */
+
+#if defined(VK_ENTRY_vk_attention_decode_f32) || defined(VK_ENTRY_vk_attention_prefill_f32) ||     \
+    defined(VK_ENTRY_vk_attention_splitkv_f32) || defined(VK_ENTRY_vk_attention_paged_f32)
+
+#if defined(VK_ENTRY_vk_attention_decode_f32)
+#define ATTN_P 8u
+#define ATTN_PARTIAL 0
+#define ATTN_ITER_T DenseRangeIter
+#define ATTN_KEY_INDEX(it, idx) dense_iter_key_index((it), (idx))
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_attention_args, a);
+
+#elif defined(VK_ENTRY_vk_attention_prefill_f32)
+#define ATTN_P 4u
+#define ATTN_PARTIAL 0
+#define ATTN_ITER_T DenseRangeIter
+#define ATTN_KEY_INDEX(it, idx) dense_iter_key_index((it), (idx))
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_attention_args, a);
+
+#elif defined(VK_ENTRY_vk_attention_splitkv_f32)
+#define ATTN_P 4u
+#define ATTN_PARTIAL 1
+#define ATTN_ITER_T DenseRangeIter
+#define ATTN_KEY_INDEX(it, idx) dense_iter_key_index((it), (idx))
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_split_kv_args, a);
+
+#elif defined(VK_ENTRY_vk_attention_paged_f32)
+#define ATTN_P 4u
+#define ATTN_PARTIAL 0
+#define ATTN_ITER_T PagedKeyIter
+#define ATTN_KEY_INDEX(it, idx) paged_iter_key_index((it), (idx))
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_paged_sdpa_args, a);
+VK_GLSL_STRUCT(PagedTokDesc, VK_FIELDS_paged_tok_desc);
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrPagedTokDescRO {
+    PagedTokDesc v[];
+};
+#endif
+
+shared float s_q[VELRI_MATH_ATTN_FAST_HEAD_DIM];
+shared float s_m[8];
+shared float s_l[8];
+shared vec4 s_value_sums[256];
+
+#if defined(VK_ENTRY_vk_attention_decode_f32)
+const uint kDecodeTileKeys = 256u;
+shared float s_scores[kDecodeTileKeys];
+shared float s_mass;
+
+/* Store one bounded score tile per workgroup. Each lane reads four adjacent head channels. */
+#define DEFINE_ATTENTION_SCORE_TILE(FN_NAME, D_VAL)                                                \
+void FN_NAME(uint64_t q, uint64_t k, uint64_t v, uint k_stride, uint v_stride, float scale,        \
+             uint64_t output_ptr, ATTN_ITER_T iter)                                                \
+{                                                                                                  \
+    const uint kWg = ATTN_P * 32u;                                                                 \
+    const uint lanes_per_key = (D_VAL) / 4u;                                                       \
+    const uint keys_per_group = kWg / lanes_per_key;                                               \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint tid = gl_SubgroupID * 32u + lane;                                                         \
+    uint channel = tid % lanes_per_key;                                                            \
+    uint key_in_group = tid / lanes_per_key;                                                       \
+    uint count = iter.len;                                                                         \
+    vec4 query = load_f32x4_a16(q + uint64_t(channel) * 16ul);                                     \
+    for (uint base = 0u; base < count; base += keys_per_group) {                                   \
+        uint index = base + key_in_group;                                                          \
+        float score = 0.0f;                                                                        \
+        if (index < count) {                                                                       \
+            uint64_t key = k + uint64_t(ATTN_KEY_INDEX(iter, index)) * uint64_t(k_stride) *        \
+                               kCacheElemBytes;                                                    \
+            score = dot(query, load_cache4(key + uint64_t(channel) * kCacheVec4Bytes));            \
+        }                                                                                          \
+        [[unroll]] for (uint mask = lanes_per_key / 2u; mask > 0u; mask >>= 1u) {                  \
+            score += subgroupShuffleXor(score, mask);                                              \
+        }                                                                                          \
+        if (channel == 0u && index < count) s_scores[index] = score * scale;                       \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+                                                                                                   \
+    if (tid < 32u) {                                                                               \
+        float largest = kNegInf;                                                                   \
+        for (uint i = lane; i < count; i += 32u) largest = max(largest, s_scores[i]);              \
+        largest = subgroupMax(largest);                                                            \
+        float mass = 0.0f;                                                                         \
+        for (uint i = lane; i < count; i += 32u) {                                                 \
+            float weight = exp(s_scores[i] - largest);                                             \
+            s_scores[i] = weight;                                                                  \
+            mass += weight;                                                                        \
+        }                                                                                          \
+        mass = subgroupAdd(mass);                                                                  \
+        if (lane == 0u) s_mass = mass;                                                             \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+                                                                                                   \
+    vec4 acc = vec4(0.0f);                                                                         \
+    for (uint i = key_in_group; i < count; i += keys_per_group) {                                  \
+        uint64_t value = v + uint64_t(ATTN_KEY_INDEX(iter, i)) * uint64_t(v_stride) *              \
+                             kCacheElemBytes;                                                      \
+        acc = fma(vec4(s_scores[i]), load_cache4(value + uint64_t(channel) * kCacheVec4Bytes),     \
+                  acc);                                                                            \
+    }                                                                                              \
+    s_value_sums[tid] = acc;                                                                       \
+    wg_barrier();                                                                                  \
+    if (key_in_group == 0u) {                                                                      \
+        [[unroll]] for (uint i = lanes_per_key; i < kWg; i += lanes_per_key) {                     \
+            acc += s_value_sums[i + channel];                                                      \
+        }                                                                                          \
+        store_f32x4_maybe_a16(output_ptr + uint64_t(channel * 4u) * 4ul, acc / s_mass);            \
+    }                                                                                              \
+}
+
+DEFINE_ATTENTION_SCORE_TILE(attention_score_tile_32,  32u)
+DEFINE_ATTENTION_SCORE_TILE(attention_score_tile_64,  64u)
+DEFINE_ATTENTION_SCORE_TILE(attention_score_tile_128, 128u)
+
+#else /* ATTN_P == 4u: Warp-partitioned fast path */
+
+/* Each subgroup computes a softmax over its own keys. Only final maxima, masses, and
+ * value sums cross subgroup boundaries. Supports D in {32, 64, 128, 256}. */
+#define DEFINE_ATTENTION_WARP_PARTITION(FN_NAME, D_VAL)                                            \
+void FN_NAME(uint64_t query, uint64_t k, uint64_t v, uint k_stride, uint v_stride, float scale,    \
+             ATTN_ITER_T keys, uint64_t output_ptr)                                                \
+{                                                                                                  \
+    const uint lanes_per_key = 8u;                                                                 \
+    const uint keys_per_wave = 32u / lanes_per_key;                                                \
+    const uint vectors_per_lane = (D_VAL) / (4u * lanes_per_key);                                  \
+    const uint rounds = 4u;                                                                        \
+    const uint tile_keys = 4u * keys_per_wave * rounds;                                            \
+                                                                                                   \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint channel = lane % lanes_per_key;                                                           \
+    uint key = lane / lanes_per_key;                                                               \
+    vec4 q[vectors_per_lane];                                                                      \
+    vec4 acc[vectors_per_lane];                                                                    \
+    [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) {                                      \
+        q[j] = load_f32x4_a16(query + uint64_t(channel + j * lanes_per_key) * 16ul);               \
+        acc[j] = vec4(0.0f);                                                                       \
+    }                                                                                              \
+    float scale_log2 = scale * kLog2E;                                                             \
+    float high = kNegInf;                                                                          \
+    float mass = 0.0f;                                                                             \
+    for (uint base = 0u; ; base += tile_keys) {                                                    \
+        uint left = keys.len - base;                                                               \
+        float scores[rounds];                                                                      \
+        float tile_high = kNegInf;                                                                 \
+        [[unroll]] for (uint i = 0u; i < rounds; ++i) {                                            \
+            uint t = (4u * i + wave) * keys_per_wave + key;                                        \
+            float score = 0.0f;                                                                    \
+            if (t < left) {                                                                        \
+                uint64_t row = k + uint64_t(ATTN_KEY_INDEX(keys, base + t)) * uint64_t(k_stride) * \
+                                   kCacheElemBytes;                                                \
+                [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) {                          \
+                    score += dot(q[j],                                                             \
+                                 load_cache4(row + uint64_t(channel + j * lanes_per_key) *         \
+                                                   kCacheVec4Bytes));                              \
+                }                                                                                  \
+            }                                                                                      \
+            [[unroll]] for (uint shift = lanes_per_key / 2u; shift > 0u; shift >>= 1u) {           \
+                score += subgroupShuffleXor(score, shift);                                         \
+            }                                                                                      \
+            scores[i] = (t < left) ? (score * scale_log2) : kNegInf;                               \
+            tile_high = max(tile_high, scores[i]);                                                 \
+        }                                                                                          \
+        tile_high = subgroupMax(tile_high);                                                        \
+        if (base != 0u) {                                                                          \
+            tile_high = max(high, tile_high);                                                      \
+            float factor = !is_neg_inf(high) ? exp2(high - tile_high) : 0.0f;                      \
+            mass *= factor;                                                                        \
+            [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) acc[j] *= factor;              \
+        }                                                                                          \
+        high = tile_high;                                                                          \
+        bool h_neginf = is_neg_inf(high);                                                          \
+        [[unroll]] for (uint i = 0u; i < rounds; ++i) {                                            \
+            uint t = (4u * i + wave) * keys_per_wave + key;                                        \
+            if (t < left) {                                                                        \
+                float weight = !h_neginf                                                           \
+                                   ? exp2(scores[i] - high)                                        \
+                                   : ((scores[i] != scores[i]) ? scores[i] : 0.0f);                \
+                mass += weight;                                                                    \
+                uint64_t row = v + uint64_t(ATTN_KEY_INDEX(keys, base + t)) * uint64_t(v_stride) * \
+                                   kCacheElemBytes;                                                \
+                [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) {                          \
+                    acc[j] = fma(vec4(weight),                                                     \
+                                 load_cache4(row + uint64_t(channel + j * lanes_per_key) *         \
+                                                   kCacheVec4Bytes),                               \
+                                 acc[j]);                                                          \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+        if (left <= tile_keys) break;                                                              \
+    }                                                                                              \
+    [[unroll]] for (uint shift = lanes_per_key; shift < 32u; shift <<= 1u) {                       \
+        mass += subgroupShuffleXor(mass, shift);                                                   \
+        [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) {                                  \
+            acc[j] += subgroupShuffleXor(acc[j], shift);                                           \
+        }                                                                                          \
+    }                                                                                              \
+    if (lane == 0u) { s_m[wave] = high; s_l[wave] = mass; }                                        \
+    if (key == 0u) {                                                                               \
+        [[unroll]] for (uint j = 0u; j < vectors_per_lane; ++j) {                                  \
+            s_value_sums[wave * ((D_VAL) / 4u) + channel + j * lanes_per_key] = acc[j];            \
+        }                                                                                          \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+    if (wave == 0u) {                                                                              \
+        float high_all = max(max(s_m[0], s_m[1]), max(s_m[2], s_m[3]));                            \
+        float mass_all = 0.0f;                                                                     \
+        float factors[4];                                                                          \
+        [[unroll]] for (uint w = 0u; w < 4u; ++w) {                                                \
+            factors[w] = (s_l[w] == 0.0f) ? 0.0f : exp2(s_m[w] - high_all);                        \
+            mass_all += s_l[w] * factors[w];                                                       \
+        }                                                                                          \
+        if ((ATTN_PARTIAL != 0) && lane == 0u) {                                                   \
+            PtrF32(output_ptr).v[0] = !is_neg_inf(high_all) ? (high_all * kLn2)                    \
+                                                            : VELRI_MATH_NEG_INF_SENTINEL;         \
+            PtrF32(output_ptr).v[1] = mass_all;                                                    \
+        }                                                                                          \
+        for (uint v_idx = lane; v_idx < (D_VAL) / 4u; v_idx += 32u) {                              \
+            vec4 value = vec4(0.0f);                                                               \
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {                                            \
+                value += s_value_sums[w * ((D_VAL) / 4u) + v_idx] * factors[w];                    \
+            }                                                                                      \
+            store_f32x4_maybe_a16(                                                                 \
+                output_ptr + uint64_t(((ATTN_PARTIAL != 0) ? 4u : 0u) + v_idx * 4u) * 4ul,         \
+                (ATTN_PARTIAL != 0) ? value                                                        \
+                                    : ((mass_all == 0.0f) ? vec4(0.0f) : (value / mass_all)));     \
+        }                                                                                          \
+    }                                                                                              \
+}
+
+DEFINE_ATTENTION_WARP_PARTITION(attention_warp_partition_32,  32u)
+DEFINE_ATTENTION_WARP_PARTITION(attention_warp_partition_64,  64u)
+DEFINE_ATTENTION_WARP_PARTITION(attention_warp_partition_128, 128u)
+DEFINE_ATTENTION_WARP_PARTITION(attention_warp_partition_256, 256u)
+#endif
+
+/* Fast partition-parallel path for d_k <= 256 && d_v <= 256 (0 barriers per key on Wave32).
+ * Split-KV stores [max, sum of weights, pad, pad, unnormalized values] for the reduction shader. */
+void attention_partition(
+    uint64_t q_ptr, uint64_t k_head, uint64_t v_head,
+    uint d_k, uint d_v, uint k_row_stride, uint v_row_stride, float scale,
+    uint64_t output_ptr, uint tid, ATTN_ITER_T iter)
+{
+    const uint kWgSize = ATTN_P << 5u;
+    uint kv_len = iter.len;
+    if (gl_SubgroupSize == 32u && kv_len > 0u &&
+#if defined(VK_ENTRY_vk_attention_decode_f32)
+        kv_len <= kDecodeTileKeys && d_k <= 128u &&
+        d_k == d_v && (d_k == 32u || d_k == 64u || d_k == 128u) &&
+#else
+        d_k == d_v && (d_k == 32u || d_k == 64u || d_k == 128u || d_k == 256u) &&
+#endif
+        ((k_row_stride | v_row_stride) & 3u) == 0u &&
+        is_ptr_aligned16(q_ptr) && is_ptr_aligned16(k_head) && is_ptr_aligned16(v_head)) {
+#if defined(VK_ENTRY_vk_attention_decode_f32)
+        if (d_k == 32u) {
+            attention_score_tile_32(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output_ptr, iter);
+        } else if (d_k == 64u) {
+            attention_score_tile_64(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output_ptr, iter);
+        } else {
+            attention_score_tile_128(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, output_ptr, iter);
+        }
+#else
+        if (d_k == 32u) {
+            attention_warp_partition_32(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, iter, output_ptr);
+        } else if (d_k == 64u) {
+            attention_warp_partition_64(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, iter, output_ptr);
+        } else if (d_k == 128u) {
+            attention_warp_partition_128(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, iter, output_ptr);
+        } else {
+            attention_warp_partition_256(q_ptr, k_head, v_head, k_row_stride, v_row_stride, scale, iter, output_ptr);
+        }
+#endif
+        return;
+    }
+
+    PtrF32RO q_ro = PtrF32RO(q_ptr);
+    for (uint d = tid; d < d_k; d += kWgSize) {
+        s_q[d] = q_ro.v[d];
+    }
+    wg_barrier();
+
+    uint part = tid >> 5u;
+    uint lane = tid & 31u;
+
+    float q_reg[8];
+    float acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint d = lane + (j << 5u);
+        q_reg[j] = (d < d_k) ? s_q[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    uint64_t krs_bytes = uint64_t(k_row_stride) * kCacheElemBytes;
+    uint64_t vrs_bytes = uint64_t(v_row_stride) * kCacheElemBytes;
+
+    float m_p = VELRI_MATH_NEG_INF_SENTINEL;
+    float l_p = 0.0f;
+    uint n_iters = (kv_len - 1u) / ATTN_P + 1u;
+
+    for (uint it = 0u; it < n_iters; ++it) {
+        uint64_t k_rel = uint64_t(it) * uint64_t(ATTN_P) + uint64_t(part);
+        bool valid = (k_rel < uint64_t(kv_len));
+        uint k_idx = valid ? ATTN_KEY_INDEX(iter, uint(k_rel)) : 0u;
+
+        float partial_dot = 0.0f;
+        if (valid) {
+            uint64_t k_row = k_head + uint64_t(k_idx) * krs_bytes;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                if ((j << 5u) < d_k) {
+                    uint d = lane + (j << 5u);
+                    if (d < d_k) {
+                        partial_dot = fma(q_reg[j], load_cache1(k_row, d), partial_dot);
+                    }
+                }
+            }
+        }
+
+        float score = part32_reduce_sum(partial_dot, tid, part, lane) * scale;
+
+        if (valid) {
+            float alpha = 1.0f;
+            float p_w = 1.0f;
+            if (l_p == 0.0f) {
+                alpha = 0.0f;
+                m_p = score;
+                p_w = is_neg_inf(score) ? 0.0f : 1.0f;
+                l_p = p_w;
+            } else if (score > m_p) {
+                alpha = exp(m_p - score);
+                l_p = l_p * alpha + 1.0f;
+                m_p = score;
+            } else {
+                p_w = exp(score - m_p);
+                l_p += p_w;
+            }
+
+            uint64_t v_row = v_head + uint64_t(k_idx) * vrs_bytes;
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                if ((j << 5u) < d_v) {
+                    uint d = lane + (j << 5u);
+                    if (d < d_v) {
+                        acc[j] = fma(acc[j], alpha, p_w * load_cache1(v_row, d));
+                    }
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        s_m[part] = m_p;
+        s_l[part] = l_p;
+    }
+    wg_barrier();
+
+    float m_all = s_m[0];
+    [[unroll]] for (uint p = 1u; p < ATTN_P; ++p) {
+        if (!(s_l[p] == 0.0f)) {
+            m_all = max(m_all, s_m[p]);
+        }
+    }
+
+    float l_all = 0.0f;
+    [[unroll]] for (uint p = 0u; p < ATTN_P; ++p) {
+        if (!(s_l[p] == 0.0f)) {
+            l_all += s_l[p] * exp(s_m[p] - m_all);
+        }
+    }
+
+    PtrF32 out_p = PtrF32(output_ptr);
+    if ((ATTN_PARTIAL != 0) && tid == 0u) {
+        out_p.v[0] = m_all;
+        out_p.v[1] = l_all;
+    }
+    float w_p = (l_p == 0.0f) ? 0.0f : exp(m_p - m_all);
+    float inv_l = (l_all == 0.0f) ? 0.0f : (1.0f / l_all);
+
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        if ((j << 5u) < d_v) {
+            uint d = lane + (j << 5u);
+            float sum = part32_cross_sum((d < d_v) ? (acc[j] * w_p) : 0.0f, tid, part, lane, ATTN_P);
+            if (part == 0u && d < d_v) {
+                if (ATTN_PARTIAL != 0) {
+                    out_p.v[4u + d] = sum;
+                } else {
+                    out_p.v[d] = sum * inv_l;
+                }
+            }
+        }
+    }
+}
+
+#if defined(VK_ENTRY_vk_attention_decode_f32) || defined(VK_ENTRY_vk_attention_prefill_f32)
+void attention_online_impl(uint q_row, uint h, uint tid, DenseRangeIter iter) {
+    if (q_row >= a.rows || h >= a.n_heads) return;
+    uint64_t output_ptr = a.y + (uint64_t(q_row) * uint64_t(a.o_stride) + uint64_t(h) * uint64_t(a.d_v)) * 4ul;
+    if (iter.len == 0u) {
+        PtrF32 op = PtrF32(output_ptr);
+        for (uint d = tid; d < a.d_v; d += ATTN_P << 5u) op.v[d] = 0.0f;
+        return;
+    }
+    uint kvh = h / (a.n_heads / a.n_kv_heads);
+    attention_partition(
+        a.q + (uint64_t(q_row) * uint64_t(a.q_stride) + uint64_t(h) * uint64_t(a.d_k)) * 4ul,
+        a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes,
+        a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes,
+        a.d_k, a.d_v, a.k_row_stride, a.v_row_stride, a.scale, output_ptr, tid, iter);
+}
+#endif
+
+#if defined(VK_ENTRY_vk_attention_decode_f32)
+
+DEFINE_SDPA_DECODE_2SLICE_CORE(decode_2slice_32,  32u,  1, 0, s_m, s_l, s_value_sums)
+DEFINE_SDPA_DECODE_2SLICE_CORE(decode_2slice_64,  64u,  1, 0, s_m, s_l, s_value_sums)
+DEFINE_SDPA_DECODE_2SLICE_CORE(decode_2slice_128, 128u, 1, 0, s_m, s_l, s_value_sums)
+DEFINE_SDPA_DECODE_2SLICE_CORE(decode_2slice_256, 256u, 1, 0, s_m, s_l, s_value_sums)
+
+void attention_decode_slice(uint d_val, uint head, uint slice, DenseRangeIter keys) {
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint tid = wave * 32u + lane;
+    uint gqa = a.n_heads / a.n_kv_heads;
+    uint kv_head = head / gqa;
+    bool kv_aliased = (a.k_cache == a.v_cache);
+    uint64_t k_new_h = a.k_new;
+    uint64_t v_new_h = a.v_new;
+    if (a.k_new != 0ul) {
+        k_new_h = a.k_new + uint64_t(kv_head) * uint64_t(d_val) * 4ul;
+        v_new_h = kv_aliased ? k_new_h : (a.v_new + uint64_t(kv_head) * uint64_t(d_val) * 4ul);
+    }
+    bool do_store = (slice == 0u) && ((head % gqa) == 0u);
+    uint64_t q_h = a.q + uint64_t(head) * uint64_t(d_val) * 4ul;
+    uint64_t k_h = a.k_cache + uint64_t(kv_head) * uint64_t(a.k_head_stride) * kCacheElemBytes;
+    uint64_t v_h = a.v_cache + uint64_t(kv_head) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+    uint64_t y_h = a.y + uint64_t(head) * uint64_t(d_val) * 4ul;
+    if (d_val == 32u) {
+        decode_2slice_32(q_h, k_h, v_h, y_h, 0ul, k_new_h, v_new_h, do_store, kv_aliased,
+                         a.k_row_stride, a.v_row_stride, a.scale, head, slice, keys, tid, lane, wave);
+    } else if (d_val == 64u) {
+        decode_2slice_64(q_h, k_h, v_h, y_h, 0ul, k_new_h, v_new_h, do_store, kv_aliased,
+                         a.k_row_stride, a.v_row_stride, a.scale, head, slice, keys, tid, lane, wave);
+    } else if (d_val == 128u) {
+        decode_2slice_128(q_h, k_h, v_h, y_h, 0ul, k_new_h, v_new_h, do_store, kv_aliased,
+                          a.k_row_stride, a.v_row_stride, a.scale, head, slice, keys, tid, lane, wave);
+    } else {
+        decode_2slice_256(q_h, k_h, v_h, y_h, 0ul, k_new_h, v_new_h, do_store, kv_aliased,
+                          a.k_row_stride, a.v_row_stride, a.scale, head, slice, keys, tid, lane, wave);
+    }
+}
+
+void main() {
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    DenseRangeIter iter = make_dense_range_iter(
+        eff_kv_pos, 0u, a.rows, a.max_ctx, a.sliding_window, a.causal);
+    if (a.value_slices > 1u && iter.len > 0u) {
+        attention_decode_slice(a.d_k, gl_WorkGroupID.x, gl_WorkGroupID.y, iter);
+        return;
+    }
+    if (gl_WorkGroupID.y != 0u) return;
+    attention_online_impl(0u, gl_WorkGroupID.x, gl_LocalInvocationID.x, iter);
+}
+
+#elif defined(VK_ENTRY_vk_attention_prefill_f32)
+
+void main() {
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    DenseRangeIter iter = make_dense_range_iter(
+        eff_kv_pos, gl_WorkGroupID.x, a.rows, a.max_ctx, a.sliding_window, a.causal);
+    attention_online_impl(gl_WorkGroupID.x, gl_WorkGroupID.y, gl_LocalInvocationID.x, iter);
+}
+
+#elif defined(VK_ENTRY_vk_attention_splitkv_f32)
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint sp = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
+    if (h >= a.n_heads || sp >= n_splits) return;
+
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    DenseRangeIter full = make_dense_range_iter(
+        eff_kv_pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
+    uint total_kv = full.len;
+    uint per_split = (total_kv > 0u) ? (((total_kv - 1u) / n_splits) + 1u) : 0u;
+    uint sp_start = sp * per_split;
+    uint sp_end = min(sp_start + per_split, total_kv);
+    uint sp_len = (sp_start < sp_end) ? (sp_end - sp_start) : 0u;
+
+    uint64_t slot_ptr = a.partials +
+        (uint64_t(h) * uint64_t(n_splits) + uint64_t(sp)) * uint64_t(a.part_stride) * 4ul;
+    if (sp_len == 0u) {
+        if (tid == 0u) {
+            PtrF32 sp_p = PtrF32(slot_ptr);
+            sp_p.v[0] = VELRI_MATH_NEG_INF_SENTINEL;
+            sp_p.v[1] = 0.0f;
+        }
+        return;
+    }
+    DenseRangeIter iter = dense_iter_sub_range(full, sp_start, sp_len);
+    uint kvh = h / (a.n_heads / a.n_kv_heads);
+    attention_partition(
+        a.q + uint64_t(h) * uint64_t(a.d_k) * 4ul,
+        a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes,
+        a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes,
+        a.d_k, a.d_v, a.k_row_stride, a.v_row_stride, a.scale, slot_ptr, tid, iter);
+}
+
+#elif defined(VK_ENTRY_vk_attention_paged_f32)
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= a.n_heads || t >= a.active_t) return;
+
+    PagedTokDesc td = PtrPagedTokDescRO(a.tok_descs).v[t];
+    PagedKeyIter iter = make_paged_key_iter(
+        a.block_table + uint64_t(td.bt_off) * 4ul, td.kv_len_before, td.local_t, td.seq_len,
+        a.sliding_window, a.causal, a.block_shift, a.block_mask);
+
+    uint64_t out_ptr = a.out_buf +
+        (uint64_t(t) * uint64_t(a.out_stride) + uint64_t(h) * uint64_t(a.d_v)) * 4ul;
+    if (iter.len == 0u) {
+        PtrF32 op = PtrF32(out_ptr);
+        for (uint d = gl_LocalInvocationID.x; d < a.d_v; d += 128u) {
+            op.v[d] = 0.0f;
+        }
+        return;
+    }
+
+    uint kvh = h / (a.n_heads / a.n_kv_heads);
+    uint64_t q_ptr = a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(h) * uint64_t(a.d_k)) * 4ul;
+    uint64_t k_head = a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes;
+    uint64_t v_head = a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+
+    attention_partition(
+        q_ptr, k_head, v_head, a.d_k, a.d_v, a.k_row_stride, a.v_row_stride, a.scale, out_ptr,
+        gl_LocalInvocationID.x, iter);
+}
+
+#endif
+
+/* ============================================================================
+ * 2. Wide SDPA (d_k > 256 || d_v > 256, up to 2048): 4-key tiled online softmax
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_attention_wide_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_attention_args, a);
+
+void main() {
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint q_row = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (q_row >= a.rows || h >= a.n_heads) return;
+
+    DenseRangeIter iter = make_dense_range_iter(
+        eff_kv_pos, q_row, a.rows, a.max_ctx, a.sliding_window, a.causal);
+    uint kv_len = iter.len;
+    uint64_t o_ptr = a.y + (uint64_t(q_row) * uint64_t(a.o_stride) + uint64_t(h) * uint64_t(a.d_v)) * 4ul;
+    if (kv_len == 0u) {
+        PtrF32 op = PtrF32(o_ptr);
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            if ((u << 8u) < a.d_v) {
+                uint d = tid + (u << 8u);
+                if (d < a.d_v) {
+                    op.v[d] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    PtrF32RO q_ro = PtrF32RO(
+        a.q + (uint64_t(q_row) * uint64_t(a.q_stride) + uint64_t(h) * uint64_t(a.d_k)) * 4ul);
+
+    float qt[8];
+    float acc[8];
+    [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+        uint d = tid + (u << 8u);
+        qt[u] = (d < a.d_k) ? q_ro.v[d] : 0.0f;
+        acc[u] = 0.0f;
+    }
+
+    uint group_size = a.n_heads / a.n_kv_heads;
+    uint kvh = h / group_size;
+    uint64_t k_head = a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes;
+    uint64_t v_head = a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+    uint64_t krs_bytes = uint64_t(a.k_row_stride) * kCacheElemBytes;
+    uint64_t vrs_bytes = uint64_t(a.v_row_stride) * kCacheElemBytes;
+
+    float m = VELRI_MATH_NEG_INF_SENTINEL;
+    float l = 0.0f;
+
+    uint j = 0u;
+    while (j < kv_len) {
+        uint cnt = min(4u, kv_len - j);
+        uint idx0 = dense_iter_key_index(iter, j);
+        uint idx1 = (cnt > 1u) ? dense_iter_key_index(iter, j + 1u) : idx0;
+        uint idx2 = (cnt > 2u) ? dense_iter_key_index(iter, j + 2u) : idx0;
+        uint idx3 = (cnt > 3u) ? dense_iter_key_index(iter, j + 3u) : idx0;
+
+        uint64_t kj0 = k_head + uint64_t(idx0) * krs_bytes;
+        uint64_t kj1 = k_head + uint64_t(idx1) * krs_bytes;
+        uint64_t kj2 = k_head + uint64_t(idx2) * krs_bytes;
+        uint64_t kj3 = k_head + uint64_t(idx3) * krs_bytes;
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            if ((u << 8u) < a.d_k) {
+                uint d = tid + (u << 8u);
+                if (d < a.d_k) {
+                    float qtu = qt[u];
+                    d0 = fma(qtu, load_cache1(kj0, d), d0);
+                    if (cnt > 1u) d1 = fma(qtu, load_cache1(kj1, d), d1);
+                    if (cnt > 2u) d2 = fma(qtu, load_cache1(kj2, d), d2);
+                    if (cnt > 3u) d3 = fma(qtu, load_cache1(kj3, d), d3);
+                }
+            }
+        }
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        wg_reduce_sum4(d0, d1, d2, d3, tid, s0, s1, s2, s3);
+        s0 *= a.scale;
+        s1 *= a.scale;
+        s2 *= a.scale;
+        s3 *= a.scale;
+
+        float m_tile = s0;
+        if (cnt > 1u) m_tile = max(m_tile, s1);
+        if (cnt > 2u) m_tile = max(m_tile, s2);
+        if (cnt > 3u) m_tile = max(m_tile, s3);
+
+        float m_new = (l != 0.0f) ? max(m, m_tile) : m_tile;
+        bool m_neginf = is_neg_inf(m_new);
+        float alpha = (l != 0.0f && !m_neginf) ? exp(m - m_new) : 0.0f;
+        float p0 = !m_neginf ? exp(s0 - m_new) : ((s0 != s0) ? s0 : 0.0f);
+        float p1 = (cnt > 1u) ? (!m_neginf ? exp(s1 - m_new) : ((s1 != s1) ? s1 : 0.0f)) : 0.0f;
+        float p2 = (cnt > 2u) ? (!m_neginf ? exp(s2 - m_new) : ((s2 != s2) ? s2 : 0.0f)) : 0.0f;
+        float p3 = (cnt > 3u) ? (!m_neginf ? exp(s3 - m_new) : ((s3 != s3) ? s3 : 0.0f)) : 0.0f;
+        l = l * alpha + (p0 + p1 + p2 + p3);
+        m = m_new;
+
+        uint64_t vj0 = v_head + uint64_t(idx0) * vrs_bytes;
+        uint64_t vj1 = v_head + uint64_t(idx1) * vrs_bytes;
+        uint64_t vj2 = v_head + uint64_t(idx2) * vrs_bytes;
+        uint64_t vj3 = v_head + uint64_t(idx3) * vrs_bytes;
+
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            if ((u << 8u) < a.d_v) {
+                uint d = tid + (u << 8u);
+                if (d < a.d_v) {
+                    float v_acc = fma(acc[u], alpha, p0 * load_cache1(vj0, d));
+                    if (cnt > 1u) v_acc = fma(p1, load_cache1(vj1, d), v_acc);
+                    if (cnt > 2u) v_acc = fma(p2, load_cache1(vj2, d), v_acc);
+                    if (cnt > 3u) v_acc = fma(p3, load_cache1(vj3, d), v_acc);
+                    acc[u] = v_acc;
+                }
+            }
+        }
+        j += cnt;
+    }
+
+    float inv_l = (l == 0.0f) ? 0.0f : (1.0f / l);
+    PtrF32 op = PtrF32(o_ptr);
+    [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+        if ((u << 8u) < a.d_v) {
+            uint d = tid + (u << 8u);
+            if (d < a.d_v) {
+                op.v[d] = acc[u] * inv_l;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 3. FlashDecoding Split-KV Reduce
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_attention_splitkv_reduce_f32)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+/* `out` is a reserved GLSL keyword; alias only during push-constant block expansion. */
+#define out out_buf
+VK_PUSH_CONST(VK_FIELDS_split_kv_reduce_args, a);
+#undef out
+
+const uint kMaxKvSplits = 64u;
+shared float s_skv_m[kMaxKvSplits];
+shared float s_skv_l[kMaxKvSplits];
+
+#define DEFINE_REDUCE_SLICE_WIDE(FN_NAME, CHUNKS)                                                  \
+void FN_NAME(uint head, uint slice) {                                                              \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint64_t p = a.partials +                                                                      \
+        (uint64_t(head) * uint64_t((CHUNKS) * 32u) + uint64_t(lane)) * uint64_t(a.part_stride) * 4ul; \
+    float mass[CHUNKS];                                                                            \
+    float high[CHUNKS];                                                                            \
+    float m_local = kNegInf;                                                                       \
+    [[unroll]] for (uint i = 0u; i < (CHUNKS); ++i) {                                              \
+        PtrF32RO part = PtrF32RO(p + uint64_t(i * 32u) * uint64_t(a.part_stride) * 4ul);           \
+        mass[i] = part.v[1];                                                                       \
+        high[i] = (mass[i] > 0.0f) ? part.v[0] : kNegInf;                                          \
+        m_local = max(m_local, high[i]);                                                           \
+    }                                                                                              \
+    float largest = subgroupMax(m_local);                                                          \
+    float total = 0.0f;                                                                            \
+    vec4 value = vec4(0.0f);                                                                       \
+    [[unroll]] for (uint i = 0u; i < (CHUNKS); ++i) {                                              \
+        if (mass[i] > 0.0f) {                                                                      \
+            float factor = exp(high[i] - largest);                                                 \
+            total += mass[i] * factor;                                                             \
+            uint64_t src = p + (uint64_t(i * 32u) * uint64_t(a.part_stride) +                      \
+                                uint64_t(4u + slice * 4u)) * 4ul;                                  \
+            value = fma(vec4(factor), load_f32x4_maybe_a16(src), value);                           \
+        }                                                                                          \
+    }                                                                                              \
+    total = subgroupAdd(total);                                                                    \
+    value = subgroupAdd(value);                                                                    \
+    if (lane == 0u) {                                                                              \
+        store_f32x4_maybe_a16(                                                                     \
+            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(4u * slice)) * 4ul,           \
+            (total > 0.0f) ? (value / total) : vec4(0.0f));                                        \
+    }                                                                                              \
+}
+
+DEFINE_REDUCE_SLICE_WIDE(attention_reduce_slice_wide_1, 1u)
+DEFINE_REDUCE_SLICE_WIDE(attention_reduce_slice_wide_2, 2u)
+
+void attention_reduce_slice(uint head, uint slice, uint n_splits) {
+    if (n_splits == 64u) { attention_reduce_slice_wide_2(head, slice); return; }
+    if (n_splits == 32u) { attention_reduce_slice_wide_1(head, slice); return; }
+    uint lane = gl_SubgroupInvocationID;
+    uint split = lane / 2u;
+    uint channel = slice * 8u + (lane % 2u) * 4u;
+    uint64_t partial = a.partials + uint64_t(head) * uint64_t(n_splits) * uint64_t(a.part_stride) * 4ul;
+    float high = kNegInf;
+    float mass = 0.0f;
+    if (split < n_splits) {
+        partial = partial + uint64_t(split) * uint64_t(a.part_stride) * 4ul;
+        PtrF32RO pr = PtrF32RO(partial);
+        if (pr.v[1] > 0.0f) {
+            mass = pr.v[1];
+            high = pr.v[0];
+        }
+    }
+    float largest = subgroupMax(high);
+    vec4 acc = vec4(0.0f);
+    if (mass > 0.0f) {
+        float weight = exp(high - largest);
+        mass *= weight;
+        acc = load_f32x4_maybe_a16(partial + uint64_t(4u + channel) * 4ul) * weight;
+    }
+    [[unroll]] for (uint step = 2u; step < 32u; step <<= 1u) {
+        acc += subgroupShuffleXor(acc, step);
+        mass += subgroupShuffleXor(mass, step);
+    }
+    if (split == 0u) {
+        store_f32x4_maybe_a16(
+            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(channel)) * 4ul,
+            (mass > 0.0f) ? (acc / mass) : vec4(0.0f));
+    }
+}
+
+void main() {
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.partials);
+    uint value_slices = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SLICES_WORD, a.value_slices, a.partials);
+    if (value_slices > 0u) {
+        if (gl_SubgroupID == 0u) attention_reduce_slice(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits);
+        return;
+    }
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= a.n_heads) return;
+
+    uint eff_splits = min(n_splits, kMaxKvSplits);
+    uint64_t head_base = uint64_t(h) * uint64_t(n_splits) * uint64_t(a.part_stride);
+    uint64_t stride64 = uint64_t(a.part_stride);
+    if (tid < eff_splits) {
+        PtrF32RO sp_ptr = PtrF32RO(a.partials + (head_base + uint64_t(tid) * stride64) * 4ul);
+        s_skv_m[tid] = sp_ptr.v[0];
+        s_skv_l[tid] = sp_ptr.v[1];
+    }
+    wg_barrier();
+
+    if (tid >= a.d_v) return;
+
+    float m_all = VELRI_MATH_NEG_INF_SENTINEL;
+    bool any_valid = false;
+    for (uint sp = 0u; sp < eff_splits; ++sp) {
+        if (s_skv_l[sp] > 0.0f) {
+            m_all = any_valid ? max(m_all, s_skv_m[sp]) : s_skv_m[sp];
+            any_valid = true;
+        }
+    }
+
+    PtrF32 o_ptr = PtrF32(a.out_buf + uint64_t(h) * uint64_t(a.d_v) * 4ul);
+    if (!any_valid) {
+        o_ptr.v[tid] = 0.0f;
+        return;
+    }
+
+    float l_all = 0.0f;
+    float acc = 0.0f;
+    for (uint sp = 0u; sp < eff_splits; ++sp) {
+        float l_sp = s_skv_l[sp];
+        if (l_sp > 0.0f) {
+            float w = exp(s_skv_m[sp] - m_all);
+            l_all += l_sp * w;
+            uint64_t p_addr = a.partials + (head_base + uint64_t(sp) * stride64 + 4ul + uint64_t(tid)) * 4ul;
+            acc = fma(PtrF32RO(p_addr).v[0], w, acc);
+        }
+    }
+    o_ptr.v[tid] = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+}
+
+/* ============================================================================
+ * 4. Parameterized Grouped F16-KV Split-KV Decode (D in {64, 128, 256})
+ *    Shares every F16 KV load across `Heads` Q heads (2, 3, or 4) for any n_splits in 2..64.
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_attention_grouped_f32)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_split_kv_args, a);
+
+shared float group_high[4][4];
+shared float group_mass[4][4];
+shared vec4 group_value[4][4][32];
+
+#define DEFINE_UPDATE_GROUP_D128(FN_NAME, HEADS, VEC_T, FULL)                                      \
+void FN_NAME(uint64_t k, uint64_t v, DenseRangeIter keys, uint base_off, uint count,               \
+             float scale_log2, vec4 q0[HEADS], vec4 q1[HEADS],                                     \
+             inout VEC_T high, inout VEC_T mass, inout vec4 acc0[HEADS], inout vec4 acc1[HEADS])   \
+{                                                                                                  \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint channel = lane & 15u;                                                                     \
+    uint key = wave * 2u + (lane >> 4u);                                                           \
+    VEC_T scores[2];                                                                               \
+    VEC_T next = high;                                                                             \
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {                                                    \
+        uint row = i * 8u + key;                                                                   \
+        VEC_T score = VEC_T(0.0f);                                                                 \
+        if ((FULL != 0) || row < count) {                                                          \
+            uint kpos = dense_iter_key_index(keys, base_off + row);                                \
+            uint64_t src = k + uint64_t(kpos) * uint64_t(a.k_row_stride) * kCacheElemBytes;        \
+            uvec4 packed = load_u32x4_a16(src + uint64_t(channel) * 16ul);                         \
+            vec4 k0, k1;                                                                           \
+            unpack_f16x8_u4(packed, k0, k1);                                                       \
+            [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                       \
+                score[g] = dot(q0[g], k0) + dot(q1[g], k1);                                        \
+            }                                                                                      \
+        }                                                                                          \
+        [[unroll]] for (uint mask = 8u; mask > 0u; mask >>= 1u) {                                  \
+            score += subgroupShuffleXor(score, mask);                                              \
+        }                                                                                          \
+        scores[i] = ((FULL != 0) || row < count) ? (score * scale_log2) : VEC_T(kNegInf);          \
+        next = max(next, scores[i]);                                                               \
+    }                                                                                              \
+    next = subgroupMax(next);                                                                      \
+    VEC_T carry = mix(VEC_T(0.0f), exp2(high - next), greaterThan(mass, VEC_T(0.0f)));             \
+    high = next;                                                                                   \
+    mass *= carry;                                                                                 \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        acc0[g] *= carry[g];                                                                       \
+        acc1[g] *= carry[g];                                                                       \
+    }                                                                                              \
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {                                                    \
+        uint row = i * 8u + key;                                                                   \
+        if ((FULL != 0) || row < count) {                                                          \
+            VEC_T weights = exp2(scores[i] - high);                                                \
+            mass += weights;                                                                       \
+            uint vpos = dense_iter_key_index(keys, base_off + row);                                \
+            uint64_t src = v + uint64_t(vpos) * uint64_t(a.v_row_stride) * kCacheElemBytes;        \
+            uvec4 packed = load_u32x4_a16(src + uint64_t(channel) * 16ul);                         \
+            vec4 v0, v1;                                                                           \
+            unpack_f16x8_u4(packed, v0, v1);                                                       \
+            [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                       \
+                acc0[g] = fma(vec4(weights[g]), v0, acc0[g]);                                      \
+                acc1[g] = fma(vec4(weights[g]), v1, acc1[g]);                                      \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+}
+
+#define DEFINE_GROUPED_D128(SUFFIX, HEADS, VEC_T)                                                  \
+DEFINE_UPDATE_GROUP_D128(update_group_d128_##SUFFIX##_full, HEADS, VEC_T, 1)                       \
+DEFINE_UPDATE_GROUP_D128(update_group_d128_##SUFFIX##_tail, HEADS, VEC_T, 0)                       \
+void grouped_decode_d128_##SUFFIX(uint group, uint split, uint n_splits, DenseRangeIter keys) {    \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint first_head = group * (HEADS);                                                             \
+    uint kv_head = first_head / (a.n_heads / a.n_kv_heads);                                        \
+    uint64_t k = a.k_cache + uint64_t(kv_head) * uint64_t(a.k_head_stride) * kCacheElemBytes;      \
+    uint64_t v = a.v_cache + uint64_t(kv_head) * uint64_t(a.v_head_stride) * kCacheElemBytes;      \
+                                                                                                   \
+    uint strips = keys.len / 16u;                                                                  \
+    uint extra = strips % n_splits;                                                                \
+    uint per_split = strips / n_splits;                                                            \
+    uint begin = (per_split * split + min(split, extra)) * 16u;                                    \
+    uint count = (split + 1u == n_splits) ? ((keys.len > begin) ? (keys.len - begin) : 0u)         \
+                                          : ((per_split + uint(split < extra)) * 16u);             \
+    if (count == 0u) {                                                                             \
+        if (wave < (HEADS) && lane == 0u) {                                                        \
+            uint64_t dst = a.partials + (uint64_t(first_head + wave) * uint64_t(n_splits) +        \
+                                         uint64_t(split)) * uint64_t(a.part_stride) * 4ul;         \
+            PtrF32 dp = PtrF32(dst);                                                               \
+            dp.v[0] = VELRI_MATH_NEG_INF_SENTINEL;                                                 \
+            dp.v[1] = 0.0f;                                                                        \
+        }                                                                                          \
+        return;                                                                                    \
+    }                                                                                              \
+                                                                                                   \
+    uint channel = lane & 15u;                                                                     \
+    vec4 q0[HEADS], q1[HEADS], acc0[HEADS], acc1[HEADS];                                           \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        uint64_t q = a.q + uint64_t(first_head + g) * 128ul * 4ul;                                 \
+        q0[g] = load_f32x4_a16(q + uint64_t(channel * 2u + 0u) * 16ul);                            \
+        q1[g] = load_f32x4_a16(q + uint64_t(channel * 2u + 1u) * 16ul);                            \
+        acc0[g] = vec4(0.0f);                                                                      \
+        acc1[g] = vec4(0.0f);                                                                      \
+    }                                                                                              \
+    float scale_log2 = a.scale * kLog2E;                                                           \
+    uint base_off = begin;                                                                         \
+    VEC_T high = VEC_T(kNegInf);                                                                   \
+    VEC_T mass = VEC_T(0.0f);                                                                      \
+    while (count >= 16u) {                                                                         \
+        update_group_d128_##SUFFIX##_full(k, v, keys, base_off, 16u, scale_log2, q0, q1, high,     \
+                                          mass, acc0, acc1);                                       \
+        base_off += 16u;                                                                           \
+        count -= 16u;                                                                              \
+    }                                                                                              \
+    if (count != 0u) {                                                                             \
+        update_group_d128_##SUFFIX##_tail(k, v, keys, base_off, count, scale_log2, q0, q1, high,   \
+                                          mass, acc0, acc1);                                       \
+    }                                                                                              \
+                                                                                                   \
+    mass += subgroupShuffleXor(mass, 16u);                                                         \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        acc0[g] += subgroupShuffleXor(acc0[g], 16u);                                               \
+        acc1[g] += subgroupShuffleXor(acc1[g], 16u);                                               \
+        if (lane == 0u) { group_high[g][wave] = high[g]; group_mass[g][wave] = mass[g]; }          \
+        if (lane < 16u) {                                                                          \
+            group_value[g][wave][2u * lane + 0u] = acc0[g];                                        \
+            group_value[g][wave][2u * lane + 1u] = acc1[g];                                        \
+        }                                                                                          \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+                                                                                                   \
+    if (wave < (HEADS)) {                                                                          \
+        float largest = kNegInf, total = 0.0f;                                                     \
+        vec4 value = vec4(0.0f);                                                                   \
+        [[unroll]] for (uint w = 0u; w < 4u; ++w) largest = max(largest, group_high[wave][w]);     \
+        bool valid = !is_neg_inf(largest);                                                         \
+        [[unroll]] for (uint w = 0u; w < 4u; ++w) {                                                \
+            float gm = group_mass[wave][w];                                                        \
+            float factor = (gm > 0.0f && valid) ? exp2(group_high[wave][w] - largest) : 0.0f;      \
+            total += gm * factor;                                                                  \
+            value = fma(vec4(factor), group_value[wave][w][lane], value);                          \
+        }                                                                                          \
+        uint64_t dst = a.partials + (uint64_t(first_head + wave) * uint64_t(n_splits) +            \
+                                     uint64_t(split)) * uint64_t(a.part_stride) * 4ul;             \
+        if (lane == 0u) {                                                                          \
+            PtrF32 dp = PtrF32(dst);                                                               \
+            dp.v[0] = valid ? (largest * kLn2) : VELRI_MATH_NEG_INF_SENTINEL;                      \
+            dp.v[1] = total;                                                                       \
+        }                                                                                          \
+        store_f32x4_maybe_a16(dst + uint64_t(4u + lane * 4u) * 4ul, value);                        \
+    }                                                                                              \
+}
+
+DEFINE_GROUPED_D128(h2, 2u, vec2)
+DEFINE_GROUPED_D128(h3, 3u, vec3)
+DEFINE_GROUPED_D128(h4, 4u, vec4)
+
+#define DEFINE_UPDATE_GROUP_TILE(FN_NAME, HEADS, VEC_T, D_VAL, FULL)                               \
+void FN_NAME(uint64_t k, uint64_t v, DenseRangeIter keys, uint base_off, uint count,               \
+             float scale_log2, vec4 query[HEADS][(D_VAL) / 32u],                                   \
+             inout VEC_T high, inout VEC_T mass, inout vec4 acc[HEADS][(D_VAL) / 32u])             \
+{                                                                                                  \
+    const uint kSlabs = (D_VAL) / 64u;                                                             \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint channel = lane % 8u;                                                                      \
+    uint key = wave * 4u + lane / 8u;                                                              \
+    VEC_T scores[2];                                                                               \
+    VEC_T next = high;                                                                             \
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {                                                    \
+        uint row = i * 16u + key;                                                                  \
+        VEC_T score = VEC_T(0.0f);                                                                 \
+        if ((FULL != 0) || row < count) {                                                          \
+            uint kpos = dense_iter_key_index(keys, base_off + row);                                \
+            uint64_t src = k + uint64_t(kpos) * uint64_t(a.k_row_stride) * kCacheElemBytes;        \
+            [[unroll]] for (uint s = 0u; s < kSlabs; ++s) {                                        \
+                uvec4 packed = load_u32x4_a16(src + uint64_t(s * 8u + channel) * 16ul);            \
+                vec4 k0, k1;                                                                       \
+                unpack_f16x8_u4(packed, k0, k1);                                                   \
+                [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                   \
+                    score[g] += dot(query[g][s * 2u + 0u], k0) + dot(query[g][s * 2u + 1u], k1);   \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+        [[unroll]] for (uint mask = 4u; mask > 0u; mask >>= 1u) {                                  \
+            score += subgroupShuffleXor(score, mask);                                              \
+        }                                                                                          \
+        scores[i] = ((FULL != 0) || row < count) ? (score * scale_log2) : VEC_T(kNegInf);          \
+        next = max(next, scores[i]);                                                               \
+    }                                                                                              \
+    next = subgroupMax(next);                                                                      \
+    VEC_T carry = mix(VEC_T(0.0f), exp2(high - next), greaterThan(mass, VEC_T(0.0f)));             \
+    high = next;                                                                                   \
+    mass *= carry;                                                                                 \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        [[unroll]] for (uint j = 0u; j < 2u * kSlabs; ++j) acc[g][j] *= carry[g];                  \
+    }                                                                                              \
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {                                                    \
+        uint row = i * 16u + key;                                                                  \
+        if ((FULL != 0) || row < count) {                                                          \
+            VEC_T weights = exp2(scores[i] - high);                                                \
+            mass += weights;                                                                       \
+            uint vpos = dense_iter_key_index(keys, base_off + row);                                \
+            uint64_t src = v + uint64_t(vpos) * uint64_t(a.v_row_stride) * kCacheElemBytes;        \
+            [[unroll]] for (uint s = 0u; s < kSlabs; ++s) {                                        \
+                uvec4 packed = load_u32x4_a16(src + uint64_t(s * 8u + channel) * 16ul);            \
+                vec4 v0, v1;                                                                       \
+                unpack_f16x8_u4(packed, v0, v1);                                                   \
+                [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                   \
+                    acc[g][s * 2u + 0u] = fma(vec4(weights[g]), v0, acc[g][s * 2u + 0u]);          \
+                    acc[g][s * 2u + 1u] = fma(vec4(weights[g]), v1, acc[g][s * 2u + 1u]);          \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+}
+
+#define DEFINE_GROUPED_PARTITION(SUFFIX, HEADS, VEC_T, D_VAL)                                      \
+DEFINE_UPDATE_GROUP_TILE(update_group_tile_##SUFFIX##_full, HEADS, VEC_T, D_VAL, 1)                \
+DEFINE_UPDATE_GROUP_TILE(update_group_tile_##SUFFIX##_tail, HEADS, VEC_T, D_VAL, 0)                \
+void grouped_decode_part_##SUFFIX(uint group, uint split, uint n_splits, DenseRangeIter keys) {    \
+    const uint kSlabs = (D_VAL) / 64u;                                                             \
+    uint lane = gl_SubgroupInvocationID;                                                           \
+    uint wave = gl_SubgroupID;                                                                     \
+    uint first_head = group * (HEADS);                                                             \
+    uint kv_head = first_head / (a.n_heads / a.n_kv_heads);                                        \
+    uint64_t k = a.k_cache + uint64_t(kv_head) * uint64_t(a.k_head_stride) * kCacheElemBytes;      \
+    uint64_t v = a.v_cache + uint64_t(kv_head) * uint64_t(a.v_head_stride) * kCacheElemBytes;      \
+                                                                                                   \
+    uint strips = keys.len / 16u;                                                                  \
+    uint extra = strips % n_splits;                                                                \
+    uint per_split = strips / n_splits;                                                            \
+    uint begin = (per_split * split + min(split, extra)) * 16u;                                    \
+    uint count = (split + 1u == n_splits) ? ((keys.len > begin) ? (keys.len - begin) : 0u)         \
+                                          : ((per_split + uint(split < extra)) * 16u);             \
+    if (count == 0u) {                                                                             \
+        if (wave < (HEADS) && lane == 0u) {                                                        \
+            uint64_t dst = a.partials + (uint64_t(first_head + wave) * uint64_t(n_splits) +        \
+                                         uint64_t(split)) * uint64_t(a.part_stride) * 4ul;         \
+            PtrF32 dp = PtrF32(dst);                                                               \
+            dp.v[0] = VELRI_MATH_NEG_INF_SENTINEL;                                                 \
+            dp.v[1] = 0.0f;                                                                        \
+        }                                                                                          \
+        return;                                                                                    \
+    }                                                                                              \
+                                                                                                   \
+    uint base_off = begin;                                                                         \
+    vec4 query[HEADS][(D_VAL) / 32u];                                                              \
+    vec4 acc[HEADS][(D_VAL) / 32u];                                                                \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        uint64_t q = a.q + uint64_t(first_head + g) * uint64_t(D_VAL) * 4ul;                       \
+        [[unroll]] for (uint s = 0u; s < kSlabs; ++s) {                                            \
+            query[g][s * 2u + 0u] = load_f32x4_a16(q + uint64_t(s * 16u + (lane % 8u) * 2u + 0u) * 16ul); \
+            query[g][s * 2u + 1u] = load_f32x4_a16(q + uint64_t(s * 16u + (lane % 8u) * 2u + 1u) * 16ul); \
+            acc[g][s * 2u + 0u] = vec4(0.0f);                                                      \
+            acc[g][s * 2u + 1u] = vec4(0.0f);                                                      \
+        }                                                                                          \
+    }                                                                                              \
+    float scale_log2 = a.scale * kLog2E;                                                           \
+    VEC_T high = VEC_T(kNegInf);                                                                   \
+    VEC_T mass = VEC_T(0.0f);                                                                      \
+    while (count >= 32u) {                                                                         \
+        update_group_tile_##SUFFIX##_full(k, v, keys, base_off, 32u, scale_log2, query, high, mass, acc); \
+        base_off += 32u;                                                                           \
+        count -= 32u;                                                                              \
+    }                                                                                              \
+    if (count != 0u) {                                                                             \
+        update_group_tile_##SUFFIX##_tail(k, v, keys, base_off, count, scale_log2, query, high, mass, acc); \
+    }                                                                                              \
+                                                                                                   \
+    [[unroll]] for (uint mask = 8u; mask < 32u; mask *= 2u) {                                      \
+        mass += subgroupShuffleXor(mass, mask);                                                    \
+        [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                           \
+            [[unroll]] for (uint j = 0u; j < 2u * kSlabs; ++j) {                                   \
+                acc[g][j] += subgroupShuffleXor(acc[g][j], mask);                                  \
+            }                                                                                      \
+        }                                                                                          \
+    }                                                                                              \
+    [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                               \
+        if (lane == 0u) { group_high[g][wave] = high[g]; group_mass[g][wave] = mass[g]; }          \
+    }                                                                                              \
+                                                                                                   \
+    /* Reduce 64-channel slabs sequentially through group_value (constant SMEM for all D). */      \
+    [[unroll]] for (uint s = 0u; s < kSlabs; ++s) {                                                \
+        [[unroll]] for (uint g = 0u; g < (HEADS); ++g) {                                           \
+            if (lane < 8u) {                                                                       \
+                group_value[g][wave][2u * lane] = acc[g][s * 2u + 0u];                             \
+                group_value[g][wave][2u * lane + 1u] = acc[g][s * 2u + 1u];                        \
+            }                                                                                      \
+        }                                                                                          \
+        wg_barrier();                                                                              \
+        if (wave < (HEADS) && lane < 16u) {                                                        \
+            float largest = kNegInf, total = 0.0f;                                                 \
+            vec4 value = vec4(0.0f);                                                               \
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) largest = max(largest, group_high[wave][w]); \
+            bool valid = !is_neg_inf(largest);                                                     \
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {                                            \
+                float gm = group_mass[wave][w];                                                    \
+                float factor = (gm > 0.0f && valid) ? exp2(group_high[wave][w] - largest) : 0.0f;  \
+                total += gm * factor;                                                              \
+                value += group_value[wave][w][lane] * factor;                                      \
+            }                                                                                      \
+            uint64_t dst = a.partials + (uint64_t(first_head + wave) * uint64_t(n_splits) +        \
+                                         uint64_t(split)) * uint64_t(a.part_stride) * 4ul;         \
+            if (s == 0u && lane == 0u) {                                                           \
+                PtrF32 dp = PtrF32(dst);                                                           \
+                dp.v[0] = valid ? (largest * kLn2) : VELRI_MATH_NEG_INF_SENTINEL;                  \
+                dp.v[1] = total;                                                                   \
+            }                                                                                      \
+            store_f32x4_maybe_a16(dst + uint64_t(4u + (s * 16u + lane) * 4u) * 4ul, value);        \
+        }                                                                                          \
+        if (s + 1u < kSlabs) wg_barrier();                                                         \
+    }                                                                                              \
+}
+
+DEFINE_GROUPED_PARTITION(h2_d64,  2u, vec2, 64u)
+DEFINE_GROUPED_PARTITION(h3_d64,  3u, vec3, 64u)
+DEFINE_GROUPED_PARTITION(h4_d64,  4u, vec4, 64u)
+DEFINE_GROUPED_PARTITION(h2_d128, 2u, vec2, 128u)
+DEFINE_GROUPED_PARTITION(h2_d256, 2u, vec2, 256u)
+
+void main() {
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
+    if (gl_WorkGroupID.y >= n_splits) return;
+    uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    DenseRangeIter keys = make_dense_range_iter(
+        pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
+    if (a.d_k == 64u) {
+        if (a.group_heads == 3u) grouped_decode_part_h3_d64(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+        else if (a.group_heads == 2u) grouped_decode_part_h2_d64(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+        else grouped_decode_part_h4_d64(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+    } else if (a.d_k == 128u) {
+        if (a.group_heads == 3u) grouped_decode_d128_h3(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+        else if (a.group_heads == 2u) {
+            if (keys.len > 4096u) grouped_decode_part_h2_d128(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+            else grouped_decode_d128_h2(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+        } else grouped_decode_d128_h4(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+    } else {
+        grouped_decode_part_h2_d256(gl_WorkGroupID.x, gl_WorkGroupID.y, n_splits, keys);
+    }
+}
+
+/* ============================================================================
+ * 5. GPU Indirect Dispatch Setup for Single-CmdBuf Captured Decode Graphs
+ *    0 B shared memory, baseline capabilities only (zero subgroup / F16).
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_sdpa_indirect_setup)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_sdpa_indirect_setup_args, a);
+VK_GLSL_STRUCT(SdpaLayerDesc, VK_FIELDS_sdpa_layer_desc);
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PtrSdpaLayerDescRO {
+    SdpaLayerDesc v[];
+};
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= a.num_layers) return;
+
+    SdpaLayerDesc d = PtrSdpaLayerDescRO(a.descs).v[r];
+    uint kv_pos = PtrU32RO(a.step_params).v[2];
+    uint kv_end = (kv_pos + 1u < d.max_ctx) ? (kv_pos + 1u) : d.max_ctx;
+    uint eff_kv = (d.sliding_window > 0u && kv_end > d.sliding_window) ? d.sliding_window : kv_end;
+
+    uint sp = 1u;
+    if (d.max_splits_cap >= 2u && eff_kv >= d.min_len) {
+        uint target_wgs = (eff_kv >= 1024u) ? (d.target_wgs * 2u) : d.target_wgs;
+        uint lim = d.split_limit;
+        if (lim > 16u && (eff_kv >= 2048u || (d.group_heads >= 2u && eff_kv >= 1024u) ||
+                          (d.group_heads >= 4u && eff_kv >= 512u))) {
+            target_wgs *= 2u;
+        }
+        if (lim > 16u && eff_kv < 1024u) lim = 16u;
+        if (lim == 64u) {
+            if (eff_kv >= 4096u) target_wgs *= 2u;
+            else lim = 32u;
+        }
+        uint cand = (target_wgs + d.n_heads - 1u) / d.n_heads;
+        uint by_len = eff_kv / max(d.keys_per_split, 1u);
+        if (cand > by_len) cand = by_len;
+        if (cand > lim) cand = lim;
+        if (cand > d.max_splits_cap) cand = d.max_splits_cap;
+        if (cand >= 2u) {
+            uint p2 = 64u;
+            while (p2 > cand && p2 > 1u) p2 >>= 1u;
+            sp = p2;
+        }
+    }
+
+    PtrU32 entries = PtrU32(a.entries);
+    uint base = r * VELRI_VK_SDPA_IND_ENTRY_UINTS;
+    if (sp >= 2u) {
+        uint g = max(d.group_heads, 1u);
+        uint vs = (d.allow_reduce_slice != 0u && (d.d_v % 8u) == 0u)
+                      ? (d.d_v / ((sp >= 32u) ? 4u : 8u))
+                      : 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = d.n_heads / g;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = sp;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = 1u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = d.n_heads;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 1u] = (vs > 0u) ? vs : 1u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 2u] = 1u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLITS_WORD] = sp;
+        entries.v[base + VELRI_VK_SDPA_IND_SLICES_WORD] = vs;
+        entries.v[base + VELRI_VK_SDPA_IND_GROUP_WORD] = g;
+    } else {
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 1u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 2u] = 0u;
+        if (d.can_slice_decode == 2u) {
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = d.n_heads / 2u;
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = 4u;
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 1u;
+        } else {
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = d.n_heads;
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = (d.can_slice_decode != 0u) ? 2u : 1u;
+            entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 1u;
+        }
+        entries.v[base + VELRI_VK_SDPA_IND_SPLITS_WORD] = 1u;
+        entries.v[base + VELRI_VK_SDPA_IND_SLICES_WORD] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_GROUP_WORD] = 1u;
+    }
+}
+
+#endif

@@ -1,0 +1,213 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Pure MatOp Vulkan kernels for Gather (Embedding), SliceRead (CopyLastRow), and SliceWrite (KV Append). */
+
+#ifdef VK_ENTRY_vk_embedding_f16_f32
+#define VK_NEED_F16 1
+#define VK_NEED_INT16 1
+#endif
+#ifdef VK_ENTRY_vk_embedding_bf16_f32
+#define VK_NEED_INT16 1
+#endif
+#if defined(VK_ENTRY_vk_kv_append_f32) && defined(VELRI_F16_KV)
+#define VK_NEED_F16 1
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(VK_ENTRY_vk_embedding_f32) || defined(VK_ENTRY_vk_embedding_f16_f32) || defined(VK_ENTRY_vk_embedding_bf16_f32)
+
+VK_PUSH_CONST(VK_FIELDS_embedding_args, a);
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= a.rows) return;
+
+    bool valid = false;
+    uint idx = 0u;
+    if (a.has_ids == 1u) {
+        int raw_id = PtrI32RO(a.ids).v[row];
+        valid = (raw_id >= 0) && (uint(raw_id) < a.vocab);
+        idx = uint(raw_id);
+    } else if (a.has_ids == 2u) {
+        uint p_id = PtrU32RO(a.step_params).v[row];
+        valid = p_id < a.vocab;
+        idx = p_id;
+    } else {
+#ifdef VK_ENTRY_vk_embedding_f32
+        uint eff_pos = step_word_or(a.step_params, 1u, a.pos_offset, a.table);
+#else
+        uint eff_pos = step_word_or_u16(a.step_params, 1u, a.pos_offset, a.table);
+#endif
+        uint64_t pos64 = uint64_t(eff_pos) + uint64_t(row);
+        valid = pos64 < uint64_t(a.vocab);
+        idx = uint(pos64);
+    }
+
+    uint64_t dst = a.y + uint64_t(row) * uint64_t(a.out_stride) * 4ul;
+    uint n4 = (a.dim + 3u) >> 2u;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    if (!valid) {
+        for (uint t = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; t < n4; t += stride) {
+            zero_f32_chunk4(dst, t, a.dim);
+        }
+        return;
+    }
+
+#if defined(VK_ENTRY_vk_embedding_f32)
+    uint64_t src = a.table + uint64_t(idx) * uint64_t(a.table_stride) * 4ul;
+    for (uint t = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; t < n4; t += stride) {
+        copy_f32_chunk4(src, dst, t, a.dim);
+    }
+#elif defined(VK_ENTRY_vk_embedding_f16_f32)
+    uint64_t src = a.table + uint64_t(idx) * uint64_t(a.table_stride) * 2ul;
+    for (uint t = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; t < n4; t += stride) {
+        uint base = t << 2u;
+        if (base + 4u <= a.dim) {
+            uint64_t s4 = src + uint64_t(base) * 2ul;
+            vec4 v;
+            if (is_ptr_aligned8(s4)) {
+                v = vec4(PtrF16v4RO(s4).v[0]);
+            } else {
+                PtrF16RO sp = PtrF16RO(s4);
+                v = vec4(float(sp.v[0]), float(sp.v[1]), float(sp.v[2]), float(sp.v[3]));
+            }
+            store_f32x4_maybe_a16(dst + uint64_t(base) * 4ul, v);
+        } else {
+            uint end = min(base + 4u, a.dim);
+            PtrF16RO sp = PtrF16RO(src);
+            PtrF32 dp = PtrF32(dst);
+            for (uint c = base; c < end; ++c) {
+                dp.v[c] = float(sp.v[c]);
+            }
+        }
+    }
+#elif defined(VK_ENTRY_vk_embedding_bf16_f32)
+    uint64_t src = a.table + uint64_t(idx) * uint64_t(a.table_stride) * 2ul;
+    for (uint t = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; t < n4; t += stride) {
+        uint base = t << 2u;
+        if (base + 4u <= a.dim) {
+            uint64_t s4 = src + uint64_t(base) * 2ul;
+            vec4 v;
+            if (is_ptr_aligned8(s4)) {
+                u16vec4 h = PtrU16v4RO(s4).v[0];
+                v = uintBitsToFloat(uvec4(h) << 16u);
+            } else {
+                PtrU16RO sp = PtrU16RO(s4);
+                uvec4 u = uvec4(uint(sp.v[0]), uint(sp.v[1]), uint(sp.v[2]), uint(sp.v[3]));
+                v = uintBitsToFloat(u << 16u);
+            }
+            store_f32x4_maybe_a16(dst + uint64_t(base) * 4ul, v);
+        } else {
+            uint end = min(base + 4u, a.dim);
+            PtrU16RO sp = PtrU16RO(src);
+            PtrF32 dp = PtrF32(dst);
+            for (uint c = base; c < end; ++c) {
+                dp.v[c] = bf16_to_f32(uint(sp.v[c]));
+            }
+        }
+    }
+#endif
+}
+
+#elif defined(VK_ENTRY_vk_copy_last_row_f32)
+
+VK_PUSH_CONST(VK_FIELDS_copy_last_row_args, a);
+
+void main() {
+    uint n4 = (a.dim + 3u) >> 2u;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    uint64_t src = a.x + uint64_t(a.src_row) * uint64_t(a.x_stride) * 4ul;
+    for (uint t = gl_GlobalInvocationID.x; t < n4; t += stride) {
+        copy_f32_chunk4(src, a.y, t, a.dim);
+    }
+}
+
+#elif defined(VK_ENTRY_vk_kv_append_f32)
+
+VK_PUSH_CONST(VK_FIELDS_kv_append_args, a);
+
+void kv_append_plane(uint64_t src, uint64_t dst,
+                     uint n_kv_heads, uint head_dim, uint in_stride,
+                     uint head_stride, uint row_stride, uint t, uint64_t pos64, uint idx)
+{
+    uint total_dim = n_kv_heads * head_dim;
+    if ((head_dim & 3u) == 0u && ((in_stride | head_stride | row_stride) & 3u) == 0u &&
+        is_ptr_aligned16(src) &&
+#ifdef VELRI_F16_KV
+        is_ptr_aligned8(dst)
+#else
+        is_ptr_aligned4(dst)
+#endif
+    ) {
+        uint total_dim4 = total_dim >> 2u;
+        if (idx < total_dim4) {
+            uint d4_cnt = head_dim >> 2u;
+            uint kvh = idx / d4_cnt;
+            uint d4 = idx - kvh * d4_cnt;
+            uint64_t src_row = src + uint64_t(t) * uint64_t(in_stride) * 4ul;
+            vec4 val = PtrF32v4RO(src_row).v[idx];
+            uint64_t dst_off = uint64_t(kvh) * uint64_t(head_stride) +
+                               pos64 * uint64_t(row_stride) + uint64_t(d4 << 2u);
+#ifdef VELRI_F16_KV
+            uint lo = packHalf2x16(val.xy);
+            uint hi = packHalf2x16(val.zw);
+            PtrU32v2(dst + dst_off * 2ul).v[0] = uvec2(lo, hi);
+#else
+            store_f32x4_maybe_a16(dst + dst_off * 4ul, val);
+#endif
+        }
+    } else if (idx < total_dim) {
+        uint kvh = idx / head_dim;
+        uint d = idx - kvh * head_dim;
+        uint64_t dst_off = uint64_t(kvh) * uint64_t(head_stride) +
+                           pos64 * uint64_t(row_stride) + uint64_t(d);
+        float sv = PtrF32RO(src + (uint64_t(t) * uint64_t(in_stride) + uint64_t(idx)) * 4ul).v[0];
+#ifdef VELRI_F16_KV
+        PtrF16(dst + dst_off * 2ul).v[0] = float16_t(sv);
+#else
+        PtrF32(dst + dst_off * 4ul).v[0] = sv;
+#endif
+    }
+}
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    if (t >= a.rows) return;
+
+    uint64_t pos64 = 0ul;
+    if ((a.same_kv_cache & 4u) != 0u) {
+        pos64 = uint64_t(PtrU32RO(a.step_params).v[t]);
+        if (pos64 >= uint64_t(a.max_ctx)) {
+            return;
+        }
+    } else {
+        uint eff_kv_pos = step_word_or(a.step_params, 2u, a.kv_pos, a.k_in);
+        pos64 = uint64_t(eff_kv_pos) + uint64_t(t);
+        if ((a.same_kv_cache & 2u) != 0u) {
+            if (a.max_ctx == 0u) return;
+            pos64 = pos64 % uint64_t(a.max_ctx);
+        } else if (pos64 >= uint64_t(a.max_ctx)) {
+            return;
+        }
+    }
+
+    uint max_cols = max(a.n_kv_heads * a.d_k,
+                        ((a.same_kv_cache & 1u) == 0u) ? (a.n_kv_heads * a.d_v) : 0u);
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    for (uint idx = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; idx < max_cols; idx += stride) {
+        kv_append_plane(a.k_in, a.k_cache, a.n_kv_heads, a.d_k, a.k_stride,
+                        a.k_head_stride, a.k_row_stride, t, pos64, idx);
+        if ((a.same_kv_cache & 1u) == 0u) {
+            kv_append_plane(a.v_in, a.v_cache, a.n_kv_heads, a.d_v, a.v_stride,
+                            a.v_head_stride, a.v_row_stride, t, pos64, idx);
+        }
+    }
+}
+
+#else
+#error "Unknown gather_copy.comp entry macro"
+#endif

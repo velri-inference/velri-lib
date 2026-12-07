@@ -5,7 +5,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
-#include "../../math/slang/math_constants.h"
+#include "../../math/math_constants.h"
 #include "os.h"
 #include "velri_lib/backend_util.h"
 #include "velri_lib/backend_vulkan_ext.h"

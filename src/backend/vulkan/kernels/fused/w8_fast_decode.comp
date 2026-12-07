@@ -1,0 +1,1064 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Pre-Meta Direct-Push-Constant 256/512-Thread W8A8 T=1 Decode Suite (Vulkan 1.3 / SPIR-V 1.6).
+ * Combines cycle-0 4x LDG.128 weight prefetch, 0-barrier warp meta loads (<=128 WGs),
+ * lock-free ping-pong pre-meta, 2-key unrolled 1-barrier GQA-2 4-slice SDPA, and
+ * 16-byte-aligned Split-KV partials for ultra-long contexts (>4096).
+ *
+ * Capability & shared-memory discipline:
+ *   - Every `shared` array is strictly `#ifdef`-isolated to the exact entry points that use it
+ *     so all 12 `VK_SPV_SMEM_BYTES_*` match the minimum hardware budget byte-for-byte.
+ *   - `VK_NEED_INT_DOT` is enabled only for `qkv`, `gemv_res_s`, `gemv_res`, and `gated`.
+ *   - `VK_NEED_F16` is enabled only when `VELRI_F16_KV` is defined (`qkv`/`sdpa` F16-KV variants).
+ */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_gqa2_f32) ||          \
+    defined(VK_ENTRY_vk_w8_fast_sdpa_short_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_reduce_f32) || \
+    defined(VK_ENTRY_vk_w8_fast_gemv_res_s) || defined(VK_ENTRY_vk_w8_fast_gemv_res) ||            \
+    defined(VK_ENTRY_vk_w8_fast_gated)
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gemv_res) || defined(VK_ENTRY_vk_w8_fast_gated)
+#define VK_NEED_INT_DOT 1
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_gqa2_f32) ||          \
+    defined(VK_ENTRY_vk_w8_fast_sdpa_short_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_reduce_f32)
+#include "sdpa_args.glsl"
+#elif defined(VK_ENTRY_vk_w8_fast_embed) || defined(VK_ENTRY_vk_w8_fast_premeta_rms_quant) ||      \
+      defined(VK_ENTRY_vk_w8_fast_gemv_res_s) || defined(VK_ENTRY_vk_w8_fast_gemv_res) ||          \
+      defined(VK_ENTRY_vk_w8_fast_gated)
+#include "vk_common.glsl"
+#if defined(VK_ENTRY_vk_w8_fast_gated)
+#include "activations.glsl"
+#endif
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer PtrF32v2RO { vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer PtrF32v2 { vec2 v[]; };
+#else
+#error "Unknown w8_fast_decode.comp entry macro"
+#endif
+
+const uint kFastWg256 = 256u;
+const uint kFastWarps8 = 8u;
+const uint kFastWg512 = 512u;
+const uint kFastWarps16 = 16u;
+const uint kFastSmall16 = 256u; /* 4 KiB SMEM = K <= 4096 (covers 7B/8B/9B d<=4096 in 1 tile) */
+const uint kFastLarge16 = 960u; /* 15 KiB SMEM = K <= 15360 (covers 7B/8B/9B ff<=14336 in 1 tile) */
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res)
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+/* ---- Per-Entry-Family Workgroup Shared Memory ---- */
+
+#if defined(VK_ENTRY_vk_w8_fast_embed) || defined(VK_ENTRY_vk_w8_fast_premeta_rms_quant) ||        \
+    defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gemv_res) || defined(VK_ENTRY_vk_w8_fast_gated)
+shared float s_m8_a[16];
+shared float s_m8_b[16];
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gated)
+shared uvec4 s_xi8_s[kFastSmall16]; /* 4 KiB: QKV, O-proj (K<=4096), Gated */
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res)
+shared uvec4 s_xi8_l[kFastLarge16]; /* 15 KiB: Down-proj / wide K (K<=15360) */
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_sdpa_gqa2_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_short_f32)
+shared float s_sdpa_m[8];
+shared float s_sdpa_l[8];
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_sdpa_gqa2_f32)
+shared float s_sdpa_m2[8];
+shared float s_sdpa_l2[8];
+shared vec4 s_sdpa_gval[128]; /* 2 KiB: GQA-2 4-slice */
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_sdpa_short_f32) || defined(VK_ENTRY_vk_w8_fast_sdpa_reduce_f32)
+shared vec4 s_sdpa_lval[512]; /* 8 KiB: 2-slice & Split-KV reduce (8 warps up to D=256) */
+#endif
+
+/* ---- 256-Thread (8-Warp) & 512-Thread (16-Warp) Meta Loaders ---- */
+
+#if defined(VK_ENTRY_vk_w8_fast_embed) || defined(VK_ENTRY_vk_w8_fast_premeta_rms_quant) ||        \
+    defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gated)
+vec2 publish_and_reduce_meta_8w(float ws, float wm, uint lane, uint wave) {
+    if (lane == 0u) {
+        s_m8_a[wave] = ws;
+        s_m8_b[wave] = wm;
+    }
+    wg_barrier();
+    return vec2(
+        (s_m8_a[0] + s_m8_a[1]) + (s_m8_a[2] + s_m8_a[3]) +
+        (s_m8_a[4] + s_m8_a[5]) + (s_m8_a[6] + s_m8_a[7]),
+        max(max(max(s_m8_b[0], s_m8_b[1]), max(s_m8_b[2], s_m8_b[3])),
+            max(max(s_m8_b[4], s_m8_b[5]), max(s_m8_b[6], s_m8_b[7]))));
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_premeta_rms_quant) || defined(VK_ENTRY_vk_w8_fast_qkv_f32) ||      \
+    defined(VK_ENTRY_vk_w8_fast_gated)
+void load_rms_meta_8w(uint64_t meta, uint count, uint dim, float eps,
+                      uint tid, uint lane, uint wave, out float out_scale, out float out_mul) {
+    float ts, tm;
+    PtrF32v2RO mp = PtrF32v2RO(meta);
+    if (count <= 32u) {
+        vec2 mv = (lane < count) ? mp.v[lane] : vec2(0.0f, 0.0f);
+        ts = subgroupAdd(mv.x);
+        tm = subgroupMax(mv.y);
+    } else {
+        float ls = 0.0f, lm = 0.0f;
+        for (uint i = tid; i < count; i += kFastWg256) {
+            vec2 mv = mp.v[i];
+            ls += mv.x;
+            lm = max(lm, mv.y);
+        }
+        vec2 tot = publish_and_reduce_meta_8w(subgroupAdd(ls), subgroupMax(lm), lane, wave);
+        ts = tot.x;
+        tm = tot.y;
+    }
+    float inv_rms = inversesqrt(ts / float(dim) + eps);
+    float sc, isc;
+    compute_sym_i8_scale(inv_rms * tm, sc, isc);
+    out_scale = sc;
+    out_mul = inv_rms * isc;
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res_s) || defined(VK_ENTRY_vk_w8_fast_gemv_res)
+void load_amax_meta(uint warps, uint64_t meta, uint count,
+                    uint tid, uint lane, uint wave,
+                    out float out_scale, out float out_inv_scale) {
+    float tm;
+    PtrF32v2RO mp = PtrF32v2RO(meta);
+    if (count <= 64u) {
+        float lm = 0.0f;
+        for (uint i = lane; i < count; i += 32u) lm = max(lm, mp.v[i].x);
+        tm = subgroupMax(lm);
+    } else {
+        float lm = 0.0f;
+        uint wg = warps * 32u;
+        for (uint i = tid; i < count; i += wg) lm = max(lm, mp.v[i].x);
+        float wm = subgroupMax(lm);
+        if (lane == 0u) s_m8_a[wave] = wm;
+        wg_barrier();
+        tm = subgroupMax((lane < warps) ? s_m8_a[lane] : 0.0f);
+    }
+    compute_sym_i8_scale(tm, out_scale, out_inv_scale);
+}
+#endif
+
+/* ---- Contiguous SM-Balanced Work Slice & Coalesced SMEM Quantizers ---- */
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gemv_res) || defined(VK_ENTRY_vk_w8_fast_gated)
+void wg_slice_range(uint total, uint gx, uint gid_x, out uint start, out uint end) {
+    uint q = total / gx;
+    uint r = total - q * gx;
+    start = gid_x * q + min(gid_x, r);
+    end = start + q + ((gid_x < r) ? 1u : 0u);
+}
+
+uvec4 gather_quad(uint p, uint lane) {
+    return uvec4(p, subgroupShuffle(p, lane | 1u),
+                    subgroupShuffle(p, lane | 2u),
+                    subgroupShuffle(p, lane | 3u));
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gated)
+void fill_rms_s(uint64_t x, uint64_t nw,
+                uint t4, uint len4, float mul, bool has_w, float uoff, uint tid, uint lane) {
+    PtrF32v4RO xp = PtrF32v4RO(x);
+    for (uint i = tid; i < len4; i += kFastWg256) {
+        uint g = t4 + i;
+        vec4 v = xp.v[g];
+        if (has_w) v *= (PtrF32v4RO(nw).v[g] + vec4(uoff));
+        uvec4 q = gather_quad((mul == 0.0f) ? 0u : pack_i8x4_scaled(v * mul), lane);
+        if ((lane & 3u) == 0u) s_xi8_s[i >> 2u] = q;
+    }
+    wg_barrier();
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res_s)
+void fill_quant_smem_s(uint64_t x, uint t4, uint len4, float isc, uint tid, uint lane) {
+    PtrF32v4RO xp = PtrF32v4RO(x);
+    for (uint i = tid; i < len4; i += kFastWg256) {
+        uvec4 q = gather_quad((isc == 0.0f) ? 0u : pack_i8x4_scaled(xp.v[t4 + i] * isc), lane);
+        if ((lane & 3u) == 0u) s_xi8_s[i >> 2u] = q;
+    }
+    wg_barrier();
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res)
+void fill_quant_smem_l(uint64_t x, uint t4, uint len4, float isc, uint tid, uint lane) {
+    PtrF32v4RO xp = PtrF32v4RO(x);
+    for (uint i = tid; i < len4; i += kFastWg512) {
+        uvec4 q = gather_quad((isc == 0.0f) ? 0u : pack_i8x4_scaled(xp.v[t4 + i] * isc), lane);
+        if ((lane & 3u) == 0u) s_xi8_l[i >> 2u] = q;
+    }
+    wg_barrier();
+}
+#endif
+
+/* ---- Pure Zero-ALU SMEM + Software-Pipelined 2-Row/Warp & 1-Row/Warp Dot Loops ---- */
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gemv_res_s) ||             \
+    defined(VK_ENTRY_vk_w8_fast_gated)
+void dot_pair_s_pref2(uint64_t fa, uint64_t fb,
+                      uvec4 p0a, uvec4 p0b, uvec4 p1a, uvec4 p1b,
+                      uint k16, uint lane, inout ivec2 sum) {
+    PtrU32v4RO fap = PtrU32v4RO(fa);
+    PtrU32v4RO fbp = PtrU32v4RO(fb);
+    uint i = lane + 64u;
+    uvec4 na0 = (i < k16) ? fap.v[i] : uvec4(0u);
+    uvec4 nb0 = (i < k16) ? fbp.v[i] : uvec4(0u);
+    uvec4 na1 = (i + 32u < k16) ? fap.v[i + 32u] : uvec4(0u);
+    uvec4 nb1 = (i + 32u < k16) ? fbp.v[i + 32u] : uvec4(0u);
+
+    if (lane < k16) {
+        uvec4 x0 = s_xi8_s[lane];
+        sum.x = dot_i8x16(x0, p0a, sum.x);
+        sum.y = dot_i8x16(x0, p0b, sum.y);
+    }
+    if (lane + 32u < k16) {
+        uvec4 x1 = s_xi8_s[lane + 32u];
+        sum.x = dot_i8x16(x1, p1a, sum.x);
+        sum.y = dot_i8x16(x1, p1b, sum.y);
+    }
+    if (i < k16) {
+        uvec4 x2 = s_xi8_s[i];
+        sum.x = dot_i8x16(x2, na0, sum.x);
+        sum.y = dot_i8x16(x2, nb0, sum.y);
+    }
+    if (i + 32u < k16) {
+        uvec4 x3 = s_xi8_s[i + 32u];
+        sum.x = dot_i8x16(x3, na1, sum.x);
+        sum.y = dot_i8x16(x3, nb1, sum.y);
+    }
+    if (k16 > 128u) {
+        uint j = lane + 128u;
+        for (; j + 32u < k16; j += 64u) {
+            uvec4 a0 = fap.v[j];
+            uvec4 b0 = fbp.v[j];
+            uvec4 a1 = fap.v[j + 32u];
+            uvec4 b1 = fbp.v[j + 32u];
+            uvec4 x0 = s_xi8_s[j];
+            uvec4 x1 = s_xi8_s[j + 32u];
+            sum.x = dot_i8x16(x0, a0, sum.x);
+            sum.y = dot_i8x16(x0, b0, sum.y);
+            sum.x = dot_i8x16(x1, a1, sum.x);
+            sum.y = dot_i8x16(x1, b1, sum.y);
+        }
+        for (; j < k16; j += 32u) {
+            uvec4 xv = s_xi8_s[j];
+            sum.x = dot_i8x16(xv, fap.v[j], sum.x);
+            sum.y = dot_i8x16(xv, fbp.v[j], sum.y);
+        }
+    }
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gated)
+void dot_pair_s_full(uint64_t fa, uint64_t fb, uint k16, uint lane, inout ivec2 sum) {
+    PtrU32v4RO fap = PtrU32v4RO(fa);
+    PtrU32v4RO fbp = PtrU32v4RO(fb);
+    uvec4 p0a = (lane < k16) ? fap.v[lane] : uvec4(0u);
+    uvec4 p0b = (lane < k16) ? fbp.v[lane] : uvec4(0u);
+    uvec4 p1a = (lane + 32u < k16) ? fap.v[lane + 32u] : uvec4(0u);
+    uvec4 p1b = (lane + 32u < k16) ? fbp.v[lane + 32u] : uvec4(0u);
+    dot_pair_s_pref2(fa, fb, p0a, p0b, p1a, p1b, k16, lane, sum);
+}
+
+void dot_pair_s_tile(uint64_t fa, uint64_t fb,
+                     uint t16, uint len16, uint lane, inout ivec2 sum) {
+    PtrU32v4RO ap = PtrU32v4RO(fa + uint64_t(t16) * 16ul);
+    PtrU32v4RO bp = PtrU32v4RO(fb + uint64_t(t16) * 16ul);
+    uint i = lane;
+    for (; i + 32u < len16; i += 64u) {
+        uvec4 a0 = ap.v[i];
+        uvec4 b0 = bp.v[i];
+        uvec4 a1 = ap.v[i + 32u];
+        uvec4 b1 = bp.v[i + 32u];
+        uvec4 x0 = s_xi8_s[i];
+        uvec4 x1 = s_xi8_s[i + 32u];
+        sum.x = dot_i8x16(x0, a0, sum.x);
+        sum.y = dot_i8x16(x0, b0, sum.y);
+        sum.x = dot_i8x16(x1, a1, sum.x);
+        sum.y = dot_i8x16(x1, b1, sum.y);
+    }
+    for (; i < len16; i += 32u) {
+        uvec4 xv = s_xi8_s[i];
+        sum.x = dot_i8x16(xv, ap.v[i], sum.x);
+        sum.y = dot_i8x16(xv, bp.v[i], sum.y);
+    }
+}
+#endif
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res)
+int dot_single_l_pref4(uint64_t fa,
+                       uvec4 p0, uvec4 p1, uvec4 p2, uvec4 p3,
+                       uint k16, uint lane) {
+    PtrU32v4RO fap = PtrU32v4RO(fa);
+    int sum = 0;
+    if (lane < k16) sum = dot_i8x16(s_xi8_l[lane], p0, sum);
+    if (lane + 32u < k16) sum = dot_i8x16(s_xi8_l[lane + 32u], p1, sum);
+    if (lane + 64u < k16) sum = dot_i8x16(s_xi8_l[lane + 64u], p2, sum);
+    if (lane + 96u < k16) sum = dot_i8x16(s_xi8_l[lane + 96u], p3, sum);
+    uint i = lane + 128u;
+    for (; i + 96u < k16; i += 128u) {
+        uvec4 a0 = fap.v[i];
+        uvec4 a1 = fap.v[i + 32u];
+        uvec4 a2 = fap.v[i + 64u];
+        uvec4 a3 = fap.v[i + 96u];
+        sum = dot_i8x16(s_xi8_l[i], a0, sum);
+        sum = dot_i8x16(s_xi8_l[i + 32u], a1, sum);
+        sum = dot_i8x16(s_xi8_l[i + 64u], a2, sum);
+        sum = dot_i8x16(s_xi8_l[i + 96u], a3, sum);
+    }
+    for (; i + 32u < k16; i += 64u) {
+        uvec4 a0 = fap.v[i];
+        uvec4 a1 = fap.v[i + 32u];
+        sum = dot_i8x16(s_xi8_l[i], a0, sum);
+        sum = dot_i8x16(s_xi8_l[i + 32u], a1, sum);
+    }
+    for (; i < k16; i += 32u) {
+        sum = dot_i8x16(s_xi8_l[i], fap.v[i], sum);
+    }
+    return sum;
+}
+
+void dot_single_l_tile(uint64_t fa, uint t16, uint len16, uint lane, inout int sum) {
+    PtrU32v4RO ap = PtrU32v4RO(fa + uint64_t(t16) * 16ul);
+    uint i = lane;
+    for (; i + 32u < len16; i += 64u) {
+        uvec4 a0 = ap.v[i];
+        uvec4 a1 = ap.v[i + 32u];
+        sum = dot_i8x16(s_xi8_l[i], a0, sum);
+        sum = dot_i8x16(s_xi8_l[i + 32u], a1, sum);
+    }
+    for (; i < len16; i += 32u) {
+        sum = dot_i8x16(s_xi8_l[i], ap.v[i], sum);
+    }
+}
+#endif
+
+/* ============================================================================
+ * 1. Fast Embedding + Layer-0 Pre-Meta (1 WG) & Final Pre-Meta RMS-Quant (LM-Head)
+ * ============================================================================ */
+
+#if defined(VK_ENTRY_vk_w8_fast_embed)
+
+VK_PUSH_CONST(VK_FIELDS_fast_embed_args, a);
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    bool has_w = (a.norm_flags & 2u) != 0u;
+    float uoff = ((a.norm_flags & 1u) != 0u) ? 1.0f : 0.0f;
+    float escale = (a.embed_scale != 0.0f) ? a.embed_scale : 1.0f;
+
+    uint tok = 0u;
+    if (a.embed_dtype != 0u) {
+        int raw = PtrI32RO(a.token_ids).v[0];
+        tok = (raw >= 0 && uint(raw) < a.vocab_size) ? uint(raw) : 0u;
+    }
+
+    float ls = 0.0f, lm = 0.0f;
+    PtrF32v4 x_out_p = PtrF32v4(a.x_out);
+    for (uint i = tid; i < a.dim4; i += kFastWg256) {
+        vec4 v;
+        if (a.embed_dtype == 0u) {
+            uint64_t src = (a.embed_w != 0ul) ? a.embed_w : a.x_out;
+            v = PtrF32v4RO(src).v[i];
+            if (a.embed_w != 0ul) x_out_p.v[i] = v;
+        } else if (a.embed_dtype == 1u) {
+            uint64_t er = a.embed_w + uint64_t(tok) * uint64_t(a.embed_stride) * 4ul;
+            v = PtrF32v4RO(er).v[i] * escale;
+            x_out_p.v[i] = v;
+        } else {
+            uint64_t er = a.embed_w + uint64_t(tok) * uint64_t(a.embed_stride) * 2ul;
+            uvec2 r = PtrU32v2RO(er).v[i];
+            v = (a.embed_dtype == 2u)
+                ? vec4(unpackHalf2x16(r.x), unpackHalf2x16(r.y))
+                : vec4(uintBitsToFloat((r.x & 0xFFFFu) << 16u), uintBitsToFloat(r.x & 0xFFFF0000u),
+                       uintBitsToFloat((r.y & 0xFFFFu) << 16u), uintBitsToFloat(r.y & 0xFFFF0000u));
+            v *= escale;
+            x_out_p.v[i] = v;
+        }
+        ls += dot(v, v);
+        vec4 nw = has_w ? (PtrF32v4RO(a.next_norm_w).v[i] + vec4(uoff)) : vec4(1.0f);
+        lm = max(lm, max4(abs(v * nw)));
+    }
+    vec2 tot = publish_and_reduce_meta_8w(subgroupAdd(ls), subgroupMax(lm), lane, wave);
+    if (tid == 0u) PtrF32v2(a.meta_out).v[0] = tot;
+}
+
+#elif defined(VK_ENTRY_vk_w8_fast_premeta_rms_quant)
+
+VK_PUSH_CONST(VK_FIELDS_fast_premeta_rms_quant_args, a);
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    float sc = 0.0f, mul = 0.0f;
+    load_rms_meta_8w(a.meta_in, a.meta_count, a.dim4 << 2u, a.eps, tid, lane, wave, sc, mul);
+    if (tid == 0u) PtrF32(a.x_scale_out).v[0] = sc;
+    bool has_w = (a.flags & 2u) != 0u;
+    float uoff = ((a.flags & 1u) != 0u) ? 1.0f : 0.0f;
+    PtrF32v4RO xp = PtrF32v4RO(a.x);
+    PtrU32 qp = PtrU32(a.x_i8_out);
+    for (uint g = tid; g < a.dim4; g += kFastWg256) {
+        vec4 v = xp.v[g];
+        if (has_w) v *= (PtrF32v4RO(a.norm_w).v[g] + vec4(uoff));
+        qp.v[g] = (mul == 0.0f) ? 0u : pack_i8x4_scaled(v * mul);
+    }
+}
+
+/* ============================================================================
+ * 2. Direct-Push-Constant 256-Thread Pre-Meta Pair-GEMV Engine (QKV + Gated)
+ *    Hot pointers in push constants + cycle-0 4x LDG.128 prefetch hoisted BEFORE meta load!
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_w8_fast_qkv_f32) || defined(VK_ENTRY_vk_w8_fast_gated)
+
+#if defined(VK_ENTRY_vk_w8_fast_qkv_f32)
+
+VK_PUSH_CONST(VK_FIELDS_fast_qkv_direct_args, a);
+VK_BDA_RO_STRUCT(PtrFastQkvEpSlabRO, 8, VK_FIELDS_fast_qkv_ep_slab);
+
+uint pair_total_jobs() {
+    return a.q_pairs + 2u * a.kv_pairs;
+}
+
+void fast_qkv_decode(uint job, bool valid,
+                     out bool is_q, out bool is_v, out uint h, out uint d, out uint row) {
+    is_q = job < a.q_pairs;
+    is_v = job >= a.q_pairs + a.kv_pairs;
+    uint pair = is_q ? job : (job - a.q_pairs - (is_v ? a.kv_pairs : 0u));
+    d = valid ? (pair % a.half_dim) : 0u;
+    h = valid ? (pair / a.half_dim) : 0u;
+    row = h * (2u * a.half_dim) + d;
+}
+
+void pair_resolve(uint job, bool valid, out uint64_t lo, out uint64_t hi) {
+    bool is_q, is_v;
+    uint h, d, row;
+    fast_qkv_decode(job, valid, is_q, is_v, h, d, row);
+    uint64_t w = is_q ? a.qw : (is_v ? a.vw : a.kw);
+    lo = w + uint64_t(row) * uint64_t(a.k16) * 16ul;
+    hi = lo + uint64_t(a.half_dim) * uint64_t(a.k16) * 16ul;
+}
+
+void pair_write(uint job, ivec2 tot, float scale, inout float unused_amax) {
+    bool is_q, is_v;
+    uint h, d, row;
+    fast_qkv_decode(job, true, is_q, is_v, h, d, row);
+    PtrFastQkvEpSlabRO e = PtrFastQkvEpSlabRO(a.ep);
+    uint64_t ws = is_q ? e.q_scale : (is_v ? e.v_scale : e.k_scale);
+    uint64_t bs = is_q ? e.q_bias : (is_v ? e.v_bias : e.k_bias);
+    float y0 = float(tot.x) * (PtrF32RO(ws).v[row] * scale);
+    float y1 = float(tot.y) * (PtrF32RO(ws).v[row + a.half_dim] * scale);
+    if (bs != 0ul) {
+        y0 += PtrF32RO(bs).v[row];
+        y1 += PtrF32RO(bs).v[row + a.half_dim];
+    }
+    if (!is_v) {
+        uint64_t ridx = uint64_t(PtrU32RO(e.step).v[1]) * uint64_t(a.half_dim) + uint64_t(d);
+        float c = PtrF32RO(e.cos_tbl + ridx * 4ul).v[0];
+        float s = PtrF32RO(e.sin_tbl + ridx * 4ul).v[0];
+        float ry0, ry1;
+        rope_rotate_pair(y0, y1, c, s, ry0, ry1);
+        y0 = ry0;
+        y1 = ry1;
+    }
+    if (is_q) {
+        PtrF32 qp = PtrF32(e.q_out);
+        qp.v[row] = y0;
+        qp.v[row + a.half_dim] = y1;
+    } else {
+        uint kv_pos = PtrU32RO(e.step).v[2];
+        uint kv_slot = ((a.flags & 4u) != 0u) ? (kv_pos % e.max_ctx) : kv_pos;
+        uint64_t dst = is_v
+            ? (e.v_cache + (uint64_t(h) * uint64_t(e.v_head_stride) +
+                            uint64_t(kv_slot) * uint64_t(e.v_row_stride)) * kCacheElemBytes)
+            : (e.k_cache + (uint64_t(h) * uint64_t(e.k_head_stride) +
+                            uint64_t(kv_slot) * uint64_t(e.k_row_stride)) * kCacheElemBytes);
+        store_cache1(dst, d, y0);
+        store_cache1(dst, d + a.half_dim, y1);
+    }
+}
+
+#else /* VK_ENTRY_vk_w8_fast_gated */
+
+VK_PUSH_CONST(VK_FIELDS_fast_gated_direct_args, a);
+
+uint pair_total_jobs() {
+    return a.m;
+}
+
+void pair_resolve(uint job, bool valid, out uint64_t lo, out uint64_t hi) {
+    uint64_t off = uint64_t(valid ? job : 0u) * uint64_t(a.k16) * 16ul;
+    lo = a.gate_w + off;
+    hi = a.up_w + off;
+}
+
+void pair_write(uint ch, ivec2 tot, float scale, inout float wg_amax) {
+    float g = float(tot.x) * (PtrF32RO(a.gate_scale).v[ch] * scale);
+    float u = float(tot.y) * (PtrF32RO(a.up_scale).v[ch] * scale);
+    if (a.gate_bias != 0ul) g += PtrF32RO(a.gate_bias).v[ch];
+    if (a.up_bias != 0ul) u += PtrF32RO(a.up_bias).v[ch];
+    float gc = apply_symmetric_clamp(g, a.clamp_limit);
+    float uc = apply_symmetric_clamp(u, a.clamp_limit);
+    bool is_geglu = (a.flags & 4u) != 0u;
+    float out_v = (is_geglu ? act_gelu_tanh(gc) : act_silu(gc)) * uc;
+    PtrF32(a.y_out).v[ch] = out_v;
+    wg_amax = max(wg_amax, abs(out_v));
+}
+
+#endif
+
+void fast_rms_pair_impl(
+    uint64_t x, uint64_t norm_w, uint64_t meta_in,
+    uint k16, uint meta_count, uint flags, float eps, uint grid_x,
+    inout float wg_amax)
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint start, end;
+    wg_slice_range(pair_total_jobs(), grid_x, gl_WorkGroupID.x, start, end);
+
+    uint job0 = start + wave;
+    bool v0 = (job0 < end) && (k16 <= kFastSmall16);
+    uint64_t lo0, hi0;
+    pair_resolve(job0, v0, lo0, hi0);
+    uvec4 plo0 = (v0 && lane < k16) ? PtrU32v4RO(lo0).v[lane] : uvec4(0u);
+    uvec4 phi0 = (v0 && lane < k16) ? PtrU32v4RO(hi0).v[lane] : uvec4(0u);
+    uvec4 plo1 = (v0 && lane + 32u < k16) ? PtrU32v4RO(lo0).v[lane + 32u] : uvec4(0u);
+    uvec4 phi1 = (v0 && lane + 32u < k16) ? PtrU32v4RO(hi0).v[lane + 32u] : uvec4(0u);
+
+    float scale = 0.0f, mul = 0.0f;
+    load_rms_meta_8w(meta_in, meta_count, k16 << 4u, eps, tid, lane, wave, scale, mul);
+    bool has_w = (flags & 2u) != 0u;
+    float uoff = ((flags & 1u) != 0u) ? 1.0f : 0.0f;
+
+    if (k16 <= kFastSmall16) {
+        fill_rms_s(x, norm_w, 0u, k16 << 2u, mul, has_w, uoff, tid, lane);
+        if (v0) {
+            ivec2 sum = ivec2(0, 0);
+            dot_pair_s_pref2(lo0, hi0, plo0, phi0, plo1, phi1, k16, lane, sum);
+            sum = subgroupAdd(sum);
+            if (lane == 0u) pair_write(job0, sum, scale, wg_amax);
+        }
+        for (uint job = start + kFastWarps8 + wave; job < end; job += kFastWarps8) {
+            uint64_t lo, hi;
+            pair_resolve(job, true, lo, hi);
+            ivec2 sum = ivec2(0, 0);
+            dot_pair_s_full(lo, hi, k16, lane, sum);
+            sum = subgroupAdd(sum);
+            if (lane == 0u) pair_write(job, sum, scale, wg_amax);
+        }
+        return;
+    }
+
+    for (uint base = start; base < end; base += kFastWarps8) {
+        uint job = base + wave;
+        bool valid = job < end;
+        uint64_t lo, hi;
+        pair_resolve(job, valid, lo, hi);
+        ivec2 sum = ivec2(0, 0);
+        for (uint t16 = 0u; t16 < k16; t16 += kFastSmall16) {
+            uint len16 = min(kFastSmall16, k16 - t16);
+            fill_rms_s(x, norm_w, t16 << 2u, len16 << 2u, mul, has_w, uoff, tid, lane);
+            if (valid) dot_pair_s_tile(lo, hi, t16, len16, lane, sum);
+            wg_barrier();
+        }
+        if (valid) {
+            sum = subgroupAdd(sum);
+            if (lane == 0u) pair_write(job, sum, scale, wg_amax);
+        }
+    }
+}
+
+void main() {
+    float wg_amax = 0.0f;
+    fast_rms_pair_impl(a.x, a.norm_w, a.meta_in, a.k16, a.meta_count,
+                       a.flags, a.eps, a.grid_x, wg_amax);
+#if defined(VK_ENTRY_vk_w8_fast_gated)
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    if (lane == 0u) s_m8_a[wave] = wg_amax;
+    wg_barrier();
+    if (wave == 0u) {
+        float tm = subgroupMax((lane < 8u) ? s_m8_a[lane] : 0.0f);
+        if (lane == 0u) PtrF32v2(a.meta_out).v[gl_WorkGroupID.x] = vec2(tm, 0.0f);
+    }
+#endif
+}
+
+/* ============================================================================
+ * 3. Direct-Push-Constant 1-Barrier SDPA (2-Key Unrolled GQA-2 4-Slice + 2-Slice Short
+ *    + 64-Split Natural-Exp Pre-Meta Reduce Consuming Canonical Split-KV Partials)
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_w8_fast_sdpa_gqa2_f32)
+
+VK_PUSH_CONST(VK_FIELDS_fast_sdpa_args, a);
+
+#define DEFINE_FAST_SDPA_GQA2_4SLICE(FN_NAME, D_VAL)                                               \
+void FN_NAME(uint pair_idx, uint slice, DenseRangeIter keys, uint tid, uint lane, uint wave) {     \
+    const uint slice_vecs = (D_VAL) / 16u;                                                         \
+    const uint lanes_per_key = slice_vecs;                                                         \
+    const uint keys_per_wg = kFastWg256 / lanes_per_key;                                           \
+                                                                                                   \
+    uint channel = lane % lanes_per_key;                                                           \
+    uint key_in_wg = tid / lanes_per_key;                                                          \
+    uint h0 = pair_idx * 2u;                                                                       \
+    uint kvh = h0 / a.gqa_group;                                                                   \
+    uint64_t k_head = a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes;     \
+    uint64_t v_head = a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes;     \
+                                                                                                   \
+    vec4 q[2][4];                                                                                  \
+    vec4 acc[2];                                                                                   \
+    acc[0] = vec4(0.0f); acc[1] = vec4(0.0f);                                                      \
+    float m[2];                                                                                    \
+    m[0] = kNegInf; m[1] = kNegInf;                                                                \
+    float l[2];                                                                                    \
+    l[0] = 0.0f; l[1] = 0.0f;                                                                      \
+    [[unroll]] for (uint g = 0u; g < 2u; ++g) {                                                    \
+        uint64_t qp = a.q + uint64_t(h0 + g) * uint64_t(D_VAL) * 4ul;                              \
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {                                                \
+            q[g][s] = load_f32x4_a16(qp + uint64_t(s * slice_vecs + channel) * 16ul);              \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    float scale_log2 = a.scale * kLog2E;                                                           \
+    uint count = keys.len;                                                                         \
+    uint v_off = slice * slice_vecs + channel;                                                     \
+                                                                                                   \
+    uint t = key_in_wg;                                                                            \
+    for (; t + keys_per_wg < count; t += 2u * keys_per_wg) {                                       \
+        uint pos0 = dense_iter_key_index(keys, t);                                                 \
+        uint pos1 = dense_iter_key_index(keys, t + keys_per_wg);                                   \
+        uint64_t kr0 = k_head + uint64_t(pos0) * uint64_t(a.k_row_stride) * kCacheElemBytes;       \
+        uint64_t kr1 = k_head + uint64_t(pos1) * uint64_t(a.k_row_stride) * kCacheElemBytes;       \
+        uint64_t vr0 = v_head + uint64_t(pos0) * uint64_t(a.v_row_stride) * kCacheElemBytes;       \
+        uint64_t vr1 = v_head + uint64_t(pos1) * uint64_t(a.v_row_stride) * kCacheElemBytes;       \
+                                                                                                   \
+        vec4 k0[4], k1[4];                                                                         \
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {                                                \
+            uint64_t ko = uint64_t(s * slice_vecs + channel) * kCacheVec4Bytes;                    \
+            k0[s] = load_cache4(kr0 + ko);                                                         \
+            k1[s] = load_cache4(kr1 + ko);                                                         \
+        }                                                                                          \
+        vec4 vv0 = load_cache4(vr0 + uint64_t(v_off) * kCacheVec4Bytes);                           \
+        vec4 vv1 = load_cache4(vr1 + uint64_t(v_off) * kCacheVec4Bytes);                           \
+                                                                                                   \
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) {                                                \
+            float d0 = dot(q[g][0], k0[0]) + dot(q[g][1], k0[1]) +                                 \
+                       dot(q[g][2], k0[2]) + dot(q[g][3], k0[3]);                                  \
+            float d1 = dot(q[g][0], k1[0]) + dot(q[g][1], k1[1]) +                                 \
+                       dot(q[g][2], k1[2]) + dot(q[g][3], k1[3]);                                  \
+            [[unroll]] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {                    \
+                d0 += subgroupShuffleXor(d0, sh);                                                  \
+                d1 += subgroupShuffleXor(d1, sh);                                                  \
+            }                                                                                      \
+            float alpha, p0, p1;                                                                   \
+            online_softmax_step2(d0, d1, scale_log2, m[g], l[g], alpha, p0, p1);                   \
+            acc[g] = fma(vec4(p1), vv1, fma(vec4(p0), vv0, acc[g] * alpha));                       \
+        }                                                                                          \
+    }                                                                                              \
+    if (t < count) {                                                                               \
+        uint pos = dense_iter_key_index(keys, t);                                                  \
+        uint64_t kr = k_head + uint64_t(pos) * uint64_t(a.k_row_stride) * kCacheElemBytes;         \
+        uint64_t vr = v_head + uint64_t(pos) * uint64_t(a.v_row_stride) * kCacheElemBytes;         \
+        vec4 k0[4];                                                                                \
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {                                                \
+            k0[s] = load_cache4(kr + uint64_t(s * slice_vecs + channel) * kCacheVec4Bytes);        \
+        }                                                                                          \
+        vec4 vv = load_cache4(vr + uint64_t(v_off) * kCacheVec4Bytes);                             \
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) {                                                \
+            float d = dot(q[g][0], k0[0]) + dot(q[g][1], k0[1]) +                                  \
+                      dot(q[g][2], k0[2]) + dot(q[g][3], k0[3]);                                   \
+            [[unroll]] for (uint sh = lanes_per_key / 2u; sh > 0u; sh >>= 1u) {                    \
+                d += subgroupShuffleXor(d, sh);                                                    \
+            }                                                                                      \
+            float alpha, p;                                                                        \
+            online_softmax_step1(d, scale_log2, m[g], l[g], alpha, p);                             \
+            acc[g] = fma(vec4(p), vv, acc[g] * alpha);                                             \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    [[unroll]] for (uint sh = lanes_per_key; sh < 32u; sh <<= 1u) {                                \
+        [[unroll]] for (uint g = 0u; g < 2u; ++g) {                                                \
+            warp_merge_lse1(sh, m[g], l[g], acc[g]);                                               \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    if (lane == 0u) {                                                                              \
+        s_sdpa_m[wave] = m[0]; s_sdpa_l[wave] = l[0];                                              \
+        s_sdpa_m2[wave] = m[1]; s_sdpa_l2[wave] = l[1];                                            \
+    }                                                                                              \
+    if (lane < slice_vecs) {                                                                       \
+        s_sdpa_gval[wave * slice_vecs + lane] = acc[0];                                            \
+        s_sdpa_gval[(8u + wave) * slice_vecs + lane] = acc[1];                                     \
+    }                                                                                              \
+    wg_barrier();                                                                                  \
+                                                                                                   \
+    if (wave == 0u) {                                                                              \
+        float lmax = 0.0f;                                                                         \
+        if (lane < slice_vecs) {                                                                   \
+            vec4 ov[2];                                                                            \
+            [[unroll]] for (uint g = 0u; g < 2u; ++g) {                                            \
+                float mt = kNegInf, lt = 0.0f;                                                     \
+                vec4 at = vec4(0.0f);                                                              \
+                [[unroll]] for (uint w = 0u; w < kFastWarps8; ++w) {                               \
+                    mt = max(mt, (g == 0u) ? s_sdpa_m[w] : s_sdpa_m2[w]);                          \
+                }                                                                                  \
+                [[unroll]] for (uint w = 0u; w < kFastWarps8; ++w) {                               \
+                    float lw = (g == 0u) ? s_sdpa_l[w] : s_sdpa_l2[w];                             \
+                    if (lw > 0.0f) {                                                               \
+                        float f = exp2(((g == 0u) ? s_sdpa_m[w] : s_sdpa_m2[w]) - mt);             \
+                        lt = fma(lw, f, lt);                                                       \
+                        at = fma(vec4(f), s_sdpa_gval[(g * 8u + w) * slice_vecs + lane], at);      \
+                    }                                                                              \
+                }                                                                                  \
+                ov[g] = (lt > 0.0f) ? (at / lt) : vec4(0.0f);                                      \
+                store_f32x4_a16(                                                                   \
+                    a.out_buf + uint64_t(h0 + g) * uint64_t(D_VAL) * 4ul +                         \
+                    uint64_t(slice * slice_vecs + lane) * 16ul,                                    \
+                    ov[g]);                                                                        \
+            }                                                                                      \
+            lmax = max4(max(abs(ov[0]), abs(ov[1])));                                              \
+        }                                                                                          \
+        float samax = subgroupMax(lmax);                                                           \
+        if (lane == 0u) PtrF32v2(a.meta_out).v[pair_idx * 4u + slice] = vec2(samax, 0.0f);         \
+    }                                                                                              \
+}
+
+DEFINE_FAST_SDPA_GQA2_4SLICE(fast_sdpa_gqa2_4slice_64,  64u)
+DEFINE_FAST_SDPA_GQA2_4SLICE(fast_sdpa_gqa2_4slice_128, 128u)
+
+void main() {
+    uint pair_idx = gl_WorkGroupID.x;
+    uint slice = gl_WorkGroupID.y;
+    if (pair_idx * 2u + 1u >= a.n_heads || slice >= 4u) return;
+    DenseRangeIter iter = make_dense_range_iter(
+        PtrU32RO(a.step).v[2], 0u, 1u, a.max_ctx, a.sliding_window, a.causal_flags);
+    if (iter.len == 0u) {
+        uint q_hd = a.head_dim >> 2u;
+        uint64_t d0 = a.out_buf +
+            (uint64_t(pair_idx * 2u) * uint64_t(a.head_dim) + uint64_t(slice) * uint64_t(q_hd)) * 4ul;
+        uint64_t d1 = d0 + uint64_t(a.head_dim) * 4ul;
+        PtrF32 d0p = PtrF32(d0);
+        PtrF32 d1p = PtrF32(d1);
+        for (uint d = gl_LocalInvocationID.x; d < q_hd; d += kFastWg256) {
+            d0p.v[d] = 0.0f;
+            d1p.v[d] = 0.0f;
+        }
+        if (gl_LocalInvocationID.x == 0u) {
+            PtrF32v2(a.meta_out).v[pair_idx * 4u + slice] = vec2(0.0f, 0.0f);
+        }
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    if (a.head_dim == 64u) fast_sdpa_gqa2_4slice_64(pair_idx, slice, iter, tid, lane, wave);
+    else fast_sdpa_gqa2_4slice_128(pair_idx, slice, iter, tid, lane, wave);
+}
+
+#elif defined(VK_ENTRY_vk_w8_fast_sdpa_short_f32)
+
+VK_PUSH_CONST(VK_FIELDS_fast_sdpa_args, a);
+
+DEFINE_SDPA_DECODE_2SLICE_CORE(fast_sdpa_2slice_32,  32u,  0, 1, s_sdpa_m, s_sdpa_l, s_sdpa_lval)
+DEFINE_SDPA_DECODE_2SLICE_CORE(fast_sdpa_2slice_64,  64u,  0, 1, s_sdpa_m, s_sdpa_l, s_sdpa_lval)
+DEFINE_SDPA_DECODE_2SLICE_CORE(fast_sdpa_2slice_128, 128u, 0, 1, s_sdpa_m, s_sdpa_l, s_sdpa_lval)
+DEFINE_SDPA_DECODE_2SLICE_CORE(fast_sdpa_2slice_256, 256u, 0, 1, s_sdpa_m, s_sdpa_l, s_sdpa_lval)
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint slice = gl_WorkGroupID.y;
+    if (h >= a.n_heads || slice >= 2u) return;
+    DenseRangeIter iter = make_dense_range_iter(
+        PtrU32RO(a.step).v[2], 0u, 1u, a.max_ctx, a.sliding_window, a.causal_flags);
+    if (iter.len == 0u) {
+        uint half_hd = a.head_dim >> 1u;
+        uint64_t dst = a.out_buf +
+            (uint64_t(h) * uint64_t(a.head_dim) + uint64_t(slice) * uint64_t(half_hd)) * 4ul;
+        PtrF32 dstp = PtrF32(dst);
+        for (uint d = gl_LocalInvocationID.x; d < half_hd; d += kFastWg256) dstp.v[d] = 0.0f;
+        if (gl_LocalInvocationID.x == 0u) PtrF32v2(a.meta_out).v[h * 2u + slice] = vec2(0.0f, 0.0f);
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint kvh = h / a.gqa_group;
+    uint64_t k_head = a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes;
+    uint64_t v_head = a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+    if (a.head_dim == 64u) {
+        fast_sdpa_2slice_64(
+            a.q + uint64_t(h) * 64ul * 4ul, k_head, v_head,
+            a.out_buf + uint64_t(h) * 64ul * 4ul, a.meta_out, 0ul, 0ul, false, false,
+            a.k_row_stride, a.v_row_stride, a.scale, h, slice, iter, tid, lane, wave);
+    } else if (a.head_dim == 128u) {
+        fast_sdpa_2slice_128(
+            a.q + uint64_t(h) * 128ul * 4ul, k_head, v_head,
+            a.out_buf + uint64_t(h) * 128ul * 4ul, a.meta_out, 0ul, 0ul, false, false,
+            a.k_row_stride, a.v_row_stride, a.scale, h, slice, iter, tid, lane, wave);
+    } else if (a.head_dim == 32u) {
+        fast_sdpa_2slice_32(
+            a.q + uint64_t(h) * 32ul * 4ul, k_head, v_head,
+            a.out_buf + uint64_t(h) * 32ul * 4ul, a.meta_out, 0ul, 0ul, false, false,
+            a.k_row_stride, a.v_row_stride, a.scale, h, slice, iter, tid, lane, wave);
+    } else {
+        fast_sdpa_2slice_256(
+            a.q + uint64_t(h) * 256ul * 4ul, k_head, v_head,
+            a.out_buf + uint64_t(h) * 256ul * 4ul, a.meta_out, 0ul, 0ul, false, false,
+            a.k_row_stride, a.v_row_stride, a.scale, h, slice, iter, tid, lane, wave);
+    }
+}
+
+#elif defined(VK_ENTRY_vk_w8_fast_sdpa_reduce_f32)
+
+VK_PUSH_CONST(VK_FIELDS_fast_sdpa_reduce_args, a);
+
+/* Coalesced 64-split natural-exp Pre-Meta Reduce consuming canonical Split-KV partials.
+ * Each warp accumulates splits `wave, wave+8, ...` with 100%-coalesced LDG.128 across head_dim
+ * (all 32 lanes active for subgroupShuffle), then wave 0 stores STG.128 attn_out and emits
+ * meta_count = n_heads * 2 (<=64 for 0-barrier O-proj meta loads). */
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= a.n_heads) return;
+    uint n_splits = min(PtrU32RO(a.indirect_entry).v[VELRI_VK_SDPA_IND_SPLITS_WORD], 64u);
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint64_t base_p = a.partials + uint64_t(h) * uint64_t(n_splits) * uint64_t(a.part_stride) * 4ul;
+
+    float mh0 = kNegInf, lh0 = 0.0f;
+    float mh1 = kNegInf, lh1 = 0.0f;
+    if (lane < n_splits) {
+        PtrF32RO sp = PtrF32RO(base_p + uint64_t(lane) * uint64_t(a.part_stride) * 4ul);
+        lh0 = sp.v[1];
+        mh0 = (lh0 > 0.0f) ? sp.v[0] : kNegInf;
+    }
+    if (n_splits > 32u && (lane + 32u) < n_splits) {
+        PtrF32RO sp = PtrF32RO(base_p + uint64_t(lane + 32u) * uint64_t(a.part_stride) * 4ul);
+        lh1 = sp.v[1];
+        mh1 = (lh1 > 0.0f) ? sp.v[0] : kNegInf;
+    }
+    float max_m = subgroupMax(max(mh0, mh1));
+    bool valid_max = !is_neg_inf(max_m);
+    float w0 = (lh0 > 0.0f && valid_max) ? exp2((mh0 - max_m) * kLog2E) : 0.0f;
+    float w1 = (lh1 > 0.0f && valid_max) ? exp2((mh1 - max_m) * kLog2E) : 0.0f;
+    float total_l = subgroupAdd(lh0 * w0 + lh1 * w1);
+    float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    float rw0 = w0 * inv_l;
+    float rw1 = w1 * inv_l;
+
+    uint d4 = a.head_dim >> 2u;
+    uint active_warps = min(n_splits, kFastWarps8);
+    if (wave < active_warps) {
+        vec4 acc0 = vec4(0.0f);
+        vec4 acc1 = vec4(0.0f);
+        for (uint s = wave; s < n_splits; s += kFastWarps8) {
+            float ws = (s < 32u) ? subgroupShuffle(rw0, s) : subgroupShuffle(rw1, s - 32u);
+            if (ws > 0.0f) {
+                PtrF32v4RO p4 = PtrF32v4RO(base_p + (uint64_t(s) * uint64_t(a.part_stride) + 4ul) * 4ul);
+                if (lane < d4) acc0 = fma(p4.v[lane], vec4(ws), acc0);
+                if (lane + 32u < d4) acc1 = fma(p4.v[lane + 32u], vec4(ws), acc1);
+            }
+        }
+        if (lane < d4) s_sdpa_lval[wave * d4 + lane] = acc0;
+        if (lane + 32u < d4) s_sdpa_lval[wave * d4 + lane + 32u] = acc1;
+    }
+    wg_barrier();
+
+    if (wave == 0u) {
+        PtrF32v4 dst4 = PtrF32v4(a.attn_out + uint64_t(h) * uint64_t(a.head_dim) * 4ul);
+        float local_amax = 0.0f;
+        for (uint vi = lane; vi < d4; vi += 32u) {
+            vec4 acc = vec4(0.0f);
+            for (uint w = 0u; w < active_warps; ++w) acc += s_sdpa_lval[w * d4 + vi];
+            dst4.v[vi] = acc;
+            local_amax = max(local_amax, max4(abs(acc)));
+        }
+        float hamax = subgroupMax(local_amax);
+        if (lane == 0u) {
+            PtrF32v2 mp = PtrF32v2(a.meta_out);
+            mp.v[h * 2u] = vec2(hamax, 0.0f);
+            mp.v[h * 2u + 1u] = vec2(0.0f, 0.0f);
+        }
+    }
+}
+
+/* ============================================================================
+ * 4. Direct-Push-Constant 256/512-Thread Pre-Meta Quant + GEMV + Residual + Meta
+ *    88 B Push Constants + 4x LDG.128 cycle-0 prefetch + 0-barrier meta (<=128)!
+ * ============================================================================ */
+
+#elif defined(VK_ENTRY_vk_w8_fast_gemv_res_s) || defined(VK_ENTRY_vk_w8_fast_gemv_res)
+
+VK_PUSH_CONST(VK_FIELDS_fast_gemv_res_direct_args, a);
+
+void write_fast_gemv_one(uint col, int tot, float scale,
+                         bool write_meta, bool next_has_w, float next_uoff,
+                         inout float wg_sq, inout float wg_amax) {
+    precise float y = float(tot) * (PtrF32RO(a.w_scale).v[col] * scale);
+    if (a.bias != 0ul) y += PtrF32RO(a.bias).v[col];
+    PtrF32 rp = PtrF32(a.residual);
+    float xv = rp.v[col] + y;
+    rp.v[col] = xv;
+    if (write_meta) {
+        wg_sq += xv * xv;
+        float nw = next_has_w ? (PtrF32RO(a.next_norm_w).v[col] + next_uoff) : 1.0f;
+        wg_amax = max(wg_amax, abs(xv * nw));
+    }
+}
+
+#if defined(VK_ENTRY_vk_w8_fast_gemv_res_s)
+
+/* 256-thread (8-warp, 2 rows/warp) straight-line O-proj (K<=2048, end-start<=16, SM-balanced!). */
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint start, end;
+    wg_slice_range(a.channels, a.grid_x, gl_WorkGroupID.x, start, end);
+    uint col0 = start + wave * 2u, col1 = col0 + 1u;
+    bool has0 = col0 < end, has1 = col1 < end;
+    uint64_t w0 = a.w + uint64_t(has0 ? col0 : 0u) * uint64_t(a.stride16) * 16ul;
+    uint64_t w1 = has1 ? (a.w + uint64_t(col1) * uint64_t(a.stride16) * 16ul) : w0;
+
+    uvec4 pw0a = (has0 && lane < a.k16) ? PtrU32v4RO(w0).v[lane] : uvec4(0u);
+    uvec4 pw1a = (has0 && lane < a.k16) ? PtrU32v4RO(w1).v[lane] : uvec4(0u);
+    uvec4 pw0b = (has0 && lane + 32u < a.k16) ? PtrU32v4RO(w0).v[lane + 32u] : uvec4(0u);
+    uvec4 pw1b = (has0 && lane + 32u < a.k16) ? PtrU32v4RO(w1).v[lane + 32u] : uvec4(0u);
+
+    float scale = 0.0f, inv_scale = 0.0f;
+    load_amax_meta(8u, a.meta_in, a.meta_count, tid, lane, wave, scale, inv_scale);
+    fill_quant_smem_s(a.x, 0u, a.k16 << 2u, inv_scale, tid, lane);
+
+    bool next_has_w = (a.next_norm_flags & 2u) != 0u;
+    float next_uoff = ((a.next_norm_flags & 1u) != 0u) ? 1.0f : 0.0f;
+    bool write_meta = (a.next_norm_flags & 4u) != 0u;
+    float wg_sq = 0.0f, wg_amax = 0.0f;
+
+    if (has0) {
+        ivec2 sum = ivec2(0, 0);
+        dot_pair_s_pref2(w0, w1, pw0a, pw1a, pw0b, pw1b, a.k16, lane, sum);
+        sum = subgroupAdd(sum);
+        if (lane == 0u) {
+            write_fast_gemv_one(col0, sum.x, scale, write_meta, next_has_w, next_uoff, wg_sq, wg_amax);
+            if (has1) {
+                write_fast_gemv_one(col1, sum.y, scale, write_meta, next_has_w, next_uoff, wg_sq, wg_amax);
+            }
+        }
+    }
+    if (write_meta) {
+        vec2 tot = publish_and_reduce_meta_8w(wg_sq, wg_amax, lane, wave);
+        if (tid == 0u) PtrF32v2(a.meta_out).v[gl_WorkGroupID.x] = tot;
+    }
+}
+
+#else /* VK_ENTRY_vk_w8_fast_gemv_res */
+
+/* 512-thread (16-warp, 1 row/warp) SM-balanced Down-proj / wide-K GEMV + Residual + Meta. */
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave = gl_SubgroupID;
+    uint start, end;
+    wg_slice_range(a.channels, a.grid_x, gl_WorkGroupID.x, start, end);
+
+    uint col0 = start + wave;
+    bool has0 = (col0 < end) && (a.k16 <= kFastLarge16);
+    uint64_t w0 = a.w + uint64_t(has0 ? col0 : 0u) * uint64_t(a.stride16) * 16ul;
+
+    uvec4 p0 = (has0 && lane < a.k16) ? PtrU32v4RO(w0).v[lane] : uvec4(0u);
+    uvec4 p1 = (has0 && lane + 32u < a.k16) ? PtrU32v4RO(w0).v[lane + 32u] : uvec4(0u);
+    uvec4 p2 = (has0 && lane + 64u < a.k16) ? PtrU32v4RO(w0).v[lane + 64u] : uvec4(0u);
+    uvec4 p3 = (has0 && lane + 96u < a.k16) ? PtrU32v4RO(w0).v[lane + 96u] : uvec4(0u);
+
+    float scale = 0.0f, inv_scale = 0.0f;
+    load_amax_meta(16u, a.meta_in, a.meta_count, tid, lane, wave, scale, inv_scale);
+
+    bool next_has_w = (a.next_norm_flags & 2u) != 0u;
+    float next_uoff = ((a.next_norm_flags & 1u) != 0u) ? 1.0f : 0.0f;
+    bool write_meta = (a.next_norm_flags & 4u) != 0u;
+    float wg_sq = 0.0f, wg_amax = 0.0f;
+
+    if (a.k16 <= kFastLarge16) {
+        fill_quant_smem_l(a.x, 0u, a.k16 << 2u, inv_scale, tid, lane);
+        if (has0) {
+            int sum = subgroupAdd(dot_single_l_pref4(w0, p0, p1, p2, p3, a.k16, lane));
+            if (lane == 0u) {
+                write_fast_gemv_one(col0, sum, scale, write_meta, next_has_w, next_uoff, wg_sq, wg_amax);
+            }
+        }
+        for (uint col = start + kFastWarps16 + wave; col < end; col += kFastWarps16) {
+            int sum = 0;
+            dot_single_l_tile(a.w + uint64_t(col) * uint64_t(a.stride16) * 16ul, 0u, a.k16, lane, sum);
+            sum = subgroupAdd(sum);
+            if (lane == 0u) {
+                write_fast_gemv_one(col, sum, scale, write_meta, next_has_w, next_uoff, wg_sq, wg_amax);
+            }
+        }
+    } else {
+        for (uint base = start; base < end; base += kFastWarps16) {
+            uint col = base + wave;
+            bool h = col < end;
+            uint64_t wr = a.w + uint64_t(h ? col : 0u) * uint64_t(a.stride16) * 16ul;
+            int sum = 0;
+            for (uint t16 = 0u; t16 < a.k16; t16 += kFastLarge16) {
+                uint len16 = min(kFastLarge16, a.k16 - t16);
+                fill_quant_smem_l(a.x, t16 << 2u, len16 << 2u, inv_scale, tid, lane);
+                if (h) dot_single_l_tile(wr, t16, len16, lane, sum);
+                wg_barrier();
+            }
+            if (h) {
+                sum = subgroupAdd(sum);
+                if (lane == 0u) {
+                    write_fast_gemv_one(col, sum, scale, write_meta, next_has_w, next_uoff, wg_sq, wg_amax);
+                }
+            }
+        }
+    }
+    if (write_meta) {
+        if (lane == 0u) {
+            s_m8_a[wave] = wg_sq;
+            s_m8_b[wave] = wg_amax;
+        }
+        wg_barrier();
+        if (wave == 0u) {
+            float ts = subgroupAdd((lane < 16u) ? s_m8_a[lane] : 0.0f);
+            float tm = subgroupMax((lane < 16u) ? s_m8_b[lane] : 0.0f);
+            if (lane == 0u) PtrF32v2(a.meta_out).v[gl_WorkGroupID.x] = vec2(ts, tm);
+        }
+    }
+}
+
+#endif
+
+#endif

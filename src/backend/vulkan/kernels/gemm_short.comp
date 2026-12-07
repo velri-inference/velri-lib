@@ -1,0 +1,177 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/* Vulkan Short-Prompt F32 GEMM (64x64 WG, 256T, 4x4/thread, 16 KiB double-buffered SMEM). */
+
+#include "vk_common.glsl"
+#include "epilogue.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(VK_ENTRY_vk_gemm_short_f32)
+
+VK_PUSH_CONST(VK_FIELDS_linear_args, a);
+
+/* A 256-thread group computes a 64x64 tile. Each thread loads four contiguous
+ * inner-dimension elements from each input and accumulates a 4x4 output tile.
+ * 2 * 16 * 16 * 16 B * 2 = 16384 B total shared memory. */
+shared vec4 tile_x[2][16][16];
+shared vec4 tile_w[2][16][16];
+
+void stage_inputs(uint stage, uint thread, vec4 x, vec4 w) {
+    uint row = thread >> 2u;
+    uint k = (thread & 3u) << 2u;
+    /* XOR the four K-vector positions into the row index to spread simultaneous
+     * transposed stores over shared-memory banks without padding the 16 KiB tile. */
+    uint slot = (row >> 2u) ^ (k >> 2u);
+    uint comp = row & 3u;
+    tile_x[stage][k + 0u][slot][comp] = x.x;
+    tile_w[stage][k + 0u][slot][comp] = w.x;
+    tile_x[stage][k + 1u][slot][comp] = x.y;
+    tile_w[stage][k + 1u][slot][comp] = w.y;
+    tile_x[stage][k + 2u][slot][comp] = x.z;
+    tile_w[stage][k + 2u][slot][comp] = w.z;
+    tile_x[stage][k + 3u][slot][comp] = x.w;
+    tile_w[stage][k + 3u][slot][comp] = w.w;
+}
+
+void accumulate_tile(uint stage, uint row, uint col, inout vec4 sums[4]) {
+    for (uint k = 0u; k < 16u; ++k) {
+        vec4 x = tile_x[stage][k][row ^ (k >> 2u)];
+        vec4 w = tile_w[stage][k][col ^ (k >> 2u)];
+        sums[0] = fma(vec4(x.x), w, sums[0]);
+        sums[1] = fma(vec4(x.y), w, sums[1]);
+        sums[2] = fma(vec4(x.z), w, sums[2]);
+        sums[3] = fma(vec4(x.w), w, sums[3]);
+    }
+}
+
+void store_epilogue_bias_f32x4(
+    uint64_t yr, uint col, uint m, bool y_aligned4, vec4 v, EpilogueParams ep)
+{
+    if (y_aligned4 && (col + 4u <= m)) {
+        vec4 outv = vec4(
+            ep_apply_bias(v.x, col + 0u, ep),
+            ep_apply_bias(v.y, col + 1u, ep),
+            ep_apply_bias(v.z, col + 2u, ep),
+            ep_apply_bias(v.w, col + 3u, ep));
+        store_f32x4_a16(yr + uint64_t(col) * 4ul, outv);
+    } else {
+        PtrF32 yp = PtrF32(yr);
+        if (col + 0u < m) yp.v[col + 0u] = ep_apply_bias(v.x, col + 0u, ep);
+        if (col + 1u < m) yp.v[col + 1u] = ep_apply_bias(v.y, col + 1u, ep);
+        if (col + 2u < m) yp.v[col + 2u] = ep_apply_bias(v.z, col + 2u, ep);
+        if (col + 3u < m) yp.v[col + 3u] = ep_apply_bias(v.w, col + 3u, ep);
+    }
+}
+
+void multiply_short_interior(uvec3 group, uint thread) {
+    uint row0 = group.y * 64u, col0 = group.x * 64u;
+    uint row = thread >> 4u, col = thread & 15u;
+    uint load_row = thread >> 2u, load_k = thread & 3u;
+    PtrF32v4RO x = PtrF32v4RO(a.x + uint64_t(row0 + load_row) * uint64_t(a.x_stride) * 4ul);
+    PtrF32v4RO w = PtrF32v4RO(a.w + uint64_t(col0 + load_row) * uint64_t(a.w_stride) * 4ul);
+
+    uint tiles = a.k >> 4u;
+    uint per_split = (tiles + a.split_k - 1u) / a.split_k;
+    uint first = min(tiles, group.z * per_split);
+    uint end = min(tiles, (group.z + 1u) * per_split);
+    vec4 sums[4];
+    sums[0] = vec4(0.0f);
+    sums[1] = vec4(0.0f);
+    sums[2] = vec4(0.0f);
+    sums[3] = vec4(0.0f);
+    if (first < end) {
+        uint offset = first * 4u + load_k;
+        stage_inputs(0u, thread, x.v[offset], w.v[offset]);
+        wg_barrier();
+        uint stage = 0u;
+        for (uint tile = first + 1u; tile < end; ++tile) {
+            offset += 4u;
+            vec4 next_x = x.v[offset];
+            vec4 next_w = w.v[offset];
+            accumulate_tile(stage, row, col, sums);
+            stage ^= 1u;
+            stage_inputs(stage, thread, next_x, next_w);
+            wg_barrier();
+        }
+        accumulate_tile(stage, row, col, sums);
+    }
+
+    uint64_t dst = a.y + uint64_t(group.z) * uint64_t(a.rows) * uint64_t(a.y_stride) * 4ul;
+    uint column = col0 + col * 4u;
+    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale,
+                                             a.split_k > 1u ? 0u : a.flags);
+    for (uint i = 0u; i < 4u; ++i) {
+        uint r = row0 + row * 4u + i;
+        uint64_t yr = dst + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
+        store_epilogue_bias_f32x4(yr, column, a.m, is_ptr_aligned16(yr), sums[i], ep);
+    }
+}
+
+void multiply_short_edge(uvec3 group, uint thread) {
+    uint row0 = group.y * 64u, col0 = group.x * 64u;
+    uint row = thread >> 4u, col = thread & 15u;
+    uint load_row = thread >> 2u, load_k = thread & 3u;
+    bool read_x = row0 + load_row < a.rows;
+    bool read_w = col0 + load_row < a.m;
+    /* Form an in-bounds pointer even for inactive edge loads. */
+    PtrF32v4RO x = PtrF32v4RO(
+        a.x + uint64_t(read_x ? (row0 + load_row) : 0u) * uint64_t(a.x_stride) * 4ul);
+    PtrF32v4RO w = PtrF32v4RO(
+        a.w + uint64_t(read_w ? (col0 + load_row) : 0u) * uint64_t(a.w_stride) * 4ul);
+
+    uint tiles = a.k >> 4u;
+    uint per_split = (tiles + a.split_k - 1u) / a.split_k;
+    uint first = min(tiles, group.z * per_split);
+    uint end = min(tiles, (group.z + 1u) * per_split);
+    vec4 sums[4];
+    sums[0] = vec4(0.0f);
+    sums[1] = vec4(0.0f);
+    sums[2] = vec4(0.0f);
+    sums[3] = vec4(0.0f);
+    if (first < end) {
+        uint offset = first * 4u + load_k;
+        stage_inputs(0u, thread, read_x ? x.v[offset] : vec4(0.0f),
+                     read_w ? w.v[offset] : vec4(0.0f));
+        wg_barrier();
+        uint stage = 0u;
+        for (uint tile = first + 1u; tile < end; ++tile) {
+            offset += 4u;
+            vec4 next_x = read_x ? x.v[offset] : vec4(0.0f);
+            vec4 next_w = read_w ? w.v[offset] : vec4(0.0f);
+            accumulate_tile(stage, row, col, sums);
+            stage ^= 1u;
+            stage_inputs(stage, thread, next_x, next_w);
+            wg_barrier();
+        }
+        accumulate_tile(stage, row, col, sums);
+    }
+
+    uint64_t dst = a.y + uint64_t(group.z) * uint64_t(a.rows) * uint64_t(a.y_stride) * 4ul;
+    uint column = col0 + col * 4u;
+    if (column >= a.m) return;
+    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale,
+                                             a.split_k > 1u ? 0u : a.flags);
+    for (uint i = 0u; i < 4u; ++i) {
+        uint r = row0 + row * 4u + i;
+        if (r < a.rows) {
+            uint64_t yr = dst + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
+            store_epilogue_bias_f32x4(yr, column, a.m, is_ptr_aligned16(yr), sums[i], ep);
+        }
+    }
+}
+
+void main() {
+    uint row0 = gl_WorkGroupID.y * 64u;
+    uint col0 = gl_WorkGroupID.x * 64u;
+    if (row0 < a.rows && (a.rows - row0) >= 64u && col0 < a.m && (a.m - col0) >= 64u) {
+        multiply_short_interior(gl_WorkGroupID, gl_LocalInvocationID.x);
+    } else {
+        multiply_short_edge(gl_WorkGroupID, gl_LocalInvocationID.x);
+    }
+}
+
+#else
+#error "Unknown gemm_short.comp entry macro"
+#endif
