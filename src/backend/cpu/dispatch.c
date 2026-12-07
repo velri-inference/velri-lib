@@ -6,7 +6,7 @@
 #include <string.h>
 
 /*
- * CPU Backend Execution Dispatch over Slang AOT Kernels, Canonical W8A8, and Multi-Tenant `velri_pool`.
+ * CPU Backend Execution Dispatch over Multi-ISA C23 Kernels, Canonical W8A8, and Multi-Tenant `velri_pool`.
  *
  * Concurrency & Resource Discipline:
  *   - Multiple slots may call `submit` / `submit_batch` concurrently; `velri_pool` schedules
@@ -40,7 +40,7 @@ static const float kCpuNegInfCutoff = VELRI_MATH_NEG_INF_CUTOFF;
 
 typedef struct {
     velri_backend_device *dev;
-    const slang_cpu_vtable *vt;
+    const cpu_kernel_vtable *vt;
     const velri_w8a8_kernel *w8a8;
     const uint32_t *w8a8_pre_corr;
     const velri_ext_host_provider_v1 *custom_prov;
@@ -124,7 +124,7 @@ static bool cpu_custom_outputs_overlap(const velri_submit_item *item) {
 
 /* ---- KV Append & Attention Workers (F32 & F16 KV + FlashDecoding Split-KV) ---- */
 
-static inline void call_kv_append(const slang_cpu_vtable *vt, bool f16_kv, const float *k_in,
+static inline void call_kv_append(const cpu_kernel_vtable *vt, bool f16_kv, const float *k_in,
                                   uint32_t k_stride, const float *v_in, uint32_t v_stride,
                                   void *k_cache, uint32_t k_hstride, uint32_t k_rstride,
                                   void *v_cache, uint32_t v_hstride, uint32_t v_rstride,
@@ -142,7 +142,7 @@ static inline void call_kv_append(const slang_cpu_vtable *vt, bool f16_kv, const
     }
 }
 
-static void dispatch_kv_append(const slang_cpu_vtable *vt, size_t wid, size_t nw,
+static void dispatch_kv_append(const cpu_kernel_vtable *vt, size_t wid, size_t nw,
                                const float *k_in, uint32_t k_stride, const float *v_in,
                                uint32_t v_stride, void *k_cache, uint32_t k_hstride,
                                uint32_t k_rstride, void *v_cache, uint32_t v_hstride,
@@ -372,7 +372,7 @@ static void cpu_sdpa_splitkv_reduce_worker(void *vctx, size_t wid, size_t nw) {
 /* ---- 2-Pass Parallel Large-Vocab Single-Row Softmax Workers ---- */
 
 typedef struct {
-    const slang_cpu_vtable *vt;
+    const cpu_kernel_vtable *vt;
     const float *x;
     float *y;
     uint32_t cols;
@@ -455,7 +455,7 @@ static bool cpu_w8a8_split_half_panel(uint64_t panels, uint32_t rows, uint32_t r
 }
 
 static void worker_linear(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_op *op = c->op;
     uint32_t rows = c->active_rows;
     uint32_t m = (uint32_t)op->inputs[1].dims[0];
@@ -609,7 +609,7 @@ static void worker_linear(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
 }
 
 static void worker_batched_matmul(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_op *op = c->op;
     uint32_t w0 = 0U, w1 = 0U;
     cpu_split_1d(c->attn_work, wid, nw, &w0, &w1);
@@ -681,7 +681,7 @@ static void worker_batched_matmul(const cpu_dispatch_ctx *c, size_t wid, size_t 
     }
 }
 
-static inline void call_rmsnorm(const slang_cpu_vtable *vt, velri_dtype dt, const void *x,
+static inline void call_rmsnorm(const cpu_kernel_vtable *vt, velri_dtype dt, const void *x,
                                 uint32_t xs, const void *w, uint32_t has_w, void *y, uint32_t ys,
                                 uint32_t r0, uint32_t r1, uint32_t dim, float eps, uint32_t uo) {
     if (dt == VELRI_DTYPE_F32) {
@@ -696,7 +696,7 @@ static inline void call_rmsnorm(const slang_cpu_vtable *vt, velri_dtype dt, cons
     }
 }
 
-static inline void call_rope(const slang_cpu_vtable *vt, velri_dtype dt, const void *x,
+static inline void call_rope(const cpu_kernel_vtable *vt, velri_dtype dt, const void *x,
                              uint32_t tsx, uint32_t hsx, const float *ct, const float *st, void *y,
                              uint32_t tsy, uint32_t hsy, uint32_t t0, uint32_t t1, uint32_t nh,
                              uint32_t hd, uint32_t rd, uint32_t pos, uint32_t mode) {
@@ -710,7 +710,7 @@ static inline void call_rope(const slang_cpu_vtable *vt, velri_dtype dt, const v
 }
 
 static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_op *op = c->op;
     uint32_t r0 = 0U, r1 = 0U;
     cpu_split_1d(c->active_rows, wid, nw, &r0, &r1);
@@ -794,7 +794,7 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
 }
 
 static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_op *op = c->op;
 
     switch (op->kind) {
@@ -912,7 +912,7 @@ static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
     }
 }
 
-static inline void call_embedding(const slang_cpu_vtable *vt, velri_dtype dt, const void *table,
+static inline void call_embedding(const cpu_kernel_vtable *vt, velri_dtype dt, const void *table,
                                   uint32_t ts, const int32_t *ids, uint32_t has_ids, uint32_t vocab,
                                   uint32_t pos, float *out, uint32_t os, uint32_t r0, uint32_t r1,
                                   uint32_t dim) {
@@ -928,7 +928,7 @@ static inline void call_embedding(const slang_cpu_vtable *vt, velri_dtype dt, co
 }
 
 static void worker_gather_slice(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_op *op = c->op;
 
     switch (op->kind) {
@@ -990,7 +990,7 @@ static void worker_gather_slice(const cpu_dispatch_ctx *c, size_t wid, size_t nw
 }
 
 static void worker_fused_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
-    const slang_cpu_vtable *vt = c->vt;
+    const cpu_kernel_vtable *vt = c->vt;
     const velri_resolved_region *reg = c->region;
     switch (reg->kind) {
     case VELRI_REGION_ADD_RMSNORM: {

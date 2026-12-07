@@ -1,36 +1,42 @@
 #include "backend.h"
 
 /*
- * CPU Backend Slang AOT Kernel Table, ISA Selection, and Operation Querying.
+ * CPU Backend Multi-ISA C23 Kernel Table, ISA Selection, and Operation Querying.
  */
 
-#define DECL_BASE(NAME, SIG) extern void velri_slang_base_##NAME SIG;
-SLANG_CPU_KERNELS(DECL_BASE)
+#define DECL_BASE(NAME, SIG) extern void velri_cpu_base_##NAME SIG;
+VELRI_CPU_KERNELS(DECL_BASE)
 #undef DECL_BASE
 
 #if VELRI_X86_VARIANTS
-#define DECL_AVX2(NAME, SIG) extern void velri_slang_avx2_##NAME SIG;
-#define DECL_AVX512(NAME, SIG) extern void velri_slang_avx512_##NAME SIG;
-SLANG_CPU_KERNELS(DECL_AVX2)
-SLANG_CPU_KERNELS(DECL_AVX512)
+#define DECL_AVX2(NAME, SIG) extern void velri_cpu_avx2_##NAME SIG;
+#define DECL_AVX512(NAME, SIG) extern void velri_cpu_avx512_##NAME SIG;
+VELRI_CPU_KERNELS(DECL_AVX2)
+VELRI_CPU_KERNELS(DECL_AVX512)
 #undef DECL_AVX2
 #undef DECL_AVX512
 #endif
 
-#define INIT_BASE(NAME, SIG) .NAME = velri_slang_base_##NAME,
-static const slang_cpu_vtable g_vt_base = {SLANG_CPU_KERNELS(INIT_BASE)};
+#define INIT_BASE(NAME, SIG) .NAME = velri_cpu_base_##NAME,
+static const cpu_kernel_vtable g_vt_base = {
+    VELRI_CPU_KERNELS(INIT_BASE)
+};
 #undef INIT_BASE
 
 #if VELRI_X86_VARIANTS
-#define INIT_AVX2(NAME, SIG) .NAME = velri_slang_avx2_##NAME,
-#define INIT_AVX512(NAME, SIG) .NAME = velri_slang_avx512_##NAME,
-static const slang_cpu_vtable g_vt_avx2 = {SLANG_CPU_KERNELS(INIT_AVX2)};
-static const slang_cpu_vtable g_vt_avx512 = {SLANG_CPU_KERNELS(INIT_AVX512)};
+#define INIT_AVX2(NAME, SIG) .NAME = velri_cpu_avx2_##NAME,
+#define INIT_AVX512(NAME, SIG) .NAME = velri_cpu_avx512_##NAME,
+static const cpu_kernel_vtable g_vt_avx2 = {
+    VELRI_CPU_KERNELS(INIT_AVX2)
+};
+static const cpu_kernel_vtable g_vt_avx512 = {
+    VELRI_CPU_KERNELS(INIT_AVX512)
+};
 #undef INIT_AVX2
 #undef INIT_AVX512
 #endif
 
-const slang_cpu_vtable *velri_cpu_resolve_slang_vt(cpu_isa_variant variant) {
+const cpu_kernel_vtable *velri_cpu_resolve_kernel_vt(cpu_isa_variant variant) {
     if (!velri_cpu_caps_variant_supported(variant)) {
         return nullptr;
     }
@@ -42,7 +48,7 @@ const slang_cpu_vtable *velri_cpu_resolve_slang_vt(cpu_isa_variant variant) {
     return (r == CPU_ISA_BASE) ? &g_vt_base : nullptr;
 }
 
-bool velri_cpu_is_base_vt(const slang_cpu_vtable *vt) {
+bool velri_cpu_is_base_vt(const cpu_kernel_vtable *vt) {
     return vt == &g_vt_base;
 }
 

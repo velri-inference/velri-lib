@@ -1,6 +1,7 @@
 #ifndef VELRI_PLATFORM_POOL_H
 #define VELRI_PLATFORM_POOL_H
 
+#include "cpu_constants.h"
 #include "os.h"
 #include "velri_lib/types.h"
 
@@ -11,10 +12,11 @@
  * for back-to-back ops, and park on a single shared condition variable when idle.
  */
 enum {
-    VELRI_POOL_MAX_WORKERS   = 256,
-    VELRI_POOL_MAX_JOBS      = 16,
-    VELRI_POOL_SCRATCH_BYTES = 256U * 1024U
+    VELRI_POOL_MAX_WORKERS = 256,
+    VELRI_POOL_MAX_JOBS    = 16
 };
+
+#define VELRI_POOL_SCRATCH_BYTES ((size_t)VELRI_CPU_SCRATCH_BYTES)
 
 typedef enum {
     VELRI_POOL_AFFINITY_AUTO     = 0,
