@@ -13,26 +13,34 @@
 #endif
 
 #include "vk_common.glsl"
-#ifdef VK_ENTRY_vk_rms_gated_gemv_f32
+#if defined(VK_ENTRY_vk_rms_gated_gemv_f32) || defined(VK_ENTRY_vk_ln_gemv_f32)
 #include "activations.glsl"
 #endif
 #include "reductions.glsl"
 
+#if defined(VK_ENTRY_vk_ln_gemv_f32)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+const uint kLnTile4 = 512u; /* 8 KiB SMEM = 2048 F32 elements (5 WGs/SM = 40 warps/SM!) */
+shared vec4 s_ln_x[kLnTile4];
+VK_PUSH_CONST(VK_FIELDS_ln_gemv_args, a);
+#else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 const uint kNormTile4 = 1024u; /* 16 KiB SMEM = 4096 F32 elements per tile */
 shared vec4 normalized_input[kNormTile4];
 
-VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
-
 #if defined(VK_ENTRY_vk_rms_qkv_f32)
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
 VK_BDA_RO_STRUCT(PtrQkvSlabRO, 8, VK_FIELDS_qkv_slab_args);
 #elif defined(VK_ENTRY_vk_rms_gated_gemv_f32)
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
 VK_BDA_RO_STRUCT(PtrGatedGemvSlabRO, 8, VK_FIELDS_gated_gemv_slab_args);
 #else
 #error "Unknown decode_fusion.comp entry macro"
 #endif
+#endif
 
+#if !defined(VK_ENTRY_vk_ln_gemv_f32)
 float compute_rms_scale(uint64_t x, uint k4, float eps, uint tid) {
     float partial = 0.0f;
     PtrF32v4RO xp = PtrF32v4RO(x);
@@ -61,6 +69,7 @@ void fill_norm_tile(uint64_t x, uint64_t weight, uint64_t output_ptr,
     }
     wg_barrier();
 }
+#endif
 
 void unpack_w8_typed(uvec4 r, uint w_fmt, out vec4 lo, out vec4 hi) {
     if (w_fmt == 1u) {
@@ -127,12 +136,14 @@ void unpack_w8_typed(uvec4 r, uint w_fmt, out vec4 lo, out vec4 hi) {
         }                                                                                          \
     }
 
+#if defined(VK_ENTRY_vk_rms_qkv_f32) || defined(VK_ENTRY_vk_rms_gated_gemv_f32)
 #define LOAD_GLOBAL(idx) gsrc.v[idx]
 DEFINE_DOT_PAIR_TILE(dot_pair_tile_global, PtrF32v4RO gsrc, LOAD_GLOBAL)
 #undef LOAD_GLOBAL
 #define LOAD_SMEM(idx) normalized_input[idx]
 DEFINE_DOT_PAIR_TILE(dot_pair_tile_smem, uint unused_tag, LOAD_SMEM)
 #undef LOAD_SMEM
+#endif
 #undef DEFINE_DOT_PAIR_TILE
 
 #if defined(VK_ENTRY_vk_rms_qkv_f32)
@@ -239,6 +250,7 @@ void op_write(GatedCtx ctx, uint job, vec2 projected) {
 
 #endif
 
+#if defined(VK_ENTRY_vk_rms_qkv_f32) || defined(VK_ENTRY_vk_rms_gated_gemv_f32)
 void rms_pair_gemv_impl(PAIR_OP_CTX ctx, uint total_jobs,
                         uint64_t x, uint64_t norm_w, uint64_t norm_y,
                         uint k4, uint w_fmt, uint flags, float eps, uint grid_x)
@@ -305,6 +317,27 @@ void rms_pair_gemv_impl(PAIR_OP_CTX ctx, uint total_jobs,
         }
     }
 }
+#endif
+
+#if defined(VK_ENTRY_vk_ln_gemv_f32)
+vec4 ln_load_norm4(uint idx, vec4 vmean, vec4 vinv_std, bool has_ln_w, bool has_ln_b) {
+    vec4 v = (PtrF32v4RO(a.x).v[idx] - vmean) * vinv_std;
+    if (has_ln_w) v *= PtrF32v4RO(a.ln_w).v[idx];
+    if (has_ln_b) v += PtrF32v4RO(a.ln_b).v[idx];
+    return v;
+}
+
+void ln_gemv_write_pair(uint col0, uint col1, bool has1, vec2 sums, bool has_bias, bool apply_gelu) {
+    float y0 = sums.x + (has_bias ? PtrF32RO(a.bias).v[col0] : 0.0f);
+    if (apply_gelu) y0 = act_gelu_tanh(y0);
+    PtrF32(a.y + uint64_t(col0) * 4ul).v[0] = y0;
+    if (has1) {
+        float y1 = sums.y + (has_bias ? PtrF32RO(a.bias).v[col1] : 0.0f);
+        if (apply_gelu) y1 = act_gelu_tanh(y1);
+        PtrF32(a.y + uint64_t(col1) * 4ul).v[0] = y1;
+    }
+}
+#endif
 
 void main() {
 #if defined(VK_ENTRY_vk_rms_qkv_f32)
@@ -321,5 +354,189 @@ void main() {
     GatedCtx ctx = GatedCtx(a);
     rms_pair_gemv_impl(ctx, a.m,
                        a.x, a.norm_weight, a.norm_y, a.k4, a.w_fmt, a.flags, a.eps, push.grid_x);
+#elif defined(VK_ENTRY_vk_ln_gemv_f32)
+    uint tid = gl_LocalInvocationID.x;
+    uint lanes = gl_SubgroupSize;
+    uint lane = gl_SubgroupInvocationID;
+    uint warps_per_wg = kRowWgSize / lanes;
+    uint cols_per_wg = 2u * warps_per_wg;
+    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * cols_per_wg;
+    bool has_bias = (a.flags & 1u) != 0u;
+    bool has_ln_w = (a.flags & 2u) != 0u;
+    bool has_ln_b = (a.flags & 4u) != 0u;
+    bool apply_gelu = (a.flags & 8u) != 0u;
+    float inv_n = 1.0f / float(a.k4 * 4u);
+    uint64_t w_row_bytes = uint64_t(a.w_stride_bytes);
+    PtrF32v4RO xp = PtrF32v4RO(a.x);
+    uint warp_in_wg = tid / lanes;
+
+    if (a.k4 <= kLnTile4) {
+        vec4 reg[2];
+        float psum = 0.0f;
+        float pvar = 0.0f;
+        for (uint s = 0u; s < 2u; ++s) {
+            uint idx = s * kRowWgSize + tid;
+            if (idx < a.k4) {
+                vec4 xv = xp.v[idx];
+                reg[s] = xv;
+                psum += dot(xv, vec4(1.0f));
+            }
+        }
+        float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+        for (uint s = 0u; s < 2u; ++s) {
+            uint idx = s * kRowWgSize + tid;
+            if (idx < a.k4) {
+                vec4 dv = reg[s] - vec4(mean);
+                reg[s] = dv;
+                pvar += dot(dv, dv);
+            }
+        }
+        float inv_std = inversesqrt(wg_reduce_sum_once(pvar, tid, kRowWgSize) * inv_n + a.eps);
+        bool publish = (gl_WorkGroupID.x == 0u) && (a.ln_y != 0ul);
+        for (uint s = 0u; s < 2u; ++s) {
+            uint idx = s * kRowWgSize + tid;
+            if (idx < a.k4) {
+                vec4 outv = reg[s] * inv_std;
+                if (has_ln_w) outv *= PtrF32v4RO(a.ln_w).v[idx];
+                if (has_ln_b) outv += PtrF32v4RO(a.ln_b).v[idx];
+                s_ln_x[idx] = outv;
+                if (publish) PtrF32v4(a.ln_y).v[idx] = outv;
+            }
+        }
+        wg_barrier();
+
+        for (uint col0 = gl_WorkGroupID.x * cols_per_wg + warp_in_wg * 2u;
+             col0 < a.m; col0 += col_stride) {
+            uint col1 = col0 + 1u;
+            bool has1 = col1 < a.m;
+            uint64_t wc0 = a.w + uint64_t(col0) * w_row_bytes;
+            uint64_t wc1 = has1 ? (wc0 + w_row_bytes) : wc0;
+            vec2 sums = vec2(0.0f);
+            if (a.w_fmt == 0u) {
+                PtrF32v4RO f4 = PtrF32v4RO(wc0);
+                PtrF32v4RO s4 = PtrF32v4RO(wc1);
+                uint i = lane;
+                for (; i + lanes < a.k4; i += 2u * lanes) {
+                    vec4 x0 = s_ln_x[i], x1 = s_ln_x[i + lanes];
+                    vec4 fa0 = f4.v[i], fa1 = f4.v[i + lanes];
+                    vec4 sa0 = s4.v[i], sa1 = s4.v[i + lanes];
+                    sums.x += dot(x0, fa0) + dot(x1, fa1);
+                    sums.y += dot(x0, sa0) + dot(x1, sa1);
+                }
+                for (; i < a.k4; i += lanes) {
+                    vec4 x0 = s_ln_x[i];
+                    sums.x += dot(x0, f4.v[i]);
+                    sums.y += dot(x0, s4.v[i]);
+                }
+            } else {
+                uint k8 = a.k4 >> 1u;
+                PtrU32v4RO f8 = PtrU32v4RO(wc0);
+                PtrU32v4RO s8 = PtrU32v4RO(wc1);
+                uint i = lane;
+                for (; i + lanes < k8; i += 2u * lanes) {
+                    uint i1 = i + lanes;
+                    vec4 x0lo = s_ln_x[i << 1u], x0hi = s_ln_x[(i << 1u) + 1u];
+                    vec4 x1lo = s_ln_x[i1 << 1u], x1hi = s_ln_x[(i1 << 1u) + 1u];
+                    uvec4 f0r = f8.v[i], f1r = f8.v[i1];
+                    uvec4 s0r = s8.v[i], s1r = s8.v[i1];
+                    vec4 f0lo, f0hi, f1lo, f1hi, s0lo, s0hi, s1lo, s1hi;
+                    unpack_w8_typed(f0r, a.w_fmt, f0lo, f0hi);
+                    unpack_w8_typed(f1r, a.w_fmt, f1lo, f1hi);
+                    unpack_w8_typed(s0r, a.w_fmt, s0lo, s0hi);
+                    unpack_w8_typed(s1r, a.w_fmt, s1lo, s1hi);
+                    sums.x += dot(x0lo, f0lo) + dot(x0hi, f0hi) + dot(x1lo, f1lo) + dot(x1hi, f1hi);
+                    sums.y += dot(x0lo, s0lo) + dot(x0hi, s0hi) + dot(x1lo, s1lo) + dot(x1hi, s1hi);
+                }
+                for (; i < k8; i += lanes) {
+                    vec4 xlo = s_ln_x[i << 1u], xhi = s_ln_x[(i << 1u) + 1u];
+                    vec4 flo, fhi, slo, shi;
+                    unpack_w8_typed(f8.v[i], a.w_fmt, flo, fhi);
+                    unpack_w8_typed(s8.v[i], a.w_fmt, slo, shi);
+                    sums.x += dot(xlo, flo) + dot(xhi, fhi);
+                    sums.y += dot(xlo, slo) + dot(xhi, shi);
+                }
+            }
+            sums = subgroupAdd(sums);
+            if (lane == 0u) ln_gemv_write_pair(col0, col1, has1, sums, has_bias, apply_gelu);
+        }
+        return;
+    }
+
+    float psum = 0.0f;
+    for (uint idx = tid; idx < a.k4; idx += kRowWgSize) {
+        psum += dot(xp.v[idx], vec4(1.0f));
+    }
+    float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
+    vec4 vmean = vec4(mean);
+    float pvar = 0.0f;
+    for (uint idx = tid; idx < a.k4; idx += kRowWgSize) {
+        vec4 dv = xp.v[idx] - vmean;
+        pvar += dot(dv, dv);
+    }
+    float inv_std = inversesqrt(wg_reduce_sum_once(pvar, tid, kRowWgSize) * inv_n + a.eps);
+    vec4 vinv_std = vec4(inv_std);
+    if (gl_WorkGroupID.x == 0u && a.ln_y != 0ul) {
+        for (uint idx = tid; idx < a.k4; idx += kRowWgSize) {
+            PtrF32v4(a.ln_y).v[idx] = ln_load_norm4(idx, vmean, vinv_std, has_ln_w, has_ln_b);
+        }
+    }
+    for (uint col0 = gl_WorkGroupID.x * cols_per_wg + warp_in_wg * 2u;
+         col0 < a.m; col0 += col_stride) {
+        uint col1 = col0 + 1u;
+        bool has1 = col1 < a.m;
+        uint64_t wc0 = a.w + uint64_t(col0) * w_row_bytes;
+        uint64_t wc1 = has1 ? (wc0 + w_row_bytes) : wc0;
+        vec2 sums = vec2(0.0f);
+        if (a.w_fmt == 0u) {
+            PtrF32v4RO f4 = PtrF32v4RO(wc0);
+            PtrF32v4RO s4 = PtrF32v4RO(wc1);
+            uint i = lane;
+            for (; i + lanes < a.k4; i += 2u * lanes) {
+                vec4 x0 = ln_load_norm4(i, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 x1 = ln_load_norm4(i + lanes, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 fa0 = f4.v[i], fa1 = f4.v[i + lanes];
+                vec4 sa0 = s4.v[i], sa1 = s4.v[i + lanes];
+                sums.x += dot(x0, fa0) + dot(x1, fa1);
+                sums.y += dot(x0, sa0) + dot(x1, sa1);
+            }
+            for (; i < a.k4; i += lanes) {
+                vec4 x0 = ln_load_norm4(i, vmean, vinv_std, has_ln_w, has_ln_b);
+                sums.x += dot(x0, f4.v[i]);
+                sums.y += dot(x0, s4.v[i]);
+            }
+        } else {
+            uint k8 = a.k4 >> 1u;
+            PtrU32v4RO f8 = PtrU32v4RO(wc0);
+            PtrU32v4RO s8 = PtrU32v4RO(wc1);
+            uint i = lane;
+            for (; i + lanes < k8; i += 2u * lanes) {
+                uint i1 = i + lanes;
+                vec4 x0lo = ln_load_norm4(i << 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 x0hi = ln_load_norm4((i << 1u) + 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 x1lo = ln_load_norm4(i1 << 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 x1hi = ln_load_norm4((i1 << 1u) + 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                uvec4 f0r = f8.v[i], f1r = f8.v[i1];
+                uvec4 s0r = s8.v[i], s1r = s8.v[i1];
+                vec4 f0lo, f0hi, f1lo, f1hi, s0lo, s0hi, s1lo, s1hi;
+                unpack_w8_typed(f0r, a.w_fmt, f0lo, f0hi);
+                unpack_w8_typed(f1r, a.w_fmt, f1lo, f1hi);
+                unpack_w8_typed(s0r, a.w_fmt, s0lo, s0hi);
+                unpack_w8_typed(s1r, a.w_fmt, s1lo, s1hi);
+                sums.x += dot(x0lo, f0lo) + dot(x0hi, f0hi) + dot(x1lo, f1lo) + dot(x1hi, f1hi);
+                sums.y += dot(x0lo, s0lo) + dot(x0hi, s0hi) + dot(x1lo, s1lo) + dot(x1hi, s1hi);
+            }
+            for (; i < k8; i += lanes) {
+                vec4 xlo = ln_load_norm4(i << 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 xhi = ln_load_norm4((i << 1u) + 1u, vmean, vinv_std, has_ln_w, has_ln_b);
+                vec4 flo, fhi, slo, shi;
+                unpack_w8_typed(f8.v[i], a.w_fmt, flo, fhi);
+                unpack_w8_typed(s8.v[i], a.w_fmt, slo, shi);
+                sums.x += dot(xlo, flo) + dot(xhi, fhi);
+                sums.y += dot(xlo, slo) + dot(xhi, shi);
+            }
+        }
+        sums = subgroupAdd(sums);
+        if (lane == 0u) ln_gemv_write_pair(col0, col1, has1, sums, has_bias, apply_gelu);
+    }
 #endif
 }

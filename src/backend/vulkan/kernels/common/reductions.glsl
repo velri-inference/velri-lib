@@ -14,7 +14,7 @@
 const uint kMaxSubgroups = 64u;
 shared float g_reduce_buf[kMaxSubgroups];
 
-float wg_reduce_sum(float val, uint tid, uint wg_size) {
+float wg_reduce_sum_impl(float val, uint tid, uint wg_size, bool reuse_barrier) {
     float wave_val = subgroupAdd(val);
     uint lane_count = gl_SubgroupSize;
     uint lane_id = gl_SubgroupInvocationID;
@@ -33,7 +33,7 @@ float wg_reduce_sum(float val, uint tid, uint wg_size) {
     if (num_waves <= lane_count) {
         float acc = (lane_id < num_waves) ? g_reduce_buf[lane_id] : 0.0f;
         res = subgroupAdd(acc);
-        wg_barrier();
+        if (reuse_barrier) wg_barrier();
         return res;
     }
 
@@ -49,8 +49,16 @@ float wg_reduce_sum(float val, uint tid, uint wg_size) {
     }
     wg_barrier();
     res = g_reduce_buf[0];
-    wg_barrier();
+    if (reuse_barrier) wg_barrier();
     return res;
+}
+
+float wg_reduce_sum(float val, uint tid, uint wg_size) {
+    return wg_reduce_sum_impl(val, tid, wg_size, true);
+}
+
+float wg_reduce_sum_once(float val, uint tid, uint wg_size) {
+    return wg_reduce_sum_impl(val, tid, wg_size, false);
 }
 
 float wg_reduce_max_impl(float val, uint tid, uint wg_size, bool reuse_barrier) {

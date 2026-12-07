@@ -18,6 +18,7 @@
 
 #include "vk_common.glsl"
 #include "epilogue.glsl"
+#include "activations.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -226,12 +227,13 @@ void main() {
     uint row = gl_WorkGroupID.y;
     if (row >= a.rows) return;
 
-    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * (2u * warps_per_wg);
     uint64_t xr = a.x + uint64_t(row) * uint64_t(a.x_stride) * kXElemBytes;
     bool xr_a16 = is_ptr_aligned16(xr);
     uint k_vec = a.k & ~(kVecElems - 1u);
     uint n_vec = k_vec / kVecElems;
+    bool apply_gelu = (a.flags & VELRI_VK_LIN_FLAG_ACT_GELU) != 0u;
 
+    uint col_stride = (a.grid_x > 0u ? a.grid_x : 1u) * (2u * warps_per_wg);
     for (uint col0 = gl_WorkGroupID.x * (2u * warps_per_wg) + warp_in_wg * 2u;
          col0 < a.m; col0 += col_stride) {
         uint col1 = col0 + 1u;
@@ -262,9 +264,11 @@ void main() {
             EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
             uint64_t y_row = uint64_t(row) * uint64_t(a.y_stride);
             y0 = gemv_epilogue(total.x, row, col0, ep);
+            if (apply_gelu) y0 = act_gelu_tanh(y0);
             if (a.y != 0ul) PtrF32(a.y + (y_row + uint64_t(col0)) * 4ul).v[0] = y0;
             if (has1) {
                 y1 = gemv_epilogue(total.y, row, col1, ep);
+                if (apply_gelu) y1 = act_gelu_tanh(y1);
                 if (a.y != 0ul) PtrF32(a.y + (y_row + uint64_t(col1)) * 4ul).v[0] = y1;
             }
         }

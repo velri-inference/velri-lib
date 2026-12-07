@@ -58,14 +58,22 @@ typedef uint16_t vu16_t __attribute__((vector_size(VELRI_VEC_F32 * sizeof(uint16
 typedef int8_t vi8_t __attribute__((vector_size(VELRI_VEC_F32 * sizeof(int8_t))));
 typedef double vf64_t __attribute__((vector_size(VELRI_VEC_F64 * sizeof(double))));
 
-/* Fixed 4-lane vector types for hadamard4 and narrow tails. */
+/* Fixed 4-lane (and 8-lane for AVX2/AVX-512) vector types for hadamard4, pack_b, and narrow tails. */
 typedef float vf32_4 __attribute__((vector_size(16)));
 typedef uint32_t vu32_4 __attribute__((vector_size(16)));
 typedef uint16_t vu16_4 __attribute__((vector_size(8)));
+#if VELRI_VEC_F32 >= 8U
+typedef float vf32_8 __attribute__((vector_size(32)));
+typedef uint32_t vu32_8 __attribute__((vector_size(32)));
+typedef uint16_t vu16_8 __attribute__((vector_size(16)));
+#endif
 
 #if !defined(VELRI_SOFT_F16)
 typedef _Float16 vf16_t __attribute__((vector_size(VELRI_VEC_F32 * sizeof(_Float16))));
 typedef _Float16 vf16_4 __attribute__((vector_size(8)));
+#if VELRI_VEC_F32 >= 8U
+typedef _Float16 vf16_8 __attribute__((vector_size(16)));
+#endif
 #endif
 
 static_assert(sizeof(vf32_t) == VELRI_VEC_F32 * sizeof(float));
@@ -132,6 +140,18 @@ static inline vf32_4 v_load4_f32(const float *p) {
 static inline void v_store4_f32(float *p, vf32_4 v) {
     memcpy(p, &v, sizeof(v));
 }
+
+#if VELRI_VEC_F32 >= 8U
+static inline vf32_8 v_load8_f32(const float *p) {
+    vf32_8 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void v_store8_f32(float *p, vf32_8 v) {
+    memcpy(p, &v, sizeof(v));
+}
+#endif
 
 static inline vf64_t v_load_f64(const double *p) {
     vf64_t v;
@@ -316,6 +336,12 @@ static inline void v_store_f32_f16(uint16_t *p, vf32_t v) {
 static inline vf32_4 v_load4_f16_f32(const uint16_t *p) {
     return (vf32_4){f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3])};
 }
+#if VELRI_VEC_F32 >= 8U
+static inline vf32_8 v_load8_f16_f32(const uint16_t *p) {
+    return (vf32_8){f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3]),
+                    f16_to_f32(p[4]), f16_to_f32(p[5]), f16_to_f32(p[6]), f16_to_f32(p[7])};
+}
+#endif
 #else
 static inline float f16_to_f32(uint16_t h) {
     _Float16 f;
@@ -346,6 +372,14 @@ static inline vf32_4 v_load4_f16_f32(const uint16_t *p) {
     memcpy(&h, p, sizeof(h));
     return __builtin_convertvector(h, vf32_4);
 }
+
+#if VELRI_VEC_F32 >= 8U
+static inline vf32_8 v_load8_f16_f32(const uint16_t *p) {
+    vf16_8 h;
+    memcpy(&h, p, sizeof(h));
+    return __builtin_convertvector(h, vf32_8);
+}
+#endif
 #endif
 
 static inline float bf16_to_f32(uint16_t v) {
@@ -386,6 +420,17 @@ static inline vf32_4 v_load4_bf16_f32(const uint16_t *p) {
     memcpy(&f, &u, sizeof(f));
     return f;
 }
+
+#if VELRI_VEC_F32 >= 8U
+static inline vf32_8 v_load8_bf16_f32(const uint16_t *p) {
+    vu16_8 h;
+    memcpy(&h, p, sizeof(h));
+    vu32_8 u = __builtin_convertvector(h, vu32_8) << 16u;
+    vf32_8 f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+#endif
 
 /* ---- Scalar & Vector Elementary Math + Activations ---- */
 

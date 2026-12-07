@@ -110,6 +110,25 @@ if(VELRI_X86_VARIANTS)
     velri_add_w8a8_variant(avx2 -mavx2)
     velri_add_w8a8_variant(vnni -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mprefer-vector-width=512)
     target_compile_definitions(velri_w8a8_vnni PRIVATE VELRI_W8A8_USE_VNNI=1)
+
+    add_library(velri_bf16_avx512 OBJECT "${_cpu_dir}/bf16_avx512.c")
+    set_target_properties(velri_bf16_avx512 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    velri_strict_target(velri_bf16_avx512)
+    target_include_directories(velri_bf16_avx512 PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${_cpu_dir}"
+        "${_cpu_dir}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/math"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
+    target_compile_definitions(velri_bf16_avx512 PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
+    set(_bf16_flags -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512bf16 -mprefer-vector-width=512)
+    if(VELRI_MSVC_FRONTEND)
+        list(TRANSFORM _bf16_flags PREPEND "/clang:")
+    else()
+        list(APPEND _bf16_flags -ffp-contract=fast -fno-math-errno)
+    endif()
+    target_compile_options(velri_bf16_avx512 PRIVATE ${VELRI_BASE_FLAGS} ${_bf16_flags})
+    list(APPEND VELRI_BACKEND_OBJECT_TARGETS velri_bf16_avx512)
 endif()
 
 function(velri_backend_cpu_register_targets)

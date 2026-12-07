@@ -376,6 +376,23 @@
     VK_F_F32(eps)                                                                                  \
     VK_F_U32(pad)
 
+#define VK_FIELDS_ln_gemv_args                                                                     \
+    VK_F_U64(x)                                                                                    \
+    VK_F_U64(ln_w)                                                                                 \
+    VK_F_U64(ln_b)                                                                                 \
+    VK_F_U64(ln_y)                                                                                 \
+    VK_F_U64(w)                                                                                    \
+    VK_F_U64(bias)                                                                                 \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U32(m)                                                                                    \
+    VK_F_U32(k4)                                                                                   \
+    VK_F_U32(w_stride_bytes)                                                                       \
+    VK_F_U32(w_fmt)                                                                                \
+    VK_F_U32(flags)                                                                                \
+    VK_F_F32(eps)                                                                                  \
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(pad)
+
 #define VK_FIELDS_split_k_reduce_args                                                              \
     VK_F_U64(partials)                                                                             \
     VK_F_U64(bias)                                                                                 \
@@ -1086,6 +1103,24 @@ static_assert(offsetof(vk_gated_gemv_slab_args, flags) == 88);
 static_assert(offsetof(vk_gated_gemv_slab_args, clamp_limit) == 92);
 static_assert(offsetof(vk_gated_gemv_slab_args, eps) == 96);
 static_assert(offsetof(vk_gated_gemv_slab_args, pad) == 100);
+
+VK_ABI_PC_STRUCT(vk_ln_gemv_args, VK_FIELDS_ln_gemv_args);
+static_assert(sizeof(vk_ln_gemv_args) == 88);
+static_assert(offsetof(vk_ln_gemv_args, x) == 0);
+static_assert(offsetof(vk_ln_gemv_args, ln_w) == 8);
+static_assert(offsetof(vk_ln_gemv_args, ln_b) == 16);
+static_assert(offsetof(vk_ln_gemv_args, ln_y) == 24);
+static_assert(offsetof(vk_ln_gemv_args, w) == 32);
+static_assert(offsetof(vk_ln_gemv_args, bias) == 40);
+static_assert(offsetof(vk_ln_gemv_args, y) == 48);
+static_assert(offsetof(vk_ln_gemv_args, m) == 56);
+static_assert(offsetof(vk_ln_gemv_args, k4) == 60);
+static_assert(offsetof(vk_ln_gemv_args, w_stride_bytes) == 64);
+static_assert(offsetof(vk_ln_gemv_args, w_fmt) == 68);
+static_assert(offsetof(vk_ln_gemv_args, flags) == 72);
+static_assert(offsetof(vk_ln_gemv_args, eps) == 76);
+static_assert(offsetof(vk_ln_gemv_args, grid_x) == 80);
+static_assert(offsetof(vk_ln_gemv_args, pad) == 84);
 
 VK_ABI_PC_STRUCT(vk_split_k_reduce_args, VK_FIELDS_split_k_reduce_args);
 static_assert(sizeof(vk_split_k_reduce_args) == 72);

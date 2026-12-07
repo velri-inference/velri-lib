@@ -65,6 +65,7 @@ typedef struct {
     double bw_copy_gbps;
     double fma_f32_gflops;
     double fma_f64_gflops;
+    double bf16_gflops;
     double vnni_i8_gops;
 } cpu_ceilings;
 
@@ -72,28 +73,31 @@ typedef struct {
     const float *src;
     float *dst;
     size_t n;
+    size_t passes;
     volatile double sink[VELRI_POOL_MAX_WORKERS];
 } cpu_bw_ctx;
 
 static void bw_touch_worker(void *v, size_t wid, size_t nw) {
     cpu_bw_ctx *c = (cpu_bw_ctx *)v;
-    size_t i0 = ((c->n / 16U) * wid / nw) * 16U;
-    size_t i1 = ((c->n / 16U) * (wid + 1U) / nw) * 16U;
+    size_t i0 = ((c->n / 128U) * wid / nw) * 128U;
+    size_t i1 = ((c->n / 128U) * (wid + 1U) / nw) * 128U;
     float *p = c->dst;
     for (size_t i = i0; i < i1; ++i) p[i] = 1.0f;
 }
 
 static void bw_read_worker(void *v, size_t wid, size_t nw) {
     cpu_bw_ctx *c = (cpu_bw_ctx *)v;
-    size_t i0 = ((c->n / 64U) * wid / nw) * 64U;
-    size_t i1 = ((c->n / 64U) * (wid + 1U) / nw) * 64U;
+    size_t i0 = ((c->n / 16384U) * wid / nw) * 16384U;
+    size_t i1 = ((c->n / 16384U) * (wid + 1U) / nw) * 16384U;
     const float *p = c->src;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (size_t i = i0; i < i1; i += 16U) {
-        s0 += p[i + 0U] + p[i + 4U] + p[i + 8U] + p[i + 12U];
-        s1 += p[i + 1U] + p[i + 5U] + p[i + 9U] + p[i + 13U];
-        s2 += p[i + 2U] + p[i + 6U] + p[i + 10U] + p[i + 14U];
-        s3 += p[i + 3U] + p[i + 7U] + p[i + 11U] + p[i + 15U];
+    for (size_t pass = 0U; pass < c->passes; ++pass) {
+        for (size_t i = i0; i < i1; i += 16U) {
+            s0 += p[i + 0U] + p[i + 4U] + p[i + 8U] + p[i + 12U];
+            s1 += p[i + 1U] + p[i + 5U] + p[i + 9U] + p[i + 13U];
+            s2 += p[i + 2U] + p[i + 6U] + p[i + 10U] + p[i + 14U];
+            s3 += p[i + 3U] + p[i + 7U] + p[i + 11U] + p[i + 15U];
+        }
     }
     c->sink[wid] = (double)(s0 + s1 + s2 + s3);
 }
@@ -102,19 +106,30 @@ static void bw_read_worker(void *v, size_t wid, size_t nw) {
 __attribute__((target("avx512f"))) static void bw_read_avx512_worker(void *v, size_t wid,
                                                                      size_t nw) {
     cpu_bw_ctx *c = (cpu_bw_ctx *)v;
-    size_t i0 = ((c->n / 64U) * wid / nw) * 64U;
-    size_t i1 = ((c->n / 64U) * (wid + 1U) / nw) * 64U;
+    size_t i0 = ((c->n / 128U) * wid / nw) * 128U;
+    size_t i1 = ((c->n / 128U) * (wid + 1U) / nw) * 128U;
     const float *p = c->src;
-    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
-    __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
-    for (size_t i = i0; i < i1; i += 64U) {
-        s0 = _mm512_add_ps(s0, _mm512_load_ps(p + i + 0U));
-        s1 = _mm512_add_ps(s1, _mm512_load_ps(p + i + 16U));
-        s2 = _mm512_add_ps(s2, _mm512_load_ps(p + i + 32U));
-        s3 = _mm512_add_ps(s3, _mm512_load_ps(p + i + 48U));
+    /* 8 independent non-temporal AVX-512 stream loads (512 B/iter) capture true physical
+     * DRAM read-only bandwidth without L2/L3 cache-allocation pollution. */
+    __m512i z0 = _mm512_setzero_si512(), z1 = _mm512_setzero_si512();
+    __m512i z2 = _mm512_setzero_si512(), z3 = _mm512_setzero_si512();
+    __m512i z4 = _mm512_setzero_si512(), z5 = _mm512_setzero_si512();
+    __m512i z6 = _mm512_setzero_si512(), z7 = _mm512_setzero_si512();
+    for (size_t pass = 0U; pass < c->passes; ++pass) {
+        for (size_t i = i0; i < i1; i += 128U) {
+            z0 = _mm512_add_epi32(z0, _mm512_stream_load_si512((const void *)(p + i + 0U)));
+            z1 = _mm512_add_epi32(z1, _mm512_stream_load_si512((const void *)(p + i + 16U)));
+            z2 = _mm512_add_epi32(z2, _mm512_stream_load_si512((const void *)(p + i + 32U)));
+            z3 = _mm512_add_epi32(z3, _mm512_stream_load_si512((const void *)(p + i + 48U)));
+            z4 = _mm512_add_epi32(z4, _mm512_stream_load_si512((const void *)(p + i + 64U)));
+            z5 = _mm512_add_epi32(z5, _mm512_stream_load_si512((const void *)(p + i + 80U)));
+            z6 = _mm512_add_epi32(z6, _mm512_stream_load_si512((const void *)(p + i + 96U)));
+            z7 = _mm512_add_epi32(z7, _mm512_stream_load_si512((const void *)(p + i + 112U)));
+        }
     }
-    s0 = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
-    c->sink[wid] = (double)_mm512_reduce_add_ps(s0);
+    z0 = _mm512_add_epi32(_mm512_add_epi32(z0, z1), _mm512_add_epi32(z2, z3));
+    z4 = _mm512_add_epi32(_mm512_add_epi32(z4, z5), _mm512_add_epi32(z6, z7));
+    c->sink[wid] = (double)_mm512_reduce_add_epi32(_mm512_add_epi32(z0, z4));
 }
 #endif
 
@@ -137,13 +152,13 @@ __attribute__((target("avx512f,fma"))) static void ceil_fma_f32_worker(void *v, 
     cpu_compute_ctx *c = (cpu_compute_ctx *)v;
     __m512 a = _mm512_set1_ps(1.000001f + (float)wid * 1e-6f);
     __m512 b = _mm512_set1_ps(0.999999f);
-    __m512 r[12];
-    for (int j = 0; j < 12; ++j) r[j] = _mm512_set1_ps((float)(j + 1));
+    __m512 r[16];
+    for (int j = 0; j < 16; ++j) r[j] = _mm512_set1_ps((float)(j + 1));
     for (size_t i = 0; i < c->iters; ++i) {
-        for (int j = 0; j < 12; ++j) r[j] = _mm512_fmadd_ps(r[j], b, a);
+        for (int j = 0; j < 16; ++j) r[j] = _mm512_fmadd_ps(r[j], b, a);
     }
     __m512 s = r[0];
-    for (int j = 1; j < 12; ++j) s = _mm512_add_ps(s, r[j]);
+    for (int j = 1; j < 16; ++j) s = _mm512_add_ps(s, r[j]);
     c->sink[wid] = (double)_mm512_reduce_add_ps(s);
 }
 
@@ -153,14 +168,31 @@ __attribute__((target("avx512f,fma"))) static void ceil_fma_f64_worker(void *v, 
     cpu_compute_ctx *c = (cpu_compute_ctx *)v;
     __m512d a = _mm512_set1_pd(1.000001 + (double)wid * 1e-6);
     __m512d b = _mm512_set1_pd(0.999999);
-    __m512d r[12];
-    for (int j = 0; j < 12; ++j) r[j] = _mm512_set1_pd((double)(j + 1));
+    __m512d r[16];
+    for (int j = 0; j < 16; ++j) r[j] = _mm512_set1_pd((double)(j + 1));
     for (size_t i = 0; i < c->iters; ++i) {
-        for (int j = 0; j < 12; ++j) r[j] = _mm512_fmadd_pd(r[j], b, a);
+        for (int j = 0; j < 16; ++j) r[j] = _mm512_fmadd_pd(r[j], b, a);
     }
     __m512d s = r[0];
-    for (int j = 1; j < 12; ++j) s = _mm512_add_pd(s, r[j]);
+    for (int j = 1; j < 16; ++j) s = _mm512_add_pd(s, r[j]);
     c->sink[wid] = _mm512_reduce_add_pd(s);
+}
+
+__attribute__((target("avx512f,avx512bf16"))) static void ceil_bf16_worker(void *v, size_t wid,
+                                                                           size_t nw) {
+    (void)nw;
+    cpu_compute_ctx *c = (cpu_compute_ctx *)v;
+    uint32_t pair = ((uint32_t)0xbf80U << 16U) | (uint32_t)(0x3f80U + (wid & 7U));
+    __m512bh a = (__m512bh)_mm512_set1_epi32((int32_t)pair);
+    __m512bh b = (__m512bh)_mm512_set1_epi16(0x3f80);
+    __m512 r[16];
+    for (int j = 0; j < 16; ++j) r[j] = _mm512_set1_ps((float)(j + 1));
+    for (size_t i = 0; i < c->iters; ++i) {
+        for (int j = 0; j < 16; ++j) r[j] = _mm512_dpbf16_ps(r[j], a, b);
+    }
+    __m512 s = r[0];
+    for (int j = 1; j < 16; ++j) s = _mm512_add_ps(s, r[j]);
+    c->sink[wid] = (double)_mm512_reduce_add_ps(s);
 }
 
 __attribute__((target("avx512f,avx512vnni"))) static void ceil_vnni_i8_worker(void *v, size_t wid,
@@ -169,13 +201,13 @@ __attribute__((target("avx512f,avx512vnni"))) static void ceil_vnni_i8_worker(vo
     cpu_compute_ctx *c = (cpu_compute_ctx *)v;
     __m512i a = _mm512_set1_epi8((char)(1 + (wid & 7U)));
     __m512i b = _mm512_set1_epi8((char)129);
-    __m512i r[12];
-    for (int j = 0; j < 12; ++j) r[j] = _mm512_set1_epi32(j + 1);
+    __m512i r[16];
+    for (int j = 0; j < 16; ++j) r[j] = _mm512_set1_epi32(j + 1);
     for (size_t i = 0; i < c->iters; ++i) {
-        for (int j = 0; j < 12; ++j) r[j] = _mm512_dpbusd_epi32(r[j], b, a);
+        for (int j = 0; j < 16; ++j) r[j] = _mm512_dpbusd_epi32(r[j], b, a);
     }
     __m512i s = r[0];
-    for (int j = 1; j < 12; ++j) s = _mm512_add_epi32(s, r[j]);
+    for (int j = 1; j < 16; ++j) s = _mm512_add_epi32(s, r[j]);
     c->sink[wid] = (double)_mm512_reduce_add_epi32(s);
 }
 
@@ -184,13 +216,17 @@ __attribute__((target("avx512f,avx512vnni"))) static void ceil_vnni_i8_worker(vo
 static cpu_ceilings measure_cpu_ceilings(size_t nw) {
     cpu_ceilings out = {0};
     velri_pool *pool = nullptr;
-    check_ok(velri_pool_create(nw, &pool), "ceil pool");
+    check_ok(velri_pool_create_ex(nw, VELRI_POOL_AFFINITY_AUTO, &pool), "ceil pool");
+    const bool pinned = velri_pool_is_pinned(pool);
+
+    velri_os_affinity_guard guard = {0};
+    velri_pool_batch_begin(pool, &guard);
 
     size_t n_rd = (512U * 1024U * 1024U) / sizeof(float);
     float *buf_a = (float *)xalloc_raw(n_rd * sizeof(float));
     float *buf_b = (float *)xalloc_raw((n_rd / 2U) * sizeof(float));
 
-    cpu_bw_ctx tctx = {.dst = buf_a, .n = n_rd};
+    cpu_bw_ctx tctx = {.dst = buf_a, .n = n_rd, .passes = 1U};
     velri_pool_parallel(pool, nw, bw_touch_worker, &tctx);
     tctx.dst = buf_b;
     tctx.n = n_rd / 2U;
@@ -200,9 +236,9 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
 #if VELRI_X86_VARIANTS && !defined(_MSC_VER)
     if (velri_cpu_caps_info()->has_avx512f) rd_fn = bw_read_avx512_worker;
 #endif
-    cpu_bw_ctx bctx = {.src = buf_a, .dst = buf_b, .n = n_rd};
-    velri_pool_parallel(pool, nw, rd_fn, &bctx);
-    for (int s = 0; s < 5; ++s) {
+    cpu_bw_ctx bctx = {.src = buf_a, .dst = buf_b, .n = n_rd, .passes = 1U};
+    for (int w = 0; w < 3; ++w) velri_pool_parallel(pool, nw, rd_fn, &bctx);
+    for (int s = 0; s < 10; ++s) {
         double t0 = now_sec();
         velri_pool_parallel(pool, nw, rd_fn, &bctx);
         double gb = ((double)n_rd * sizeof(float)) / (now_sec() - t0) / 1e9;
@@ -210,6 +246,7 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
     }
 
     bctx.n = n_rd / 2U;
+    bctx.passes = 1U;
     velri_pool_parallel(pool, nw, bw_copy_worker, &bctx);
     for (int s = 0; s < 5; ++s) {
         double t0 = now_sec();
@@ -223,36 +260,47 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
 #if VELRI_X86_VARIANTS && !defined(_MSC_VER)
     const cpu_isa_info *ci = velri_cpu_caps_info();
     if (ci->has_avx512f && ci->has_fma) {
-        cpu_compute_ctx fctx = {.iters = 3000000U};
-        for (int w = 0; w < 4; ++w) velri_pool_parallel(pool, nw, ceil_fma_f32_worker, &fctx);
+        cpu_compute_ctx fctx = {.iters = 20000000U};
+        for (int w = 0; w < 3; ++w) velri_pool_parallel(pool, nw, ceil_fma_f32_worker, &fctx);
         for (int s = 0; s < 5; ++s) {
             double t0 = now_sec();
             velri_pool_parallel(pool, nw, ceil_fma_f32_worker, &fctx);
-            double gf = (double)nw * (double)fctx.iters * 12.0 * 32.0 / (now_sec() - t0) / 1e9;
+            double gf = (double)nw * (double)fctx.iters * 16.0 * 32.0 / (now_sec() - t0) / 1e9;
             if (gf > out.fma_f32_gflops) out.fma_f32_gflops = gf;
         }
-        velri_pool_parallel(pool, nw, ceil_fma_f64_worker, &fctx);
+        for (int w = 0; w < 2; ++w) velri_pool_parallel(pool, nw, ceil_fma_f64_worker, &fctx);
         for (int s = 0; s < 5; ++s) {
             double t0 = now_sec();
             velri_pool_parallel(pool, nw, ceil_fma_f64_worker, &fctx);
-            double gf = (double)nw * (double)fctx.iters * 12.0 * 16.0 / (now_sec() - t0) / 1e9;
+            double gf = (double)nw * (double)fctx.iters * 16.0 * 16.0 / (now_sec() - t0) / 1e9;
             if (gf > out.fma_f64_gflops) out.fma_f64_gflops = gf;
         }
     }
+    if (ci->has_avx512f && ci->has_avx512_bf16) {
+        cpu_compute_ctx bfctx = {.iters = 20000000U};
+        for (int w = 0; w < 2; ++w) velri_pool_parallel(pool, nw, ceil_bf16_worker, &bfctx);
+        for (int s = 0; s < 5; ++s) {
+            double t0 = now_sec();
+            velri_pool_parallel(pool, nw, ceil_bf16_worker, &bfctx);
+            double gf = (double)nw * (double)bfctx.iters * 16.0 * 64.0 / (now_sec() - t0) / 1e9;
+            if (gf > out.bf16_gflops) out.bf16_gflops = gf;
+        }
+    }
     if (ci->has_avx512f && ci->has_avx512_vnni) {
-        cpu_compute_ctx vctx = {.iters = 3000000U};
+        cpu_compute_ctx vctx = {.iters = 20000000U};
         for (int w = 0; w < 2; ++w) velri_pool_parallel(pool, nw, ceil_vnni_i8_worker, &vctx);
         for (int s = 0; s < 5; ++s) {
             double t0 = now_sec();
             velri_pool_parallel(pool, nw, ceil_vnni_i8_worker, &vctx);
-            double gops = (double)nw * (double)vctx.iters * 12.0 * 128.0 / (now_sec() - t0) / 1e9;
+            double gops = (double)nw * (double)vctx.iters * 16.0 * 128.0 / (now_sec() - t0) / 1e9;
             if (gops > out.vnni_i8_gops) out.vnni_i8_gops = gops;
         }
     }
 #endif
+    velri_pool_batch_end(&guard);
     velri_pool_destroy(pool);
 
-    printf("\n=== Measured CPU Physical Ceilings (workers=%zu) ===\n", nw);
+    printf("\n=== Measured CPU Physical Ceilings (workers=%zu, pinned=%d) ===\n", nw, (int)pinned);
     printf("  DRAM Read-Only BW (512 MiB)  : %7.1f GB/s\n", out.bw_read_gbps);
     printf("  DRAM Copy BW (256->256 MiB)  : %7.1f GB/s\n", out.bw_copy_gbps);
     if (out.fma_f32_gflops > 0.0) {
@@ -260,6 +308,10 @@ static cpu_ceilings measure_cpu_ceilings(size_t nw) {
                out.fma_f32_gflops * 1e-3, out.fma_f32_gflops);
         printf("  AVX-512 FP64 FMA Peak        : %7.3f TFLOPS (%.1f GFLOPS)\n",
                out.fma_f64_gflops * 1e-3, out.fma_f64_gflops);
+    }
+    if (out.bf16_gflops > 0.0) {
+        printf("  AVX-512 BF16 VNNI Peak       : %7.3f TFLOPS (%.1f GFLOPS)\n",
+               out.bf16_gflops * 1e-3, out.bf16_gflops);
     }
     if (out.vnni_i8_gops > 0.0) {
         printf("  AVX-512 INT8 VNNI Peak       : %7.3f TOPS   (%.1f GOPS)\n",
@@ -444,6 +496,14 @@ int main(int argc, char **argv) {
     if (nw == 0U) nw = (size_t)(ci->hardware_threads > 16 ? ci->hardware_threads / 2 : ci->hardware_threads);
     if (nw == 0U) nw = 1U;
 
+    /* Measure physical ceilings BEFORE creating `ctx` so `velri_os_pin_acquire` owns all physical cores. */
+    cpu_ceilings ceil = {0};
+    if (!decode) {
+        printf("Velri-lib C23 CPU Benchmark (hw_threads=%d, workers=%zu, AVX2=%d, AVX-512=%d)\n",
+               ci->hardware_threads, nw, (int)ci->has_avx2, (int)ci->has_avx512f);
+        ceil = measure_cpu_ceilings(nw);
+    }
+
     char threads_buf[32];
     snprintf(threads_buf, sizeof(threads_buf), "%zu", nw);
     const char *backends[1] = {"cpu"};
@@ -493,11 +553,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("Velri-lib C23 CPU Benchmark (hw_threads=%d, workers=%zu, AVX2=%d, AVX-512=%d)\n",
-           ci->hardware_threads, nw, (int)ci->has_avx2, (int)ci->has_avx512f);
-
-    cpu_ceilings ceil = measure_cpu_ceilings(nw);
-
     printf("\n=== Cold-DRAM GEMV (rows=1, M=4096, K=4096, >=512 MiB weight ring) ===\n");
     printf("%-11s | %11s | %7s | %13s\n", "Mode", "Bandwidth", "%DRAM", "Compute");
     printf("------------+-------------+---------+--------------\n");
@@ -517,12 +572,14 @@ int main(int argc, char **argv) {
                int8 ? "TOPS  " : "TFLOPS");
     }
 
-    const size_t gemm_shapes[3][3] = {
+    const size_t gemm_shapes[5][3] = {
         {128U, 2048U, 2048U},
+        {128U, 4096U, 4096U},
         {256U, 4096U, 4096U},
+        {512U, 4096U, 4096U},
         {1024U, 4096U, 4096U},
     };
-    for (size_t si = 0; si < 3U; ++si) {
+    for (size_t si = 0; si < sizeof(gemm_shapes) / sizeof(gemm_shapes[0]); ++si) {
         size_t mr = gemm_shapes[si][0], mm = gemm_shapes[si][1], mk = gemm_shapes[si][2];
         printf("\n=== GEMM (rows=%zu, M=%zu, K=%zu) ===\n", mr, mm, mk);
         printf("%-11s | %14s | %7s | %s\n", "Mode", "Throughput", "%Peak", "Reference");
@@ -543,8 +600,11 @@ int main(int argc, char **argv) {
                 continue;
             }
             bool fp64 = d.y_dtype == VELRI_DTYPE_F64;
-            const char *ref = fp64 ? "FP64 FMA" : "FP32 FMA";
-            double ref_peak = fp64 ? ceil.fma_f64_gflops : ceil.fma_f32_gflops;
+            bool bf16_dp =
+                d.x_dtype == VELRI_DTYPE_BF16 && d.w_dtype == VELRI_DTYPE_BF16 && ceil.bf16_gflops > 0.0;
+            const char *ref = fp64 ? "FP64 FMA" : (bf16_dp ? "BF16 VNNI" : "FP32 FMA");
+            double ref_peak = fp64 ? ceil.fma_f64_gflops
+                                   : (bf16_dp ? ceil.bf16_gflops : ceil.fma_f32_gflops);
             printf("%-11s | %7.3f TFLOPS | ", modes[i].name, rate_t);
             if (ref_peak > 0.0) {
                 printf("%6.1f%% | %s\n", 100.0 * (rate_t * 1e3) / ref_peak, ref);

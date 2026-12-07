@@ -37,6 +37,7 @@ typedef struct {
     void *ctx;
     void *caller_scratch;
     alignas(64) _Atomic int readers;
+    alignas(64) _Atomic uint64_t remaining_mask;
     alignas(64) _Atomic size_t next_task;
     alignas(64) _Atomic size_t done_tasks;
 } velri_pool_job;
@@ -65,10 +66,65 @@ struct velri_pool {
     alignas(64) velri_pool_job jobs[VELRI_POOL_MAX_JOBS];
 };
 
+static inline uint32_t pool_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#else
+    uint32_t n = 0U;
+    while ((x & 1ULL) == 0ULL) {
+        x >>= 1U;
+        ++n;
+    }
+    return n;
+#endif
+}
+
 static bool claim_and_run_tasks(velri_pool *pool, uint32_t job_idx, velri_pool_job *job, size_t nt,
-                                velri_parallel_fn fn, void *ctx) {
+                                size_t pref_wid, velri_parallel_fn fn, void *ctx) {
     const uint64_t job_bit = UINT64_C(1) << job_idx;
     bool ran_any = false;
+    if (nt <= 64U) {
+        /* Claim this worker's home task first to preserve per-CCD L3 cache affinity across calls,
+         * then steal any remaining tasks (preferring same-CCD neighbors) for full work-stealing. */
+        if (pref_wid < nt) {
+            const uint64_t my_bit = UINT64_C(1) << pref_wid;
+            if ((atomic_load_explicit(&job->remaining_mask, memory_order_relaxed) & my_bit) != 0U) {
+                uint64_t prev = atomic_fetch_and_explicit(&job->remaining_mask, ~my_bit,
+                                                          memory_order_relaxed);
+                if ((prev & my_bit) != 0U) {
+                    if ((prev & ~my_bit) == 0U) {
+                        atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit,
+                                                  memory_order_release);
+                    }
+                    fn(ctx, pref_wid, nt);
+                    atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+                    ran_any = true;
+                    if ((prev & ~my_bit) == 0U) {
+                        return true;
+                    }
+                }
+            }
+        }
+        const uint32_t shift = (uint32_t)(pref_wid & 63U);
+        for (;;) {
+            uint64_t rem = atomic_load_explicit(&job->remaining_mask, memory_order_relaxed);
+            if (rem == 0U) break;
+            uint64_t hi = rem >> shift;
+            uint32_t bit = hi ? (shift + pool_ctz64(hi)) : pool_ctz64(rem);
+            uint64_t mask = UINT64_C(1) << bit;
+            uint64_t prev =
+                atomic_fetch_and_explicit(&job->remaining_mask, ~mask, memory_order_relaxed);
+            if ((prev & mask) == 0U) continue;
+            if ((prev & ~mask) == 0U) {
+                atomic_fetch_and_explicit(&pool->runnable_mask, ~job_bit, memory_order_release);
+            }
+            fn(ctx, (size_t)bit, nt);
+            atomic_fetch_add_explicit(&job->done_tasks, 1U, memory_order_release);
+            ran_any = true;
+            if ((prev & ~mask) == 0U) break;
+        }
+        return ran_any;
+    }
     for (;;) {
         if (atomic_load_explicit(&job->next_task, memory_order_relaxed) >= nt) break;
         size_t t = atomic_fetch_add_explicit(&job->next_task, 1U, memory_order_relaxed);
@@ -84,12 +140,12 @@ static bool claim_and_run_tasks(velri_pool *pool, uint32_t job_idx, velri_pool_j
     return ran_any;
 }
 
-static bool run_job_tasks(velri_pool *pool, uint32_t job_idx) {
+static bool run_job_tasks(velri_pool *pool, uint32_t job_idx, size_t wid) {
     velri_pool_job *job = &pool->jobs[job_idx];
     atomic_fetch_add_explicit(&job->readers, 1, memory_order_seq_cst);
     bool ran_any = false;
     if (atomic_load_explicit(&job->active, memory_order_seq_cst)) {
-        ran_any = claim_and_run_tasks(pool, job_idx, job, job->num_tasks, job->fn, job->ctx);
+        ran_any = claim_and_run_tasks(pool, job_idx, job, job->num_tasks, wid, job->fn, job->ctx);
     }
     atomic_fetch_sub_explicit(&job->readers, 1, memory_order_release);
     return ran_any;
@@ -116,7 +172,7 @@ static bool worker_try_steal(velri_pool *pool, size_t wid, uint32_t *rot) {
     for (uint32_t k = 0U; k < VELRI_POOL_MAX_JOBS; ++k) {
         uint32_t j = (start + k) & (VELRI_POOL_MAX_JOBS - 1U);
         if ((mask & (UINT64_C(1) << j)) != 0U) {
-            if (run_job_tasks(pool, j)) {
+            if (run_job_tasks(pool, j, wid)) {
                 return true;
             }
             mask = atomic_load_explicit(&pool->runnable_mask, memory_order_acquire);
@@ -238,6 +294,7 @@ velri_status velri_pool_create_ex(size_t num_workers, velri_pool_affinity affini
         atomic_flag_clear(&pool->jobs[j].slot_taken);
         atomic_init(&pool->jobs[j].active, false);
         atomic_init(&pool->jobs[j].readers, 0);
+        atomic_init(&pool->jobs[j].remaining_mask, UINT64_C(0));
         atomic_init(&pool->jobs[j].next_task, 0U);
         atomic_init(&pool->jobs[j].done_tasks, 0U);
         pool->jobs[j].caller_scratch = velri_os_aligned_alloc(64U, VELRI_POOL_SCRATCH_BYTES);
@@ -425,6 +482,11 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     job->fn = fn;
     job->ctx = ctx;
     job->num_tasks = num_tasks;
+    if (num_tasks <= 64U) {
+        uint64_t init_mask =
+            (num_tasks == 64U) ? UINT64_MAX : ((UINT64_C(1) << num_tasks) - UINT64_C(1));
+        atomic_store_explicit(&job->remaining_mask, init_mask, memory_order_relaxed);
+    }
     atomic_store_explicit(&job->next_task, 0U, memory_order_relaxed);
     atomic_store_explicit(&job->done_tasks, 0U, memory_order_relaxed);
     atomic_store_explicit(&job->active, true, memory_order_release);
@@ -448,7 +510,7 @@ static void pool_dispatch_tasks(velri_pool *pool, size_t num_tasks, velri_parall
     g_tls_worker_scratch = job->caller_scratch;
 
     const uint64_t job_bit = UINT64_C(1) << job_idx;
-    (void)claim_and_run_tasks(pool, job_idx, job, num_tasks, fn, ctx);
+    (void)claim_and_run_tasks(pool, job_idx, job, num_tasks, 0U, fn, ctx);
 
     while (atomic_load_explicit(&job->done_tasks, memory_order_acquire) < num_tasks) {
         velri_os_cpu_relax();

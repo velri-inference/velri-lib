@@ -21,4 +21,7 @@
 #define VELRI_VK_SDPA_IND_GROUP_WORD    11U
 #define VELRI_VK_SDPA_IND_ENTRY_UINTS   12U
 
+/* Vulkan-internal LinearArgs.flags bits (disjoint from VELRI_MATH_EP_FLAG_*). */
+#define VELRI_VK_LIN_FLAG_ACT_GELU      (1U << 17U)
+
 #endif /* VELRI_VK_CONSTANTS_H */
