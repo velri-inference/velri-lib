@@ -596,8 +596,7 @@ static bool finish_residual_gemv(const velri_backend_device *dev, VkPipeline pip
                                  uint64_t y, uint32_t m, uint32_t k, uint32_t x_stride,
                                  uint32_t w_stride, uint32_t y_stride, uint32_t flags,
                                  uint64_t residual, vk_encoded_dispatch *out) {
-    const uint32_t gx = velri_vk_clamp_gx(
-        dev, velri_div_ceil_u32(m, 2U * (VK_GEMV_WG_SIZE / dev->subgroup_size)));
+    const uint32_t gx = velri_vk_gemv_grid_x(dev, m);
     vk_linear_args args = {
         .x = x, .w = w, .bias = bias, .x_scale = x_scale, .w_scale = w_scale, .y = y,
         .rows = 1U, .m = m, .k = k, .x_stride = x_stride, .w_stride = w_stride,
@@ -918,6 +917,149 @@ static bool try_dense_gemv_add_rms_chain(velri_backend_device *dev, const velri_
     return true;
 }
 
+/* Fuse T=1 LAYERNORM(F32) + LINEAR(dense) [+ opt ACTIVATION(GELU_TANH)] -> PIPE_LN_GEMV_F32. */
+static bool try_fuse_layernorm_linear(velri_backend_device *dev, const velri_submit_item *items,
+                                      uint32_t count, vk_encoded_dispatch *out) {
+    if (count < 2U || !velri_submit_item_header_valid(&items[0]) ||
+        !velri_submit_item_header_valid(&items[1]) || !item_is_op(&items[0], VELRI_OP_LAYERNORM)) {
+        return false;
+    }
+    const velri_resolved_op *ln = items[0].op;
+    uint32_t ln_rows = 0U;
+    uint64_t lx = 0ULL, lw = 0ULL, lb = 0ULL, ly = 0ULL;
+    const bool has_lw = (ln->num_inputs > 1U && ln->input_present[1]);
+    const bool has_lb = (ln->num_inputs > 2U && ln->input_present[2]);
+    const uint32_t dim = (uint32_t)ln->inputs[0].dims[1];
+    if (ln->inputs[0].dtype != VELRI_DTYPE_F32 || ln->outputs[0].dtype != VELRI_DTYPE_F32 ||
+        velri_op_active_rows(ln, items[0].params, &ln_rows) != VELRI_OK || ln_rows != 1U ||
+        dim < 4U || (dim & 3U) != 0U || !item_in_bda(&items[0], 0U, &lx) ||
+        !item_out_bda(&items[0], 0U, &ly) || (has_lw && !item_in_bda(&items[0], 1U, &lw)) ||
+        (has_lb && !item_in_bda(&items[0], 2U, &lb)) ||
+        ((lx | ly | (has_lw ? lw : 0ULL) | (has_lb ? lb : 0ULL)) & 15ULL) != 0ULL) {
+        return false;
+    }
+
+    vk_decode_lin_info li;
+    if (!parse_decode_linear(&items[1], false, true, &li) || li.x != ly || li.k != dim) {
+        return false;
+    }
+    const uint32_t elem_bytes = (li.w_fmt == 0U) ? 4U : 2U;
+    if ((uint64_t)li.w_stride * (uint64_t)elem_bytes > (uint64_t)UINT32_MAX) {
+        return false;
+    }
+
+    bool fuse_gelu = false;
+    uint64_t final_y = li.y;
+    vk_device_span sp_final_y = li.sp_y;
+    uint32_t consumed = 2U;
+    if (count >= 3U && velri_submit_item_header_valid(&items[2]) &&
+        item_is_op(&items[2], VELRI_OP_ACTIVATION)) {
+        const velri_resolved_op *act = items[2].op;
+        uint32_t act_count = 0U;
+        uint64_t act_x = 0ULL, act_y = 0ULL;
+        if (act->raw.attr.activation.kind == VELRI_ACT_GELU_TANH &&
+            act->raw.attr.activation.clamp_limit == 0.0f &&
+            act->inputs[0].dtype == VELRI_DTYPE_F32 && act->outputs[0].dtype == VELRI_DTYPE_F32 &&
+            velri_op_effective_elemwise_count(act, &act->inputs[0], items[2].params, &act_count) ==
+                VELRI_OK &&
+            act_count == li.m && item_in_bda(&items[2], 0U, &act_x) &&
+            item_out_bda(&items[2], 0U, &act_y) && act_x == li.y &&
+            (act_y == li.y || output_is_dead_from(&items[1], 0U, items, count, 3U))) {
+            fuse_gelu = true;
+            final_y = act_y;
+            sp_final_y = output_span(&items[2], 0U);
+            consumed = 3U;
+        }
+    }
+
+    VkPipeline pipe = velri_vk_load_pipe(dev, PIPE_LN_GEMV_F32);
+    if (!pipe) return false;
+
+    const bool ln_y_dead = output_is_dead_from(&items[0], 0U, items, count, consumed);
+    vk_device_span reads[5];
+    size_t nr = 0U;
+    reads[nr++] = input_span(&items[0], 0U);
+    if (has_lw) reads[nr++] = input_span(&items[0], 1U);
+    if (has_lb) reads[nr++] = input_span(&items[0], 2U);
+    reads[nr++] = li.sp_w;
+    if (li.has_bias) reads[nr++] = li.sp_bias;
+
+    vk_device_span writes[2];
+    size_t nw = 0U;
+    writes[nw++] = sp_final_y;
+    if (!ln_y_dead) writes[nw++] = output_span(&items[0], 0U);
+    if (!independent(reads, nr, writes, nw)) return false;
+
+    const uint32_t cols_per_wg = 2U * (VK_ROW_WG_SIZE / dev->subgroup_size);
+    uint32_t raw_gx = velri_div_ceil_u32(li.m, cols_per_wg);
+    if (dim <= 2048U && dev->sm_count > 0U) {
+        const uint32_t cap_gx = dev->sm_count * 5U;
+        if (raw_gx > cap_gx * 2U) {
+            raw_gx = cap_gx;
+        }
+    }
+    const uint32_t gx = velri_vk_clamp_gx(dev, raw_gx);
+    vk_ln_gemv_args args = {
+        .x = lx,
+        .ln_w = has_lw ? lw : 0ULL,
+        .ln_b = has_lb ? lb : 0ULL,
+        .ln_y = ln_y_dead ? 0ULL : ly,
+        .w = li.w,
+        .bias = li.has_bias ? li.bias : 0ULL,
+        .y = final_y,
+        .m = li.m,
+        .k4 = dim >> 2U,
+        .w_stride_bytes = li.w_stride * elem_bytes,
+        .w_fmt = li.w_fmt,
+        .flags = (li.has_bias ? 1U : 0U) | (has_lw ? 2U : 0U) | (has_lb ? 4U : 0U) |
+                 (fuse_gelu ? 8U : 0U),
+        .eps = ln->raw.attr.layernorm.eps,
+        .grid_x = gx,
+        .pad = 0U,
+    };
+    return finish_fused_stage(out, pipe, &args, sizeof(args), gx, 1U, consumed, false);
+}
+
+/* Fuse T=1 LINEAR(dense|W8A8) + ACTIVATION(GELU_TANH, clamp==0) into GEMV epilogue. */
+static bool try_fuse_linear_activation(velri_backend_device *dev, const velri_submit_item *items,
+                                       uint32_t count, vk_encoded_dispatch *out) {
+    vk_decode_lin_info li;
+    if (count < 2U || !velri_submit_item_header_valid(&items[1]) ||
+        !item_is_op(&items[1], VELRI_OP_ACTIVATION) ||
+        (!parse_decode_linear(&items[0], false, false, &li) &&
+         !parse_decode_linear(&items[0], true, false, &li))) {
+        return false;
+    }
+    const velri_resolved_op *act = items[1].op;
+    uint32_t act_count = 0U;
+    uint64_t act_x = 0ULL, act_y = 0ULL;
+    if (act->raw.attr.activation.kind != VELRI_ACT_GELU_TANH ||
+        act->raw.attr.activation.clamp_limit != 0.0f ||
+        act->inputs[0].dtype != VELRI_DTYPE_F32 || act->outputs[0].dtype != VELRI_DTYPE_F32 ||
+        velri_op_effective_elemwise_count(act, &act->inputs[0], items[1].params, &act_count) !=
+            VELRI_OK ||
+        act_count != li.m || !item_in_bda(&items[1], 0U, &act_x) ||
+        !item_out_bda(&items[1], 0U, &act_y) || act_x != li.y) {
+        return false;
+    }
+    if (act_y != li.y && !output_is_dead_from(&items[0], 0U, items, count, 2U)) {
+        return false;
+    }
+    static const int k_dense_pipes[3] = {PIPE_GEMV_F32, PIPE_GEMV_F32X_F16W, PIPE_GEMV_F32X_BF16W};
+    VkPipeline pipe = velri_vk_load_pipe(dev, li.is_w8 ? PIPE_GEMV_W8A8 : k_dense_pipes[li.w_fmt]);
+    vk_device_span reads[5] = {li.sp_x, li.sp_w};
+    size_t nr = 2U;
+    if (li.is_w8) { reads[nr++] = li.sp_xs; reads[nr++] = li.sp_ws; }
+    if (li.has_bias) reads[nr++] = li.sp_bias;
+    const vk_device_span sp_out = output_span(&items[1], 0U);
+    if (!pipe || !independent(reads, nr, &sp_out, 1U)) {
+        return false;
+    }
+    return finish_residual_gemv(dev, pipe, li.x, li.w, li.has_bias ? li.bias : 0ULL, li.x_scale,
+                                li.w_scale, act_y, li.m, li.k, li.x_stride, li.w_stride,
+                                li.y_stride, li.flags | VELRI_VK_LIN_FLAG_ACT_GELU, 0ULL, out);
+}
+
 /* Lowest-priority fallback for unified dims[0] > 1 plans: LINEAR(dense|W8A8) + VEC_AXPBY. */
 static bool try_fuse_linear_residual_fallback(velri_backend_device *dev,
                                               const velri_submit_item *items, uint32_t count,
@@ -971,12 +1113,17 @@ uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_i
         }
         return 0U;
     }
+    if (item_is_op(&items[0], VELRI_OP_LAYERNORM)) {
+        if (try_fuse_layernorm_linear(dev, items, count, out)) return out->consumed;
+        return 0U;
+    }
     if (item_is_op(&items[0], VELRI_OP_LINEAR)) {
         vk_decode_lin_info lin;
         if (count >= 3U && parse_decode_linear(&items[0], false, true, &lin) &&
             try_dense_gemv_add_rms_chain(dev, items, count, &lin, step_params_bda, args_w, out)) {
             return out->consumed;
         }
+        if (try_fuse_linear_activation(dev, items, count, out)) return out->consumed;
         if (try_fuse_linear_residual_fallback(dev, items, count, out)) return out->consumed;
     }
     return 0U;

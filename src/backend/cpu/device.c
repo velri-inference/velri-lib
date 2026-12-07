@@ -246,6 +246,9 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
     if (dev->resolved_variant == CPU_ISA_AVX512 && velri_cpu_caps_info()->has_avx512_vnni) {
         dev->w8a8 = &velri_w8a8_vnni;
     }
+    if (dev->resolved_variant == CPU_ISA_AVX512 && velri_cpu_caps_info()->has_avx512_bf16) {
+        dev->linear_bf16_dp = velri_cpu_avx512bf16_linear_bf16_f32;
+    }
 #endif
 
     velri_status st = VELRI_ERR_NOMEM;
@@ -297,8 +300,7 @@ static velri_status cpu_query_caps(const velri_backend_device *dev, velri_device
     out_caps->preferred_prefill_chunk = dev->preferred_prefill_chunk;
     out_caps->tier = VELRI_BACKEND_TIER_2;
     out_caps->supported_regions_mask =
-        VELRI_REGION_TIER2_MASK |
-        (dev->w8a8 ? velri_region_bit(VELRI_REGION_MULTI_LINEAR) : 0U);
+        VELRI_REGION_TIER2_MASK | velri_region_bit(VELRI_REGION_MULTI_LINEAR);
     return VELRI_OK;
 }
 

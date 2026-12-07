@@ -36,7 +36,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 1
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE float16_t
@@ -60,7 +61,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 1
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE bfloat16_t
@@ -176,7 +178,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 2
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE float16_t
@@ -200,7 +203,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 2
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE bfloat16_t
@@ -270,7 +274,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 2
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE float16_t
@@ -294,7 +299,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 1
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 0
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE float16_t
@@ -318,7 +324,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 2
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 1
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE bfloat16_t
@@ -342,7 +349,8 @@
 #define CM_SHORT_W8A8 0
 #define CM_EP_BATCH 1
 #define CM_SWIZ_ROWS 8u
-#define CM_ALLOW_SPLITK 0
+#define CM_ALLOW_SPLITK 1
+#define CM_DOUBLE_BUF 0
 #define CM_PACK_BF16 1
 #define CM_IS_MULTI 0
 #define CM_MAT_TYPE bfloat16_t
@@ -459,9 +467,14 @@ VK_BDA_RO_STRUCT(PtrW8MultiSlabRO, 8, VK_FIELDS_w8_prefill_multi_slab);
 VK_PUSH_CONST(VK_FIELDS_linear_args, pc_a);
 #endif
 
+#ifndef CM_DOUBLE_BUF
+#define CM_DOUBLE_BUF 0
+#endif
+
 const uint kStrideU4 = uint(CM_STRIDE_U4);
 const uint kDepthU4 = kStrideU4 - 1u;
 const uint kBaseB = uint(CM_WG_M) * kStrideU4;
+const uint kStageU4 = uint(CM_WG_M + CM_WG_N) * kStrideU4;
 const uint kElemsPerU4 = uint(16 / CM_ELEM_BYTES);
 const uint kVecA = uint((CM_WG_M * (CM_STRIDE_U4 - 1)) / CM_NTHREADS);
 const uint kVecB = uint((CM_WG_N * (CM_STRIDE_U4 - 1)) / CM_NTHREADS);
@@ -469,7 +482,11 @@ const uint kRowStep = uint(CM_NTHREADS / (CM_STRIDE_U4 - 1));
 
 /* Unified A+B shared-memory tile (one extra uvec4 per row avoids bank conflicts
  * in subgroup cooperative matrix loads and hosts staged epilogue tiles). */
+#if CM_DOUBLE_BUF
+shared uvec4 s_ab[2u * (CM_WG_M + CM_WG_N) * CM_STRIDE_U4];
+#else
 shared uvec4 s_ab[(CM_WG_M + CM_WG_N) * CM_STRIDE_U4];
+#endif
 
 /* ---- Global Tile Load Helpers ---- */
 
@@ -665,16 +682,16 @@ void write_staged_ep_tile(
 void coopmat_load_ab(
     out coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA[CM_WARP_M],
     out coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB[CM_WARP_N],
-    uint wr, uint wc, uint kk_u4)
+    uint stage_off, uint wr, uint wc, uint kk_u4)
 {
     [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
         coopMatLoad(mA[i], s_ab,
-                    (wr * uint(CM_WARP_M * 16) + i * 16u) * kStrideU4 + kk_u4,
+                    stage_off + (wr * uint(CM_WARP_M * 16) + i * 16u) * kStrideU4 + kk_u4,
                     kStrideU4, gl_CooperativeMatrixLayoutRowMajor);
     }
     [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
         coopMatLoad(mB[j], s_ab,
-                    kBaseB + (wc * uint(CM_WARP_N * 16) + j * 16u) * kStrideU4 + kk_u4,
+                    stage_off + kBaseB + (wc * uint(CM_WARP_N * 16) + j * 16u) * kStrideU4 + kk_u4,
                     kStrideU4, gl_CooperativeMatrixLayoutColumnMajor);
     }
 }
@@ -693,11 +710,11 @@ void coopmat_fma(
 
 void coopmat_mma_step(
     inout coopmat<CM_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[CM_WARP_M][CM_WARP_N],
-    uint wr, uint wc, uint kk_u4)
+    uint stage_off, uint wr, uint wc, uint kk_u4)
 {
     coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA[CM_WARP_M];
     coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB[CM_WARP_N];
-    coopmat_load_ab(mA, mB, wr, wc, kk_u4);
+    coopmat_load_ab(mA, mB, stage_off, wr, wc, kk_u4);
     coopmat_fma(acc, mA, mB);
 }
 
@@ -778,6 +795,9 @@ void coopmat_gemm_smem_tile(LinearArgsLocal a, uvec3 gtid, uvec2 tile, uint spli
             }
             wg_barrier();
 
+#if CM_DOUBLE_BUF
+            uint stage = 0u;
+#endif
             for (uint kt = 0u; kt < n_iters; ++kt) {
                 uvec4 pA[kVecA];
                 uvec4 pB[kVecB];
@@ -797,13 +817,28 @@ void coopmat_gemm_smem_tile(LinearArgsLocal a, uvec3 gtid, uvec2 tile, uint spli
                         pB[v] = load_coop_tile_b(wp[v], k_u4);
                     }
                 }
+#if CM_DOUBLE_BUF
+                uint stage_off = stage * kStageU4;
+                uint next_stage = stage ^ 1u;
+                uint next_off = next_stage * kStageU4;
+#else
+                uint stage_off = 0u;
+#endif
                 [[unroll]] for (uint offset = 0u; offset < kDepthU4 - 2u; offset += 2u) {
-                    coopmat_mma_step(acc, wr, wc, offset);
+                    coopmat_mma_step(acc, stage_off, wr, wc, offset);
                 }
                 coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, 16, CM_K_STEP, gl_MatrixUseA> mA1[CM_WARP_M];
                 coopmat<CM_MAT_TYPE, gl_ScopeSubgroup, CM_K_STEP, 16, gl_MatrixUseB> mB1[CM_WARP_N];
-                coopmat_load_ab(mA1, mB1, wr, wc, kDepthU4 - 2u);
+                coopmat_load_ab(mA1, mB1, stage_off, wr, wc, kDepthU4 - 2u);
                 if (has_next) {
+#if CM_DOUBLE_BUF
+                    [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
+                        s_ab[next_off + s0 + v * (kRowStep * kStrideU4)] = pA[v];
+                    }
+                    [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
+                        s_ab[next_off + kBaseB + s0 + v * (kRowStep * kStrideU4)] = pB[v];
+                    }
+#else
                     wg_barrier();
                     [[unroll]] for (uint v = 0u; v < kVecA; ++v) {
                         s_ab[s0 + v * (kRowStep * kStrideU4)] = pA[v];
@@ -811,10 +846,14 @@ void coopmat_gemm_smem_tile(LinearArgsLocal a, uvec3 gtid, uvec2 tile, uint spli
                     [[unroll]] for (uint v = 0u; v < kVecB; ++v) {
                         s_ab[kBaseB + s0 + v * (kRowStep * kStrideU4)] = pB[v];
                     }
+#endif
                 }
                 coopmat_fma(acc, mA1, mB1);
                 if (has_next) {
                     wg_barrier();
+#if CM_DOUBLE_BUF
+                    stage = next_stage;
+#endif
                 }
             }
         } else {
@@ -832,22 +871,24 @@ void coopmat_gemm_smem_tile(LinearArgsLocal a, uvec3 gtid, uvec2 tile, uint spli
                 }
                 wg_barrier();
                 [[unroll]] for (uint offset = 0u; offset < kDepthU4; offset += 2u) {
-                    coopmat_mma_step(acc, wr, wc, offset);
+                    coopmat_mma_step(acc, 0u, wr, wc, offset);
                 }
                 wg_barrier();
             }
         }
     }
 
-    bool raw_splitk = (CM_ALLOW_SPLITK != 0) && (CM_IS_QUANT != 0) && (sk > 1u);
-    uint64_t y_out = raw_splitk
+    bool is_splitk = (CM_ALLOW_SPLITK != 0) && (sk > 1u);
+    bool raw_splitk = is_splitk;
+    uint64_t y_out = is_splitk
         ? (a.y + uint64_t(split_z) * uint64_t(a.rows) * uint64_t(a.y_stride) * 4ul)
         : a.y;
-    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
+    uint flags_eff = is_splitk ? 0u : a.flags;
+    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, flags_eff);
     bool y_aligned4 = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
 
 #if CM_IS_QUANT == 0
-    if ((a.flags == 0u) && y_aligned4 && (row0 + wg_m_u <= a.rows) && (col0 + wg_n_u <= a.m)) {
+    if ((flags_eff == 0u) && y_aligned4 && (row0 + wg_m_u <= a.rows) && (col0 + wg_n_u <= a.m)) {
         [[unroll]] for (uint i = 0u; i < uint(CM_WARP_M); ++i) {
             [[unroll]] for (uint j = 0u; j < uint(CM_WARP_N); ++j) {
                 uint tr = row0 + wr * uint(CM_WARP_M * 16) + i * 16u;

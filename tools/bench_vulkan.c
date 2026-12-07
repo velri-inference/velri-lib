@@ -58,6 +58,13 @@ typedef struct {
     double cm_i8_tops;
 } vk_ceilings;
 
+static bool has_vk_ext(const VkExtensionProperties *exts, uint32_t count, const char *name) {
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (strcmp(exts[i].extensionName, name) == 0) return true;
+    }
+    return false;
+}
+
 /* Minimal standalone Vulkan timestamp runner for hardware ceiling calibration only. */
 static vk_ceilings measure_vk_ceilings(void) {
     static const char *const k_vk_libs[] = {
@@ -99,10 +106,12 @@ static vk_ceilings measure_vk_ceilings(void) {
 #define LD_I(N) PFN_##N N = nullptr; do { PFN_vkVoidFunction _f = gipa(inst, #N); memcpy(&N, &_f, sizeof(N)); } while (0)
     LD_I(vkDestroyInstance);
     LD_I(vkEnumeratePhysicalDevices);
+    LD_I(vkEnumerateDeviceExtensionProperties);
     LD_I(vkGetPhysicalDeviceProperties2);
     LD_I(vkGetPhysicalDeviceFeatures2);
     LD_I(vkGetPhysicalDeviceMemoryProperties);
     LD_I(vkGetPhysicalDeviceQueueFamilyProperties);
+    LD_I(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR);
     LD_I(vkCreateDevice);
     LD_I(vkGetDeviceProcAddr);
 #undef LD_I
@@ -111,29 +120,74 @@ static vk_ceilings measure_vk_ceilings(void) {
     vkEnumeratePhysicalDevices(inst, &nd, nullptr);
     if (nd == 0U) { vkDestroyInstance(inst, nullptr); velri_os_dlclose(dl); return out; }
     VkPhysicalDevice *pds = (VkPhysicalDevice *)calloc(nd, sizeof(*pds));
-    vkEnumeratePhysicalDevices(inst, &nd, pds);
+    if (!pds) { vkDestroyInstance(inst, nullptr); velri_os_dlclose(dl); return out; }
+    if (vkEnumeratePhysicalDevices(inst, &nd, pds) != VK_SUCCESS) {
+        free(pds);
+        vkDestroyInstance(inst, nullptr);
+        velri_os_dlclose(dl);
+        return out;
+    }
 
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     uint32_t qf = UINT32_MAX;
+    uint32_t sg_size = 0U;
+    uint32_t sel_min_sg = 0U, sel_max_sg = 0U, sel_max_wg_sg = 0U;
+    VkShaderStageFlags sel_req_sg_stages = 0U;
     float ts_period = 0.0f;
     for (uint32_t i = 0U; i < nd; ++i) {
-        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        VkPhysicalDeviceVulkan13Properties p13 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES,
+        };
+        VkPhysicalDeviceSubgroupProperties sgp = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+            .pNext = &p13,
+        };
+        VkPhysicalDeviceProperties2 p2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &sgp,
+        };
         vkGetPhysicalDeviceProperties2(pds[i], &p2);
         if (p2.properties.apiVersion < VK_API_VERSION_1_3) continue;
+        if (p2.properties.limits.maxComputeWorkGroupInvocations < 256U) continue;
+        const VkSubgroupFeatureFlags req_sg =
+            VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        if (sgp.subgroupSize == 0U || !(sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+            (sgp.supportedOperations & req_sg) != req_sg) {
+            continue;
+        }
+        VkPhysicalDeviceVulkan12Features chk12 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        };
+        VkPhysicalDeviceFeatures2 chk2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &chk12,
+        };
+        vkGetPhysicalDeviceFeatures2(pds[i], &chk2);
+        if (!chk2.features.shaderInt64 || !chk12.scalarBlockLayout || !chk12.vulkanMemoryModel ||
+            !chk12.vulkanMemoryModelDeviceScope || !chk12.bufferDeviceAddress) {
+            continue;
+        }
         uint32_t nq = 0U;
         vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &nq, nullptr);
-        VkQueueFamilyProperties *qps = (VkQueueFamilyProperties *)calloc(nq ? nq : 1U, sizeof(*qps));
+        if (nq == 0U) continue;
+        VkQueueFamilyProperties *qps = (VkQueueFamilyProperties *)calloc(nq, sizeof(*qps));
+        if (!qps) continue;
         vkGetPhysicalDeviceQueueFamilyProperties(pds[i], &nq, qps);
         for (uint32_t q = 0U; q < nq; ++q) {
             if ((qps[q].queueFlags & VK_QUEUE_COMPUTE_BIT) && qps[q].timestampValidBits > 0U) {
                 phys = pds[i];
                 qf = q;
+                sg_size = sgp.subgroupSize;
+                sel_min_sg = p13.minSubgroupSize;
+                sel_max_sg = p13.maxSubgroupSize;
+                sel_max_wg_sg = p13.maxComputeWorkgroupSubgroups;
+                sel_req_sg_stages = p13.requiredSubgroupSizeStages;
                 ts_period = p2.properties.limits.timestampPeriod;
                 break;
             }
         }
         free(qps);
-        if (phys && p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) break;
+        if (phys == pds[i] && p2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) break;
     }
     free(pds);
     if (!phys || ts_period <= 0.0f) {
@@ -142,16 +196,165 @@ static vk_ceilings measure_vk_ceilings(void) {
         return out;
     }
 
+    uint32_t nexts = 0U;
+    vkEnumerateDeviceExtensionProperties(phys, nullptr, &nexts, nullptr);
+    VkExtensionProperties *exts =
+        (VkExtensionProperties *)calloc(nexts ? nexts : 1U, sizeof(*exts));
+    if (exts && nexts > 0U) {
+        vkEnumerateDeviceExtensionProperties(phys, nullptr, &nexts, exts);
+    }
+    bool ext_cm = exts && has_vk_ext(exts, nexts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
+    bool ext_bf16 = exts && has_vk_ext(exts, nexts, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR q_bf16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+    };
+#else
+    bool ext_bf16 = false;
+#endif
+    free(exts);
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR q_cm = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+    };
+    VkPhysicalDeviceVulkan13Features q13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    };
+    VkPhysicalDeviceVulkan12Features q12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &q13,
+    };
+    VkPhysicalDeviceVulkan11Features q11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        .pNext = &q12,
+    };
+    void **tail_q = &q13.pNext;
+    if (ext_cm) {
+        *tail_q = &q_cm;
+        tail_q = &q_cm.pNext;
+    }
+#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
+    if (ext_bf16) {
+        *tail_q = &q_bf16;
+    }
+#else
+    (void)ext_bf16;
+    (void)tail_q;
+#endif
+    VkPhysicalDeviceFeatures2 q2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &q11,
+    };
+    vkGetPhysicalDeviceFeatures2(phys, &q2);
+
+    bool has_sg_ctrl = (q13.subgroupSizeControl == VK_TRUE &&
+                        (sel_req_sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0U);
+    bool force_cm_sg32 = (sg_size != 32U && has_sg_ctrl && sel_min_sg <= 32U && sel_max_sg >= 32U &&
+                          (sel_max_wg_sg == 0U || (uint64_t)sel_max_wg_sg * 32ULL >= 256ULL));
+    bool cm_full_sg = (force_cm_sg32 && q13.computeFullSubgroups == VK_TRUE);
+    uint32_t cm_sg_size = force_cm_sg32 ? 32U : sg_size;
+
+    bool has_cm_f16 = false, has_cm_bf16 = false, has_cm_i8 = false;
+    if (ext_cm && q_cm.cooperativeMatrix == VK_TRUE &&
+        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR &&
+        cm_sg_size > 0U && (256U % cm_sg_size) == 0U) {
+        uint32_t ncm = 0U;
+        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &ncm, nullptr);
+        VkCooperativeMatrixPropertiesKHR *cm_props =
+            (VkCooperativeMatrixPropertiesKHR *)calloc(ncm ? ncm : 1U, sizeof(*cm_props));
+        if (cm_props && ncm > 0U) {
+            for (uint32_t i = 0U; i < ncm; ++i) {
+                cm_props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            }
+            vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &ncm, cm_props);
+            for (uint32_t i = 0U; i < ncm; ++i) {
+                const VkCooperativeMatrixPropertiesKHR *p = &cm_props[i];
+                if (p->scope != VK_SCOPE_SUBGROUP_KHR || p->saturatingAccumulation) continue;
+                if (p->MSize == 16U && p->NSize == 16U && p->KSize == 16U &&
+                    p->AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    p->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    q2.features.shaderInt16 && q11.storageBuffer16BitAccess && q12.shaderFloat16) {
+                    has_cm_f16 = true;
+                }
+#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
+                if (p->MSize == 16U && p->NSize == 16U && p->KSize == 16U &&
+                    p->AType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                    p->BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                    p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    ext_bf16 && q_bf16.shaderBFloat16Type == VK_TRUE &&
+                    q_bf16.shaderBFloat16CooperativeMatrix == VK_TRUE) {
+                    has_cm_bf16 = true;
+                }
+#endif
+                if (p->MSize == 16U && p->NSize == 16U && p->KSize == 32U &&
+                    p->AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    p->BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    p->CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                    q12.shaderInt8 && q12.storageBuffer8BitAccess) {
+                    has_cm_i8 = true;
+                }
+            }
+        }
+        free(cm_props);
+    }
+
+    const char *en_exts[4];
+    uint32_t n_en_exts = 0U;
+    bool enable_cm = has_cm_f16 || has_cm_bf16 || has_cm_i8;
+    if (enable_cm) en_exts[n_en_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+#ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
+    if (has_cm_bf16) en_exts[n_en_exts++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR en_bf16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+        .shaderBFloat16Type = has_cm_bf16 ? VK_TRUE : VK_FALSE,
+        .shaderBFloat16CooperativeMatrix = has_cm_bf16 ? VK_TRUE : VK_FALSE,
+    };
+    void *bf16_next = has_cm_bf16 ? (void *)&en_bf16 : nullptr;
+#else
+    void *bf16_next = nullptr;
+#endif
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+        .pNext = bf16_next,
+        .cooperativeMatrix = enable_cm ? VK_TRUE : VK_FALSE,
+    };
+
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+    VkPhysicalDeviceVulkan13Features en13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = enable_cm ? (void *)&en_cm : bf16_next,
+        .subgroupSizeControl = has_sg_ctrl ? VK_TRUE : VK_FALSE,
+        .computeFullSubgroups = cm_full_sg ? VK_TRUE : VK_FALSE,
+    };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &en13,
+        .storageBuffer8BitAccess = q12.storageBuffer8BitAccess,
+        .shaderFloat16 = q12.shaderFloat16,
+        .shaderInt8 = q12.shaderInt8,
         .scalarBlockLayout = VK_TRUE,
         .vulkanMemoryModel = VK_TRUE,
         .vulkanMemoryModelDeviceScope = VK_TRUE,
         .bufferDeviceAddress = VK_TRUE,
     };
-    VkPhysicalDeviceFeatures2 en2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &en12};
+    VkPhysicalDeviceVulkan11Features en11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        .pNext = &en12,
+        .storageBuffer16BitAccess = q11.storageBuffer16BitAccess,
+    };
+    VkPhysicalDeviceFeatures2 en2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &en11,
+        .features = {
+            .shaderInt16 = q2.features.shaderInt16,
+            .shaderInt64 = q2.features.shaderInt64,
+        },
+    };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qf,
@@ -160,6 +363,7 @@ static vk_ceilings measure_vk_ceilings(void) {
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &en2,
         .queueCreateInfoCount = 1U, .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = n_en_exts, .ppEnabledExtensionNames = en_exts,
     };
     VkDevice dev = VK_NULL_HANDLE;
     if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) {
@@ -190,23 +394,31 @@ static vk_ceilings measure_vk_ceilings(void) {
     VkQueryPool qp = VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qf};
-    vkCreateCommandPool(dev, &cpci, nullptr, &cp);
-    VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1U};
-    vkAllocateCommandBuffers(dev, &cbai, &cb);
-    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkCreateFence(dev, &fci, nullptr, &fence);
-    VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2U};
-    vkCreateQueryPool(dev, &qpci, nullptr, &qp);
-    VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 128U};
-    VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1U, .pPushConstantRanges = &pcr};
-    vkCreatePipelineLayout(dev, &plci, nullptr, &pl);
+    bool setup_ok = (vkCreateCommandPool(dev, &cpci, nullptr, &cp) == VK_SUCCESS);
+    if (setup_ok) {
+        VkCommandBufferAllocateInfo cbai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1U};
+        setup_ok = (vkAllocateCommandBuffers(dev, &cbai, &cb) == VK_SUCCESS);
+    }
+    if (setup_ok) {
+        VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        setup_ok = (vkCreateFence(dev, &fci, nullptr, &fence) == VK_SUCCESS);
+    }
+    if (setup_ok) {
+        VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2U};
+        setup_ok = (vkCreateQueryPool(dev, &qpci, nullptr, &qp) == VK_SUCCESS);
+    }
+    if (setup_ok) {
+        VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 128U};
+        VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1U, .pPushConstantRanges = &pcr};
+        setup_ok = (vkCreatePipelineLayout(dev, &plci, nullptr, &pl) == VK_SUCCESS);
+    }
 
-    /* Measure Read-Only BW (256 MiB) + Copy BW (256 MiB) + F32 FMA Peak */
+    /* Measure Copy BW + Read-Only BW (256 MiB) + F32 FMA + CoopMat F16 / BF16 / INT8 Peaks */
     size_t bw_bytes = 256U * 1024U * 1024U;
     VkBuffer bufs[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory mems[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceAddress bdas[2] = {0, 0};
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; setup_ok && i < 2; ++i) {
         VkBufferCreateInfo bci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bw_bytes,
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -229,20 +441,53 @@ static vk_ceilings measure_vk_ceilings(void) {
         }
     }
 
-    if (bdas[0] && bdas[1]) {
-        const uint32_t *codes[3] = {spv_vk_ceiling_bw_f32x4, spv_vk_ceiling_bw_read_f32x4, spv_vk_ceiling_fma_f32};
-        const size_t sizes[3] = {spv_vk_ceiling_bw_f32x4_bytes, spv_vk_ceiling_bw_read_f32x4_bytes, spv_vk_ceiling_fma_f32_bytes};
-        VkPipeline pipes[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-        for (int i = 0; i < 3; ++i) {
+    if (setup_ok && bdas[0] && bdas[1]) {
+        const uint32_t *codes[6] = {
+            spv_vk_ceiling_bw_f32x4,
+            spv_vk_ceiling_bw_read_f32x4,
+            spv_vk_ceiling_fma_f32,
+            spv_vk_ceiling_coopmat_f16,
+            spv_vk_ceiling_coopmat_bf16,
+            spv_vk_ceiling_coopmat_i8,
+        };
+        const size_t sizes[6] = {
+            spv_vk_ceiling_bw_f32x4_bytes,
+            spv_vk_ceiling_bw_read_f32x4_bytes,
+            spv_vk_ceiling_fma_f32_bytes,
+            spv_vk_ceiling_coopmat_f16_bytes,
+            spv_vk_ceiling_coopmat_bf16_bytes,
+            spv_vk_ceiling_coopmat_i8_bytes,
+        };
+        const bool enabled[6] = {true, true, true, has_cm_f16, has_cm_bf16, has_cm_i8};
+        VkPipeline pipes[6] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                               VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+        for (int i = 0; i < 6; ++i) {
+            if (!enabled[i]) continue;
             VkShaderModule sm = VK_NULL_HANDLE;
             VkShaderModuleCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizes[i], .pCode = codes[i]};
             if (vkCreateShaderModule(dev, &smci, nullptr, &sm) == VK_SUCCESS) {
+                VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_ci = {
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                    .requiredSubgroupSize = 32U,
+                };
+                bool pin_sg32 = (i >= 3 && force_cm_sg32);
+                VkPipelineShaderStageCreateFlags sflags =
+                    (pin_sg32 && cm_full_sg) ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0U;
                 VkComputePipelineCreateInfo pci = {
                     .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                    .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main"},
+                    .stage = {
+                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        .pNext = pin_sg32 ? (const void *)&sg_ci : nullptr,
+                        .flags = sflags,
+                        .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                        .module = sm,
+                        .pName = "main",
+                    },
                     .layout = pl,
                 };
-                vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1U, &pci, nullptr, &pipes[i]);
+                if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1U, &pci, nullptr, &pipes[i]) != VK_SUCCESS) {
+                    pipes[i] = VK_NULL_HANDLE;
+                }
                 vkDestroyShaderModule(dev, sm, nullptr);
             }
         }
@@ -261,40 +506,80 @@ static vk_ceilings measure_vk_ceilings(void) {
         vkQueueSubmit(q, 1U, &si, fence);
         vkWaitForFences(dev, 1U, &fence, VK_TRUE, UINT64_MAX);
 
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 6; ++k) {
             if (!pipes[k]) continue;
-            uint32_t iters = (k == 2) ? 5U : 20U;
-            uint32_t gx = (k == 0) ? (uint32_t)((bw_bytes / 16U + 1023U) / 1024U) : (k == 1 ? 2048U : 4096U);
+            uint32_t iters = (k < 2) ? 20U : 5U;
+            uint32_t gx = (k == 0) ? (uint32_t)((bw_bytes / 16U + 1023U) / 1024U)
+                                   : ((k == 1) ? 2048U : 4096U);
             ceil_bw_args ba = {.src = bdas[0], .dst = bdas[1], .count_vec4 = (uint32_t)(bw_bytes / 16U)};
-            ceil_comp_args ca = {.sink = bdas[1], .iters = 2000U, .seed = 0.5f};
+            ceil_comp_args ca = {
+                .sink = bdas[1],
+                .iters = (k == 2) ? 2000U : 1000U,
+                .seed = (k == 5) ? 3.0f : 0.5f,
+            };
             const void *pc = (k < 2) ? (const void *)&ba : (const void *)&ca;
             uint32_t pcsz = (k < 2) ? (uint32_t)sizeof(ba) : (uint32_t)sizeof(ca);
 
+            /* Warmup pass to lock boost clocks before timestamped measurement. */
             vkResetCommandBuffer(cb, 0U);
             vkBeginCommandBuffer(cb, &bi);
-            vkCmdResetQueryPool(cb, qp, 0U, 2U);
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0U);
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[k]);
             vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, pcsz, pc);
-            for (uint32_t it = 0U; it < iters; ++it) {
+            for (uint32_t w = 0U; w < 2U; ++w) {
                 vkCmdDispatch(cb, gx, 1U, 1U);
-                if (it + 1U < iters) {
+                if (w + 1U < 2U) {
                     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mbar, 0U, nullptr, 0U, nullptr);
                 }
             }
-            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1U);
             vkEndCommandBuffer(cb);
             vkResetFences(dev, 1U, &fence);
             vkQueueSubmit(q, 1U, &si, fence);
             vkWaitForFences(dev, 1U, &fence, VK_TRUE, UINT64_MAX);
 
-            uint64_t ts[2] = {0, 0};
-            if (vkGetQueryPoolResults(dev, qp, 0U, 2U, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
-                double sec = ((double)(ts[1] - ts[0]) * (double)ts_period * 1e-9) / (double)iters;
-                if (k == 0) out.bw_copy_gbps = (2.0 * (double)bw_bytes) / sec / 1e9;
-                else if (k == 1) out.bw_read_gbps = (double)bw_bytes / sec / 1e9;
-                else out.fma_f32_tflops = (4096.0 * 256.0 * 2000.0 * 512.0) / sec / 1e12;
+            double best_val = 0.0;
+            for (int sample = 0; sample < 2; ++sample) {
+                vkResetCommandBuffer(cb, 0U);
+                vkBeginCommandBuffer(cb, &bi);
+                vkCmdResetQueryPool(cb, qp, 0U, 2U);
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0U);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[k]);
+                vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U, pcsz, pc);
+                for (uint32_t it = 0U; it < iters; ++it) {
+                    vkCmdDispatch(cb, gx, 1U, 1U);
+                    if (it + 1U < iters) {
+                        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mbar, 0U, nullptr, 0U, nullptr);
+                    }
+                }
+                vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1U);
+                vkEndCommandBuffer(cb);
+                vkResetFences(dev, 1U, &fence);
+                vkQueueSubmit(q, 1U, &si, fence);
+                vkWaitForFences(dev, 1U, &fence, VK_TRUE, UINT64_MAX);
+
+                uint64_t ts[2] = {0, 0};
+                if (vkGetQueryPoolResults(dev, qp, 0U, 2U, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+                    double sec = ((double)(ts[1] - ts[0]) * (double)ts_period * 1e-9) / (double)iters;
+                    double val = 0.0;
+                    if (k == 0) {
+                        val = (2.0 * (double)bw_bytes) / sec / 1e9;
+                    } else if (k == 1) {
+                        val = (double)bw_bytes / sec / 1e9;
+                    } else if (k == 2) {
+                        val = ((double)gx * 256.0 * (double)ca.iters * 512.0) / sec / 1e12;
+                    } else {
+                        double warps = (double)gx * (256.0 / (double)cm_sg_size);
+                        double ops_per_mma = (k == 5) ? 16384.0 : 8192.0;
+                        val = (warps * (double)ca.iters * 8.0 * ops_per_mma) / sec / 1e12;
+                    }
+                    if (val > best_val) best_val = val;
+                }
             }
+            if (k == 0) out.bw_copy_gbps = best_val;
+            else if (k == 1) out.bw_read_gbps = best_val;
+            else if (k == 2) out.fma_f32_tflops = best_val;
+            else if (k == 3) out.cm_f16_tflops = best_val;
+            else if (k == 4) out.cm_bf16_tflops = best_val;
+            else if (k == 5) out.cm_i8_tops = best_val;
             vkDestroyPipeline(dev, pipes[k], nullptr);
         }
     }
@@ -303,10 +588,10 @@ static vk_ceilings measure_vk_ceilings(void) {
         if (bufs[i]) vkDestroyBuffer(dev, bufs[i], nullptr);
         if (mems[i]) vkFreeMemory(dev, mems[i], nullptr);
     }
-    vkDestroyPipelineLayout(dev, pl, nullptr);
-    vkDestroyQueryPool(dev, qp, nullptr);
-    vkDestroyFence(dev, fence, nullptr);
-    vkDestroyCommandPool(dev, cp, nullptr);
+    if (pl) vkDestroyPipelineLayout(dev, pl, nullptr);
+    if (qp) vkDestroyQueryPool(dev, qp, nullptr);
+    if (fence) vkDestroyFence(dev, fence, nullptr);
+    if (cp) vkDestroyCommandPool(dev, cp, nullptr);
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(inst, nullptr);
     velri_os_dlclose(dl);
@@ -328,8 +613,8 @@ static double bench_vk_linear_ms(velri_context *ctx, velri_device_id dev, velri_
     velri_graph *g = nullptr;
     check_ok(velri_graph_create(&g), "g");
     velri_storage_id sx = 0U, sy = 0U, sxs = 0U, sws = 0U;
-    velri_storage_id sw[3];
-    velri_view_id vw[3];
+    velri_storage_id sw[32];
+    velri_view_id vw[32];
     if (!weights || weights > sizeof(sw) / sizeof(sw[0]) || batch_reps % weights) abort();
     velri_storage_desc dx = {
         .kind = VELRI_STORAGE_WEIGHT, .dtype = d.x_dtype, .byte_size = rows * k * xb,
@@ -886,31 +1171,105 @@ int main(int argc, char **argv) {
     printf("  VRAM Read-Only BW (256 MiB) : %7.1f GB/s\n", ceil.bw_read_gbps);
     printf("  VRAM Copy BW (256->256 MiB) : %7.1f GB/s\n", ceil.bw_copy_gbps);
     printf("  FP32 FMA Peak               : %7.2f TFLOPS\n", ceil.fma_f32_tflops);
+    if (ceil.cm_f16_tflops > 0.0)
+        printf("  CoopMat F16 Peak            : %7.2f TFLOPS\n", ceil.cm_f16_tflops);
+    else
+        printf("  CoopMat F16 Peak            :     n/a\n");
+    if (ceil.cm_bf16_tflops > 0.0)
+        printf("  CoopMat BF16 Peak           : %7.2f TFLOPS\n", ceil.cm_bf16_tflops);
+    else
+        printf("  CoopMat BF16 Peak           :     n/a\n");
+    if (ceil.cm_i8_tops > 0.0)
+        printf("  CoopMat INT8 Peak           : %7.2f TOPS\n", ceil.cm_i8_tops);
+    else
+        printf("  CoopMat INT8 Peak           :     n/a\n");
 
-    printf("\n=== Vulkan GEMV (rows=1, M=14336, K=4096) ===\n");
-    printf("%-11s | %8s | %11s | %10s\n", "Mode", "Time ms", "Eff GB/s", "%Meas Read");
-    printf("------------+----------+-------------+-----------\n");
-    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
-        velri_linear_desc d = modes[i].desc;
-        double ms = bench_vk_linear_ms(ctx, vk_dev, d, 1U, 14336U, 4096U, 15U, 3U);
-        if (ms <= 0.0) continue;
-        double bytes = (double)linear_logical_bytes(d, 1U, 14336U, 4096U);
-        double gbps = bytes / (ms * 1e-3) / 1e9;
-        printf("%-11s | %8.4f | %6.1f GB/s | %9.1f%%\n", modes[i].name, ms, gbps,
-               ceil.bw_read_gbps > 0.0 ? 100.0 * gbps / ceil.bw_read_gbps : 0.0);
+    static const struct {
+        size_t m, k;
+        const char *tag;
+    } gemv_shapes[] = {
+        {14336U, 4096U, "Llama MLP"},
+        {1600U, 1600U, "GPT-2-XL Attn"},
+        {1600U, 6400U, "GPT-2-XL MLP"},
+    };
+    for (size_t gi = 0U; gi < sizeof(gemv_shapes) / sizeof(gemv_shapes[0]); ++gi) {
+        size_t gm = gemv_shapes[gi].m, gk = gemv_shapes[gi].k;
+        printf("\n=== Vulkan GEMV (rows=1, M=%zu, K=%zu, %s) ===\n", gm, gk, gemv_shapes[gi].tag);
+        printf("%-11s | %8s | %11s | %10s\n", "Mode", "Time ms", "Eff GB/s", "%Meas Read");
+        printf("------------+----------+-------------+-----------\n");
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+            velri_linear_desc d = modes[i].desc;
+            size_t w_bytes = gm * gk * velri_dtype_bytes(d.w_dtype);
+            size_t weights = (96U * 1024U * 1024U + w_bytes - 1U) / w_bytes;
+            if (weights < 3U) weights = 3U;
+            if (weights > 32U) weights = 32U;
+            uint32_t reps = (uint32_t)(((15U + weights - 1U) / weights) * weights);
+            double ms = bench_vk_linear_ms(ctx, vk_dev, d, 1U, gm, gk, reps, weights);
+            if (ms <= 0.0) continue;
+            double bytes = (double)linear_logical_bytes(d, 1U, gm, gk);
+            double gbps = bytes / (ms * 1e-3) / 1e9;
+            printf("%-11s | %8.4f | %6.1f GB/s | %9.1f%%\n", modes[i].name, ms, gbps,
+                   ceil.bw_read_gbps > 0.0 ? 100.0 * gbps / ceil.bw_read_gbps : 0.0);
+        }
     }
 
-    printf("\n=== Vulkan GEMM (rows=2048, M=2048, K=2048) ===\n");
-    printf("%-11s | %8s | %12s\n", "Mode", "Time ms", "Throughput");
-    printf("------------+----------+-------------\n");
-    double ops = 2.0 * 2048.0 * 2048.0 * 2048.0;
+    const double silicon_peaks[4] = {
+        ceil.fma_f32_tflops,
+        ceil.cm_f16_tflops,
+        ceil.cm_bf16_tflops,
+        ceil.cm_i8_tops,
+    };
+    const char *const silicon_refs[4] = {
+        "FP32 FMA",
+        "CoopMat F16",
+        "CoopMat BF16",
+        "CoopMat INT8",
+    };
+    double peak_gemm[4] = {0.0, 0.0, 0.0, 0.0};
+
+    printf("\n=== Vulkan GEMM Peak Reference (rows=2048, M=2048, K=2048) ===\n");
+    printf("%-11s | %8s | %13s | %8s | %s\n", "Mode", "Time ms", "Throughput", "%Silicon", "Reference");
+    printf("------------+----------+---------------+----------+-------------\n");
+    double ref_ops = 2.0 * 2048.0 * 2048.0 * 2048.0;
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         velri_linear_desc d = modes[i].desc;
         double ms = bench_vk_linear_ms(ctx, vk_dev, d, 2048U, 2048U, 2048U, 8U, 1U);
         if (ms <= 0.0) continue;
-        double tops = ops / (ms * 1e-3) / 1e12;
-        printf("%-11s | %8.3f | %6.2f %s\n", modes[i].name, ms, tops,
+        double tops = ref_ops / (ms * 1e-3) / 1e12;
+        peak_gemm[i] = tops;
+        printf("%-11s | %8.3f | %6.2f %-6s | ", modes[i].name, ms, tops,
                d.x_dtype == VELRI_DTYPE_I8 ? "TOPS" : "TFLOPS");
+        if (silicon_peaks[i] > 0.0) {
+            printf("%7.1f%% | %s\n", 100.0 * tops / silicon_peaks[i], silicon_refs[i]);
+        } else {
+            printf("     n/a | %s\n", silicon_refs[i]);
+        }
+    }
+
+    static const size_t prefill_shapes[3][3] = {
+        {128U, 4096U, 4096U},
+        {512U, 4096U, 4096U},
+        {512U, 14336U, 4096U},
+    };
+    for (size_t si = 0U; si < sizeof(prefill_shapes) / sizeof(prefill_shapes[0]); ++si) {
+        size_t pr = prefill_shapes[si][0], pm = prefill_shapes[si][1], pk = prefill_shapes[si][2];
+        printf("\n=== Vulkan LLM Prefill GEMM (rows=%zu, M=%zu, K=%zu) ===\n", pr, pm, pk);
+        printf("%-11s | %8s | %13s | %9s | %8s\n",
+               "Mode", "Time ms", "Throughput", "%PeakGEMM", "%Silicon");
+        printf("------------+----------+---------------+-----------+---------\n");
+        double ops = 2.0 * (double)pr * (double)pm * (double)pk;
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+            velri_linear_desc d = modes[i].desc;
+            double ms = bench_vk_linear_ms(ctx, vk_dev, d, pr, pm, pk, 8U, 1U);
+            if (ms <= 0.0) continue;
+            double tops = ops / (ms * 1e-3) / 1e12;
+            printf("%-11s | %8.3f | %6.2f %-6s | ", modes[i].name, ms, tops,
+                   d.x_dtype == VELRI_DTYPE_I8 ? "TOPS" : "TFLOPS");
+            if (peak_gemm[i] > 0.0) printf("%8.1f%% | ", 100.0 * tops / peak_gemm[i]);
+            else printf("      n/a | ");
+            if (silicon_peaks[i] > 0.0) printf("%7.1f%%\n", 100.0 * tops / silicon_peaks[i]);
+            else printf("     n/a\n");
+        }
     }
 
     velri_context_destroy(ctx);

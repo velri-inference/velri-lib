@@ -168,6 +168,7 @@ velri_vk_pipe_f16kv_pair(PREFILL_ROPE_KV "${_vk_kernels}/fused/batch_fusion.comp
 velri_vk_pipe(GEMV_F32                  "${_vk_kernels}/gemv.comp" gemv_f32           "VK_CAP_NONE")
 velri_vk_pipe_f16kv_pair(RMS_QKV        "${_vk_kernels}/fused/decode_fusion.comp" rms_qkv "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(RMS_GATED_GEMV_F32        "${_vk_kernels}/fused/decode_fusion.comp" rms_gated_gemv_f32 "VK_CAP_NONE")
+velri_vk_pipe(LN_GEMV_F32               "${_vk_kernels}/fused/decode_fusion.comp" ln_gemv_f32 "VK_CAP_NONE")
 velri_vk_pipe(GEMV_F16                  "${_vk_kernels}/gemv.comp" gemv_f16           "VK_CAP_F16_I8")
 velri_vk_pipe(GEMV_BF16                 "${_vk_kernels}/gemv.comp" gemv_bf16          "VK_CAP_INT16")
 velri_vk_pipe(GEMV_F32X_F16W            "${_vk_kernels}/gemv.comp" gemv_f32x_f16w     "VK_CAP_F16_KV")
@@ -176,7 +177,9 @@ velri_vk_pipe(GEMV_W8A8                 "${_vk_kernels}/gemv.comp" gemv_w8a8    
 
 # F32 & CoopMat GEMMs + Split-K Reduce
 velri_vk_pipe(GEMM_F32                  "${_vk_kernels}/gemm_f32.comp"   gemm_f32           "VK_CAP_SHARED_32K")
-velri_vk_pipe(GEMM_F32_128x256          "${_vk_kernels}/gemm_f32.comp"   gemm_f32_128x256   "VK_CAP_SHARED_32K")
+velri_vk_pipe(GEMM_F32_128              "${_vk_kernels}/gemm_f32.comp"   gemm_f32_128       "VK_CAP_SHARED_32K")
+velri_vk_pipe(GEMM_F32X_F16W_F32        "${_vk_kernels}/gemm_f32.comp"   gemm_f32x_f16w_f32 "VK_CAP_INT16 | VK_CAP_SHARED_32K")
+velri_vk_pipe(GEMM_F32X_BF16W_F32       "${_vk_kernels}/gemm_f32.comp"   gemm_f32x_bf16w_f32 "VK_CAP_INT16 | VK_CAP_SHARED_32K")
 velri_vk_pipe(GEMM_SHORT_F32            "${_vk_kernels}/gemm_short.comp" gemm_short_f32     "VK_CAP_NONE")
 velri_vk_pipe(GEMV_ROWS_F32             "${_vk_kernels}/gemv.comp"       gemv_rows_f32      "VK_CAP_NONE")
 velri_vk_pipe(SPLITK_REDUCE             "${_vk_kernels}/gemm_f32.comp"   splitk_reduce      "VK_CAP_NONE")

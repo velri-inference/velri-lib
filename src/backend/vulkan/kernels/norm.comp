@@ -215,28 +215,28 @@ void main() {
 
             if (a.dim <= kRowRegCacheMaxDim) {
                 vec4 reg[4];
-                reg[0] = vec4(0.0f);
-                reg[1] = vec4(0.0f);
-                reg[2] = vec4(0.0f);
-                reg[3] = vec4(0.0f);
                 float psum = 0.0f;
                 float pvar = 0.0f;
                 for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
                     if (idx < n4) {
-                        reg[s] = PtrF32v4RO(xr).v[idx];
-                        psum += dot(reg[s], vec4(1.0f));
+                        vec4 xv = PtrF32v4RO(xr).v[idx];
+                        reg[s] = xv;
+                        psum += dot(xv, vec4(1.0f));
                     }
                 }
                 float mean = wg_reduce_sum(psum, tid, kRowWgSize) * inv_n;
                 for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
                     if (idx < n4) {
-                        reg[s] -= vec4(mean);
-                        pvar += dot(reg[s], reg[s]);
+                        vec4 dv = reg[s] - vec4(mean);
+                        reg[s] = dv;
+                        pvar += dot(dv, dv);
                     }
                 }
-                float inv_std = inversesqrt(wg_reduce_sum(pvar, tid, kRowWgSize) * inv_n + a.eps);
+                float var_sum = (row + step < a.rows) ? wg_reduce_sum(pvar, tid, kRowWgSize)
+                                                      : wg_reduce_sum_once(pvar, tid, kRowWgSize);
+                float inv_std = inversesqrt(var_sum * inv_n + a.eps);
                 for (uint s = 0u; s < 4u; ++s) {
                     uint idx = s * kRowWgSize + tid;
                     if (idx < n4) {

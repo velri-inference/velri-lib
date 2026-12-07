@@ -144,6 +144,12 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
  * 2. Unified F32-Accumulator Linear Family (5 Exported Variants)
  * ============================================================================ */
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VELRI_LINEAR_PREFETCH_L2(ptr) __builtin_prefetch((ptr), 0, 2)
+#else
+#define VELRI_LINEAR_PREFETCH_L2(ptr) ((void)(ptr))
+#endif
+
 #define VELRI_DEFINE_LINEAR_F32_FAMILY(NAME, TX_T, TW_T, TX_NATIVE, VLOAD_X, SLOAD_X, VLOAD_W,     \
                                        SLOAD_W, PACK_A_FN, PACK_B_FN)                              \
     static void NAME##_gemv_1row(const TX_T *xr, const TW_T *wc, float *yr, uint32_t col,          \
@@ -421,7 +427,7 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
             }                                                                                      \
             return;                                                                                \
         }                                                                                          \
-        if (VELRI_MR == 6 && nrows > VELRI_MC) {                                                   \
+        if (VELRI_MR == 6 && ((!(TX_NATIVE) && nrows > 264u) || ((TX_NATIVE) && nrows > 1024u))) { \
             NAME##_blis_large(x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k, bias,      \
                               has_bias, scratch);                                                  \
             return;                                                                                \
@@ -449,8 +455,34 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
                     bool last = (k0 + kc == k);                                                    \
                     if (VELRI_MR == 6) {                                                           \
                         uint32_t m6 = velri_mc_split_m6(mc);                                       \
+                        uint32_t n_steps = m6 / 6u;                                                \
+                        uint32_t pf_per = (n_steps > 0u) ? ((nr + n_steps - 1u) / n_steps) : 0u;   \
+                        uint32_t pf_k0 = last ? 0u : (k0 + kc);                                    \
+                        uint32_t pf_cb = last ? (cb + nr) : cb;                                    \
+                        bool do_pf = (n_steps >= 4u) && (!last || pf_cb < c1);                     \
+                        uint32_t pf_nr =                                                           \
+                            (pf_cb < c1) ? (((c1 - pf_cb) < (uint32_t)VELRI_NR_F32)                \
+                                                ? (c1 - pf_cb)                                     \
+                                                : (uint32_t)VELRI_NR_F32)                          \
+                                         : 0u;                                                     \
+                        uint32_t pf_kc = ((k - pf_k0) < VELRI_KC) ? (k - pf_k0) : VELRI_KC;        \
+                        uint32_t pf_stride = (uint32_t)(64u / sizeof(TW_T));                       \
                         uint32_t rm = 0u;                                                          \
-                        for (; rm < m6; rm += 6u) {                                                \
+                        uint32_t step = 0u;                                                        \
+                        for (; rm < m6; rm += 6u, ++step) {                                        \
+                            if (do_pf) {                                                           \
+                                uint32_t j0 = step * pf_per;                                       \
+                                uint32_t j1 = j0 + pf_per;                                         \
+                                if (j1 > pf_nr) j1 = pf_nr;                                        \
+                                for (uint32_t pj = j0; pj < j1; ++pj) {                            \
+                                    const TW_T *wp =                                               \
+                                        w + (uint64_t)(pf_cb + pj) * (uint64_t)w_stride +          \
+                                        (uint64_t)pf_k0;                                           \
+                                    for (uint32_t po = 0u; po < pf_kc; po += pf_stride) {          \
+                                        VELRI_LINEAR_PREFETCH_L2(wp + po);                         \
+                                    }                                                              \
+                                }                                                                  \
+                            }                                                                      \
                             NAME##_mc_step(x, x_stride, ap, bp,                                    \
                                            cb_ptr + (size_t)rm * VELRI_NR_F32, y, y_stride,        \
                                            rb + rm, 6u, cb, nr, k0, kc, first, last, bias,         \

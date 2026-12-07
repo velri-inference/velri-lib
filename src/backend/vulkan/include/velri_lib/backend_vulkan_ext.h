@@ -20,7 +20,9 @@ enum {
     VELRI_EXT_SPIRV_MAX_STAGES   = 2U,
     VELRI_EXT_SPIRV_MAX_PC_BYTES = 128U,
 
-    /* `velri_ext_spirv_caps.caps_mask` / `velri_ext_spirv_shader.req_caps` */
+    /* `velri_ext_spirv_caps.caps_mask` / `velri_ext_spirv_shader.req_caps`.
+     * Shaders requesting `VELRI_EXT_SPIRV_CAP_COOPMAT_F16` require `local_size_x % 32 == 0`
+     * (pinned to Wave32 when `subgroupSizeControl` is active) and `<= 32 KiB` shared memory. */
     VELRI_EXT_SPIRV_CAP_FP16_INT8   = 1U << 0,
     VELRI_EXT_SPIRV_CAP_COOPMAT_F16 = 1U << 1,
     VELRI_EXT_SPIRV_CAP_ALL_MASK    = VELRI_EXT_SPIRV_CAP_FP16_INT8 | VELRI_EXT_SPIRV_CAP_COOPMAT_F16,

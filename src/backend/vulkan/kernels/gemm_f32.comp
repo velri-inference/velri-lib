@@ -1,10 +1,19 @@
 #version 460 core
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
-/* Vulkan Double-Buffered BK=16 Warp-Uniform Tiled F32 GEMM (64x128 WG, 256T, 8x4),
- * Large-Shape F32 GEMM (128x256 WG, 256T, 16x8), and Split-K Reduction (F32 / W8A8).
+/* Vulkan Double-Buffered F32 GEMMs:
+ *   - `vk_gemm_f32`:           64x128 WG, 256T, 8x4/thread, BK=16, 25600 B SMEM (small rows)
+ *   - `vk_gemm_f32_128`:      128x128 WG, 256T, 8x8/thread, BK=8,  16896 B SMEM (F32xF32)
+ *   - `vk_gemm_f32x_f16w_f32`:128x128 WG, 256T, 8x8/thread, BK=8,  16896 B SMEM (strict F32xF16W)
+ *   - `vk_gemm_f32x_bf16w_f32`:128x128 WG, 256T, 8x8/thread, BK=8, 16896 B SMEM (strict F32xBF16W)
+ *   - `vk_splitk_reduce` / `vk_splitk_reduce_w8a8`: Split-K partial sum reduction (0 B SMEM)
  * Shared memory arrays are strictly #ifdef-isolated per entry point so each variant
- * pays only for its own tile buffer (25600 B / 25088 B / 0 B / 0 B). */
+ * pays only for its own tile buffer. */
+
+#if defined(VK_ENTRY_vk_gemm_f32x_f16w_f32) || defined(VK_ENTRY_vk_gemm_f32x_bf16w_f32)
+#define VK_NEED_INT16 1
+#endif
 
 #include "vk_common.glsl"
 #include "epilogue.glsl"
@@ -54,10 +63,7 @@ void store_f32_b_transposed(uint sb, uint comp, vec4 v) {
     s_f32_b[sb + 3u * kSmemStrideB][comp] = v.w;
 }
 
-void f32_gemm_mma16_step(inout vec4 acc[8], uint b_a, uint b_b, uint kk, uint a_base, uint lane) {
-    vec4 b0 = s_f32_b[b_b + kk * kSmemStrideB + lane];
-    vec4 a0 = s_f32_a[b_a + kk * kSmemStrideA + a_base + 0u];
-    vec4 a1 = s_f32_a[b_a + kk * kSmemStrideA + a_base + 1u];
+void f32_gemm_mma16_fma(inout vec4 acc[8], vec4 a0, vec4 a1, vec4 b0) {
     acc[0] = fma(vec4(a0.x), b0, acc[0]);
     acc[1] = fma(vec4(a0.y), b0, acc[1]);
     acc[2] = fma(vec4(a0.z), b0, acc[2]);
@@ -103,7 +109,7 @@ void f32_gemm_store_epilogue(
     }
 
     uint r_base = row0 + warp_id * 8u;
-    for (uint i = 0u; i < 8u; ++i) {
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
         uint r = r_base + i;
         if (r >= a.rows) break;
         uint64_t yr = y_out + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
@@ -159,7 +165,7 @@ void main() {
     uint num_k_tiles = (k_len + 15u) >> 4u;
 
     vec4 acc[8];
-    for (uint i = 0u; i < 8u; ++i) {
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
         acc[i] = vec4(0.0f);
     }
 
@@ -177,6 +183,9 @@ void main() {
         wg_barrier();
 
         uint stage = 0u;
+        vec4 a0 = s_f32_a[a_base + 0u];
+        vec4 a1 = s_f32_a[a_base + 1u];
+        vec4 b0 = s_f32_b[lane];
         for (uint kt = 0u; kt < num_k_tiles; ++kt) {
             bool has_next = (kt + 1u < num_k_tiles);
             vec4 pa0 = vec4(0.0f), pb0 = vec4(0.0f), pb1 = vec4(0.0f);
@@ -188,8 +197,12 @@ void main() {
             }
             uint b_a = stage * kSmemStageA;
             uint b_b = stage * kSmemStageB;
-            for (uint kk = 0u; kk < 16u; ++kk) {
-                f32_gemm_mma16_step(acc, b_a, b_b, kk, a_base, lane);
+            [[unroll]] for (uint kk = 0u; kk < 15u; ++kk) {
+                vec4 na0 = s_f32_a[b_a + (kk + 1u) * kSmemStrideA + a_base + 0u];
+                vec4 na1 = s_f32_a[b_a + (kk + 1u) * kSmemStrideA + a_base + 1u];
+                vec4 nb0 = s_f32_b[b_b + (kk + 1u) * kSmemStrideB + lane];
+                f32_gemm_mma16_fma(acc, a0, a1, b0);
+                a0 = na0; a1 = na1; b0 = nb0;
             }
             if (has_next) {
                 uint next_stage = stage ^ 1u;
@@ -198,15 +211,21 @@ void main() {
                 store_f32_a_transposed(nba + sa0, s_comp, pa0);
                 store_f32_b_transposed(nbb + sb0, s_comp, pb0);
                 store_f32_b_transposed(nbb + sb1, s_comp, pb1);
+                f32_gemm_mma16_fma(acc, a0, a1, b0);
                 wg_barrier();
                 stage = next_stage;
+                a0 = s_f32_a[nba + a_base + 0u];
+                a1 = s_f32_a[nba + a_base + 1u];
+                b0 = s_f32_b[nbb + lane];
+            } else {
+                f32_gemm_mma16_fma(acc, a0, a1, b0);
             }
         }
         bool y_vec = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
         if (flags_eff == 0u && y_vec) {
             uint r_base = row0 + warp_id * 8u;
             uint c0 = col0 + lane * 4u;
-            for (uint i = 0u; i < 8u; ++i) {
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 uint64_t dst_addr =
                     y_out + (uint64_t(r_base + i) * uint64_t(a.y_stride) + uint64_t(c0)) * 4ul;
                 store_f32x4_a16(dst_addr, acc[i]);
@@ -226,8 +245,11 @@ void main() {
         store_f32_b_transposed(sb0, s_comp, vb0);
         store_f32_b_transposed(sb1, s_comp, vb1);
         wg_barrier();
-        for (uint kk = 0u; kk < 16u; ++kk) {
-            f32_gemm_mma16_step(acc, 0u, 0u, kk, a_base, lane);
+        [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+            vec4 a0 = s_f32_a[kk * kSmemStrideA + a_base + 0u];
+            vec4 a1 = s_f32_a[kk * kSmemStrideA + a_base + 1u];
+            vec4 b0 = s_f32_b[kk * kSmemStrideB + lane];
+            f32_gemm_mma16_fma(acc, a0, a1, b0);
         }
         wg_barrier();
     }
@@ -235,143 +257,333 @@ void main() {
     f32_gemm_store_epilogue(y_out, flags_eff, acc, row0, col0, warp_id, lane);
 }
 
-#elif defined(VK_ENTRY_vk_gemm_f32_128x256)
+#elif defined(VK_ENTRY_vk_gemm_f32_128) ||                                                         \
+      defined(VK_ENTRY_vk_gemm_f32x_f16w_f32) ||                                                   \
+      defined(VK_ENTRY_vk_gemm_f32x_bf16w_f32)
 
 VK_PUSH_CONST(VK_FIELDS_linear_args, a);
 
-/* Large-shape F32 GEMM: 128x256 WG, 256T (8 warps, 16x8/thread), warp-uniform A,
- * scalar snake register-reuse ordering, BK=16 bank-conflict-free SMEM (25,088 B). */
-const uint kLrgStrA = 33u;
-const uint kLrgStrB = 65u;
-shared vec4 s_f32l_a[16u * kLrgStrA];
-shared vec4 s_f32l_b[16u * kLrgStrB];
+/* High-occupancy double-buffered 128x128 F32 GEMM (256T, 8x8/thread = 64 acc regs,
+ * BK=16, 64B coalesced global loads, XOR-swizzled bank-conflict-free SMEM = 32,768 B exact,
+ * 1 barrier/K-tile, snake-order FMA). Also serves strict-F32 prefill for F16/BF16 weights. */
+const uint kS128Str = 32u;
+const uint kS128Stage = 16u * kS128Str;
+shared vec4 s_128_a[2u * kS128Stage];
+shared vec4 s_128_b[2u * kS128Stage];
 
-void fma_16x4_snake(inout float cx[16], inout float cy[16], inout float cz[16], inout float cw[16],
-                    vec4 a0, vec4 a1, vec4 a2, vec4 a3, vec4 b0)
-{
-    cx[ 0]=fma(a0.x,b0.x,cx[ 0]); cx[ 1]=fma(a0.y,b0.x,cx[ 1]); cx[ 2]=fma(a0.z,b0.x,cx[ 2]); cx[ 3]=fma(a0.w,b0.x,cx[ 3]);
-    cx[ 4]=fma(a1.x,b0.x,cx[ 4]); cx[ 5]=fma(a1.y,b0.x,cx[ 5]); cx[ 6]=fma(a1.z,b0.x,cx[ 6]); cx[ 7]=fma(a1.w,b0.x,cx[ 7]);
-    cx[ 8]=fma(a2.x,b0.x,cx[ 8]); cx[ 9]=fma(a2.y,b0.x,cx[ 9]); cx[10]=fma(a2.z,b0.x,cx[10]); cx[11]=fma(a2.w,b0.x,cx[11]);
-    cx[12]=fma(a3.x,b0.x,cx[12]); cx[13]=fma(a3.y,b0.x,cx[13]); cx[14]=fma(a3.z,b0.x,cx[14]); cx[15]=fma(a3.w,b0.x,cx[15]);
-    cy[15]=fma(a3.w,b0.y,cy[15]); cy[14]=fma(a3.z,b0.y,cy[14]); cy[13]=fma(a3.y,b0.y,cy[13]); cy[12]=fma(a3.x,b0.y,cy[12]);
-    cy[11]=fma(a2.w,b0.y,cy[11]); cy[10]=fma(a2.z,b0.y,cy[10]); cy[ 9]=fma(a2.y,b0.y,cy[ 9]); cy[ 8]=fma(a2.x,b0.y,cy[ 8]);
-    cy[ 7]=fma(a1.w,b0.y,cy[ 7]); cy[ 6]=fma(a1.z,b0.y,cy[ 6]); cy[ 5]=fma(a1.y,b0.y,cy[ 5]); cy[ 4]=fma(a1.x,b0.y,cy[ 4]);
-    cy[ 3]=fma(a0.w,b0.y,cy[ 3]); cy[ 2]=fma(a0.z,b0.y,cy[ 2]); cy[ 1]=fma(a0.y,b0.y,cy[ 1]); cy[ 0]=fma(a0.x,b0.y,cy[ 0]);
-    cz[ 0]=fma(a0.x,b0.z,cz[ 0]); cz[ 1]=fma(a0.y,b0.z,cz[ 1]); cz[ 2]=fma(a0.z,b0.z,cz[ 2]); cz[ 3]=fma(a0.w,b0.z,cz[ 3]);
-    cz[ 4]=fma(a1.x,b0.z,cz[ 4]); cz[ 5]=fma(a1.y,b0.z,cz[ 5]); cz[ 6]=fma(a1.z,b0.z,cz[ 6]); cz[ 7]=fma(a1.w,b0.z,cz[ 7]);
-    cz[ 8]=fma(a2.x,b0.z,cz[ 8]); cz[ 9]=fma(a2.y,b0.z,cz[ 9]); cz[10]=fma(a2.z,b0.z,cz[10]); cz[11]=fma(a2.w,b0.z,cz[11]);
-    cz[12]=fma(a3.x,b0.z,cz[12]); cz[13]=fma(a3.y,b0.z,cz[13]); cz[14]=fma(a3.z,b0.z,cz[14]); cz[15]=fma(a3.w,b0.z,cz[15]);
-    cw[15]=fma(a3.w,b0.w,cw[15]); cw[14]=fma(a3.z,b0.w,cw[14]); cw[13]=fma(a3.y,b0.w,cw[13]); cw[12]=fma(a3.x,b0.w,cw[12]);
-    cw[11]=fma(a2.w,b0.w,cw[11]); cw[10]=fma(a2.z,b0.w,cw[10]); cw[ 9]=fma(a2.y,b0.w,cw[ 9]); cw[ 8]=fma(a2.x,b0.w,cw[ 8]);
-    cw[ 7]=fma(a1.w,b0.w,cw[ 7]); cw[ 6]=fma(a1.z,b0.w,cw[ 6]); cw[ 5]=fma(a1.y,b0.w,cw[ 5]); cw[ 4]=fma(a1.x,b0.w,cw[ 4]);
-    cw[ 3]=fma(a0.w,b0.w,cw[ 3]); cw[ 2]=fma(a0.z,b0.w,cw[ 2]); cw[ 1]=fma(a0.y,b0.w,cw[ 1]); cw[ 0]=fma(a0.x,b0.w,cw[ 0]);
+#if defined(VK_ENTRY_vk_gemm_f32_128)
+const uint64_t kBElemBytes = 4ul;
+vec4 load_b128_fast(uint64_t base, uint kt_idx) {
+    return load_f32x4_a16(base + uint64_t(kt_idx) * 64ul);
+}
+vec4 load_b128_safe(uint64_t base, uint row, uint row_lim,
+                    uint k, uint k_lim, uint stride, bool aligned_b) {
+    if (row >= row_lim || k >= k_lim) return vec4(0.0f);
+    uint64_t addr = base + (uint64_t(row) * uint64_t(stride) + uint64_t(k)) * 4ul;
+    if (aligned_b && k + 4u <= k_lim) {
+        return load_f32x4_a16(addr);
+    }
+    PtrF32RO p = PtrF32RO(addr);
+    return vec4(
+        (k + 0u < k_lim) ? p.v[0] : 0.0f,
+        (k + 1u < k_lim) ? p.v[1] : 0.0f,
+        (k + 2u < k_lim) ? p.v[2] : 0.0f,
+        (k + 3u < k_lim) ? p.v[3] : 0.0f);
+}
+#elif defined(VK_ENTRY_vk_gemm_f32x_f16w_f32)
+const uint64_t kBElemBytes = 2ul;
+vec4 load_b128_fast(uint64_t base, uint kt_idx) {
+    uvec2 raw = PtrU32v2RO(base + uint64_t(kt_idx) * 32ul).v[0];
+    return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+}
+vec4 load_b128_safe(uint64_t base, uint row, uint row_lim,
+                    uint k, uint k_lim, uint stride, bool aligned_b) {
+    if (row >= row_lim || k >= k_lim) return vec4(0.0f);
+    uint64_t addr = base + (uint64_t(row) * uint64_t(stride) + uint64_t(k)) * 2ul;
+    if (aligned_b && k + 4u <= k_lim) {
+        uvec2 raw = PtrU32v2RO(addr).v[0];
+        return vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+    }
+    PtrU16RO p = PtrU16RO(addr);
+    return vec4(
+        (k + 0u < k_lim) ? f16_bits_to_f32(uint(p.v[0])) : 0.0f,
+        (k + 1u < k_lim) ? f16_bits_to_f32(uint(p.v[1])) : 0.0f,
+        (k + 2u < k_lim) ? f16_bits_to_f32(uint(p.v[2])) : 0.0f,
+        (k + 3u < k_lim) ? f16_bits_to_f32(uint(p.v[3])) : 0.0f);
+}
+#else
+const uint64_t kBElemBytes = 2ul;
+vec4 load_b128_fast(uint64_t base, uint kt_idx) {
+    uvec2 raw = PtrU32v2RO(base + uint64_t(kt_idx) * 32ul).v[0];
+    return vec4(uintBitsToFloat((raw.x & 0xFFFFu) << 16u), uintBitsToFloat(raw.x & 0xFFFF0000u),
+                uintBitsToFloat((raw.y & 0xFFFFu) << 16u), uintBitsToFloat(raw.y & 0xFFFF0000u));
+}
+vec4 load_b128_safe(uint64_t base, uint row, uint row_lim,
+                    uint k, uint k_lim, uint stride, bool aligned_b) {
+    if (row >= row_lim || k >= k_lim) return vec4(0.0f);
+    uint64_t addr = base + (uint64_t(row) * uint64_t(stride) + uint64_t(k)) * 2ul;
+    if (aligned_b && k + 4u <= k_lim) {
+        uvec2 raw = PtrU32v2RO(addr).v[0];
+        return vec4(uintBitsToFloat((raw.x & 0xFFFFu) << 16u), uintBitsToFloat(raw.x & 0xFFFF0000u),
+                    uintBitsToFloat((raw.y & 0xFFFFu) << 16u), uintBitsToFloat(raw.y & 0xFFFF0000u));
+    }
+    PtrU16RO p = PtrU16RO(addr);
+    return vec4(
+        (k + 0u < k_lim) ? bf16_to_f32(uint(p.v[0])) : 0.0f,
+        (k + 1u < k_lim) ? bf16_to_f32(uint(p.v[1])) : 0.0f,
+        (k + 2u < k_lim) ? bf16_to_f32(uint(p.v[2])) : 0.0f,
+        (k + 3u < k_lim) ? bf16_to_f32(uint(p.v[3])) : 0.0f);
+}
+#endif
+
+vec4 load_a128_safe(uint64_t base, uint row, uint row_lim,
+                    uint k, uint k_lim, uint stride, bool aligned_a) {
+    if (row >= row_lim || k >= k_lim) return vec4(0.0f);
+    uint64_t addr = base + (uint64_t(row) * uint64_t(stride) + uint64_t(k)) * 4ul;
+    if (aligned_a && k + 4u <= k_lim) {
+        return load_f32x4_a16(addr);
+    }
+    PtrF32RO p = PtrF32RO(addr);
+    return vec4(
+        (k + 0u < k_lim) ? p.v[0] : 0.0f,
+        (k + 1u < k_lim) ? p.v[1] : 0.0f,
+        (k + 2u < k_lim) ? p.v[2] : 0.0f,
+        (k + 3u < k_lim) ? p.v[3] : 0.0f);
 }
 
-void store_f32l_a(uint sb, uint comp, vec4 v) {
-    s_f32l_a[sb + 0u * kLrgStrA][comp] = v.x;
-    s_f32l_a[sb + 1u * kLrgStrA][comp] = v.y;
-    s_f32l_a[sb + 2u * kLrgStrA][comp] = v.z;
-    s_f32l_a[sb + 3u * kLrgStrA][comp] = v.w;
+void store_128_a(uint sb, uint comp, vec4 v) {
+    s_128_a[sb + 0u * kS128Str][comp] = v.x;
+    s_128_a[sb + 1u * kS128Str][comp] = v.y;
+    s_128_a[sb + 2u * kS128Str][comp] = v.z;
+    s_128_a[sb + 3u * kS128Str][comp] = v.w;
 }
 
-void store_f32l_b(uint sb, uint comp, vec4 v) {
-    s_f32l_b[sb + 0u * kLrgStrB][comp] = v.x;
-    s_f32l_b[sb + 1u * kLrgStrB][comp] = v.y;
-    s_f32l_b[sb + 2u * kLrgStrB][comp] = v.z;
-    s_f32l_b[sb + 3u * kLrgStrB][comp] = v.w;
+void store_128_b(uint sb, uint comp, vec4 v) {
+    s_128_b[sb + 0u * kS128Str][comp] = v.x;
+    s_128_b[sb + 1u * kS128Str][comp] = v.y;
+    s_128_b[sb + 2u * kS128Str][comp] = v.z;
+    s_128_b[sb + 3u * kS128Str][comp] = v.w;
+}
+
+void fma_8x4_fwd(inout vec4 c[8], vec4 a0, vec4 a1, vec4 b) {
+    c[0] = fma(vec4(a0.x), b, c[0]);
+    c[1] = fma(vec4(a0.y), b, c[1]);
+    c[2] = fma(vec4(a0.z), b, c[2]);
+    c[3] = fma(vec4(a0.w), b, c[3]);
+    c[4] = fma(vec4(a1.x), b, c[4]);
+    c[5] = fma(vec4(a1.y), b, c[5]);
+    c[6] = fma(vec4(a1.z), b, c[6]);
+    c[7] = fma(vec4(a1.w), b, c[7]);
+}
+
+void fma_8x4_rev(inout vec4 c[8], vec4 a0, vec4 a1, vec4 b) {
+    c[7] = fma(vec4(a1.w), b, c[7]);
+    c[6] = fma(vec4(a1.z), b, c[6]);
+    c[5] = fma(vec4(a1.y), b, c[5]);
+    c[4] = fma(vec4(a1.x), b, c[4]);
+    c[3] = fma(vec4(a0.w), b, c[3]);
+    c[2] = fma(vec4(a0.z), b, c[2]);
+    c[1] = fma(vec4(a0.y), b, c[1]);
+    c[0] = fma(vec4(a0.x), b, c[0]);
+}
+
+void fma_8x8(inout vec4 c0[8], inout vec4 c1[8], vec4 a0, vec4 a1, vec4 b0, vec4 b1) {
+    fma_8x4_fwd(c0, a0, a1, b0);
+    fma_8x4_rev(c1, a0, a1, b1);
+}
+
+void store_128_vec4_ep(uint64_t yr, uint col, uint m, bool y_vec, vec4 v, vec4 bias_v,
+                       EpilogueParams ep) {
+    if (col >= m) return;
+    if (y_vec && (col + 4u <= m)) {
+        store_f32x4_a16(yr + uint64_t(col) * 4ul, v + bias_v);
+    } else {
+        PtrF32 yp = PtrF32(yr);
+        if (col + 0u < m) yp.v[col + 0u] = ep_apply_bias(v.x, col + 0u, ep);
+        if (col + 1u < m) yp.v[col + 1u] = ep_apply_bias(v.y, col + 1u, ep);
+        if (col + 2u < m) yp.v[col + 2u] = ep_apply_bias(v.z, col + 2u, ep);
+        if (col + 3u < m) yp.v[col + 3u] = ep_apply_bias(v.w, col + 3u, ep);
+    }
 }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint grid_x = (a.m + 255u) >> 8u;
+    uint grid_x = (a.m + 127u) >> 7u;
     uint grid_y = (a.rows + 127u) >> 7u;
     uvec2 tile = swizzle_tile_2d(gl_WorkGroupID, grid_x, grid_y);
     uint row0 = tile.y * 128u;
-    uint col0 = tile.x * 256u;
+    uint col0 = tile.x * 128u;
+    if (row0 >= a.rows || col0 >= a.m) return;
 
     uint warp = tid >> 5u;
     uint lane = tid & 31u;
-    uint a_base = warp * 4u;
+    uint wr = warp >> 1u;
+    uint wc = warp & 1u;
+    uint tm = lane >> 3u;
+    uint tn = lane & 7u;
 
-    uint lr = tid >> 2u;
+    uint a_idx0 = wr * 8u + tm;
+    uint a_idx1 = a_idx0 + 4u;
+    uint b_idx0 = wc * 16u + tn;
+    uint b_idx1 = b_idx0 + 8u;
+
+    uint lr0 = tid >> 2u;
+    uint lr1 = lr0 + 64u;
     uint lk = (tid & 3u) << 2u;
-    uint comp = lr & 3u;
-    uint sa0 = lk * kLrgStrA + (lr >> 2u);
-    uint sa1 = lk * kLrgStrA + ((lr + 64u) >> 2u);
-    uint sb0 = lk * kLrgStrB + (lr >> 2u);
-    uint sb1 = lk * kLrgStrB + ((lr + 64u) >> 2u);
-    uint sb2 = lk * kLrgStrB + ((lr + 128u) >> 2u);
-    uint sb3 = lk * kLrgStrB + ((lr + 192u) >> 2u);
+    uint sw_store = (tid & 3u) << 1u;
+    uint comp = lr0 & 3u;
+    uint sab0 = lk * kS128Str + ((lr0 >> 2u) ^ sw_store);
+    uint sab1 = lk * kS128Str + ((lr1 >> 2u) ^ sw_store);
 
-    uint num_kt = a.k >> 4u;
-    float c0x[16], c0y[16], c0z[16], c0w[16], c1x[16], c1y[16], c1z[16], c1w[16];
-    for (uint i = 0u; i < 16u; ++i) {
-        c0x[i] = 0.0f; c0y[i] = 0.0f; c0z[i] = 0.0f; c0w[i] = 0.0f;
-        c1x[i] = 0.0f; c1y[i] = 0.0f; c1z[i] = 0.0f; c1w[i] = 0.0f;
+    uint k_start = 0u;
+    uint k_len = a.k;
+    uint64_t y_out = a.y;
+    uint flags_eff = a.flags;
+    if (a.split_k > 1u) {
+        uint total_kt = (a.k + 15u) >> 4u;
+        uint kt_per = (total_kt + a.split_k - 1u) / a.split_k;
+        uint k_chunk = kt_per << 4u;
+        k_start = min(a.k, gl_WorkGroupID.z * k_chunk);
+        uint k_end = min(a.k, k_start + k_chunk);
+        k_len = k_end - k_start;
+        y_out = a.y + uint64_t(gl_WorkGroupID.z) * (uint64_t(a.rows) * uint64_t(a.y_stride)) * 4ul;
+        flags_eff = 0u;
+    }
+
+    uint64_t x_base = a.x + uint64_t(k_start) * 4ul;
+    uint64_t w_base = a.w + uint64_t(k_start) * kBElemBytes;
+    bool aligned_a = is_ptr_aligned16(x_base) && ((a.x_stride & 3u) == 0u);
+#if defined(VK_ENTRY_vk_gemm_f32_128)
+    bool aligned_b = is_ptr_aligned16(w_base) && ((a.w_stride & 3u) == 0u);
+#else
+    bool aligned_b = is_ptr_aligned8(w_base) && ((a.w_stride & 3u) == 0u);
+#endif
+    bool fast_aligned = aligned_a && aligned_b && ((k_len & 15u) == 0u);
+    uint num_kt = (k_len + 15u) >> 4u;
+
+    vec4 c0[8], c1[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        c0[i] = vec4(0.0f);
+        c1[i] = vec4(0.0f);
     }
 
     if (num_kt > 0u) {
-        uint64_t xs = uint64_t(a.x_stride), ws = uint64_t(a.w_stride);
-        uint64_t xp0 = a.x + (uint64_t(row0 + lr) * xs + uint64_t(lk)) * 4ul;
-        uint64_t wp0 = a.w + (uint64_t(col0 + lr) * ws + uint64_t(lk)) * 4ul;
-        uint64_t x64_b = 64ul * xs * 4ul;
-        uint64_t w64_b = 64ul * ws * 4ul;
+        if (fast_aligned) {
+            uint ra0 = min(row0 + lr0, a.rows - 1u);
+            uint ra1 = min(row0 + lr1, a.rows - 1u);
+            uint cb0 = min(col0 + lr0, a.m - 1u);
+            uint cb1 = min(col0 + lr1, a.m - 1u);
+            uint64_t xp0 = x_base + (uint64_t(ra0) * uint64_t(a.x_stride) + uint64_t(lk)) * 4ul;
+            uint64_t xp1 = x_base + (uint64_t(ra1) * uint64_t(a.x_stride) + uint64_t(lk)) * 4ul;
+            uint64_t wp0 = w_base + (uint64_t(cb0) * uint64_t(a.w_stride) + uint64_t(lk)) * kBElemBytes;
+            uint64_t wp1 = w_base + (uint64_t(cb1) * uint64_t(a.w_stride) + uint64_t(lk)) * kBElemBytes;
 
-        store_f32l_a(sa0, comp, load_f32x4_a16(xp0));
-        store_f32l_a(sa1, comp, load_f32x4_a16(xp0 + x64_b));
-        store_f32l_b(sb0, comp, load_f32x4_a16(wp0));
-        store_f32l_b(sb1, comp, load_f32x4_a16(wp0 + w64_b));
-        store_f32l_b(sb2, comp, load_f32x4_a16(wp0 + 2ul * w64_b));
-        store_f32l_b(sb3, comp, load_f32x4_a16(wp0 + 3ul * w64_b));
-        wg_barrier();
+            store_128_a(sab0, comp, load_f32x4_a16(xp0));
+            store_128_a(sab1, comp, load_f32x4_a16(xp1));
+            store_128_b(sab0, comp, load_b128_fast(wp0, 0u));
+            store_128_b(sab1, comp, load_b128_fast(wp1, 0u));
+            wg_barrier();
 
-        for (uint kt = 0u; kt < num_kt; ++kt) {
-            bool has_next = (kt + 1u < num_kt);
-            uint64_t k_b = uint64_t(kt + 1u) * 64ul;
-            vec4 pa0 = vec4(0.0f), pa1 = vec4(0.0f);
-            vec4 pb0 = vec4(0.0f), pb1 = vec4(0.0f), pb2 = vec4(0.0f), pb3 = vec4(0.0f);
-            vec4 b0 = s_f32l_b[lane], b1 = s_f32l_b[lane + 32u];
-            vec4 a0 = s_f32l_a[a_base + 0u], a1 = s_f32l_a[a_base + 1u];
-            vec4 a2 = s_f32l_a[a_base + 2u], a3 = s_f32l_a[a_base + 3u];
-            for (uint kk = 0u; kk < 15u; ++kk) {
+            uint stage = 0u;
+            for (uint kt = 0u; kt < num_kt; ++kt) {
+                bool has_next = (kt + 1u < num_kt);
+                vec4 pa0 = vec4(0.0f), pa1 = vec4(0.0f), pb0 = vec4(0.0f), pb1 = vec4(0.0f);
                 if (has_next) {
-                    if (kk == 0u) { pa0 = load_f32x4_a16(xp0 + k_b); pb0 = load_f32x4_a16(wp0 + k_b); }
-                    if (kk == 2u) { pa1 = load_f32x4_a16(xp0 + x64_b + k_b); pb1 = load_f32x4_a16(wp0 + w64_b + k_b); }
-                    if (kk == 4u) { pb2 = load_f32x4_a16(wp0 + 2ul * w64_b + k_b); pb3 = load_f32x4_a16(wp0 + 3ul * w64_b + k_b); }
+                    uint nkt = kt + 1u;
+                    pa0 = load_f32x4_a16(xp0 + uint64_t(nkt) * 64ul);
+                    pa1 = load_f32x4_a16(xp1 + uint64_t(nkt) * 64ul);
+                    pb0 = load_b128_fast(wp0, nkt);
+                    pb1 = load_b128_fast(wp1, nkt);
                 }
-                uint ka = a_base + (kk + 1u) * kLrgStrA, kb = lane + (kk + 1u) * kLrgStrB;
-                vec4 nb0 = s_f32l_b[kb], nb1 = s_f32l_b[kb + 32u];
-                vec4 na0 = s_f32l_a[ka + 0u], na1 = s_f32l_a[ka + 1u];
-                vec4 na2 = s_f32l_a[ka + 2u], na3 = s_f32l_a[ka + 3u];
-                fma_16x4_snake(c0x, c0y, c0z, c0w, a0, a1, a2, a3, b0);
-                fma_16x4_snake(c1x, c1y, c1z, c1w, a0, a1, a2, a3, b1);
-                b0 = nb0; b1 = nb1; a0 = na0; a1 = na1; a2 = na2; a3 = na3;
+                uint sb_base = stage * kS128Stage;
+                [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+                    uint sw = (kk >> 2u) << 1u;
+                    uint off = sb_base + kk * kS128Str;
+                    vec4 a0 = s_128_a[off + (a_idx0 ^ sw)];
+                    vec4 a1 = s_128_a[off + (a_idx1 ^ sw)];
+                    vec4 b0 = s_128_b[off + (b_idx0 ^ sw)];
+                    vec4 b1 = s_128_b[off + (b_idx1 ^ sw)];
+                    fma_8x4_fwd(c0, a0, a1, b0);
+                    fma_8x4_rev(c1, a0, a1, b1);
+                }
+                if (has_next) {
+                    uint next_stage = stage ^ 1u;
+                    uint nbase = next_stage * kS128Stage;
+                    store_128_a(nbase + sab0, comp, pa0);
+                    store_128_a(nbase + sab1, comp, pa1);
+                    store_128_b(nbase + sab0, comp, pb0);
+                    store_128_b(nbase + sab1, comp, pb1);
+                    wg_barrier();
+                    stage = next_stage;
+                }
             }
-            if (has_next) {
+        } else {
+            for (uint kt = 0u; kt < num_kt; ++kt) {
+                uint k0 = kt << 4u;
+                vec4 va0 = load_a128_safe(x_base, row0 + lr0, a.rows, k0 + lk, k_len, a.x_stride, aligned_a);
+                vec4 va1 = load_a128_safe(x_base, row0 + lr1, a.rows, k0 + lk, k_len, a.x_stride, aligned_a);
+                vec4 vb0 = load_b128_safe(w_base, col0 + lr0, a.m,    k0 + lk, k_len, a.w_stride, aligned_b);
+                vec4 vb1 = load_b128_safe(w_base, col0 + lr1, a.m,    k0 + lk, k_len, a.w_stride, aligned_b);
+                store_128_a(sab0, comp, va0);
+                store_128_a(sab1, comp, va1);
+                store_128_b(sab0, comp, vb0);
+                store_128_b(sab1, comp, vb1);
                 wg_barrier();
-                store_f32l_a(sa0, comp, pa0); store_f32l_a(sa1, comp, pa1);
-                store_f32l_b(sb0, comp, pb0); store_f32l_b(sb1, comp, pb1);
-                store_f32l_b(sb2, comp, pb2); store_f32l_b(sb3, comp, pb3);
+                [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+                    uint sw = (kk >> 2u) << 1u;
+                    uint off = kk * kS128Str;
+                    fma_8x8(c0, c1,
+                            s_128_a[off + (a_idx0 ^ sw)], s_128_a[off + (a_idx1 ^ sw)],
+                            s_128_b[off + (b_idx0 ^ sw)], s_128_b[off + (b_idx1 ^ sw)]);
+                }
+                wg_barrier();
             }
-            fma_16x4_snake(c0x, c0y, c0z, c0w, a0, a1, a2, a3, b0);
-            fma_16x4_snake(c1x, c1y, c1z, c1w, a0, a1, a2, a3, b1);
-            if (has_next) wg_barrier();
         }
     }
 
-    uint r_base = row0 + warp * 16u;
-    uint c0 = col0 + lane * 4u;
-    uint c1 = c0 + 128u;
-    vec4 bias0 = ((a.flags & VELRI_MATH_EP_FLAG_BIAS) != 0u)
-                     ? load_f32x4_maybe_a16(a.bias + uint64_t(c0) * 4ul)
+    uint r_base0 = row0 + wr * 32u + tm * 4u;
+    uint r_base1 = r_base0 + 16u;
+    uint col_c0 = col0 + wc * 64u + tn * 4u;
+    uint col_c1 = col_c0 + 32u;
+
+    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, flags_eff);
+    bool y_vec = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
+    vec4 bias0 = (ep.has_bias != 0u && y_vec && col_c0 + 4u <= a.m)
+                     ? load_f32x4_maybe_a16(a.bias + uint64_t(col_c0) * 4ul)
                      : vec4(0.0f);
-    vec4 bias1 = ((a.flags & VELRI_MATH_EP_FLAG_BIAS) != 0u)
-                     ? load_f32x4_maybe_a16(a.bias + uint64_t(c1) * 4ul)
+    vec4 bias1 = (ep.has_bias != 0u && y_vec && col_c1 + 4u <= a.m)
+                     ? load_f32x4_maybe_a16(a.bias + uint64_t(col_c1) * 4ul)
                      : vec4(0.0f);
-    for (uint i = 0u; i < 16u; ++i) {
-        uint64_t yr = a.y + uint64_t(r_base + i) * uint64_t(a.y_stride) * 4ul;
-        store_f32x4_a16(yr + uint64_t(c0) * 4ul, vec4(c0x[i], c0y[i], c0z[i], c0w[i]) + bias0);
-        store_f32x4_a16(yr + uint64_t(c1) * 4ul, vec4(c1x[i], c1y[i], c1z[i], c1w[i]) + bias1);
+
+    if (y_vec && (r_base1 + 4u <= a.rows) && (col_c1 + 4u <= a.m)) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            uint64_t yr0 = y_out + uint64_t(r_base0 + i) * uint64_t(a.y_stride) * 4ul;
+            store_f32x4_a16(yr0 + uint64_t(col_c0) * 4ul, c0[i] + bias0);
+            store_f32x4_a16(yr0 + uint64_t(col_c1) * 4ul, c1[i] + bias1);
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            uint64_t yr1 = y_out + uint64_t(r_base1 + i) * uint64_t(a.y_stride) * 4ul;
+            store_f32x4_a16(yr1 + uint64_t(col_c0) * 4ul, c0[4u + i] + bias0);
+            store_f32x4_a16(yr1 + uint64_t(col_c1) * 4ul, c1[4u + i] + bias1);
+        }
+        return;
+    }
+
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint r = r_base0 + i;
+        if (r < a.rows) {
+            uint64_t yr = y_out + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
+            store_128_vec4_ep(yr, col_c0, a.m, y_vec, c0[i], bias0, ep);
+            store_128_vec4_ep(yr, col_c1, a.m, y_vec, c1[i], bias1, ep);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint r = r_base1 + i;
+        if (r < a.rows) {
+            uint64_t yr = y_out + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
+            store_128_vec4_ep(yr, col_c0, a.m, y_vec, c0[4u + i], bias0, ep);
+            store_128_vec4_ep(yr, col_c1, a.m, y_vec, c1[4u + i], bias1, ep);
+        }
     }
 }
 

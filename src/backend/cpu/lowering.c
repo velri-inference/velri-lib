@@ -12,7 +12,7 @@
  *   - VELRI_REGION_NORM_QUANT (RMSNorm | LayerNorm) -> rms_quant / layernorm_quant
  *   - VELRI_REGION_GATED_ACT (SiLU | GeLU-Tanh, + optional clamp & quant) ->
  *     gated_silu / gated_gelu / gated_silu_quant / gated_gelu_quant
- *   - VELRI_REGION_MULTI_LINEAR (W8A8) -> single parallel panel dispatch (Q+K+V, Gate+Up)
+ *   - VELRI_REGION_MULTI_LINEAR (all dense linear modes) -> single parallel panel dispatch (Q+K+V, Gate+Up)
  */
 
 static void cpu_build_dct_table(uint32_t q, float *dct_tbl_buf) {
@@ -51,11 +51,13 @@ velri_status velri_cpu_query_region(const velri_backend_device *dev,
         return (ak == VELRI_ACT_SILU || ak == VELRI_ACT_GELU_TANH) ? VELRI_OK
                                                                    : VELRI_ERR_UNSUPPORTED;
     }
-    case VELRI_REGION_MULTI_LINEAR:
-        return (dev->w8a8 != nullptr &&
-                velri_linear_classify(&region->raw.attr.multi_linear.desc) == VELRI_LIN_W8A8_F32)
-                   ? VELRI_OK
-                   : VELRI_ERR_UNSUPPORTED;
+    case VELRI_REGION_MULTI_LINEAR: {
+        velri_linear_mode lm = velri_linear_classify(&region->raw.attr.multi_linear.desc);
+        if (lm == VELRI_LIN_W8A8_F32) {
+            return dev->w8a8 != nullptr ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+        }
+        return (lm != VELRI_LIN_UNSUPPORTED) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+    }
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

@@ -22,7 +22,7 @@
 #ifndef VELRI_KC
 #define VELRI_KC 128u
 #endif
-#define VELRI_MC            264u
+#define VELRI_MC            516u
 #define VELRI_MC_BUF_ROWS   (VELRI_MC + 3u)
 #define VELRI_AP_PAD_F32    16u
 #define VELRI_AP_PAD_F64    8u
@@ -69,6 +69,47 @@ static inline void velri_transpose4x4_f32_store(vf32_4 r0, vf32_4 r1, vf32_4 r2,
     v_store4_f32(dst + (size_t)(p + 3u) * ns + j, c3);
 }
 
+#if VELRI_VEC_F32 >= 8U
+static inline void velri_transpose8x8_f32_store(vf32_8 r0, vf32_8 r1, vf32_8 r2, vf32_8 r3,
+                                                vf32_8 r4, vf32_8 r5, vf32_8 r6, vf32_8 r7,
+                                                float *dst, uint32_t nr_stride, uint32_t p,
+                                                uint32_t j) {
+    vf32_8 t0 = __builtin_shufflevector(r0, r1, 0, 8, 1, 9, 4, 12, 5, 13);
+    vf32_8 t1 = __builtin_shufflevector(r0, r1, 2, 10, 3, 11, 6, 14, 7, 15);
+    vf32_8 t2 = __builtin_shufflevector(r2, r3, 0, 8, 1, 9, 4, 12, 5, 13);
+    vf32_8 t3 = __builtin_shufflevector(r2, r3, 2, 10, 3, 11, 6, 14, 7, 15);
+    vf32_8 t4 = __builtin_shufflevector(r4, r5, 0, 8, 1, 9, 4, 12, 5, 13);
+    vf32_8 t5 = __builtin_shufflevector(r4, r5, 2, 10, 3, 11, 6, 14, 7, 15);
+    vf32_8 t6 = __builtin_shufflevector(r6, r7, 0, 8, 1, 9, 4, 12, 5, 13);
+    vf32_8 t7 = __builtin_shufflevector(r6, r7, 2, 10, 3, 11, 6, 14, 7, 15);
+    vf32_8 q0 = __builtin_shufflevector(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    vf32_8 q1 = __builtin_shufflevector(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    vf32_8 q2 = __builtin_shufflevector(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    vf32_8 q3 = __builtin_shufflevector(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
+    vf32_8 q4 = __builtin_shufflevector(t4, t6, 0, 1, 8, 9, 4, 5, 12, 13);
+    vf32_8 q5 = __builtin_shufflevector(t4, t6, 2, 3, 10, 11, 6, 7, 14, 15);
+    vf32_8 q6 = __builtin_shufflevector(t5, t7, 0, 1, 8, 9, 4, 5, 12, 13);
+    vf32_8 q7 = __builtin_shufflevector(t5, t7, 2, 3, 10, 11, 6, 7, 14, 15);
+    size_t ns = (size_t)nr_stride;
+    v_store8_f32(dst + (size_t)(p + 0u) * ns + j,
+                 __builtin_shufflevector(q0, q4, 0, 1, 2, 3, 8, 9, 10, 11));
+    v_store8_f32(dst + (size_t)(p + 1u) * ns + j,
+                 __builtin_shufflevector(q1, q5, 0, 1, 2, 3, 8, 9, 10, 11));
+    v_store8_f32(dst + (size_t)(p + 2u) * ns + j,
+                 __builtin_shufflevector(q2, q6, 0, 1, 2, 3, 8, 9, 10, 11));
+    v_store8_f32(dst + (size_t)(p + 3u) * ns + j,
+                 __builtin_shufflevector(q3, q7, 0, 1, 2, 3, 8, 9, 10, 11));
+    v_store8_f32(dst + (size_t)(p + 4u) * ns + j,
+                 __builtin_shufflevector(q0, q4, 4, 5, 6, 7, 12, 13, 14, 15));
+    v_store8_f32(dst + (size_t)(p + 5u) * ns + j,
+                 __builtin_shufflevector(q1, q5, 4, 5, 6, 7, 12, 13, 14, 15));
+    v_store8_f32(dst + (size_t)(p + 6u) * ns + j,
+                 __builtin_shufflevector(q2, q6, 4, 5, 6, 7, 12, 13, 14, 15));
+    v_store8_f32(dst + (size_t)(p + 7u) * ns + j,
+                 __builtin_shufflevector(q3, q7, 4, 5, 6, 7, 12, 13, 14, 15));
+}
+#endif
+
 static inline void velri_transpose2x2_f64_store(vf64_2 r0, vf64_2 r1, double *dst,
                                                 uint32_t nr_stride, uint32_t p, uint32_t j) {
     vf64_2 c0 = (vf64_2){r0[0], r1[0]};
@@ -78,7 +119,31 @@ static inline void velri_transpose2x2_f64_store(vf64_2 r0, vf64_2 r1, double *ds
     v_store2_f64(dst + (size_t)(p + 1u) * ns + j, c1);
 }
 
-#define VELRI_DEFINE_PACK_B_F32(FN_NAME, SRC_T, LOAD4_FN, LOAD1_FN)                                \
+#if VELRI_VEC_F32 >= 8U
+#define VELRI_PACK_B_8ROWS_BODY(LOAD8_FN, LOAD4_FN)                                                \
+    uint32_t kc8 = kc & ~7u;                                                                       \
+    for (; p < kc8; p += 8u) {                                                                     \
+        velri_transpose8x8_f32_store(LOAD8_FN(s0 + p), LOAD8_FN(s1 + p), LOAD8_FN(s2 + p),         \
+                                     LOAD8_FN(s3 + p), LOAD8_FN(s4 + p), LOAD8_FN(s5 + p),         \
+                                     LOAD8_FN(s6 + p), LOAD8_FN(s7 + p), dst, nr_stride, p, j);    \
+    }                                                                                              \
+    for (; p < kc4; p += 4u) {                                                                     \
+        velri_transpose4x4_f32_store(LOAD4_FN(s0 + p), LOAD4_FN(s1 + p), LOAD4_FN(s2 + p),         \
+                                     LOAD4_FN(s3 + p), dst, nr_stride, p, j);                      \
+        velri_transpose4x4_f32_store(LOAD4_FN(s4 + p), LOAD4_FN(s5 + p), LOAD4_FN(s6 + p),         \
+                                     LOAD4_FN(s7 + p), dst, nr_stride, p, j + 4u);                 \
+    }
+#else
+#define VELRI_PACK_B_8ROWS_BODY(LOAD8_FN, LOAD4_FN)                                                \
+    for (; p < kc4; p += 4u) {                                                                     \
+        velri_transpose4x4_f32_store(LOAD4_FN(s0 + p), LOAD4_FN(s1 + p), LOAD4_FN(s2 + p),         \
+                                     LOAD4_FN(s3 + p), dst, nr_stride, p, j);                      \
+        velri_transpose4x4_f32_store(LOAD4_FN(s4 + p), LOAD4_FN(s5 + p), LOAD4_FN(s6 + p),         \
+                                     LOAD4_FN(s7 + p), dst, nr_stride, p, j + 4u);                 \
+    }
+#endif
+
+#define VELRI_DEFINE_PACK_B_F32(FN_NAME, SRC_T, LOAD8_FN, LOAD4_FN, LOAD1_FN)                      \
     static inline void FN_NAME(const SRC_T *src, uint32_t stride, uint32_t col0, uint32_t nr,      \
                                uint32_t k0, uint32_t kc, float *dst, uint32_t nr_stride) {         \
         uint64_t s64 = (uint64_t)stride;                                                           \
@@ -96,12 +161,7 @@ static inline void velri_transpose2x2_f64_store(vf64_2 r0, vf64_2 r1, double *ds
             const SRC_T *s6 = src + (uint64_t)(col0 + j + 6u) * s64 + k64;                         \
             const SRC_T *s7 = src + (uint64_t)(col0 + j + 7u) * s64 + k64;                         \
             uint32_t p = 0u;                                                                       \
-            for (; p < kc4; p += 4u) {                                                             \
-                velri_transpose4x4_f32_store(LOAD4_FN(s0 + p), LOAD4_FN(s1 + p), LOAD4_FN(s2 + p), \
-                                             LOAD4_FN(s3 + p), dst, nr_stride, p, j);              \
-                velri_transpose4x4_f32_store(LOAD4_FN(s4 + p), LOAD4_FN(s5 + p), LOAD4_FN(s6 + p), \
-                                             LOAD4_FN(s7 + p), dst, nr_stride, p, j + 4u);         \
-            }                                                                                      \
+            VELRI_PACK_B_8ROWS_BODY(LOAD8_FN, LOAD4_FN)                                            \
             for (; p < kc; ++p) {                                                                  \
                 vf32_4 v0 = (vf32_4){LOAD1_FN(s0[p]), LOAD1_FN(s1[p]), LOAD1_FN(s2[p]),            \
                                      LOAD1_FN(s3[p])};                                             \
@@ -145,11 +205,12 @@ static inline float velri_id_f32(float x) {
     return x;
 }
 
-VELRI_DEFINE_PACK_B_F32(pack_b_f32, float, v_load4_f32, velri_id_f32)
-VELRI_DEFINE_PACK_B_F32(pack_b_f16_f32, uint16_t, v_load4_f16_f32, f16_to_f32)
-VELRI_DEFINE_PACK_B_F32(pack_b_bf16_f32, uint16_t, v_load4_bf16_f32, bf16_to_f32)
+VELRI_DEFINE_PACK_B_F32(pack_b_f32, float, v_load8_f32, v_load4_f32, velri_id_f32)
+VELRI_DEFINE_PACK_B_F32(pack_b_f16_f32, uint16_t, v_load8_f16_f32, v_load4_f16_f32, f16_to_f32)
+VELRI_DEFINE_PACK_B_F32(pack_b_bf16_f32, uint16_t, v_load8_bf16_f32, v_load4_bf16_f32, bf16_to_f32)
 
 #undef VELRI_DEFINE_PACK_B_F32
+#undef VELRI_PACK_B_8ROWS_BODY
 
 static inline void pack_b_f64(const double *src, uint32_t stride, uint32_t col0, uint32_t nr,
                               uint32_t k0, uint32_t kc, double *dst, uint32_t nr_stride) {
@@ -309,11 +370,17 @@ static inline void pack_b_f64(const double *src, uint32_t stride, uint32_t col0,
     } while (0)
 #endif
 
-#define VELRI_DEFINE_GEMM_MK_F32_4V(M, FOR_R)                                                      \
-    static inline void gemm_mk_f32_4v_m##M(const float *ap, uint32_t lda, const float *bp,         \
-                                           uint32_t ldb, const float *c_src, uint32_t lds,         \
-                                           float *c_dst, uint32_t ldd, uint32_t kc,                \
-                                           bool zero_init) {                                       \
+#if defined(_MSC_VER)
+#define VELRI_MK_HOT_NOINLINE __declspec(noinline)
+#else
+#define VELRI_MK_HOT_NOINLINE __attribute__((noinline))
+#endif
+
+#define VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(M, FOR_R, ATTR)                                           \
+    static ATTR void gemm_mk_f32_4v_m##M(const float *ap, uint32_t lda, const float *bp,           \
+                                         uint32_t ldb, const float *c_src, uint32_t lds,           \
+                                         float *c_dst, uint32_t ldd, uint32_t kc,                  \
+                                         bool zero_init) {                                         \
         FOR_R(VELRI_MK_DECL_ROW_PTR, ap, lda)                                                      \
         FOR_R(VELRI_MK_DECL_C4, 0)                                                                 \
         if (zero_init) {                                                                           \
@@ -328,15 +395,15 @@ static inline void pack_b_f64(const double *src, uint32_t stride, uint32_t col0,
         FOR_R(VELRI_MK_STORE_C4, c_dst, ldd)                                                       \
     }
 
-VELRI_DEFINE_GEMM_MK_F32_4V(1, VELRI_FOR_R1)
-VELRI_DEFINE_GEMM_MK_F32_4V(2, VELRI_FOR_R2)
-VELRI_DEFINE_GEMM_MK_F32_4V(3, VELRI_FOR_R3)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(1, VELRI_FOR_R1, inline)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(2, VELRI_FOR_R2, inline)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(3, VELRI_FOR_R3, inline)
 #if VELRI_MR >= 4
-VELRI_DEFINE_GEMM_MK_F32_4V(4, VELRI_FOR_R4)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(4, VELRI_FOR_R4, inline)
 #endif
 #if VELRI_MR >= 6
-VELRI_DEFINE_GEMM_MK_F32_4V(5, VELRI_FOR_R5)
-VELRI_DEFINE_GEMM_MK_F32_4V(6, VELRI_FOR_R6)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(5, VELRI_FOR_R5, inline)
+VELRI_DEFINE_GEMM_MK_F32_4V_ATTR(6, VELRI_FOR_R6, VELRI_MK_HOT_NOINLINE)
 #endif
 
 static inline void gemm_mk_f32_4v(uint32_t mr, const float *ap, uint32_t lda, const float *bp,
@@ -649,7 +716,8 @@ static inline void gemm_mk_f64_4v(uint32_t mr, const double *ap, uint32_t lda, c
 #undef VELRI_MK_F32_FMA_COL_B
 #undef VELRI_MK_F32_FMA_COL_C
 #undef VELRI_MK_F32_RANK1_4V
-#undef VELRI_DEFINE_GEMM_MK_F32_4V
+#undef VELRI_DEFINE_GEMM_MK_F32_4V_ATTR
+#undef VELRI_MK_HOT_NOINLINE
 #undef VELRI_MK_DECL_C2
 #undef VELRI_MK_ZERO_C2
 #undef VELRI_MK_LOAD_C2

@@ -75,7 +75,7 @@ void main() {
     if (gl_SubgroupInvocationID == 0u) {
         uint lane_cnt = gl_SubgroupSize;
         uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
-        PtrF32(a.dst).v[warp_global & 16383u] = r;
+        PtrF32(a.dst).v[warp_global] = r;
     }
 }
 
@@ -105,7 +105,7 @@ void main() {
     if (gl_SubgroupInvocationID == 0u) {
         uint lane_cnt = gl_SubgroupSize;
         uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
-        PtrF32(a.sink).v[warp_global & 4095u] = r;
+        PtrF32(a.sink).v[warp_global] = r;
     }
 }
 
@@ -160,14 +160,16 @@ void main() {
     }
     uint lane_cnt = gl_SubgroupSize;
     uint warp_global = gl_WorkGroupID.x * (256u / lane_cnt) + (gl_LocalInvocationID.x / lane_cnt);
-    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        uint off = ((warp_global & 15u) * 8u + j) * 256u;
-#if defined(VK_ENTRY_vk_ceiling_coopmat_i8)
-        coopMatStore(c[j], PtrI32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
-#else
-        coopMatStore(c[j], PtrF32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
-#endif
+    coopmat<CEIL_ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sum = c[0];
+    [[unroll]] for (uint j = 1u; j < 8u; ++j) {
+        sum += c[j];
     }
+    uint off = warp_global * 256u;
+#if defined(VK_ENTRY_vk_ceiling_coopmat_i8)
+    coopMatStore(sum, PtrI32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    coopMatStore(sum, PtrF32(a.sink).v, off, 16u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
 }
 
 #endif

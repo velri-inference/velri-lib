@@ -525,7 +525,8 @@ static void linear_grid_for_pipe(const velri_backend_device *dev, int active_pip
         break;
     case PIPE_GEMM_SHORT_W8A8:           tn = 32U;  tm = 64U;  break;
     case PIPE_GEMM_COOPMAT_W8A8_128x64:  tn = 64U;  tm = 128U; break;
-    case PIPE_GEMM_F32_128x256:          tn = 256U; tm = 128U; break;
+    case PIPE_GEMM_F32_128: case PIPE_GEMM_F32X_F16W_F32: case PIPE_GEMM_F32X_BF16W_F32:
+        tn = 128U; tm = 128U; break;
     case PIPE_GEMM_F32: case PIPE_GEMM_COOPMAT_F16: case PIPE_GEMM_COOPMAT_BF16:
     case PIPE_GEMM_F32X_F16W_128: case PIPE_GEMM_F32X_BF16W_128:
         tn = 128U; tm = 64U; break;
@@ -615,12 +616,9 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         velri_vk_mixed_gemm_fits(dev, rows, m)) {
         active_pipe_id = PIPE_GEMM_F32_AS_F16;
     }
-    if (active_pipe_id == PIPE_GEMM_F32 && rows >= 128U && (rows & 127U) == 0U && m >= 256U &&
-        (m & 255U) == 0U && (k & 15U) == 0U && ((ib[0] | ib[1] | ob[0]) & 15ULL) == 0ULL &&
-        ((xs | ws | ys) & 3U) == 0U &&
-        velri_vk_load_pipe(dev, PIPE_GEMM_F32_128x256) != VK_NULL_HANDLE &&
-        (uint64_t)(m / 256U) * (uint64_t)(rows / 128U) >= 64ULL) {
-        active_pipe_id = PIPE_GEMM_F32_128x256;
+    if (active_pipe_id == PIPE_GEMM_F32 && rows >= 96U && m >= 128U &&
+        velri_vk_load_pipe(dev, PIPE_GEMM_F32_128) != VK_NULL_HANDLE) {
+        active_pipe_id = PIPE_GEMM_F32_128;
     }
     if (active_pipe_id == PIPE_GEMM_F32 && rows >= 3U && rows <= 32U) {
         const bool vector_inputs = !((ib[0] | ib[1]) & 15ULL) && !((k | xs | ws) & 3U);
@@ -672,17 +670,38 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
 
     out->num_stages = 1U;
     const bool short_tile = (active_pipe_id == PIPE_GEMM_SHORT_F32);
+    const bool tile_128 = (active_pipe_id == PIPE_GEMM_F32_128 ||
+                           active_pipe_id == PIPE_GEMM_F32X_F16W_F32 ||
+                           active_pipe_id == PIPE_GEMM_F32X_BF16W_F32);
+    const bool cm_f16_128 = (active_pipe_id == PIPE_GEMM_COOPMAT_F16 ||
+                             active_pipe_id == PIPE_GEMM_COOPMAT_BF16 ||
+                             active_pipe_id == PIPE_GEMM_F32X_F16W_128 ||
+                             active_pipe_id == PIPE_GEMM_F32X_BF16W_128);
+    const bool cm_f16_64 = (active_pipe_id == PIPE_GEMM_COOPMAT_F16_64 ||
+                            active_pipe_id == PIPE_GEMM_COOPMAT_BF16_64 ||
+                            active_pipe_id == PIPE_GEMM_F32X_F16W ||
+                            active_pipe_id == PIPE_GEMM_F32X_BF16W);
     uint32_t sk = 1U;
     int reduce_id = -1;
     if (w8a8_k128_selected && w8a8_sk > 1U) {
         sk = w8a8_sk;
         reduce_id = PIPE_SPLITK_REDUCE_W8A8;
     } else if ((allow_splitk || reject_wanted_splitk) &&
-               (active_pipe_id == PIPE_GEMM_F32 || short_tile) &&
+               (active_pipe_id == PIPE_GEMM_F32 || tile_128 || short_tile || cm_f16_128 ||
+                cm_f16_64) &&
                plan->split_k > 1U && plan->reduce_pipe_id >= 0) {
-        sk = short_tile
-                 ? velri_vk_choose_split_k(rows, m, k, 64U, 64U, VK_SHORT_GEMM_TARGET_WGS, 16U)
-                 : velri_vk_choose_split_k(rows, m, k, 64U, 128U, dev->target_wgs, 16U);
+        const uint32_t sk_target_128 =
+            dev->sm_count ? (dev->sm_count * 2U) : dev->target_wgs;
+        if (short_tile) {
+            sk = velri_vk_choose_split_k(rows, m, k, 64U, 64U, VK_SHORT_GEMM_TARGET_WGS, 16U);
+        } else if (tile_128) {
+            sk = velri_vk_choose_split_k(rows, m, k, 128U, 128U, sk_target_128, 16U);
+        } else if (cm_f16_128 || cm_f16_64) {
+            sk = velri_vk_choose_split_k(rows, m, k, 64U, cm_f16_64 ? 64U : 128U, dev->target_wgs,
+                                         32U);
+        } else {
+            sk = velri_vk_choose_split_k(rows, m, k, 64U, 128U, dev->target_wgs, 16U);
+        }
         if (sk > plan->split_k) sk = plan->split_k;
         reduce_id = plan->reduce_pipe_id;
     }
@@ -1679,12 +1698,9 @@ static velri_status encode_multi_linear_region(velri_backend_device *dev,
                 velri_vk_mixed_gemm_fits(dev, rows, mp)) {
                 active_pipe_id = PIPE_GEMM_F32_AS_F16;
             }
-            if (active_pipe_id == PIPE_GEMM_F32 && rows >= 128U && (rows & 127U) == 0U &&
-                mp >= 256U && (mp & 255U) == 0U && (k & 15U) == 0U &&
-                ((ib[0] | ib[wi] | ob[p]) & 15ULL) == 0ULL && ((xs | wsp | ysp) & 3U) == 0U &&
-                velri_vk_load_pipe(dev, PIPE_GEMM_F32_128x256) != VK_NULL_HANDLE &&
-                (uint64_t)(mp / 256U) * (uint64_t)(rows / 128U) >= 64ULL) {
-                active_pipe_id = PIPE_GEMM_F32_128x256;
+            if (active_pipe_id == PIPE_GEMM_F32 && rows >= 96U && mp >= 128U &&
+                velri_vk_load_pipe(dev, PIPE_GEMM_F32_128) != VK_NULL_HANDLE) {
+                active_pipe_id = PIPE_GEMM_F32_128;
             }
             if (active_pipe_id == PIPE_GEMM_F32 && rows >= 3U && rows <= 32U) {
                 const bool vector_inputs = !((ib[0] | ib[wi]) & 15ULL) && !((k | xs | wsp) & 3U);
@@ -1915,7 +1931,7 @@ static velri_status encode_linear_residual_region(velri_backend_device *dev,
 
     const uint32_t m = (uint32_t)reg->inputs[1].dims[0];
     const uint32_t k = (uint32_t)reg->inputs[0].dims[1];
-    const uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(m, 8U));
+    const uint32_t gx = velri_vk_gemv_grid_x(dev, m);
     const bool has_b = reg->input_present[2];
     const bool has_xs = reg->input_present[3];
     const bool has_ws = reg->input_present[4];

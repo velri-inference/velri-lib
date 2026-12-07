@@ -341,6 +341,9 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                 }
             }
         } else if (items[i].op) {
+            if (items[i].op->kind == VELRI_OP_LAYERNORM && dev->subgroup_size == 32U) {
+                push_unique_pipe(ids, seen, &n, PIPE_LN_GEMV_F32);
+            }
             if (items[i].op->kind == VELRI_OP_LINEAR &&
                 velri_linear_classify(&items[i].op->raw.attr.linear.desc) == VELRI_LIN_W8A8_F32) {
                 has_w8 = true;

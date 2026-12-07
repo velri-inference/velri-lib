@@ -490,6 +490,11 @@ static inline uint32_t velri_vk_clamp_gx(const velri_backend_device *dev, uint32
     return (gx > dev->max_wg_count[0]) ? dev->max_wg_count[0] : gx;
 }
 
+static inline uint32_t velri_vk_gemv_grid_x(const velri_backend_device *dev, uint32_t m) {
+    const uint32_t warps_per_wg = VK_GEMV_WG_SIZE / dev->subgroup_size;
+    return velri_vk_clamp_gx(dev, velri_div_ceil_u32(m, 2U * warps_per_wg));
+}
+
 static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uint32_t rows,
                                             uint32_t cols) {
     return rows >= VK_MIXED_GEMM_MIN_ROWS &&

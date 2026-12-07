@@ -54,6 +54,7 @@ static void detect_x86_features(cpu_isa_info *info) {
 #if defined(_MSC_VER)
     int r7[4] = {0};
     __cpuidex(r7, 7, 0);
+    eax = (unsigned int)r7[0];
     ebx = (unsigned int)r7[1];
     ecx = (unsigned int)r7[2];
 #else
@@ -61,6 +62,7 @@ static void detect_x86_features(cpu_isa_info *info) {
         return;
     }
 #endif
+    unsigned int max_leaf7_subleaf = eax;
     if (ymm_os) {
         info->has_avx2 = (ebx & (1U << 5)) != 0U;
     }
@@ -70,6 +72,21 @@ static void detect_x86_features(cpu_isa_info *info) {
         info->has_avx512bw = (ebx & (1U << 30)) != 0U;
         info->has_avx512vl = (ebx & (1U << 31)) != 0U;
         info->has_avx512_vnni = (ecx & (1U << 11)) != 0U;
+        if (max_leaf7_subleaf >= 1U) {
+            unsigned int eax1 = 0U, ebx1 = 0U, ecx1 = 0U, edx1 = 0U;
+#if defined(_MSC_VER)
+            int r71[4] = {0};
+            __cpuidex(r71, 7, 1);
+            eax1 = (unsigned int)r71[0];
+            (void)ebx1; (void)ecx1; (void)edx1;
+#else
+            if (__get_cpuid_count(7, 1, &eax1, &ebx1, &ecx1, &edx1))
+#endif
+            {
+                info->has_avx512_bf16 = info->has_avx512f && info->has_avx512bw &&
+                                        info->has_avx512vl && ((eax1 & (1U << 5)) != 0U);
+            }
+        }
     }
 }
 #endif
