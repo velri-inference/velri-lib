@@ -1,4 +1,4 @@
-# Linux -> RISC-V 64 cross-compilation toolchain using Clang + target-neutral Slang LLVM IR.
+# Linux -> RISC-V 64 cross-compilation toolchain using Clang (native C23 CPU kernels).
 # Debian/Ubuntu packages: clang, gcc-14-riscv64-linux-gnu, libc6-dev-riscv64-cross, qemu-user.
 # Pass -DCMAKE_C_FLAGS="-march=rv64gcv -mabi=lp64d" to enable RISC-V Vector 1.0 (RVV) auto-vectorization.
 set(CMAKE_SYSTEM_NAME Linux)

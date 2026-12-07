@@ -493,7 +493,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    printf("Velri-lib Slang AOT CPU Benchmark (hw_threads=%d, workers=%zu, AVX2=%d, AVX-512=%d)\n",
+    printf("Velri-lib C23 CPU Benchmark (hw_threads=%d, workers=%zu, AVX2=%d, AVX-512=%d)\n",
            ci->hardware_threads, nw, (int)ci->has_avx2, (int)ci->has_avx512f);
 
     cpu_ceilings ceil = measure_cpu_ceilings(nw);

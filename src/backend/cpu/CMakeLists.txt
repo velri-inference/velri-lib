@@ -124,14 +124,13 @@ function(velri_backend_cpu_register_targets)
         add_test(NAME cpu_pool COMMAND test_cpu_pool)
     endif()
     if(VELRI_BUILD_BENCHMARKS)
-        # Keep `bench_slang_cpu` target name until Stage 9 cleanup.
-        add_executable(bench_slang_cpu "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_slang_cpu.c")
-        target_include_directories(bench_slang_cpu PRIVATE
+        add_executable(bench_cpu "${CMAKE_CURRENT_SOURCE_DIR}/tools/bench_cpu.c")
+        target_include_directories(bench_cpu PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cpu")
-        target_compile_definitions(bench_slang_cpu PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
-        target_compile_options(bench_slang_cpu PRIVATE ${VELRI_BASE_FLAGS})
-        velri_strict_target(bench_slang_cpu)
-        target_link_libraries(bench_slang_cpu PRIVATE velri velri_typed_reference)
+        target_compile_definitions(bench_cpu PRIVATE VELRI_X86_VARIANTS=${VELRI_X86_VARIANTS})
+        target_compile_options(bench_cpu PRIVATE ${VELRI_BASE_FLAGS})
+        velri_strict_target(bench_cpu)
+        target_link_libraries(bench_cpu PRIVATE velri velri_typed_reference)
     endif()
 endfunction()

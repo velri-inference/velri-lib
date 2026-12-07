@@ -20,7 +20,6 @@ enum {
     CPU_GEMV_ROW_THRESHOLD         = VELRI_CPU_GEMV_ROW_THRESHOLD,
     CPU_W8A8_DIRECT_ORDER          = 1U << 3, /* CPU W8A8 direct-order C flag (w8a8.c only) */
     CPU_LINEAR_STREAM_WEIGHTS      = VELRI_CPU_LINEAR_FLAG_STREAM_WEIGHTS,
-    CPU_LINEAR_ALIGNED_WEIGHTS     = VELRI_CPU_LINEAR_FLAG_ALIGNED_WEIGHTS,
     CPU_GEMV_STREAM_MIN_K          = 256U,
     CPU_GEMM_COL_ALIGN_SMALL       = 4U,
     CPU_GEMM_COL_ALIGN_MED         = 16U,
@@ -1637,13 +1636,6 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             ctx->linear_flags |= CPU_LINEAR_STREAM_WEIGHTS;
         }
 #endif
-        if (ctx->linear_mode != VELRI_LIN_W8A8_F32) {
-            size_t vec4_align_mask = 4U * velri_dtype_bytes(op->inputs[1].dtype) - 1U;
-            if ((((uintptr_t)velri_binding_cptr(&item->inputs[1]) & vec4_align_mask) == 0U) &&
-                ((op->inputs[1].strides[0] & 3U) == 0U)) {
-                ctx->linear_flags |= CPU_LINEAR_ALIGNED_WEIGHTS;
-            }
-        }
         if (ctx->linear_mode == VELRI_LIN_W8A8_F32 && overlaps) {
             ctx->linear_flags |= CPU_W8A8_DIRECT_ORDER;
         }

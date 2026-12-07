@@ -1,7 +1,7 @@
 #ifndef VELRI_MATH_CONSTANTS_H
 #define VELRI_MATH_CONSTANTS_H
 
-/* Single source of truth for cross-language (C23 / GLSL 460 / Slang) math constants.
+/* Single source of truth for cross-language (C23 / GLSL 460) math constants.
  * Preprocessor #define macros only (u/f suffixes, zero C typedefs). */
 
 /* Epilogue bitflags for Linear & BatchedMatmul. */

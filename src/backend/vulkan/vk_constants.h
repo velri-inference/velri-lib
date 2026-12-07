@@ -2,8 +2,8 @@
 #define VELRI_VK_CONSTANTS_H
 
 /*
- * Single source of truth for Vulkan C <-> Slang ABI layout constants.
- * Included by both `backend.h` (C23) and Vulkan Slang kernels.
+ * Single source of truth for Vulkan C23 <-> GLSL ABI layout constants.
+ * Included by both `backend.h` (C23) and Vulkan GLSL 460 compute shaders.
  *
  * Each indirect SDPA layer entry is 12 uint32s (48 bytes):
  *   [0..2]  : Split-KV partials VkDispatchIndirectCommand (byte offset 0)

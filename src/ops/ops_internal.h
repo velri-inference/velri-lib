@@ -10,8 +10,8 @@
  *
  * Public backend-authoring helpers (`velri_op_validate`, `velri_linear_classify`,
  * step-parameter semantics, and epilogue/FWHT ABI constants) live in
- * `velri_lib/backend_util.h`. Here we statically assert parity with Slang's
- * `math_constants.h` so C and Slang can never drift.
+ * `velri_lib/backend_util.h`. Here we statically assert parity with shared
+ * `math_constants.h` so host C23 and GLSL 460 kernels can never drift.
  */
 
 static_assert(VELRI_EP_FLAG_BIAS == VELRI_MATH_EP_FLAG_BIAS, "epilogue bias flag mismatch");
