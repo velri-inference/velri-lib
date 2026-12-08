@@ -1,0 +1,87 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Vulkan Depthwise Causal 1D Convolution with Persistent State (`VELRI_OP_CONV1D`).
+ * Supports F32, F16, and BF16 weights (`VK_ENTRY_vk_conv1d_{f32,f16w,bf16w}`).
+ * Safe for in-place `state_out == state_in` (computes all `y[t, c]` before updating history).
+ */
+
+#ifdef VK_ENTRY_vk_conv1d_f16w
+#define VK_NEED_F16 1
+#endif
+#ifdef VK_ENTRY_vk_conv1d_bf16w
+#define VK_NEED_INT16 1
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_conv1d_args, a);
+
+float load_w(uint64_t w_row, uint k) {
+#if defined(VK_ENTRY_vk_conv1d_f16w)
+    return float(PtrF16RO(w_row).v[k]);
+#elif defined(VK_ENTRY_vk_conv1d_bf16w)
+    return bf16_to_f32(uint(PtrU16RO(w_row).v[k]));
+#else
+    return PtrF32RO(w_row).v[k];
+#endif
+}
+
+const uint64_t kWElemBytes =
+#if defined(VK_ENTRY_vk_conv1d_f16w) || defined(VK_ENTRY_vk_conv1d_bf16w)
+    2ul;
+#else
+    4ul;
+#endif
+
+void main() {
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    uint hist = (a.kernel_size - 1u) * a.dilation;
+
+    for (uint c = gl_GlobalInvocationID.x; c < a.channels; c += stride) {
+        uint64_t w_row = a.w + uint64_t(c) * uint64_t(a.w_stride) * kWElemBytes;
+        float wk[16];
+        for (uint k = 0u; k < a.kernel_size; ++k) {
+            wk[k] = load_w(w_row, k);
+        }
+
+        uint64_t si_row = (hist > 0u && a.state_in != 0ul)
+                              ? (a.state_in + uint64_t(c) * uint64_t(a.si_stride) * 4ul)
+                              : 0ul;
+        for (uint t = 0u; t < a.active_t; ++t) {
+            float acc = 0.0f;
+            for (uint k = 0u; k < a.kernel_size; ++k) {
+                uint pos = t + k * a.dilation;
+                float xv;
+                if (pos < hist) {
+                    xv = PtrF32RO(si_row).v[pos];
+                } else {
+                    uint64_t x_row = a.x + uint64_t(pos - hist) * uint64_t(a.x_stride) * 4ul;
+                    xv = PtrF32RO(x_row).v[c];
+                }
+                acc = fma(wk[k], xv, acc);
+            }
+            uint64_t y_row = a.y + uint64_t(t) * uint64_t(a.y_stride) * 4ul;
+            PtrF32(y_row).v[c] = acc;
+        }
+
+        if (hist > 0u && a.state_out != 0ul) {
+            uint64_t so_row = a.state_out + uint64_t(c) * uint64_t(a.so_stride) * 4ul;
+            PtrF32 sop = PtrF32(so_row);
+            for (uint h = 0u; h < hist; ++h) {
+                uint pos = a.active_t + h;
+                float sv;
+                if (pos < hist) {
+                    sv = PtrF32RO(si_row).v[pos];
+                } else {
+                    uint64_t x_row = a.x + uint64_t(pos - hist) * uint64_t(a.x_stride) * 4ul;
+                    sv = PtrF32RO(x_row).v[c];
+                }
+                sop.v[h] = sv;
+            }
+        }
+    }
+}

@@ -1,0 +1,91 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Vulkan Generic 3D Axis Reduction & Broadcast Elementwise (`VELRI_OP_AXIS_OP`).
+ * - `VK_ENTRY_vk_axis_sum_d_f32`: parallel reduction along axis 2 (`SUM_D`).
+ * - `VK_ENTRY_vk_axis_elem_f32`: elementwise (`MEAN_G`, `BCAST_MUL`, `BCAST_ADD`, `REPEAT_G`).
+ */
+
+#ifdef VK_ENTRY_vk_axis_sum_d_f32
+#define VK_NEED_SUBGROUP_ARITH 1
+#endif
+
+#include "vk_common.glsl"
+
+#ifdef VK_ENTRY_vk_axis_sum_d_f32
+#include "reductions.glsl"
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_axis_op_args, a);
+
+#if defined(VK_ENTRY_vk_axis_sum_d_f32)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint total_tg = a.active_t * a.gy;
+    uint step = (a.grid_x > 0u) ? a.grid_x : total_tg;
+    float eff_scale = (a.scale == 0.0f) ? 1.0f : a.scale;
+
+    for (uint tg = gl_WorkGroupID.x; tg < total_tg; tg += step) {
+        uint t = tg / a.gy;
+        uint g = tg - t * a.gy;
+        uint64_t a_row = a.a + (uint64_t(t) * uint64_t(a.a_s0) + uint64_t(g) * uint64_t(a.a_s1)) * 4ul;
+        PtrF32RO ap = PtrF32RO(a_row);
+        float lsum = 0.0f;
+        for (uint d = tid; d < a.da; d += kRowWgSize) {
+            lsum += ap.v[d];
+        }
+        float total = wg_reduce_sum(lsum, tid, kRowWgSize);
+        if (tid == 0u) {
+            uint64_t y_addr = a.y + (uint64_t(t) * uint64_t(a.y_s0) + uint64_t(g) * uint64_t(a.y_s1)) * 4ul;
+            PtrF32(y_addr).v[0] = total * eff_scale;
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_axis_elem_f32)
+
+void main() {
+    uint64_t gd = uint64_t(a.gy) * uint64_t(a.dy);
+    uint64_t total = uint64_t(a.active_t) * gd;
+    uint64_t stride = uint64_t(a.grid_x > 0u ? a.grid_x : 1u) * uint64_t(kRowWgSize);
+    float eff_scale = (a.scale == 0.0f) ? 1.0f : a.scale;
+
+    for (uint64_t idx = uint64_t(gl_GlobalInvocationID.x); idx < total; idx += stride) {
+        uint t = uint(idx / gd);
+        uint rem = uint(idx - uint64_t(t) * gd);
+        uint g = rem / a.dy;
+        uint d = rem - g * a.dy;
+        uint64_t y_addr = a.y + (uint64_t(t) * uint64_t(a.y_s0) + uint64_t(g) * uint64_t(a.y_s1)) * 4ul;
+
+        if (a.op_kind == 1u) { /* VELRI_AXIS_MEAN_G */
+            uint64_t a_tok = a.a + uint64_t(t) * uint64_t(a.a_s0) * 4ul;
+            float acc = 0.0f;
+            for (uint gi = 0u; gi < a.ga; ++gi) {
+                uint64_t a_row = a_tok + uint64_t(gi) * uint64_t(a.a_s1) * 4ul;
+                acc += PtrF32RO(a_row).v[d];
+            }
+            PtrF32(y_addr).v[d] = acc * (eff_scale / float(a.ga));
+        } else if (a.op_kind == 4u) { /* VELRI_AXIS_REPEAT_G */
+            uint a_gi = (a.ga == 1u) ? 0u : g;
+            uint64_t a_row = a.a + (uint64_t(t) * uint64_t(a.a_s0) + uint64_t(a_gi) * uint64_t(a.a_s1)) * 4ul;
+            PtrF32(y_addr).v[d] = PtrF32RO(a_row).v[d] * eff_scale;
+        } else { /* BCAST_MUL (2) or BCAST_ADD (3) */
+            uint a_gi = (a.ga == 1u) ? 0u : g;
+            uint a_di = (a.da == 1u) ? 0u : d;
+            uint b_ti = (a.tb == 1u) ? 0u : t;
+            uint b_gi = (a.gb == 1u) ? 0u : g;
+            uint b_di = (a.db == 1u) ? 0u : d;
+            uint64_t a_row = a.a + (uint64_t(t) * uint64_t(a.a_s0) + uint64_t(a_gi) * uint64_t(a.a_s1)) * 4ul;
+            uint64_t b_row = a.b + (uint64_t(b_ti) * uint64_t(a.b_s0) + uint64_t(b_gi) * uint64_t(a.b_s1)) * 4ul;
+            float av = PtrF32RO(a_row).v[a_di];
+            float bv = PtrF32RO(b_row).v[b_di];
+            PtrF32(y_addr).v[d] = (a.op_kind == 2u) ? (av * bv * eff_scale) : fma(eff_scale, bv, av);
+        }
+    }
+}
+
+#endif

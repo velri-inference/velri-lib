@@ -73,7 +73,8 @@
     VK_F_U32(grid_x)                                                                               \
     VK_F_U32(n_heads)                                                                              \
     VK_F_U32(x_tok_stride)                                                                         \
-    VK_F_U32(y_tok_stride)
+    VK_F_U32(y_tok_stride)                                                                         \
+    VK_F_U32(w_group_stride)
 
 #define VK_FIELDS_fused_add_rms_norm_args                                                          \
     VK_F_U64(residual_inout)                                                                       \
@@ -159,6 +160,7 @@
 #define VK_FIELDS_mask_args                                                                        \
     VK_F_U64(x)                                                                                    \
     VK_F_U64(y)                                                                                    \
+    VK_F_U64(sparse_blocks)                                                                        \
     VK_F_U32(active_t)                                                                             \
     VK_F_U32(n_heads)                                                                              \
     VK_F_U32(kv_end)                                                                               \
@@ -170,6 +172,10 @@
     VK_F_U32(y_t_stride)                                                                           \
     VK_F_U32(y_h_stride)                                                                           \
     VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(sb_stride)                                                                            \
+    VK_F_U32(k_blocks)                                                                             \
+    VK_F_U32(sparse_block_size)                                                                    \
+    VK_F_U32(sparse_keep_tail)                                                                     \
     VK_F_U32(pad)
 
 #define VK_FIELDS_softmax_args                                                                     \
@@ -781,6 +787,7 @@ static_assert(offsetof(vk_rms_norm_args, grid_x) == 52);
 static_assert(offsetof(vk_rms_norm_args, n_heads) == 56);
 static_assert(offsetof(vk_rms_norm_args, x_tok_stride) == 60);
 static_assert(offsetof(vk_rms_norm_args, y_tok_stride) == 64);
+static_assert(offsetof(vk_rms_norm_args, w_group_stride) == 68);
 
 VK_ABI_PC_STRUCT(vk_fused_add_rms_norm_args, VK_FIELDS_fused_add_rms_norm_args);
 static_assert(sizeof(vk_fused_add_rms_norm_args) == 72);
@@ -871,21 +878,26 @@ static_assert(offsetof(vk_vec_mul_args, count) == 24);
 static_assert(offsetof(vk_vec_mul_args, grid_x) == 28);
 
 VK_ABI_PC_STRUCT(vk_mask_args, VK_FIELDS_mask_args);
-static_assert(sizeof(vk_mask_args) == 64);
+static_assert(sizeof(vk_mask_args) == 88);
 static_assert(offsetof(vk_mask_args, x) == 0);
 static_assert(offsetof(vk_mask_args, y) == 8);
-static_assert(offsetof(vk_mask_args, active_t) == 16);
-static_assert(offsetof(vk_mask_args, n_heads) == 20);
-static_assert(offsetof(vk_mask_args, kv_end) == 24);
-static_assert(offsetof(vk_mask_args, kv_pos) == 28);
-static_assert(offsetof(vk_mask_args, sliding_window) == 32);
-static_assert(offsetof(vk_mask_args, causal) == 36);
-static_assert(offsetof(vk_mask_args, x_t_stride) == 40);
-static_assert(offsetof(vk_mask_args, x_h_stride) == 44);
-static_assert(offsetof(vk_mask_args, y_t_stride) == 48);
-static_assert(offsetof(vk_mask_args, y_h_stride) == 52);
-static_assert(offsetof(vk_mask_args, grid_x) == 56);
-static_assert(offsetof(vk_mask_args, pad) == 60);
+static_assert(offsetof(vk_mask_args, sparse_blocks) == 16);
+static_assert(offsetof(vk_mask_args, active_t) == 24);
+static_assert(offsetof(vk_mask_args, n_heads) == 28);
+static_assert(offsetof(vk_mask_args, kv_end) == 32);
+static_assert(offsetof(vk_mask_args, kv_pos) == 36);
+static_assert(offsetof(vk_mask_args, sliding_window) == 40);
+static_assert(offsetof(vk_mask_args, causal) == 44);
+static_assert(offsetof(vk_mask_args, x_t_stride) == 48);
+static_assert(offsetof(vk_mask_args, x_h_stride) == 52);
+static_assert(offsetof(vk_mask_args, y_t_stride) == 56);
+static_assert(offsetof(vk_mask_args, y_h_stride) == 60);
+static_assert(offsetof(vk_mask_args, grid_x) == 64);
+static_assert(offsetof(vk_mask_args, sb_stride) == 68);
+static_assert(offsetof(vk_mask_args, k_blocks) == 72);
+static_assert(offsetof(vk_mask_args, sparse_block_size) == 76);
+static_assert(offsetof(vk_mask_args, sparse_keep_tail) == 80);
+static_assert(offsetof(vk_mask_args, pad) == 84);
 
 VK_ABI_PC_STRUCT(vk_softmax_args, VK_FIELDS_softmax_args);
 static_assert(sizeof(vk_softmax_args) == 48);
@@ -1511,6 +1523,178 @@ static_assert(offsetof(vk_fast_gated_direct_args, flags) == 100);
 static_assert(offsetof(vk_fast_gated_direct_args, eps) == 104);
 static_assert(offsetof(vk_fast_gated_direct_args, clamp_limit) == 108);
 static_assert(offsetof(vk_fast_gated_direct_args, grid_x) == 112);
+
+#endif /* !GL_core_profile */
+
+#define VK_FIELDS_sparse_sdpa_args                                                                 \
+    VK_F_U64(q)                                                                                    \
+    VK_F_U64(k_cache)                                                                              \
+    VK_F_U64(v_cache)                                                                              \
+    VK_F_U64(sparse_blocks)                                                                        \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U64(step_params)                                                                          \
+    VK_F_U32(rows)                                                                                 \
+    VK_F_U32(n_heads)                                                                              \
+    VK_F_U32(n_kv_heads)                                                                           \
+    VK_F_U32(d_k)                                                                                  \
+    VK_F_U32(d_v)                                                                                  \
+    VK_F_U32(max_ctx)                                                                              \
+    VK_F_U32(kv_pos)                                                                               \
+    VK_F_U32(q_stride)                                                                             \
+    VK_F_U32(k_head_stride)                                                                        \
+    VK_F_U32(k_row_stride)                                                                         \
+    VK_F_U32(v_head_stride)                                                                        \
+    VK_F_U32(v_row_stride)                                                                         \
+    VK_F_U32(out_stride)                                                                           \
+    VK_F_F32(scale)                                                                                \
+    VK_F_U32(sliding_window)                                                                       \
+    VK_F_U32(causal_flags)                                                                         \
+    VK_F_U32(sb_stride)                                                                            \
+    VK_F_U32(k_blocks)                                                                             \
+    VK_F_U32(block_size)                                                                           \
+    VK_F_U32(keep_tail)
+
+#define VK_FIELDS_conv1d_args                                                                      \
+    VK_F_U64(x)                                                                                    \
+    VK_F_U64(w)                                                                                    \
+    VK_F_U64(state_in)                                                                             \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U64(state_out)                                                                            \
+    VK_F_U32(active_t)                                                                             \
+    VK_F_U32(channels)                                                                             \
+    VK_F_U32(x_stride)                                                                             \
+    VK_F_U32(w_stride)                                                                             \
+    VK_F_U32(si_stride)                                                                            \
+    VK_F_U32(y_stride)                                                                             \
+    VK_F_U32(so_stride)                                                                            \
+    VK_F_U32(kernel_size)                                                                          \
+    VK_F_U32(dilation)                                                                             \
+    VK_F_U32(grid_x)
+
+#define VK_FIELDS_delta_rule_args                                                                  \
+    VK_F_U64(q)                                                                                    \
+    VK_F_U64(k)                                                                                    \
+    VK_F_U64(v)                                                                                    \
+    VK_F_U64(g)                                                                                    \
+    VK_F_U64(beta)                                                                                 \
+    VK_F_U64(state_in)                                                                             \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U64(state_out)                                                                            \
+    VK_F_U32(active_t)                                                                             \
+    VK_F_U32(n_k_heads)                                                                            \
+    VK_F_U32(n_v_heads)                                                                            \
+    VK_F_U32(d_k)                                                                                  \
+    VK_F_U32(d_v)                                                                                  \
+    VK_F_U32(q_stride)                                                                             \
+    VK_F_U32(k_stride)                                                                             \
+    VK_F_U32(v_stride)                                                                             \
+    VK_F_U32(g_stride)                                                                             \
+    VK_F_U32(beta_stride)                                                                          \
+    VK_F_U32(y_stride)                                                                             \
+    VK_F_F32(eps)                                                                                  \
+    VK_F_F32(q_scale)                                                                              \
+    VK_F_U32(l2_norm_qk)
+
+#define VK_FIELDS_topk_args                                                                        \
+    VK_F_U64(scores)                                                                               \
+    VK_F_U64(indices)                                                                              \
+    VK_F_U64(values)                                                                               \
+    VK_F_U64(step_params)                                                                          \
+    VK_F_U32(rows)                                                                                 \
+    VK_F_U32(cols)                                                                                 \
+    VK_F_U32(k)                                                                                    \
+    VK_F_U32(scores_stride)                                                                        \
+    VK_F_U32(idx_stride)                                                                           \
+    VK_F_U32(val_stride)                                                                           \
+    VK_F_U32(pre_act)                                                                              \
+    VK_F_U32(renormalize)                                                                          \
+    VK_F_U32(dynamic_kv)                                                                           \
+    VK_F_U32(kv_pos)                                                                               \
+    VK_F_U32(kv_block_div)                                                                         \
+    VK_F_U32(kv_causal)                                                                            \
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(pad)
+
+#define VK_FIELDS_indexed_linear_args                                                              \
+    VK_F_U64(x)                                                                                    \
+    VK_F_U64(w)                                                                                    \
+    VK_F_U64(indices)                                                                              \
+    VK_F_U64(weights)                                                                              \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U32(active_t)                                                                             \
+    VK_F_U32(r_count)                                                                              \
+    VK_F_U32(n_experts)                                                                            \
+    VK_F_U32(m_dim)                                                                                \
+    VK_F_U32(k_dim)                                                                                \
+    VK_F_U32(x_t_stride)                                                                           \
+    VK_F_U32(x_r_stride)                                                                           \
+    VK_F_U32(x_is_3d)                                                                              \
+    VK_F_U32(idx_stride)                                                                           \
+    VK_F_U32(wt_stride)                                                                            \
+    VK_F_U32(y_t_stride)                                                                           \
+    VK_F_U32(y_r_stride)                                                                           \
+    VK_F_U32(has_wt)                                                                               \
+    VK_F_U32(reduce_sum)                                                                           \
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(pad)
+
+#define VK_FIELDS_axis_op_args                                                                     \
+    VK_F_U64(a)                                                                                    \
+    VK_F_U64(b)                                                                                    \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U32(op_kind)                                                                              \
+    VK_F_U32(active_t)                                                                             \
+    VK_F_U32(a_s0)                                                                                 \
+    VK_F_U32(a_s1)                                                                                 \
+    VK_F_U32(b_s0)                                                                                 \
+    VK_F_U32(b_s1)                                                                                 \
+    VK_F_U32(y_s0)                                                                                 \
+    VK_F_U32(y_s1)                                                                                 \
+    VK_F_U32(ga)                                                                                   \
+    VK_F_U32(da)                                                                                   \
+    VK_F_U32(tb)                                                                                   \
+    VK_F_U32(gb)                                                                                   \
+    VK_F_U32(db)                                                                                   \
+    VK_F_U32(gy)                                                                                   \
+    VK_F_U32(dy)                                                                                   \
+    VK_F_F32(scale)                                                                                \
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(pad)
+
+#ifndef GL_core_profile
+
+VK_ABI_PC_STRUCT(vk_sparse_sdpa_args, VK_FIELDS_sparse_sdpa_args);
+static_assert(sizeof(vk_sparse_sdpa_args) == 128);
+static_assert(offsetof(vk_sparse_sdpa_args, sparse_blocks) == 24);
+static_assert(offsetof(vk_sparse_sdpa_args, step_params) == 40);
+static_assert(offsetof(vk_sparse_sdpa_args, scale) == 100);
+static_assert(offsetof(vk_sparse_sdpa_args, keep_tail) == 124);
+
+VK_ABI_PC_STRUCT(vk_conv1d_args, VK_FIELDS_conv1d_args);
+static_assert(sizeof(vk_conv1d_args) == 80);
+static_assert(offsetof(vk_conv1d_args, state_out) == 32);
+static_assert(offsetof(vk_conv1d_args, grid_x) == 76);
+
+VK_ABI_PC_STRUCT(vk_delta_rule_args, VK_FIELDS_delta_rule_args);
+static_assert(sizeof(vk_delta_rule_args) == 120);
+static_assert(offsetof(vk_delta_rule_args, state_out) == 56);
+static_assert(offsetof(vk_delta_rule_args, l2_norm_qk) == 116);
+
+VK_ABI_PC_STRUCT(vk_topk_args, VK_FIELDS_topk_args);
+static_assert(sizeof(vk_topk_args) == 88);
+static_assert(offsetof(vk_topk_args, step_params) == 24);
+static_assert(offsetof(vk_topk_args, pad) == 84);
+
+VK_ABI_PC_STRUCT(vk_indexed_linear_args, VK_FIELDS_indexed_linear_args);
+static_assert(sizeof(vk_indexed_linear_args) == 104);
+static_assert(offsetof(vk_indexed_linear_args, y) == 32);
+static_assert(offsetof(vk_indexed_linear_args, pad) == 100);
+
+VK_ABI_PC_STRUCT(vk_axis_op_args, VK_FIELDS_axis_op_args);
+static_assert(sizeof(vk_axis_op_args) == 96);
+static_assert(offsetof(vk_axis_op_args, y) == 16);
+static_assert(offsetof(vk_axis_op_args, scale) == 84);
+static_assert(offsetof(vk_axis_op_args, pad) == 92);
 
 #endif /* !GL_core_profile */
 

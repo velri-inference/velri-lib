@@ -105,7 +105,12 @@ typedef enum {
     VELRI_OP_GATHER = 12,
     VELRI_OP_SLICE_READ = 13,
     VELRI_OP_SLICE_WRITE = 14,
-    VELRI_OP_CUSTOM = 15
+    VELRI_OP_CONV1D = 15,
+    VELRI_OP_DELTA_RULE = 16,
+    VELRI_OP_TOPK = 17,
+    VELRI_OP_INDEXED_LINEAR = 18,
+    VELRI_OP_AXIS_OP = 19,
+    VELRI_OP_CUSTOM = 20
 } velri_op_kind;
 
 typedef enum {
@@ -137,12 +142,14 @@ typedef struct {
             float scale;       /* 0.0f => 1.0f */
             bool b_transposed; /* PACKED_2D: false => W [G*M, K] (X@W^T); true => W [G*K, M] (X@W) */
             bool dynamic_kv;   /* SEQ_NT / SEQ_NN: bound L to kv_pos + active_t */
-            uint32_t max_ctx;  /* Logical max_ctx when ring_kv==true (0 => dims[1]) */
+            uint32_t max_ctx;  /* Logical max_ctx when ring_kv==true or kv_div>1 (0 => auto) */
             bool ring_kv;      /* True => physical KV buffer is a sliding-window ring buffer */
+            uint32_t kv_div;   /* SEQ_NT + dynamic_kv: 0|1 => normal; >1 => active_L = (kv_pos + active_t) / kv_div */
         } batched_matmul;
         struct {
             float eps;
             bool unit_offset;
+            uint32_t num_groups; /* 0 or 1 => ungrouped; >1 => G independent groups on 2D [T, G*D] */
         } rmsnorm;
         struct {
             float eps;
@@ -166,6 +173,10 @@ typedef struct {
             bool causal;
             uint32_t max_ctx;
             bool ring_kv;
+            uint32_t sparse_block_size; /* 0 => dense; >0 => inputs[1] is [T, K_blocks] I32 block indices.
+                                         * When `lim <= K_blocks * sparse_block_size`, the sparse budget is
+                                         * saturated and all positions `< lim` remain dense-visible. */
+            bool sparse_keep_tail;      /* True => keep incomplete trailing positions [(lim/B)*B .. lim) */
         } mask;
         struct {
             float alpha;
@@ -187,9 +198,39 @@ typedef struct {
             bool from_end;
         } slice_read;
         struct {
-            uint32_t max_ctx; /* Logical max_ctx when ring_wrap==true (0 => cache_len) */
-            bool ring_wrap;   /* True => write slot (kv_pos + t) % cache_len */
+            uint32_t max_ctx;    /* Logical max_ctx when ring_wrap==true or stride_div>1 (0 => auto) */
+            bool ring_wrap;      /* True => write slot (kv_pos + t) % cache_len */
+            uint32_t stride_div; /* 0|1 => normal; >1 => write iff (kv_pos+t)%stride_div == stride_div-1 to (kv_pos+t)/stride_div */
         } slice_write;
+        struct {
+            uint32_t kernel_size; /* 1..16 */
+            uint32_t dilation;    /* >= 1 */
+        } conv1d;
+        struct {
+            uint32_t n_k_heads;
+            uint32_t n_v_heads;
+            uint32_t head_dim_k;
+            uint32_t head_dim_v;
+            float eps;     /* 0.0f => 1e-6f */
+            float q_scale; /* 0.0f => 1.0f / sqrtf((float)head_dim_k) */
+            bool l2_norm_qk;
+        } delta_rule;
+        struct {
+            uint32_t k;
+            velri_topk_act pre_act;
+            bool renormalize;
+            bool dynamic_kv;       /* True => active width = floor(tok_lim / kv_block_div); when
+                                    * `active_v <= k`, emits unsorted identity [0..active_v-1] + -1 pad. */
+            uint32_t kv_block_div; /* >= 1 when dynamic_kv == true */
+            bool kv_causal;
+        } topk;
+        struct {
+            bool reduce_sum;
+        } indexed_linear;
+        struct {
+            velri_axis_op_kind op;
+            float scale; /* 0.0f => 1.0f */
+        } axis_op;
         struct {
             velri_ext_op_id ext_op_id;
             uint32_t params_size; /* <= VELRI_EXT_OP_PARAMS_MAX */
@@ -242,8 +283,12 @@ typedef struct {
             float scale;             /* 0.0f => 1.0f / sqrtf((float)head_dim_k) */
             uint32_t sliding_window; /* 0 => full causal history */
             bool causal;
-            uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
-            bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
+            uint32_t max_ctx;           /* Logical max_ctx when ring_kv==true (0 => cache_len) */
+            bool ring_kv;               /* True => KV cache is a ring buffer indexed mod cache_len */
+            uint32_t sparse_block_size; /* 0 => dense; >0 => inputs[5] is [T, K_blocks] I32 block indices.
+                                         * When `lim <= K_blocks * sparse_block_size`, the sparse budget is
+                                         * saturated and the dense causal path is used. */
+            bool sparse_keep_tail;      /* True => keep incomplete trailing positions [(lim/B)*B .. lim) */
         } sdpa;
         struct {
             float eps;
@@ -387,7 +432,7 @@ typedef struct {
 } velri_weight_packing;
 
 typedef enum {
-    VELRI_BACKEND_TIER_0 = 0, /* Pure 15 MatOps (+ optional VELRI_OP_CUSTOM provider) */
+    VELRI_BACKEND_TIER_0 = 0, /* Pure 20 MatOps (+ optional VELRI_OP_CUSTOM provider) */
     VELRI_BACKEND_TIER_1 = 1, /* T0 + VELRI_REGION_SDPA */
     VELRI_BACKEND_TIER_2 = 2  /* T1 + ADD_RMSNORM, NORM_QUANT, GATED_ACT */
 } velri_backend_tier;

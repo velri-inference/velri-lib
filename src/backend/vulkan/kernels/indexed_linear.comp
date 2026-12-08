@@ -1,0 +1,150 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Vulkan Expert-Indexed Linear Projection (`VELRI_OP_INDEXED_LINEAR`).
+ * Supports F32, F16, and BF16 weights (`VK_ENTRY_vk_indexed_linear_{f32,f16w,bf16w}`),
+ * 2D `[T, K]` or 3D `[T, R, K]` input, optional per-slot routing weights, and optional `reduce_sum`.
+ * 1 subgroup computes 1 output element `(t, m)` (when `reduce_sum`) or `(t, r, m)` (otherwise).
+ */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+#ifdef VK_ENTRY_vk_indexed_linear_f16w
+#define VK_NEED_F16 1
+#endif
+#ifdef VK_ENTRY_vk_indexed_linear_bf16w
+#define VK_NEED_INT16 1
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_indexed_linear_args, a);
+
+const uint kWg = 128u;
+const uint64_t kWElemBytes =
+#if defined(VK_ENTRY_vk_indexed_linear_f16w) || defined(VK_ENTRY_vk_indexed_linear_bf16w)
+    2ul;
+#else
+    4ul;
+#endif
+
+float load_w1(uint64_t w_row, uint j) {
+#if defined(VK_ENTRY_vk_indexed_linear_f16w)
+    return float(PtrF16RO(w_row).v[j]);
+#elif defined(VK_ENTRY_vk_indexed_linear_bf16w)
+    return bf16_to_f32(uint(PtrU16RO(w_row).v[j]));
+#else
+    return PtrF32RO(w_row).v[j];
+#endif
+}
+
+float subgroup_dot(uint64_t x_row, uint64_t w_row, uint lane, uint lane_cnt) {
+    float acc = 0.0f;
+    uint k4 = a.k_dim >> 2u;
+    bool vec_ok = (k4 > 0u) && is_ptr_aligned16(x_row) &&
+#if defined(VK_ENTRY_vk_indexed_linear_f16w) || defined(VK_ENTRY_vk_indexed_linear_bf16w)
+                  is_ptr_aligned8(w_row);
+#else
+                  is_ptr_aligned16(w_row);
+#endif
+    if (vec_ok) {
+        PtrF32v4RO xp4 = PtrF32v4RO(x_row);
+        for (uint j4 = lane; j4 < k4; j4 += lane_cnt) {
+            vec4 xv = xp4.v[j4];
+#if defined(VK_ENTRY_vk_indexed_linear_f16w)
+            vec4 wv = vec4(PtrF16v4RO(w_row).v[j4]);
+#elif defined(VK_ENTRY_vk_indexed_linear_bf16w)
+            u16vec4 raw = PtrU16v4RO(w_row).v[j4];
+            vec4 wv = vec4(bf16_to_f32(uint(raw.x)), bf16_to_f32(uint(raw.y)),
+                           bf16_to_f32(uint(raw.z)), bf16_to_f32(uint(raw.w)));
+#else
+            vec4 wv = PtrF32v4RO(w_row).v[j4];
+#endif
+            acc += dot(xv, wv);
+        }
+        uint tail = k4 << 2u;
+        PtrF32RO xp = PtrF32RO(x_row);
+        for (uint j = tail + lane; j < a.k_dim; j += lane_cnt) {
+            acc = fma(xp.v[j], load_w1(w_row, j), acc);
+        }
+    } else {
+        PtrF32RO xp = PtrF32RO(x_row);
+        for (uint j = lane; j < a.k_dim; j += lane_cnt) {
+            acc = fma(xp.v[j], load_w1(w_row, j), acc);
+        }
+    }
+    return subgroupAdd(acc);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane_cnt = gl_SubgroupSize;
+    uint lane = gl_SubgroupInvocationID;
+    uint wave_in_wg = tid / lane_cnt;
+    uint waves_per_wg = kWg / lane_cnt;
+    if (wave_in_wg >= waves_per_wg) return;
+
+    uint64_t total_work = (a.reduce_sum != 0u)
+                              ? (uint64_t(a.active_t) * uint64_t(a.m_dim))
+                              : (uint64_t(a.active_t) * uint64_t(a.r_count) * uint64_t(a.m_dim));
+    uint64_t wave_stride = uint64_t(a.grid_x > 0u ? a.grid_x : 1u) * uint64_t(waves_per_wg);
+    uint64_t wave_start = uint64_t(gl_WorkGroupID.x) * uint64_t(waves_per_wg) + uint64_t(wave_in_wg);
+    uint64_t exp_stride_bytes = uint64_t(a.m_dim) * uint64_t(a.k_dim) * kWElemBytes;
+
+    if (a.reduce_sum != 0u) {
+        for (uint64_t w = wave_start; w < total_work; w += wave_stride) {
+            uint t = uint(w / uint64_t(a.m_dim));
+            uint m = uint(w - uint64_t(t) * uint64_t(a.m_dim));
+            uint64_t idx_row = a.indices + uint64_t(t) * uint64_t(a.idx_stride) * 4ul;
+            uint64_t wt_row = a.weights + uint64_t(t) * uint64_t(a.wt_stride) * 4ul;
+            PtrI32RO idxp = PtrI32RO(idx_row);
+            PtrF32RO wtp = PtrF32RO(wt_row);
+            float acc = 0.0f;
+            for (uint r = 0u; r < a.r_count; ++r) {
+                int e = idxp.v[r];
+                if (e < 0 || uint(e) >= a.n_experts) continue;
+                uint64_t x_row = a.x + (uint64_t(t) * uint64_t(a.x_t_stride) +
+                                        (a.x_is_3d != 0u ? (uint64_t(r) * uint64_t(a.x_r_stride)) : 0ul)) * 4ul;
+                uint64_t w_row = a.w + uint64_t(uint(e)) * exp_stride_bytes +
+                                 uint64_t(m) * uint64_t(a.k_dim) * kWElemBytes;
+                float dval = subgroup_dot(x_row, w_row, lane, lane_cnt);
+                if (lane == 0u) {
+                    acc = fma(wtp.v[r], dval, acc);
+                }
+            }
+            if (lane == 0u) {
+                uint64_t y_row = a.y + uint64_t(t) * uint64_t(a.y_t_stride) * 4ul;
+                PtrF32(y_row).v[m] = acc;
+            }
+        }
+    } else {
+        uint64_t rm = uint64_t(a.r_count) * uint64_t(a.m_dim);
+        for (uint64_t w = wave_start; w < total_work; w += wave_stride) {
+            uint t = uint(w / rm);
+            uint rem = uint(w - uint64_t(t) * rm);
+            uint r = rem / a.m_dim;
+            uint m = rem - r * a.m_dim;
+            uint64_t idx_row = a.indices + uint64_t(t) * uint64_t(a.idx_stride) * 4ul;
+            int e = PtrI32RO(idx_row).v[r];
+            float out_v = 0.0f;
+            if (e >= 0 && uint(e) < a.n_experts) {
+                uint64_t x_row = a.x + (uint64_t(t) * uint64_t(a.x_t_stride) +
+                                        (a.x_is_3d != 0u ? (uint64_t(r) * uint64_t(a.x_r_stride)) : 0ul)) * 4ul;
+                uint64_t w_row = a.w + uint64_t(uint(e)) * exp_stride_bytes +
+                                 uint64_t(m) * uint64_t(a.k_dim) * kWElemBytes;
+                out_v = subgroup_dot(x_row, w_row, lane, lane_cnt);
+                if (lane == 0u && a.has_wt != 0u) {
+                    uint64_t wt_row = a.weights + uint64_t(t) * uint64_t(a.wt_stride) * 4ul;
+                    out_v *= PtrF32RO(wt_row).v[r];
+                }
+            }
+            if (lane == 0u) {
+                uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.y_t_stride) +
+                                        uint64_t(r) * uint64_t(a.y_r_stride)) * 4ul;
+                PtrF32(y_row).v[m] = out_v;
+            }
+        }
+    }
+}

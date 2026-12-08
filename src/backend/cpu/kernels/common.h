@@ -567,6 +567,64 @@ static inline vf32_t v_act_identity(vf32_t x) {
     return x;
 }
 
+static inline float act_sigmoid(float x) {
+    if (x < -87.0f) return 0.0f;
+    if (x > 87.0f) return 1.0f;
+    return 1.0f / (1.0f + fast_exp2f(x * (-VELRI_MATH_LOG2E)));
+}
+
+static inline vf32_t v_act_sigmoid(vf32_t x) {
+    vf32_t y = v_splat_f32(1.0f) /
+               (v_splat_f32(1.0f) + v_fast_exp2f(x * v_splat_f32(-VELRI_MATH_LOG2E)));
+    y = v_select_f32(x < v_splat_f32(-87.0f), v_splat_f32(0.0f), y);
+    return v_select_f32(x > v_splat_f32(87.0f), v_splat_f32(1.0f), y);
+}
+
+static inline float act_softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -88.0f) return 0.0f;
+    if (x < -20.0f) return expf(x);
+    return log1pf(expf(x));
+}
+
+static inline vf32_t v_act_softplus(vf32_t x) {
+    float a[VELRI_VEC_F32];
+    memcpy(a, &x, sizeof(a));
+    for (uint32_t i = 0u; i < VELRI_VEC_F32; ++i) {
+        a[i] = act_softplus(a[i]);
+    }
+    return v_load_f32(a);
+}
+
+static inline float act_signed_sqrt(float x) {
+    if (!(x == x)) return x;
+    float s = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+    float ax = fabsf(x);
+    return s * sqrtf(ax > 1e-6f ? ax : 1e-6f);
+}
+
+static inline vf32_t v_act_signed_sqrt(vf32_t x) {
+    float a[VELRI_VEC_F32];
+    memcpy(a, &x, sizeof(a));
+    for (uint32_t i = 0u; i < VELRI_VEC_F32; ++i) {
+        a[i] = act_signed_sqrt(a[i]);
+    }
+    return v_load_f32(a);
+}
+
+static inline float act_exp(float x) {
+    return expf(x);
+}
+
+static inline vf32_t v_act_exp(vf32_t x) {
+    float a[VELRI_VEC_F32];
+    memcpy(a, &x, sizeof(a));
+    for (uint32_t i = 0u; i < VELRI_VEC_F32; ++i) {
+        a[i] = expf(a[i]);
+    }
+    return v_load_f32(a);
+}
+
 static inline float apply_symmetric_clamp(float x, float limit) {
     if (limit > 0.0f) {
         return fast_clampf(x, -limit, limit);

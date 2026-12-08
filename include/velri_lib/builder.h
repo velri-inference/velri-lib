@@ -60,6 +60,8 @@ velri_tensor velri_b_scratch(velri_builder *b, velri_dtype dtype, uint32_t rank,
                              const size_t *dims);
 velri_tensor velri_b_subview_2d_cols(velri_builder *b, velri_tensor base, size_t col_offset,
                                      size_t num_cols);
+velri_tensor velri_b_subview_3d_cols(velri_builder *b, velri_tensor base, size_t col_offset,
+                                     size_t num_cols);
 velri_tensor velri_b_subview_2d_rows(velri_builder *b, velri_tensor base, size_t row_offset,
                                      size_t num_rows);
 velri_tensor velri_b_subview_1d(velri_builder *b, velri_tensor base, size_t offset, size_t len);
@@ -70,6 +72,8 @@ velri_tensor velri_b_reshape_3d_to_2d(velri_builder *b, velri_tensor base);
 
 velri_tensor velri_b_gather(velri_builder *b, velri_tensor table, velri_tensor ids_or_none,
                             size_t pos_offset, size_t max_seq_len);
+velri_tensor velri_b_gather_into(velri_builder *b, velri_tensor table, velri_tensor ids_or_none,
+                                 size_t pos_offset, velri_tensor out);
 velri_tensor velri_b_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                             velri_tensor bias_or_none);
 velri_tensor velri_b_linear_into(velri_builder *b, velri_tensor x, velri_tensor w,
@@ -89,12 +93,38 @@ velri_tensor velri_b_custom_op(velri_builder *b, velri_ext_op_id ext_op_id,
 velri_tensor velri_b_batched_linear(velri_builder *b, velri_tensor x, velri_tensor w,
                                     velri_tensor bias_or_none, uint32_t n_heads, uint32_t n_groups,
                                     uint32_t in_dim, uint32_t out_dim, bool weight_transposed);
+velri_tensor velri_b_slice_write_strided(velri_builder *b, velri_tensor src, velri_tensor dst,
+                                         uint32_t stride_div, uint32_t max_ctx);
+velri_tensor velri_b_bmm_seq_nt_kv(velri_builder *b, velri_tensor a, velri_tensor b_in,
+                                   uint32_t n_heads, uint32_t n_groups, float scale,
+                                   uint32_t kv_div, uint32_t max_ctx);
 velri_tensor velri_b_layernorm(velri_builder *b, velri_tensor x, velri_tensor w,
                                velri_tensor b_opt, float eps);
 velri_tensor velri_b_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
                              bool unit_offset);
 velri_tensor velri_b_rmsnorm_inplace(velri_builder *b, velri_tensor x, velri_tensor w, float eps,
                                      bool unit_offset);
+velri_tensor velri_b_rmsnorm_grouped(velri_builder *b, velri_tensor x, velri_tensor w,
+                                     uint32_t num_groups, float eps, bool unit_offset);
+velri_tensor velri_b_rmsnorm_grouped_inplace(velri_builder *b, velri_tensor x, velri_tensor w,
+                                             uint32_t num_groups, float eps, bool unit_offset);
+velri_tensor velri_b_conv1d(velri_builder *b, velri_tensor x, velri_tensor w,
+                            velri_tensor state_inout, uint32_t kernel_size, uint32_t dilation);
+velri_tensor velri_b_delta_rule(velri_builder *b, velri_tensor q, velri_tensor k, velri_tensor v,
+                                velri_tensor g, velri_tensor beta, velri_tensor state_inout,
+                                uint32_t n_k_heads, uint32_t n_v_heads, uint32_t head_dim_k,
+                                uint32_t head_dim_v, float eps, float q_scale, bool l2_norm_qk);
+/* Row-wise Top-K selection (`out_indices [N, K]` I32, `out_values [N, K]` F32).
+ * Standard path sorts descending with deterministic lower-index tie-breaking.
+ * When `dynamic_kv == true` and `active_v <= k`, emits unsorted identity `[0..active_v-1]` + `-1` pad. */
+bool velri_b_topk(velri_builder *b, velri_tensor scores, uint32_t k, velri_topk_act pre_act,
+                  bool renormalize, bool dynamic_kv, uint32_t kv_block_div, bool kv_causal,
+                  velri_tensor *out_indices, velri_tensor *out_values);
+velri_tensor velri_b_indexed_linear(velri_builder *b, velri_tensor x, velri_tensor w,
+                                    velri_tensor indices, velri_tensor weights_or_none,
+                                    bool reduce_sum);
+velri_tensor velri_b_axis_op(velri_builder *b, velri_tensor a, velri_tensor b_or_none,
+                             velri_axis_op_kind op, uint32_t repeat_g, float scale);
 velri_tensor velri_b_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                           velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
                           velri_rope_mode mode);
@@ -105,6 +135,8 @@ velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_add_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
+velri_tensor velri_b_mul(velri_builder *b, velri_tensor a, velri_tensor b_in);
+velri_tensor velri_b_mul_inplace(velri_builder *b, velri_tensor a, velri_tensor b_in);
 velri_tensor velri_b_scale_inplace(velri_builder *b, velri_tensor x, float scale);
 velri_tensor velri_b_copy_last_row(velri_builder *b, velri_tensor x);
 
@@ -119,8 +151,10 @@ typedef struct {
     uint32_t max_ctx;        /* Logical max_ctx when ring_kv==true (0 => cache_len) */
     float scale;             /* 0.0f => 1.0f / sqrt(head_dim_k) */
     bool causal;
-    bool ring_kv;            /* True => KV cache is a ring buffer indexed mod cache_len */
-    bool inplace_q;          /* Write output in-place into `q` when head_dim_k == head_dim_v */
+    bool ring_kv;               /* True => KV cache is a ring buffer indexed mod cache_len */
+    bool inplace_q;             /* Write output in-place into `q` when head_dim_k == head_dim_v */
+    uint32_t sparse_block_size; /* 0 => dense; >0 => sparse block size B */
+    bool sparse_keep_tail;      /* True => keep incomplete trailing positions [(lim/B)*B .. lim) */
 } velri_sdpa_params;
 
 /* Emit the canonical SDPA subgraph (SLICE_WRITE + BMM SEQ_NT + optional MASK + SOFTMAX +
@@ -128,6 +162,12 @@ typedef struct {
 velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
                                velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
                                const velri_sdpa_params *params);
+
+/* Emit sparse-block SDPA (`params->sparse_block_size > 0`, `sparse_blocks [T, K_blocks]` I32).
+ * When `lim <= K_blocks * sparse_block_size`, the sparse budget is saturated and dense attention runs. */
+velri_tensor velri_region_sdpa_sparse(velri_builder *b, velri_tensor q, velri_tensor k_in,
+                                      velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
+                                      velri_tensor sparse_blocks, const velri_sdpa_params *params);
 
 typedef struct {
     float eps;

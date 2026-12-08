@@ -291,6 +291,32 @@ static void worker_sdpa_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
         return;
     }
 
+    if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
+        const int32_t *sb = (reg->num_inputs > 5U && reg->input_present[5])
+                                ? (const int32_t *)velri_binding_cptr(&c->in_b[5])
+                                : nullptr;
+        uint32_t sb_stride = sb ? (uint32_t)reg->inputs[5].strides[0] : 0U;
+        uint32_t k_blocks = sb ? (uint32_t)reg->inputs[5].dims[1] : 0U;
+        uint32_t block_size = reg->raw.attr.sdpa.sparse_block_size;
+        uint32_t keep_tail = reg->raw.attr.sdpa.sparse_keep_tail ? 1U : 0U;
+        if (f16_kv) {
+            void (*fn) CPU_SIG_ATTN_SPARSE(uint16_t) =
+                wide ? c->vt->attention_sparse_wide_f16kv : c->vt->attention_sparse_small_f16kv;
+            fn(q, qs, (const uint16_t *)kc, khs, krs, (const uint16_t *)vc, vhs, vrs, sb,
+               sb_stride, k_blocks, block_size, keep_tail, out, os, w0, w1, c->active_rows,
+               reg->raw.attr.sdpa.n_heads, reg->raw.attr.sdpa.n_kv_heads, dk, dv, c->kv_pos,
+               c->attn_scale, reg->raw.attr.sdpa.sliding_window, causal_flags, cache_cap);
+        } else {
+            void (*fn) CPU_SIG_ATTN_SPARSE(float) =
+                wide ? c->vt->attention_sparse_wide_f32 : c->vt->attention_sparse_small_f32;
+            fn(q, qs, (const float *)kc, khs, krs, (const float *)vc, vhs, vrs, sb, sb_stride,
+               k_blocks, block_size, keep_tail, out, os, w0, w1, c->active_rows,
+               reg->raw.attr.sdpa.n_heads, reg->raw.attr.sdpa.n_kv_heads, dk, dv, c->kv_pos,
+               c->attn_scale, reg->raw.attr.sdpa.sliding_window, causal_flags, cache_cap);
+        }
+        return;
+    }
+
     if (f16_kv) {
         void (*fn) CPU_SIG_ATTN(uint16_t) =
             wide ? c->vt->attention_wide_f16kv : c->vt->attention_small_f16kv;
@@ -712,6 +738,9 @@ static void worker_batched_matmul(const cpu_dispatch_ctx *c, size_t wid, size_t 
     case VELRI_BMM_SEQ_NT: {
         uint32_t cols = op->raw.attr.batched_matmul.dynamic_kv ? c->kv_end
                                                                : op->raw.attr.batched_matmul.out_dim;
+        if (cols == 0U) {
+            break;
+        }
         if (op->inputs[1].dtype == VELRI_DTYPE_F16) {
             vt->bmm_seq_nt_f16kv(
                 (const float *)velri_binding_cptr(&c->in_b[0]), (uint32_t)op->inputs[0].strides[0],
@@ -797,19 +826,26 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
     switch (op->kind) {
     case VELRI_OP_RMSNORM: {
         const bool is_3d = (op->inputs[0].rank == 3U);
+        const uint32_t num_groups =
+            (!is_3d && op->raw.attr.rmsnorm.num_groups > 1U) ? op->raw.attr.rmsnorm.num_groups : 1U;
         const velri_dtype dt = op->inputs[0].dtype;
-        const uint32_t dim = (uint32_t)op->inputs[0].dims[is_3d ? 2U : 1U];
-        const uint32_t nh = is_3d ? (uint32_t)op->inputs[0].dims[1] : 1U;
+        const uint32_t dim = is_3d ? (uint32_t)op->inputs[0].dims[2]
+                                   : (uint32_t)(op->inputs[0].dims[1] / num_groups);
+        const uint32_t nh = is_3d ? (uint32_t)op->inputs[0].dims[1] : num_groups;
         const size_t xs0 = op->inputs[0].strides[0], ys0 = op->outputs[0].strides[0];
-        const size_t xs1 = is_3d ? op->inputs[0].strides[1] : xs0;
-        const size_t ys1 = is_3d ? op->outputs[0].strides[1] : ys0;
-        const bool flat_ok = !is_3d || (xs0 == (size_t)nh * xs1 && ys0 == (size_t)nh * ys1);
+        const size_t xs1 = is_3d ? op->inputs[0].strides[1] : (num_groups > 1U ? (size_t)dim : xs0);
+        const size_t ys1 = is_3d ? op->outputs[0].strides[1] : (num_groups > 1U ? (size_t)dim : ys0);
         const void *x = velri_binding_cptr(&c->in_b[0]);
         const void *w = (op->num_inputs > 1U && op->input_present[1])
                             ? velri_binding_cptr(&c->in_b[1])
                             : nullptr;
         void *y = velri_binding_ptr(&c->out_b[0]);
         uint32_t has_w = w ? 1U : 0U;
+        const bool w_per_group =
+            w && (num_groups > 1U) && (op->inputs[1].dims[0] == op->inputs[0].dims[1]);
+        const bool flat_ok = !w_per_group &&
+                             ((!is_3d && num_groups == 1U) ||
+                              (xs0 == (size_t)nh * xs1 && ys0 == (size_t)nh * ys1));
         uint32_t uo = op->raw.attr.rmsnorm.unit_offset ? 1U : 0U;
         float eps = op->raw.attr.rmsnorm.eps;
         if (flat_ok) {
@@ -820,7 +856,8 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
                 uint32_t t = r / nh, h = r - t * nh;
                 const uint8_t *xr = (const uint8_t *)x + ((size_t)t * xs0 + (size_t)h * xs1) * eb;
                 uint8_t *yr = (uint8_t *)y + ((size_t)t * ys0 + (size_t)h * ys1) * eb;
-                call_rmsnorm(vt, dt, xr, dim, w, has_w, yr, dim, 0U, 1U, dim, eps, uo);
+                const void *wh = w_per_group ? ((const uint8_t *)w + (size_t)h * dim * eb) : w;
+                call_rmsnorm(vt, dt, xr, dim, wh, has_w, yr, dim, 0U, 1U, dim, eps, uo);
             }
         }
         break;
@@ -887,6 +924,10 @@ static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
         else if (k == VELRI_ACT_GELU_EXACT) vt->activation_gelu_exact_f32(x, y, i0, i1, lim);
         else if (k == VELRI_ACT_RELU) vt->activation_relu_f32(x, y, i0, i1, lim);
         else if (k == VELRI_ACT_RELU2) vt->activation_relu2_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_SIGMOID) vt->activation_sigmoid_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_SOFTPLUS) vt->activation_softplus_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_SIGNED_SQRT) vt->activation_signed_sqrt_f32(x, y, i0, i1, lim);
+        else if (k == VELRI_ACT_EXP) vt->activation_exp_f32(x, y, i0, i1, lim);
         else vt->activation_identity_f32(x, y, i0, i1, lim);
         break;
     }
@@ -924,8 +965,17 @@ static void worker_elementwise(const cpu_dispatch_ctx *c, size_t wid, size_t nw)
         if (t0 >= t1) return;
         uint32_t causal_flags =
             (op->raw.attr.mask.causal ? 1U : 0U) | (op->raw.attr.mask.ring_kv ? 2U : 0U);
+        const int32_t *sb =
+            (op->raw.attr.mask.sparse_block_size > 0U && op->num_inputs > 1U &&
+             op->input_present[1])
+                ? (const int32_t *)velri_binding_cptr(&c->in_b[1])
+                : nullptr;
+        uint32_t sb_stride = sb ? (uint32_t)op->inputs[1].strides[0] : 0U;
+        uint32_t k_blocks = sb ? (uint32_t)op->inputs[1].dims[1] : 0U;
         vt->mask_scores_f32((const float *)velri_binding_cptr(&c->in_b[0]),
                             (uint32_t)op->inputs[0].strides[0], (uint32_t)op->inputs[0].strides[1],
+                            sb, sb_stride, k_blocks, op->raw.attr.mask.sparse_block_size,
+                            op->raw.attr.mask.sparse_keep_tail ? 1U : 0U,
                             (float *)velri_binding_ptr(&c->out_b[0]),
                             (uint32_t)op->outputs[0].strides[0],
                             (uint32_t)op->outputs[0].strides[1], t0, t1,
@@ -1047,17 +1097,38 @@ static void worker_gather_slice(const cpu_dispatch_ctx *c, size_t wid, size_t nw
     }
     case VELRI_OP_SLICE_WRITE: {
         uint32_t d = (uint32_t)op->outputs[0].dims[2];
+        uint32_t nkvh = (uint32_t)op->outputs[0].dims[1];
         uint32_t s_stride = (uint32_t)op->inputs[0].strides[0];
         uint32_t hs = (uint32_t)op->outputs[0].strides[1];
         uint32_t rs = (uint32_t)op->outputs[0].strides[0];
-        uint32_t ring_cap =
-            op->raw.attr.slice_write.ring_wrap ? (uint32_t)op->outputs[0].dims[0] : 0U;
+        uint32_t sdiv = op->raw.attr.slice_write.stride_div;
         bool f16_kv = (op->outputs[0].dtype == VELRI_DTYPE_F16);
         const float *src = (const float *)velri_binding_cptr(&c->in_b[0]);
         void *dst = velri_binding_ptr(&c->out_b[0]);
+        if (sdiv > 1U) {
+            if (wid != 0U) {
+                break;
+            }
+            uint32_t cap = (uint32_t)op->outputs[0].dims[0];
+            for (uint32_t t = 0U; t < c->active_rows; ++t) {
+                uint64_t pos = (uint64_t)c->kv_pos + (uint64_t)t;
+                if ((pos % (uint64_t)sdiv) != (uint64_t)(sdiv - 1U)) {
+                    continue;
+                }
+                uint64_t slot = pos / (uint64_t)sdiv;
+                if (slot >= (uint64_t)cap) {
+                    continue;
+                }
+                const float *st = src + (uint64_t)t * (uint64_t)s_stride;
+                dispatch_kv_append(vt, 0U, 1U, st, s_stride, st, s_stride, dst, hs, rs, dst, hs, rs,
+                                   f16_kv, 1U, nkvh, 1U, (uint32_t)slot, d, d, 0U);
+            }
+            break;
+        }
+        uint32_t ring_cap =
+            op->raw.attr.slice_write.ring_wrap ? (uint32_t)op->outputs[0].dims[0] : 0U;
         dispatch_kv_append(vt, wid, nw, src, s_stride, src, s_stride, dst, hs, rs, dst, hs, rs,
-                           f16_kv, 1U, (uint32_t)op->outputs[0].dims[1], c->active_rows, c->kv_pos,
-                           d, d, ring_cap);
+                           f16_kv, 1U, nkvh, c->active_rows, c->kv_pos, d, d, ring_cap);
         break;
     }
     default:
@@ -1160,6 +1231,150 @@ static void worker_fused_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw
     }
 }
 
+static void worker_sequence_ops(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
+    const cpu_kernel_vtable *vt = c->vt;
+    const velri_resolved_op *op = c->op;
+
+    switch (op->kind) {
+    case VELRI_OP_CONV1D: {
+        uint32_t channels = (uint32_t)op->inputs[0].dims[1];
+        uint32_t c0 = 0U, c1 = 0U;
+        cpu_split_1d(channels, wid, nw, &c0, &c1);
+        if (c0 >= c1) return;
+        const float *x = (const float *)velri_binding_cptr(&c->in_b[0]);
+        uint32_t xs = (uint32_t)op->inputs[0].strides[0];
+        const void *w = velri_binding_cptr(&c->in_b[1]);
+        uint32_t ws = (uint32_t)op->inputs[1].strides[0];
+        bool has_state = (op->num_inputs > 2U && op->input_present[2] && op->num_outputs > 1U);
+        const float *si = has_state ? (const float *)velri_binding_cptr(&c->in_b[2]) : nullptr;
+        uint32_t sis = has_state ? (uint32_t)op->inputs[2].strides[0] : 0U;
+        float *y = (float *)velri_binding_ptr(&c->out_b[0]);
+        uint32_t ys = (uint32_t)op->outputs[0].strides[0];
+        float *so = has_state ? (float *)velri_binding_ptr(&c->out_b[1]) : nullptr;
+        uint32_t sos = has_state ? (uint32_t)op->outputs[1].strides[0] : 0U;
+        uint32_t ksz = op->raw.attr.conv1d.kernel_size;
+        uint32_t dil = op->raw.attr.conv1d.dilation;
+        if (op->inputs[1].dtype == VELRI_DTYPE_F16) {
+            vt->conv1d_f16w(x, xs, (const uint16_t *)w, ws, si, sis, y, ys, so, sos, c0, c1,
+                            c->active_rows, ksz, dil);
+        } else if (op->inputs[1].dtype == VELRI_DTYPE_BF16) {
+            vt->conv1d_bf16w(x, xs, (const uint16_t *)w, ws, si, sis, y, ys, so, sos, c0, c1,
+                             c->active_rows, ksz, dil);
+        } else {
+            vt->conv1d_f32(x, xs, (const float *)w, ws, si, sis, y, ys, so, sos, c0, c1,
+                           c->active_rows, ksz, dil);
+        }
+        break;
+    }
+    case VELRI_OP_DELTA_RULE: {
+        uint32_t nvh = op->raw.attr.delta_rule.n_v_heads;
+        uint32_t hv0 = 0U, hv1 = 0U;
+        cpu_split_1d(nvh, wid, nw, &hv0, &hv1);
+        if (hv0 >= hv1) return;
+        uint32_t dk = op->raw.attr.delta_rule.head_dim_k;
+        float eps = (op->raw.attr.delta_rule.eps > 0.0f) ? op->raw.attr.delta_rule.eps : 1e-6f;
+        float q_scale = (op->raw.attr.delta_rule.q_scale != 0.0f)
+                            ? op->raw.attr.delta_rule.q_scale
+                            : (1.0f / sqrtf((float)dk));
+        vt->delta_rule_f32((const float *)velri_binding_cptr(&c->in_b[0]),
+                           (uint32_t)op->inputs[0].strides[0],
+                           (const float *)velri_binding_cptr(&c->in_b[1]),
+                           (uint32_t)op->inputs[1].strides[0],
+                           (const float *)velri_binding_cptr(&c->in_b[2]),
+                           (uint32_t)op->inputs[2].strides[0],
+                           (const float *)velri_binding_cptr(&c->in_b[3]),
+                           (uint32_t)op->inputs[3].strides[0],
+                           (const float *)velri_binding_cptr(&c->in_b[4]),
+                           (uint32_t)op->inputs[4].strides[0],
+                           (const float *)velri_binding_cptr(&c->in_b[5]),
+                           (float *)velri_binding_ptr(&c->out_b[0]),
+                           (uint32_t)op->outputs[0].strides[0],
+                           (float *)velri_binding_ptr(&c->out_b[1]), hv0, hv1, c->active_rows,
+                           op->raw.attr.delta_rule.n_k_heads, nvh, dk,
+                           op->raw.attr.delta_rule.head_dim_v, eps, q_scale,
+                           op->raw.attr.delta_rule.l2_norm_qk ? 1U : 0U);
+        break;
+    }
+    case VELRI_OP_TOPK: {
+        uint32_t r0 = 0U, r1 = 0U;
+        cpu_split_1d(c->active_rows, wid, nw, &r0, &r1);
+        if (r0 >= r1) return;
+        vt->topk_f32((const float *)velri_binding_cptr(&c->in_b[0]),
+                     (uint32_t)op->inputs[0].strides[0],
+                     (int32_t *)velri_binding_ptr(&c->out_b[0]),
+                     (uint32_t)op->outputs[0].strides[0],
+                     (float *)velri_binding_ptr(&c->out_b[1]),
+                     (uint32_t)op->outputs[1].strides[0], r0, r1, c->active_rows,
+                     (uint32_t)op->inputs[0].dims[1], op->raw.attr.topk.k,
+                     (uint32_t)op->raw.attr.topk.pre_act,
+                     op->raw.attr.topk.renormalize ? 1U : 0U,
+                     op->raw.attr.topk.dynamic_kv ? 1U : 0U, c->kv_pos,
+                     op->raw.attr.topk.kv_block_div, op->raw.attr.topk.kv_causal ? 1U : 0U);
+        break;
+    }
+    case VELRI_OP_INDEXED_LINEAR: {
+        uint32_t w0 = 0U, w1 = 0U;
+        cpu_split_1d(c->attn_work, wid, nw, &w0, &w1);
+        if (w0 >= w1) return;
+        const bool x_is_3d = (op->inputs[0].rank == 3U);
+        const bool red = op->raw.attr.indexed_linear.reduce_sum;
+        const bool has_wt = (op->num_inputs > 3U && op->input_present[3]);
+        const float *x = (const float *)velri_binding_cptr(&c->in_b[0]);
+        uint32_t x_ts = (uint32_t)op->inputs[0].strides[0];
+        uint32_t x_rs = x_is_3d ? (uint32_t)op->inputs[0].strides[1] : 0U;
+        const void *w = velri_binding_cptr(&c->in_b[1]);
+        const int32_t *idx = (const int32_t *)velri_binding_cptr(&c->in_b[2]);
+        uint32_t idx_s = (uint32_t)op->inputs[2].strides[0];
+        const float *wt = has_wt ? (const float *)velri_binding_cptr(&c->in_b[3]) : nullptr;
+        uint32_t wt_s = has_wt ? (uint32_t)op->inputs[3].strides[0] : 0U;
+        float *y = (float *)velri_binding_ptr(&c->out_b[0]);
+        uint32_t y_ts = (uint32_t)op->outputs[0].strides[0];
+        uint32_t y_rs = red ? 0U : (uint32_t)op->outputs[0].strides[1];
+        uint32_t r_cnt = (uint32_t)op->inputs[2].dims[1];
+        uint32_t n_exp = (uint32_t)op->inputs[1].dims[0];
+        uint32_t m_dim = (uint32_t)op->inputs[1].dims[1];
+        uint32_t k_dim = (uint32_t)op->inputs[1].dims[2];
+        if (op->inputs[1].dtype == VELRI_DTYPE_F16) {
+            vt->indexed_linear_f16w(x, x_ts, x_rs, x_is_3d ? 1U : 0U, (const uint16_t *)w, idx,
+                                    idx_s, wt, wt_s, y, y_ts, y_rs, w0, w1, r_cnt, n_exp, m_dim,
+                                    k_dim, has_wt ? 1U : 0U, red ? 1U : 0U);
+        } else if (op->inputs[1].dtype == VELRI_DTYPE_BF16) {
+            vt->indexed_linear_bf16w(x, x_ts, x_rs, x_is_3d ? 1U : 0U, (const uint16_t *)w, idx,
+                                     idx_s, wt, wt_s, y, y_ts, y_rs, w0, w1, r_cnt, n_exp, m_dim,
+                                     k_dim, has_wt ? 1U : 0U, red ? 1U : 0U);
+        } else {
+            vt->indexed_linear_f32(x, x_ts, x_rs, x_is_3d ? 1U : 0U, (const float *)w, idx, idx_s,
+                                   wt, wt_s, y, y_ts, y_rs, w0, w1, r_cnt, n_exp, m_dim, k_dim,
+                                   has_wt ? 1U : 0U, red ? 1U : 0U);
+        }
+        break;
+    }
+    case VELRI_OP_AXIS_OP: {
+        uint32_t tg0 = 0U, tg1 = 0U;
+        cpu_split_1d(c->attn_work, wid, nw, &tg0, &tg1);
+        if (tg0 >= tg1) return;
+        const bool has_b = (op->num_inputs > 1U && op->input_present[1]);
+        const float *a = (const float *)velri_binding_cptr(&c->in_b[0]);
+        const float *b = has_b ? (const float *)velri_binding_cptr(&c->in_b[1]) : nullptr;
+        float *y = (float *)velri_binding_ptr(&c->out_b[0]);
+        vt->axis_op_f32(a, (uint32_t)op->inputs[0].strides[0], (uint32_t)op->inputs[0].strides[1],
+                        b, has_b ? (uint32_t)op->inputs[1].strides[0] : 0U,
+                        has_b ? (uint32_t)op->inputs[1].strides[1] : 0U, y,
+                        (uint32_t)op->outputs[0].strides[0], (uint32_t)op->outputs[0].strides[1],
+                        (uint32_t)op->raw.attr.axis_op.op, tg0, tg1,
+                        (uint32_t)op->inputs[0].dims[1], (uint32_t)op->inputs[0].dims[2],
+                        has_b ? (uint32_t)op->inputs[1].dims[0] : 0U,
+                        has_b ? (uint32_t)op->inputs[1].dims[1] : 0U,
+                        has_b ? (uint32_t)op->inputs[1].dims[2] : 0U,
+                        (uint32_t)op->outputs[0].dims[1], (uint32_t)op->outputs[0].dims[2],
+                        c->active_rows, op->raw.attr.axis_op.scale);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void cpu_op_worker(void *vctx, size_t wid, size_t nw) {
     const cpu_dispatch_ctx *c = (const cpu_dispatch_ctx *)vctx;
     if (c->region) {
@@ -1195,6 +1410,13 @@ static void cpu_op_worker(void *vctx, size_t wid, size_t nw) {
     case VELRI_OP_SLICE_READ:
     case VELRI_OP_SLICE_WRITE:
         worker_gather_slice(c, wid, nw);
+        break;
+    case VELRI_OP_CONV1D:
+    case VELRI_OP_DELTA_RULE:
+    case VELRI_OP_TOPK:
+    case VELRI_OP_INDEXED_LINEAR:
+    case VELRI_OP_AXIS_OP:
+        worker_sequence_ops(c, wid, nw);
         break;
     case VELRI_OP_CUSTOM:
         worker_custom(c, wid, nw);
@@ -1320,6 +1542,10 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
     if (reg) {
         switch (reg->kind) {
         case VELRI_REGION_SDPA: {
+            if (velri_step_is_paged_batch(item->params) &&
+                reg->raw.attr.sdpa.sparse_block_size > 0U) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
             if (!(item->prepared && item->prepared->kind == CPU_PREP_SDPA)) {
                 if (reg->outputs[1].dtype != VELRI_DTYPE_F32 &&
                     reg->outputs[1].dtype != VELRI_DTYPE_F16) {
@@ -1456,6 +1682,12 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
                 return VELRI_ERR_OVERFLOW;
             }
             active_rows = (uint32_t)total;
+        } else if (op->raw.attr.rmsnorm.num_groups > 1U) {
+            uint64_t total = (uint64_t)active_rows * (uint64_t)op->raw.attr.rmsnorm.num_groups;
+            if (total > UINT32_MAX) {
+                return VELRI_ERR_OVERFLOW;
+            }
+            active_rows = (uint32_t)total;
         }
         if (out) {
             out->active_rows = active_rows;
@@ -1577,8 +1809,13 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             if (op->raw.attr.batched_matmul.dynamic_kv) {
                 st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
                                                 &active_rows, &kv_pos, &kv_end);
-                if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
-                    kv_end > (uint32_t)op->inputs[1].dims[0]) {
+                if (st == VELRI_OK && op->raw.attr.batched_matmul.kv_div > 1U) {
+                    kv_end = kv_end / op->raw.attr.batched_matmul.kv_div;
+                    if (kv_end > (uint32_t)op->inputs[1].dims[0]) {
+                        kv_end = (uint32_t)op->inputs[1].dims[0];
+                    }
+                } else if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
+                           kv_end > (uint32_t)op->inputs[1].dims[0]) {
                     kv_end = (uint32_t)op->inputs[1].dims[0];
                 }
             } else {
@@ -1604,6 +1841,76 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             }
         }
         return VELRI_OK;
+    case VELRI_OP_CONV1D:
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
+    case VELRI_OP_DELTA_RULE:
+        if (op->raw.attr.delta_rule.head_dim_k > 512U ||
+            op->raw.attr.delta_rule.head_dim_v > 512U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (out) {
+            out->active_rows = active_rows;
+        }
+        return VELRI_OK;
+    case VELRI_OP_TOPK:
+        if (op->raw.attr.topk.dynamic_kv && velri_step_is_paged_batch(item->params)) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        if (op->raw.attr.topk.dynamic_kv) {
+            st = velri_op_resolve_kv_pos(item->params, &kv_pos);
+            if (st != VELRI_OK) return st;
+        }
+        if (out) {
+            out->active_rows = active_rows;
+            out->kv_pos = kv_pos;
+        }
+        return VELRI_OK;
+    case VELRI_OP_INDEXED_LINEAR: {
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        size_t work = 0U;
+        if (op->raw.attr.indexed_linear.reduce_sum) {
+            if (velri_mul_overflow_size((size_t)active_rows, op->inputs[1].dims[1], &work) ||
+                work > (size_t)UINT32_MAX) {
+                return VELRI_ERR_OVERFLOW;
+            }
+        } else {
+            size_t tr = 0U;
+            if (velri_mul_overflow_size((size_t)active_rows, op->inputs[2].dims[1], &tr) ||
+                velri_mul_overflow_size(tr, op->inputs[1].dims[1], &work) ||
+                work > (size_t)UINT32_MAX) {
+                return VELRI_ERR_OVERFLOW;
+            }
+        }
+        if (out) {
+            out->active_rows = active_rows;
+            out->attn_work = (uint32_t)work;
+        }
+        return VELRI_OK;
+    }
+    case VELRI_OP_AXIS_OP: {
+        st = velri_op_active_rows(op, item->params, &active_rows);
+        if (st != VELRI_OK) return st;
+        size_t work = 0U;
+        if (velri_mul_overflow_size((size_t)active_rows, op->outputs[0].dims[1], &work) ||
+            work > (size_t)UINT32_MAX) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        if (out) {
+            out->active_rows = active_rows;
+            out->attn_work = (uint32_t)work;
+        }
+        return VELRI_OK;
+    }
     case VELRI_OP_CUSTOM: {
         const velri_ext_host_provider_v1 *prov = nullptr;
         if (item->prepared && item->prepared->kind == CPU_PREP_CUSTOM &&
@@ -1765,6 +2072,27 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
     case VELRI_OP_BATCHED_MATMUL:
         work_units = (size_t)ctx->attn_work;
         break;
+    case VELRI_OP_CONV1D: {
+        uint32_t ch = (uint32_t)op->inputs[0].dims[1];
+        uint64_t macs = (uint64_t)ctx->active_rows * (uint64_t)ch *
+                        (uint64_t)op->raw.attr.conv1d.kernel_size;
+        work_units = (macs >= UINT64_C(4096)) ? (size_t)ch : 1U;
+        break;
+    }
+    case VELRI_OP_DELTA_RULE:
+        work_units = (size_t)op->raw.attr.delta_rule.n_v_heads;
+        break;
+    case VELRI_OP_TOPK:
+        work_units = (size_t)ctx->active_rows;
+        break;
+    case VELRI_OP_INDEXED_LINEAR:
+        work_units = (size_t)ctx->attn_work;
+        break;
+    case VELRI_OP_AXIS_OP: {
+        uint64_t elems = (uint64_t)ctx->attn_work * (uint64_t)op->outputs[0].dims[2];
+        work_units = (elems >= UINT64_C(4096)) ? (size_t)ctx->attn_work : 1U;
+        break;
+    }
     case VELRI_OP_CUSTOM:
         ctx->host_isa_mask = 0U;
         if (dev->resolved_variant == CPU_ISA_AVX2) {
@@ -2085,7 +2413,8 @@ static velri_status dispatch_prepared_item(velri_backend_device *dev, const velr
             eff_kv = reg->raw.attr.sdpa.sliding_window;
         }
         bool ran_splitkv = false;
-        if (!velri_step_is_paged_batch(ctx->params) && dev->workers > 1U && total_qh > 0U &&
+        if (!velri_step_is_paged_batch(ctx->params) &&
+            reg->raw.attr.sdpa.sparse_block_size == 0U && dev->workers > 1U && total_qh > 0U &&
             (size_t)total_qh < dev->workers && eff_kv >= CPU_SPLITKV_MIN_KV) {
             const uint32_t partial_stride = ctx->sdpa_partial_stride;
             size_t floats_per_split = (size_t)total_qh * (size_t)partial_stride;

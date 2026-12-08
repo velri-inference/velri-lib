@@ -33,6 +33,10 @@ DEFINE_ACTIVATION(activation_gelu_exact_f32, v_act_gelu_exact, act_gelu_exact)
 DEFINE_ACTIVATION(activation_relu_f32, v_act_relu, act_relu)
 DEFINE_ACTIVATION(activation_relu2_f32, v_act_relu2, act_relu2)
 DEFINE_ACTIVATION(activation_identity_f32, v_act_identity, act_identity)
+DEFINE_ACTIVATION(activation_sigmoid_f32, v_act_sigmoid, act_sigmoid)
+DEFINE_ACTIVATION(activation_softplus_f32, v_act_softplus, act_softplus)
+DEFINE_ACTIVATION(activation_signed_sqrt_f32, v_act_signed_sqrt, act_signed_sqrt)
+DEFINE_ACTIVATION(activation_exp_f32, v_act_exp, act_exp)
 
 /* ---- Mask Scores ---- */
 
@@ -78,27 +82,61 @@ static inline void mask_ring_segment_f32(const float *xr, float *yr, uint32_t s_
     fill_range_f32(yr, vis_end, s_hi, VELRI_MATH_NEG_INF_SENTINEL);
 }
 
-void VELRI_CPU_FN(mask_scores_f32)(const float *x, uint32_t tsx, uint32_t hsx, float *y,
-                                   uint32_t tsy, uint32_t hsy, uint32_t t0, uint32_t t1,
-                                   uint32_t n_heads, uint32_t kv_pos, uint32_t kv_end,
-                                   uint32_t total_kv, uint32_t sliding_window,
-                                   uint32_t causal_flags) {
+static inline bool sparse_pos_visible(uint32_t logical_j, uint32_t max_j,
+                                      const int32_t *sb_row, uint32_t k_blocks,
+                                      uint32_t block_size, bool keep_tail) {
+    if (keep_tail) {
+        uint32_t tail_start = (max_j / block_size) * block_size;
+        if (logical_j >= tail_start) {
+            return true;
+        }
+    }
+    int32_t blk = (int32_t)(logical_j / block_size);
+    for (uint32_t k = 0u; k < k_blocks; ++k) {
+        if (sb_row[k] == blk) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void VELRI_CPU_FN(mask_scores_f32)(const float *x, uint32_t tsx, uint32_t hsx,
+                                   const int32_t *sparse_blocks, uint32_t sb_stride,
+                                   uint32_t k_blocks, uint32_t sparse_block_size,
+                                   uint32_t sparse_keep_tail, float *y, uint32_t tsy,
+                                   uint32_t hsy, uint32_t t0, uint32_t t1, uint32_t n_heads,
+                                   uint32_t kv_pos, uint32_t kv_end, uint32_t total_kv,
+                                   uint32_t sliding_window, uint32_t causal_flags) {
     bool inplace = (y == x) && (tsx == tsy) && (hsx == hsy);
     bool is_causal = (causal_flags & 1u) != 0u;
     bool ring_wrapped = ((causal_flags & 2u) != 0u) && (kv_end > 0u) && (total_kv > kv_end);
     uint32_t rem = ring_wrapped ? (total_kv % kv_end) : 0u;
     uint32_t base = total_kv - rem;
     uint32_t limit_kv = ring_wrapped ? total_kv : kv_end;
+    uint64_t sparse_budget = (uint64_t)k_blocks * (uint64_t)sparse_block_size;
 
     for (uint32_t t = t0; t < t1; ++t) {
         uint32_t q_pos = kv_pos + t;
         uint32_t max_j = (is_causal && (q_pos + 1u) < limit_kv) ? (q_pos + 1u) : limit_kv;
         uint32_t min_j =
             (sliding_window > 0u && max_j > sliding_window) ? (max_j - sliding_window) : 0u;
+        bool use_sparse = (sparse_block_size > 0u && sparse_blocks != nullptr &&
+                           (uint64_t)max_j > sparse_budget);
+        const int32_t *sb_row =
+            use_sparse ? (sparse_blocks + (uint64_t)t * (uint64_t)sb_stride) : nullptr;
         for (uint32_t h = 0u; h < n_heads; ++h) {
             const float *xr = x + (uint64_t)t * (uint64_t)tsx + (uint64_t)h * (uint64_t)hsx;
             float *yr = y + (uint64_t)t * (uint64_t)tsy + (uint64_t)h * (uint64_t)hsy;
-            if (ring_wrapped) {
+            if (use_sparse) {
+                for (uint32_t k = 0u; k < kv_end; ++k) {
+                    uint32_t lj =
+                        ring_wrapped ? ((k < rem) ? (base + k) : (base - kv_end + k)) : k;
+                    bool vis = (lj >= min_j && lj < max_j) &&
+                               sparse_pos_visible(lj, max_j, sb_row, k_blocks, sparse_block_size,
+                                                  sparse_keep_tail != 0u);
+                    yr[k] = vis ? xr[k] : VELRI_MATH_NEG_INF_SENTINEL;
+                }
+            } else if (ring_wrapped) {
                 mask_ring_segment_f32(xr, yr, 0u, rem, base, min_j, max_j, inplace);
                 mask_ring_segment_f32(xr, yr, rem, kv_end, base - kv_end, min_j, max_j, inplace);
             } else {

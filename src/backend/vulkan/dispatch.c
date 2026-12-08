@@ -276,6 +276,50 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
     const bool f16 = (reg->outputs[1].dtype == VELRI_DTYPE_F16);
     uint32_t s_base = 0U;
 
+    /* Sparse block-selected SDPA path (`sparse_block_size > 0`). */
+    if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
+        if (paged && paged->active) return VELRI_ERR_UNSUPPORTED;
+        VkPipeline pipe_sp = velri_vk_get_pipe(dev, plan.stage2_decode_pipe_id);
+        if (!pipe_sp) return VELRI_ERR_UNSUPPORTED;
+        if (!skip_kv_append) {
+            velri_vk_fill_sdpa_kv_append_stage(dev, pipe0, reg, &aa, ib, ob, step_params_bda,
+                                               same_kv, &out->stages[s_base++]);
+        }
+        const bool has_sb = (reg->num_inputs > 5U && reg->input_present[5]);
+        vk_sparse_sdpa_args sp = {
+            .q = ib[0],
+            .k_cache = ob[1],
+            .v_cache = ob[2],
+            .sparse_blocks = has_sb ? ib[5] : 0ULL,
+            .y = ob[0],
+            .step_params = step_params_bda,
+            .rows = aa.active_t,
+            .n_heads = nh,
+            .n_kv_heads = nkvh,
+            .d_k = aa.d_k,
+            .d_v = aa.d_v,
+            .max_ctx = aa.max_ctx,
+            .kv_pos = step_params_bda ? 0U : aa.kv_pos,
+            .q_stride = (uint32_t)reg->inputs[0].strides[0],
+            .k_head_stride = (uint32_t)reg->outputs[1].strides[1],
+            .k_row_stride = (uint32_t)reg->outputs[1].strides[0],
+            .v_head_stride = (uint32_t)reg->outputs[2].strides[1],
+            .v_row_stride = (uint32_t)reg->outputs[2].strides[0],
+            .out_stride = (uint32_t)reg->outputs[0].strides[0],
+            .scale = aa.scale,
+            .sliding_window = reg->raw.attr.sdpa.sliding_window,
+            .causal_flags = (reg->raw.attr.sdpa.causal ? 1U : 0U) |
+                            (reg->raw.attr.sdpa.ring_kv ? 2U : 0U),
+            .sb_stride = has_sb ? (uint32_t)reg->inputs[5].strides[0] : 0U,
+            .k_blocks = has_sb ? (uint32_t)reg->inputs[5].dims[1] : 0U,
+            .block_size = reg->raw.attr.sdpa.sparse_block_size,
+            .keep_tail = reg->raw.attr.sdpa.sparse_keep_tail ? 1U : 0U,
+        };
+        set_dispatch_stage(&out->stages[s_base++], pipe_sp, &sp, sizeof(sp), nh, aa.active_t, 1U);
+        out->num_stages = s_base;
+        return VELRI_OK;
+    }
+
     /* Block-paged ragged continuous-batch SDPA path (B >= 1 sequences in one forward pass). */
     if (paged && paged->active) {
         if (vk_attn_is_wide(aa.d_k, aa.d_v)) return VELRI_ERR_UNSUPPORTED;
@@ -848,11 +892,17 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
         st = velri_op_active_rows(op, item->params, &t_rows);
         if (st != VELRI_OK) return st;
         bool is_3d = (op->inputs[0].rank == 3U);
+        uint32_t num_groups =
+            (!is_3d && op->raw.attr.rmsnorm.num_groups > 1U) ? op->raw.attr.rmsnorm.num_groups : 1U;
         uint32_t rows = t_rows;
-        uint32_t dim = (uint32_t)op->inputs[0].dims[is_3d ? 2U : 1U];
-        uint32_t xs = (uint32_t)op->inputs[0].strides[is_3d ? 1U : 0U];
-        uint32_t ys = (uint32_t)op->outputs[0].strides[is_3d ? 1U : 0U];
-        uint32_t nh = 0U, x_ts = 0U, y_ts = 0U;
+        uint32_t dim = is_3d ? (uint32_t)op->inputs[0].dims[2]
+                             : (uint32_t)(op->inputs[0].dims[1] / num_groups);
+        uint32_t xs = is_3d ? (uint32_t)op->inputs[0].strides[1]
+                            : (num_groups > 1U ? dim : (uint32_t)op->inputs[0].strides[0]);
+        uint32_t ys = is_3d ? (uint32_t)op->outputs[0].strides[1]
+                            : (num_groups > 1U ? dim : (uint32_t)op->outputs[0].strides[0]);
+        bool has_w = (op->num_inputs > 1U && op->input_present[1]);
+        uint32_t nh = 0U, x_ts = 0U, y_ts = 0U, w_gs = 0U;
         if (is_3d) {
             uint32_t heads = (uint32_t)op->inputs[0].dims[1];
             uint64_t total = (uint64_t)t_rows * (uint64_t)heads;
@@ -865,8 +915,17 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
                 x_ts = (uint32_t)xs0;
                 y_ts = (uint32_t)ys0;
             }
+        } else if (num_groups > 1U) {
+            uint64_t total = (uint64_t)t_rows * (uint64_t)num_groups;
+            if (total > UINT32_MAX) return VELRI_ERR_OVERFLOW;
+            rows = (uint32_t)total;
+            nh = num_groups;
+            x_ts = (uint32_t)op->inputs[0].strides[0];
+            y_ts = (uint32_t)op->outputs[0].strides[0];
+            if (has_w && op->inputs[1].dims[0] == op->inputs[0].dims[1]) {
+                w_gs = dim;
+            }
         }
-        bool has_w = (op->num_inputs > 1U && op->input_present[1]);
         uint32_t gx = velri_vk_clamp_gx(dev, rows);
         vk_rms_norm_args args = {
             .x = ib[0],
@@ -883,6 +942,7 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
             .n_heads = nh,
             .x_tok_stride = x_ts,
             .y_tok_stride = y_ts,
+            .w_group_stride = w_gs,
         };
         set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
         break;
@@ -972,14 +1032,23 @@ static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPi
         if (op->raw.attr.batched_matmul.dynamic_kv) {
             st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
                                             &active_t, nullptr, &dyn_dim);
-            if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
-                dyn_dim > (uint32_t)op->inputs[1].dims[0]) {
+            if (st == VELRI_OK && !is_nn && op->raw.attr.batched_matmul.kv_div > 1U) {
+                dyn_dim = dyn_dim / op->raw.attr.batched_matmul.kv_div;
+                if (dyn_dim > (uint32_t)op->inputs[1].dims[0]) {
+                    dyn_dim = (uint32_t)op->inputs[1].dims[0];
+                }
+            } else if (st == VELRI_OK && op->raw.attr.batched_matmul.ring_kv &&
+                       dyn_dim > (uint32_t)op->inputs[1].dims[0]) {
                 dyn_dim = (uint32_t)op->inputs[1].dims[0];
             }
         } else {
             st = velri_op_active_rows(op, item->params, &active_t);
         }
         if (st != VELRI_OK) return st;
+        if (!is_nn && dyn_dim == 0U) {
+            out->num_stages = 0U;
+            return VELRI_OK;
+        }
         vk_bmm_seq_args args = {
             .a = ib[0], .b = ib[1], .y = ob[0],
             .rows = active_t, .n_heads = nh, .n_groups = ng,
@@ -1098,9 +1167,12 @@ static velri_status encode_elementwise_misc_op(const velri_backend_device *dev,
         if (st != VELRI_OK) return st;
         uint32_t nh = (uint32_t)op->inputs[0].dims[1];
         uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(kv_end, 256U));
+        bool has_sb = (op->raw.attr.mask.sparse_block_size > 0U && op->num_inputs > 1U &&
+                       op->input_present[1]);
         vk_mask_args args = {
             .x = ib[0],
             .y = ob[0],
+            .sparse_blocks = has_sb ? ib[1] : 0ULL,
             .active_t = active_t,
             .n_heads = nh,
             .kv_end = kv_end,
@@ -1112,6 +1184,10 @@ static velri_status encode_elementwise_misc_op(const velri_backend_device *dev,
             .y_t_stride = (uint32_t)op->outputs[0].strides[0],
             .y_h_stride = (uint32_t)op->outputs[0].strides[1],
             .grid_x = gx,
+            .sb_stride = has_sb ? (uint32_t)op->inputs[1].strides[0] : 0U,
+            .k_blocks = has_sb ? (uint32_t)op->inputs[1].dims[1] : 0U,
+            .sparse_block_size = op->raw.attr.mask.sparse_block_size,
+            .sparse_keep_tail = op->raw.attr.mask.sparse_keep_tail ? 1U : 0U,
             .pad = 0U,
         };
         set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, nh, active_t);
@@ -1214,10 +1290,207 @@ static velri_status encode_elementwise_misc_op(const velri_backend_device *dev,
             .k_row_stride = (uint32_t)op->outputs[0].strides[0],
             .v_head_stride = (uint32_t)op->outputs[0].strides[1],
             .v_row_stride = (uint32_t)op->outputs[0].strides[0],
-            .same_kv_cache = 1U | (op->raw.attr.slice_write.ring_wrap ? 2U : 0U),
+            .same_kv_cache = 1U | (op->raw.attr.slice_write.ring_wrap ? 2U : 0U) |
+                             ((op->raw.attr.slice_write.stride_div > 1U)
+                                  ? (op->raw.attr.slice_write.stride_div << 16U)
+                                  : 0U),
             .grid_x = gx,
         };
         set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, active_t, 1U);
+        break;
+    }
+    case VELRI_OP_CONV1D: {
+        uint32_t active_t = 0U;
+        st = velri_op_active_rows(op, item->params, &active_t);
+        if (st != VELRI_OK) return st;
+        uint32_t channels = (uint32_t)op->inputs[0].dims[1];
+        uint32_t gx = velri_vk_clamp_gx(dev, velri_div_ceil_u32(channels, 256U));
+        bool has_state = (op->num_inputs > 2U && op->input_present[2] && op->num_outputs > 1U);
+        vk_conv1d_args args = {
+            .x = ib[0],
+            .w = ib[1],
+            .state_in = has_state ? ib[2] : 0ULL,
+            .y = ob[0],
+            .state_out = has_state ? ob[1] : 0ULL,
+            .active_t = active_t,
+            .channels = channels,
+            .x_stride = (uint32_t)op->inputs[0].strides[0],
+            .w_stride = (uint32_t)op->inputs[1].strides[0],
+            .si_stride = has_state ? (uint32_t)op->inputs[2].strides[0] : 0U,
+            .y_stride = (uint32_t)op->outputs[0].strides[0],
+            .so_stride = has_state ? (uint32_t)op->outputs[1].strides[0] : 0U,
+            .kernel_size = op->raw.attr.conv1d.kernel_size,
+            .dilation = op->raw.attr.conv1d.dilation,
+            .grid_x = gx,
+        };
+        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
+        break;
+    }
+    case VELRI_OP_DELTA_RULE: {
+        uint32_t active_t = 0U;
+        st = velri_op_active_rows(op, item->params, &active_t);
+        if (st != VELRI_OK) return st;
+        uint32_t dk = op->raw.attr.delta_rule.head_dim_k;
+        uint32_t dv = op->raw.attr.delta_rule.head_dim_v;
+        if (dk > 512U || dv > 512U) return VELRI_ERR_UNSUPPORTED;
+        float eps = (op->raw.attr.delta_rule.eps > 0.0f) ? op->raw.attr.delta_rule.eps : 1e-6f;
+        float q_scale = (op->raw.attr.delta_rule.q_scale != 0.0f)
+                            ? op->raw.attr.delta_rule.q_scale
+                            : (1.0f / sqrtf((float)dk));
+        vk_delta_rule_args args = {
+            .q = ib[0],
+            .k = ib[1],
+            .v = ib[2],
+            .g = ib[3],
+            .beta = ib[4],
+            .state_in = ib[5],
+            .y = ob[0],
+            .state_out = ob[1],
+            .active_t = active_t,
+            .n_k_heads = op->raw.attr.delta_rule.n_k_heads,
+            .n_v_heads = op->raw.attr.delta_rule.n_v_heads,
+            .d_k = dk,
+            .d_v = dv,
+            .q_stride = (uint32_t)op->inputs[0].strides[0],
+            .k_stride = (uint32_t)op->inputs[1].strides[0],
+            .v_stride = (uint32_t)op->inputs[2].strides[0],
+            .g_stride = (uint32_t)op->inputs[3].strides[0],
+            .beta_stride = (uint32_t)op->inputs[4].strides[0],
+            .y_stride = (uint32_t)op->outputs[0].strides[0],
+            .eps = eps,
+            .q_scale = q_scale,
+            .l2_norm_qk = op->raw.attr.delta_rule.l2_norm_qk ? 1U : 0U,
+        };
+        uint32_t gx = op->raw.attr.delta_rule.n_v_heads;
+        uint32_t gy = velri_div_ceil_u32(dv, 128U);
+        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, gy, 1U);
+        break;
+    }
+    case VELRI_OP_TOPK: {
+        if (op->raw.attr.topk.dynamic_kv && paged && paged->active) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        uint32_t rows = 0U, kv_pos = 0U;
+        st = velri_op_active_rows(op, item->params, &rows);
+        if (st != VELRI_OK) return st;
+        if (op->raw.attr.topk.dynamic_kv) {
+            st = velri_op_resolve_kv_pos(item->params, &kv_pos);
+            if (st != VELRI_OK) return st;
+        }
+        uint32_t gx = velri_vk_clamp_gx(dev, rows);
+        vk_topk_args args = {
+            .scores = ib[0],
+            .indices = ob[0],
+            .values = ob[1],
+            .step_params = op->raw.attr.topk.dynamic_kv ? step_params_bda : 0ULL,
+            .rows = rows,
+            .cols = (uint32_t)op->inputs[0].dims[1],
+            .k = op->raw.attr.topk.k,
+            .scores_stride = (uint32_t)op->inputs[0].strides[0],
+            .idx_stride = (uint32_t)op->outputs[0].strides[0],
+            .val_stride = (uint32_t)op->outputs[1].strides[0],
+            .pre_act = (uint32_t)op->raw.attr.topk.pre_act,
+            .renormalize = op->raw.attr.topk.renormalize ? 1U : 0U,
+            .dynamic_kv = op->raw.attr.topk.dynamic_kv ? 1U : 0U,
+            .kv_pos = (op->raw.attr.topk.dynamic_kv && step_params_bda) ? 0U : kv_pos,
+            .kv_block_div = op->raw.attr.topk.kv_block_div,
+            .kv_causal = op->raw.attr.topk.kv_causal ? 1U : 0U,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
+        break;
+    }
+    case VELRI_OP_INDEXED_LINEAR: {
+        uint32_t active_t = 0U;
+        st = velri_op_active_rows(op, item->params, &active_t);
+        if (st != VELRI_OK) return st;
+        bool x_is_3d = (op->inputs[0].rank == 3U);
+        bool red = op->raw.attr.indexed_linear.reduce_sum;
+        bool has_wt = (op->num_inputs > 3U && op->input_present[3]);
+        uint32_t r_cnt = (uint32_t)op->inputs[2].dims[1];
+        uint32_t n_exp = (uint32_t)op->inputs[1].dims[0];
+        uint32_t m_dim = (uint32_t)op->inputs[1].dims[1];
+        uint32_t k_dim = (uint32_t)op->inputs[1].dims[2];
+        uint64_t total_work =
+            red ? ((uint64_t)active_t * (uint64_t)m_dim)
+                : ((uint64_t)active_t * (uint64_t)r_cnt * (uint64_t)m_dim);
+        uint32_t waves_per_wg = (dev->subgroup_size > 0U && dev->subgroup_size <= 128U)
+                                    ? (128U / dev->subgroup_size)
+                                    : 1U;
+        uint64_t raw_gx = (total_work + (uint64_t)waves_per_wg - 1ULL) / (uint64_t)waves_per_wg;
+        uint32_t gx = (raw_gx > (uint64_t)dev->max_wg_count[0])
+                          ? dev->max_wg_count[0]
+                          : (raw_gx == 0ULL ? 1U : (uint32_t)raw_gx);
+        vk_indexed_linear_args args = {
+            .x = ib[0],
+            .w = ib[1],
+            .indices = ib[2],
+            .weights = has_wt ? ib[3] : 0ULL,
+            .y = ob[0],
+            .active_t = active_t,
+            .r_count = r_cnt,
+            .n_experts = n_exp,
+            .m_dim = m_dim,
+            .k_dim = k_dim,
+            .x_t_stride = (uint32_t)op->inputs[0].strides[0],
+            .x_r_stride = x_is_3d ? (uint32_t)op->inputs[0].strides[1] : 0U,
+            .x_is_3d = x_is_3d ? 1U : 0U,
+            .idx_stride = (uint32_t)op->inputs[2].strides[0],
+            .wt_stride = has_wt ? (uint32_t)op->inputs[3].strides[0] : 0U,
+            .y_t_stride = (uint32_t)op->outputs[0].strides[0],
+            .y_r_stride = red ? 0U : (uint32_t)op->outputs[0].strides[1],
+            .has_wt = has_wt ? 1U : 0U,
+            .reduce_sum = red ? 1U : 0U,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
+        break;
+    }
+    case VELRI_OP_AXIS_OP: {
+        uint32_t active_t = 0U;
+        st = velri_op_active_rows(op, item->params, &active_t);
+        if (st != VELRI_OK) return st;
+        bool has_b = (op->num_inputs > 1U && op->input_present[1]);
+        uint32_t gy = (uint32_t)op->outputs[0].dims[1];
+        uint32_t dy = (uint32_t)op->outputs[0].dims[2];
+        uint32_t gx = 1U;
+        if (op->raw.attr.axis_op.op == VELRI_AXIS_SUM_D) {
+            uint64_t total_tg = (uint64_t)active_t * (uint64_t)gy;
+            if (total_tg > (uint64_t)UINT32_MAX) return VELRI_ERR_OVERFLOW;
+            gx = velri_vk_clamp_gx(dev, (uint32_t)total_tg);
+        } else {
+            uint64_t total = (uint64_t)active_t * (uint64_t)gy * (uint64_t)dy;
+            uint64_t raw_gx = (total + 255ULL) / 256ULL;
+            gx = (raw_gx > (uint64_t)dev->max_wg_count[0])
+                     ? dev->max_wg_count[0]
+                     : (raw_gx == 0ULL ? 1U : (uint32_t)raw_gx);
+        }
+        vk_axis_op_args args = {
+            .a = ib[0],
+            .b = has_b ? ib[1] : 0ULL,
+            .y = ob[0],
+            .op_kind = (uint32_t)op->raw.attr.axis_op.op,
+            .active_t = active_t,
+            .a_s0 = (uint32_t)op->inputs[0].strides[0],
+            .a_s1 = (uint32_t)op->inputs[0].strides[1],
+            .b_s0 = has_b ? (uint32_t)op->inputs[1].strides[0] : 0U,
+            .b_s1 = has_b ? (uint32_t)op->inputs[1].strides[1] : 0U,
+            .y_s0 = (uint32_t)op->outputs[0].strides[0],
+            .y_s1 = (uint32_t)op->outputs[0].strides[1],
+            .ga = (uint32_t)op->inputs[0].dims[1],
+            .da = (uint32_t)op->inputs[0].dims[2],
+            .tb = has_b ? (uint32_t)op->inputs[1].dims[0] : 0U,
+            .gb = has_b ? (uint32_t)op->inputs[1].dims[1] : 0U,
+            .db = has_b ? (uint32_t)op->inputs[1].dims[2] : 0U,
+            .gy = gy,
+            .dy = dy,
+            .scale = op->raw.attr.axis_op.scale,
+            .grid_x = gx,
+            .pad = 0U,
+        };
+        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, 1U, 1U);
         break;
     }
     default:
