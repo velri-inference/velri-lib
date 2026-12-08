@@ -247,7 +247,9 @@ static velri_status cpu_open_device(uint32_t local_index, const velri_backend_op
         dev->w8a8 = &velri_w8a8_vnni;
     }
     if (dev->resolved_variant == CPU_ISA_AVX512 && velri_cpu_caps_info()->has_avx512_bf16) {
-        dev->linear_bf16_dp = velri_cpu_avx512bf16_linear_bf16_f32;
+        dev->vt_storage = *vt;
+        dev->vt_storage.linear_bf16_f32 = velri_cpu_avx512_bf16_linear_bf16_f32;
+        dev->vt = &dev->vt_storage;
     }
 #endif
 

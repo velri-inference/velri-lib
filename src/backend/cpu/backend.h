@@ -92,8 +92,8 @@ struct velri_backend_device {
     uint32_t preferred_prefill_chunk;
     cpu_isa_variant resolved_variant;
     const cpu_kernel_vtable *vt;
+    cpu_kernel_vtable vt_storage;
     const velri_w8a8_kernel *w8a8;
-    void (*linear_bf16_dp) CPU_SIG_LINEAR(uint16_t, uint16_t, float);
     /* BLIS tile geometry queried directly from the active ISA kernel object. */
     uint32_t gemm_mr;
     uint32_t gemm_nr_f32;
@@ -168,8 +168,8 @@ cpu_isa_variant velri_cpu_caps_resolve_variant(cpu_isa_variant variant);
 const char *velri_cpu_caps_variant_name(cpu_isa_variant variant);
 
 #if VELRI_X86_VARIANTS
-/* bf16_avx512.c */
-void velri_cpu_avx512bf16_linear_bf16_f32 CPU_SIG_LINEAR(uint16_t, uint16_t, float);
+/* kernels/linear.c (VELRI_ISA=avx512_bf16, VELRI_CPU_ONLY_BF16_DP=1) */
+void velri_cpu_avx512_bf16_linear_bf16_f32 CPU_SIG_LINEAR(uint16_t, uint16_t, float);
 #endif
 
 /* pipeline.c */

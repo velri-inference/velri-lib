@@ -1,23 +1,41 @@
 #include "cpu_constants.h"
+
+#if defined(VELRI_CPU_ONLY_BF16_DP) && defined(__AVX512BF16__)
+#define VELRI_HAS_BF16_DP 1
+#define VELRI_KC          256u /* 256 x 64 x 2B = 32 KiB packed B panel (L1d-resident) */
+#else
+#define VELRI_HAS_BF16_DP 0
+#endif
+
 #include "linear_shared.h"
+
+#if VELRI_HAS_BF16_DP
+#include <immintrin.h>
+#endif
 
 /*
  * Portable multi-ISA C23 dense Linear kernels (GEMV + L1-packed BLIS GEMM +
- * 5-loop L2-resident BLIS large-batch GEMM) for F32, F16, BF16, mixed F32x{F16,BF16}, and F64.
+ * 5-loop L2-resident BLIS large-batch GEMM) for F32, F16, BF16, mixed F32x{F16,BF16}, and F64,
+ * plus optional single-TU AVX-512 BF16 (`vdpbf16ps`) specialization when compiled with
+ * `VELRI_CPU_ONLY_BF16_DP=1` and `-mavx512bf16`.
  *
- * Strictly zero heap allocations, zero large stack buffers, and zero ISA intrinsic headers.
+ * Strictly zero heap allocations and zero large stack buffers; base/avx2/avx512 builds stay
+ * 100% free of ISA intrinsic headers.
  */
 
+#if !defined(VELRI_CPU_ONLY_BF16_DP)
 void VELRI_CPU_FN(tile_geometry)(uint32_t *out_mr, uint32_t *out_nr_f32, uint32_t *out_nr_f64) {
     *out_mr = (uint32_t)VELRI_MR;
     *out_nr_f32 = (uint32_t)VELRI_NR_F32;
     *out_nr_f64 = (uint32_t)VELRI_NR_F64;
 }
+#endif
 
 /* ============================================================================
  * 1. Vectorized Pack-A & Epilogue Helpers
  * ============================================================================ */
 
+#if !defined(VELRI_CPU_ONLY_BF16_DP)
 static inline void pack_a_rows_f16_f32(const uint16_t *src, uint32_t stride, uint32_t row0,
                                        uint32_t rows, uint32_t k0, uint32_t kc, float *dst,
                                        uint32_t ap_stride) {
@@ -35,7 +53,9 @@ static inline void pack_a_rows_f16_f32(const uint16_t *src, uint32_t stride, uin
         }
     }
 }
+#endif
 
+#if !VELRI_HAS_BF16_DP
 static inline void pack_a_rows_bf16_f32(const uint16_t *src, uint32_t stride, uint32_t row0,
                                         uint32_t rows, uint32_t k0, uint32_t kc, float *dst,
                                         uint32_t ap_stride) {
@@ -53,6 +73,7 @@ static inline void pack_a_rows_bf16_f32(const uint16_t *src, uint32_t stride, ui
         }
     }
 }
+#endif
 
 static inline void epilogue_store_f32(const float *c_tile, uint32_t nr_stride, float *y,
                                       uint32_t y_stride, uint32_t row0, uint32_t mr, uint32_t col0,
@@ -81,6 +102,7 @@ static inline void epilogue_store_f32(const float *c_tile, uint32_t nr_stride, f
     }
 }
 
+#if !defined(VELRI_CPU_ONLY_BF16_DP)
 static inline void epilogue_store_f64(const double *c_tile, uint32_t nr_stride, double *y,
                                       uint32_t y_stride, uint32_t row0, uint32_t mr, uint32_t col0,
                                       uint32_t nr, const double *bias, bool has_bias) {
@@ -107,7 +129,9 @@ static inline void epilogue_store_f64(const double *c_tile, uint32_t nr_stride, 
         }
     }
 }
+#endif
 
+#if !VELRI_HAS_BF16_DP
 static inline void epilogue_add_bias_inplace_f32(float *ytile, uint32_t y_stride, uint32_t mr,
                                                  const float *bc, uint32_t nr) {
     uint64_t ys64 = (uint64_t)y_stride;
@@ -122,8 +146,9 @@ static inline void epilogue_add_bias_inplace_f32(float *ytile, uint32_t y_stride
         }
     }
 }
+#endif
 
-#if VELRI_MR == 6
+#if !defined(VELRI_CPU_ONLY_BF16_DP) && VELRI_MR == 6
 static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_stride, uint32_t mr,
                                                  const double *bc, uint32_t nr) {
     uint64_t ys64 = (uint64_t)y_stride;
@@ -140,6 +165,198 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
 }
 #endif
 
+#if VELRI_HAS_BF16_DP
+/* ============================================================================
+ * 1b. AVX-512 BF16 (`vdpbf16ps`) K-Pair B Packer & Zero-Spill Microkernels
+ * ============================================================================ */
+
+static_assert(VELRI_MR == 6);
+static_assert(VELRI_NR_F32 == 64u);
+
+#if defined(_MSC_VER)
+#define VELRI_BF16_NOINLINE __declspec(noinline)
+#else
+#define VELRI_BF16_NOINLINE __attribute__((noinline))
+#endif
+
+static inline void bf16_transpose16_u32(__m512i rows[16], uint16_t *dst, size_t dst_u16_stride) {
+    __m512i a[16], b[16];
+    for (int i = 0; i < 8; ++i) {
+        a[2 * i] = _mm512_unpacklo_epi32(rows[2 * i], rows[2 * i + 1]);
+        a[2 * i + 1] = _mm512_unpackhi_epi32(rows[2 * i], rows[2 * i + 1]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        b[4 * i] = _mm512_unpacklo_epi64(a[4 * i], a[4 * i + 2]);
+        b[4 * i + 1] = _mm512_unpackhi_epi64(a[4 * i], a[4 * i + 2]);
+        b[4 * i + 2] = _mm512_unpacklo_epi64(a[4 * i + 1], a[4 * i + 3]);
+        b[4 * i + 3] = _mm512_unpackhi_epi64(a[4 * i + 1], a[4 * i + 3]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        __m512i lo = _mm512_shuffle_i32x4(b[i], b[4 + i], 0x44);
+        __m512i hi = _mm512_shuffle_i32x4(b[8 + i], b[12 + i], 0x44);
+        _mm512_storeu_si512(dst + (size_t)i * dst_u16_stride, _mm512_shuffle_i32x4(lo, hi, 0x88));
+        _mm512_storeu_si512(dst + (size_t)(4 + i) * dst_u16_stride,
+                            _mm512_shuffle_i32x4(lo, hi, 0xdd));
+        lo = _mm512_shuffle_i32x4(b[i], b[4 + i], 0xee);
+        hi = _mm512_shuffle_i32x4(b[8 + i], b[12 + i], 0xee);
+        _mm512_storeu_si512(dst + (size_t)(8 + i) * dst_u16_stride,
+                            _mm512_shuffle_i32x4(lo, hi, 0x88));
+        _mm512_storeu_si512(dst + (size_t)(12 + i) * dst_u16_stride,
+                            _mm512_shuffle_i32x4(lo, hi, 0xdd));
+    }
+}
+
+/* Pack `nr <= 64` rows x `kc` BF16 weights into K-pair interleaved layout:
+ * `dst[p * 128 + 2*j + 0..1] = {W[col0+j, k0+2p], W[col0+j, k0+2p+1]}` (zero-padded for odd K/tail). */
+static void pack_b_bf16_pairs(const uint16_t *w, uint32_t w_stride, uint32_t col0, uint32_t nr,
+                              uint32_t k0, uint32_t kc, uint16_t *dst, uint32_t nr_stride) {
+    (void)nr_stride;
+    const uint64_t ws64 = (uint64_t)w_stride;
+    const uint64_t k64 = (uint64_t)k0;
+    const uint32_t kc_pad = (kc + 1u) & ~1u;
+    uint32_t k_vec = 0u;
+    if (nr == (uint32_t)VELRI_NR_F32 && kc >= 32u) {
+        k_vec = kc & ~31u;
+        for (uint32_t j = 0u; j < (uint32_t)VELRI_NR_F32; j += 16u) {
+            for (uint32_t q = 0u; q < k_vec; q += 32u) {
+                __m512i v[16];
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    v[i] = _mm512_loadu_si512(w + (uint64_t)(col0 + j + i) * ws64 + k64 + q);
+                }
+                bf16_transpose16_u32(v, dst + (size_t)(q >> 1u) * (2u * VELRI_NR_F32) + 2u * j,
+                                     2u * VELRI_NR_F32);
+            }
+        }
+    }
+    for (uint32_t k = k_vec; k < kc_pad; k += 2u) {
+        uint16_t *dp = dst + (size_t)(k >> 1u) * (2u * VELRI_NR_F32);
+        for (uint32_t j = 0u; j < (uint32_t)VELRI_NR_F32; ++j) {
+            if (j < nr) {
+                const uint16_t *wj = w + (uint64_t)(col0 + j) * ws64 + k64;
+                dp[2u * j + 0u] = wj[k];
+                dp[2u * j + 1u] = (k + 1u < kc) ? wj[k + 1u] : 0u;
+            } else {
+                dp[2u * j + 0u] = 0u;
+                dp[2u * j + 1u] = 0u;
+            }
+        }
+    }
+}
+
+static inline int32_t load_bf16_pair_u32(const uint16_t *p) {
+    int32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+#define VELRI_BF16_FOR_R1(M, ...) M(0, __VA_ARGS__)
+#define VELRI_BF16_FOR_R2(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__)
+#define VELRI_BF16_FOR_R3(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__)
+#define VELRI_BF16_FOR_R4(M, ...) M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__)
+#define VELRI_BF16_FOR_R6(M, ...)                                                                  \
+    M(0, __VA_ARGS__) M(1, __VA_ARGS__) M(2, __VA_ARGS__) M(3, __VA_ARGS__) M(4, __VA_ARGS__)      \
+    M(5, __VA_ARGS__)
+
+#define VELRI_BF16_DECL_PTR(r, x, xs) const uint16_t *a##r = (x) + (size_t)(r) * (size_t)(xs);
+#define VELRI_BF16_DECL_C4(r, unused) __m512 c##r##0, c##r##1, c##r##2, c##r##3;
+#define VELRI_BF16_ZERO_C4(r, z)      c##r##0 = (z); c##r##1 = (z); c##r##2 = (z); c##r##3 = (z);
+#define VELRI_BF16_LOAD_C4(r, cs, s)                                                               \
+    do {                                                                                           \
+        const float *cr_ = (cs) + (size_t)(r) * (size_t)(s);                                       \
+        c##r##0 = _mm512_loadu_ps(cr_ + 0u);  c##r##1 = _mm512_loadu_ps(cr_ + 16u);                \
+        c##r##2 = _mm512_loadu_ps(cr_ + 32u); c##r##3 = _mm512_loadu_ps(cr_ + 48u);                \
+    } while (0);
+#define VELRI_BF16_STORE_C4(r, cd, d)                                                              \
+    do {                                                                                           \
+        float *cr_ = (cd) + (size_t)(r) * (size_t)(d);                                             \
+        _mm512_storeu_ps(cr_ + 0u, c##r##0);  _mm512_storeu_ps(cr_ + 16u, c##r##1);                \
+        _mm512_storeu_ps(cr_ + 32u, c##r##2); _mm512_storeu_ps(cr_ + 48u, c##r##3);                \
+    } while (0);
+#define VELRI_BF16_STEP_PAIR(r, p_idx)                                                             \
+    do {                                                                                           \
+        __m512bh a_ = (__m512bh)_mm512_set1_epi32(load_bf16_pair_u32(a##r + (p_idx)));             \
+        c##r##0 = _mm512_dpbf16_ps(c##r##0, a_, b0);                                               \
+        c##r##1 = _mm512_dpbf16_ps(c##r##1, a_, b1);                                               \
+        c##r##2 = _mm512_dpbf16_ps(c##r##2, a_, b2);                                               \
+        c##r##3 = _mm512_dpbf16_ps(c##r##3, a_, b3);                                               \
+    } while (0);
+#define VELRI_BF16_STEP_ODD(r, p_idx)                                                              \
+    do {                                                                                           \
+        __m512bh a_ = (__m512bh)_mm512_set1_epi32((int32_t)(uint32_t)a##r[(p_idx)]);               \
+        c##r##0 = _mm512_dpbf16_ps(c##r##0, a_, b0);                                               \
+        c##r##1 = _mm512_dpbf16_ps(c##r##1, a_, b1);                                               \
+        c##r##2 = _mm512_dpbf16_ps(c##r##2, a_, b2);                                               \
+        c##r##3 = _mm512_dpbf16_ps(c##r##3, a_, b3);                                               \
+    } while (0);
+
+#define VELRI_DEFINE_BF16_DP_MK(M, FOR_R)                                                          \
+    static VELRI_BF16_NOINLINE void bf16_dp_mk_m##M(const uint16_t *x, uint32_t ldx,               \
+                                                    const uint16_t *bp, const float *c_src,        \
+                                                    uint32_t lds, float *c_dst, uint32_t ldd,      \
+                                                    uint32_t kc, bool zero_init) {                 \
+        FOR_R(VELRI_BF16_DECL_C4, 0)                                                               \
+        if (zero_init) {                                                                           \
+            __m512 z_ = _mm512_setzero_ps();                                                       \
+            FOR_R(VELRI_BF16_ZERO_C4, z_)                                                          \
+        } else {                                                                                   \
+            FOR_R(VELRI_BF16_LOAD_C4, c_src, lds)                                                  \
+        }                                                                                          \
+        FOR_R(VELRI_BF16_DECL_PTR, x, ldx)                                                         \
+        const uint16_t *b = bp;                                                                    \
+        uint32_t p = 0u;                                                                           \
+        for (; p + 2u <= kc; p += 2u) {                                                            \
+            __m512bh b0 = (__m512bh)_mm512_loadu_si512(b + 0u);                                    \
+            __m512bh b1 = (__m512bh)_mm512_loadu_si512(b + 32u);                                   \
+            __m512bh b2 = (__m512bh)_mm512_loadu_si512(b + 64u);                                   \
+            __m512bh b3 = (__m512bh)_mm512_loadu_si512(b + 96u);                                   \
+            FOR_R(VELRI_BF16_STEP_PAIR, p)                                                         \
+            b += 128u;                                                                             \
+        }                                                                                          \
+        if (p < kc) {                                                                              \
+            __m512bh b0 = (__m512bh)_mm512_loadu_si512(b + 0u);                                    \
+            __m512bh b1 = (__m512bh)_mm512_loadu_si512(b + 32u);                                   \
+            __m512bh b2 = (__m512bh)_mm512_loadu_si512(b + 64u);                                   \
+            __m512bh b3 = (__m512bh)_mm512_loadu_si512(b + 96u);                                   \
+            FOR_R(VELRI_BF16_STEP_ODD, p)                                                          \
+        }                                                                                          \
+        FOR_R(VELRI_BF16_STORE_C4, c_dst, ldd)                                                     \
+    }
+
+VELRI_DEFINE_BF16_DP_MK(6, VELRI_BF16_FOR_R6)
+VELRI_DEFINE_BF16_DP_MK(4, VELRI_BF16_FOR_R4)
+VELRI_DEFINE_BF16_DP_MK(3, VELRI_BF16_FOR_R3)
+VELRI_DEFINE_BF16_DP_MK(2, VELRI_BF16_FOR_R2)
+VELRI_DEFINE_BF16_DP_MK(1, VELRI_BF16_FOR_R1)
+
+#undef VELRI_DEFINE_BF16_DP_MK
+#undef VELRI_BF16_STEP_ODD
+#undef VELRI_BF16_STEP_PAIR
+#undef VELRI_BF16_STORE_C4
+#undef VELRI_BF16_LOAD_C4
+#undef VELRI_BF16_ZERO_C4
+#undef VELRI_BF16_DECL_C4
+#undef VELRI_BF16_DECL_PTR
+#undef VELRI_BF16_FOR_R6
+#undef VELRI_BF16_FOR_R4
+#undef VELRI_BF16_FOR_R3
+#undef VELRI_BF16_FOR_R2
+#undef VELRI_BF16_FOR_R1
+#undef VELRI_BF16_NOINLINE
+
+static inline void bf16_dp_mk(uint32_t mr, const uint16_t *xp, uint32_t xs, const uint16_t *bp,
+                              const float *c_src, uint32_t lds, float *c_dst, uint32_t ldd,
+                              uint32_t kc, bool zero_init) {
+    switch (mr) {
+    case 6u: bf16_dp_mk_m6(xp, xs, bp, c_src, lds, c_dst, ldd, kc, zero_init); return;
+    case 4u: bf16_dp_mk_m4(xp, xs, bp, c_src, lds, c_dst, ldd, kc, zero_init); return;
+    case 3u: bf16_dp_mk_m3(xp, xs, bp, c_src, lds, c_dst, ldd, kc, zero_init); return;
+    case 2u: bf16_dp_mk_m2(xp, xs, bp, c_src, lds, c_dst, ldd, kc, zero_init); return;
+    case 1u: bf16_dp_mk_m1(xp, xs, bp, c_src, lds, c_dst, ldd, kc, zero_init); return;
+    default: return;
+    }
+}
+#endif /* VELRI_HAS_BF16_DP */
+
 /* ============================================================================
  * 2. Unified F32-Accumulator Linear Family (5 Exported Variants)
  * ============================================================================ */
@@ -150,113 +367,40 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
 #define VELRI_LINEAR_PREFETCH_L2(ptr) ((void)(ptr))
 #endif
 
-#define VELRI_DEFINE_LINEAR_F32_FAMILY(NAME, TX_T, TW_T, TX_NATIVE, VLOAD_X, SLOAD_X, VLOAD_W,     \
-                                       SLOAD_W, PACK_A_FN, PACK_B_FN)                              \
-    static void NAME##_gemv_1row(const TX_T *xr, const TW_T *wc, float *yr, uint32_t col,          \
-                                 uint32_t k, const float *bias, bool has_bias) {                   \
-        vf32_t s0 = v_splat_f32(0.0f);                                                             \
-        vf32_t s1 = v_splat_f32(0.0f);                                                             \
-        vf32_t s2 = v_splat_f32(0.0f);                                                             \
-        vf32_t s3 = v_splat_f32(0.0f);                                                             \
-        uint32_t i = 0u;                                                                           \
-        for (; i + 4u * VELRI_VEC_F32 <= k; i += 4u * VELRI_VEC_F32) {                             \
-            s0 = s0 + VLOAD_X(xr + i + 0u * VELRI_VEC_F32) * VLOAD_W(wc + i + 0u * VELRI_VEC_F32); \
-            s1 = s1 + VLOAD_X(xr + i + 1u * VELRI_VEC_F32) * VLOAD_W(wc + i + 1u * VELRI_VEC_F32); \
-            s2 = s2 + VLOAD_X(xr + i + 2u * VELRI_VEC_F32) * VLOAD_W(wc + i + 2u * VELRI_VEC_F32); \
-            s3 = s3 + VLOAD_X(xr + i + 3u * VELRI_VEC_F32) * VLOAD_W(wc + i + 3u * VELRI_VEC_F32); \
-        }                                                                                          \
-        for (; i + VELRI_VEC_F32 <= k; i += VELRI_VEC_F32) {                                       \
-            s0 = s0 + VLOAD_X(xr + i) * VLOAD_W(wc + i);                                           \
-        }                                                                                          \
-        float sum = hsum_f32((s0 + s1) + (s2 + s3));                                               \
-        for (; i < k; ++i) {                                                                       \
-            sum += SLOAD_X(xr[i]) * SLOAD_W(wc[i]);                                                \
-        }                                                                                          \
-        if (has_bias) {                                                                            \
-            sum += bias[col];                                                                      \
-        }                                                                                          \
-        yr[col] = sum;                                                                             \
-    }                                                                                              \
-                                                                                                   \
-    static void NAME##_gemv_4rows(const TX_T *xr, const TW_T *w, uint32_t w_stride, float *yr,     \
-                                  uint32_t col, uint32_t k, const float *bias, bool has_bias) {    \
-        uint64_t ws = (uint64_t)w_stride;                                                          \
-        const TW_T *w0 = w + (uint64_t)(col + 0u) * ws;                                            \
-        const TW_T *w1 = w + (uint64_t)(col + 1u) * ws;                                            \
-        const TW_T *w2 = w + (uint64_t)(col + 2u) * ws;                                            \
-        const TW_T *w3 = w + (uint64_t)(col + 3u) * ws;                                            \
-        vf32_t s0a = v_splat_f32(0.0f), s0b = v_splat_f32(0.0f);                                   \
-        vf32_t s1a = v_splat_f32(0.0f), s1b = v_splat_f32(0.0f);                                   \
-        vf32_t s2a = v_splat_f32(0.0f), s2b = v_splat_f32(0.0f);                                   \
-        vf32_t s3a = v_splat_f32(0.0f), s3b = v_splat_f32(0.0f);                                   \
-        uint32_t i = 0u;                                                                           \
-        for (; i + 2u * VELRI_VEC_F32 <= k; i += 2u * VELRI_VEC_F32) {                             \
-            vf32_t xa = VLOAD_X(xr + i);                                                           \
-            vf32_t xb = VLOAD_X(xr + i + VELRI_VEC_F32);                                           \
-            s0a = s0a + xa * VLOAD_W(w0 + i);                                                      \
-            s0b = s0b + xb * VLOAD_W(w0 + i + VELRI_VEC_F32);                                      \
-            s1a = s1a + xa * VLOAD_W(w1 + i);                                                      \
-            s1b = s1b + xb * VLOAD_W(w1 + i + VELRI_VEC_F32);                                      \
-            s2a = s2a + xa * VLOAD_W(w2 + i);                                                      \
-            s2b = s2b + xb * VLOAD_W(w2 + i + VELRI_VEC_F32);                                      \
-            s3a = s3a + xa * VLOAD_W(w3 + i);                                                      \
-            s3b = s3b + xb * VLOAD_W(w3 + i + VELRI_VEC_F32);                                      \
-        }                                                                                          \
-        for (; i + VELRI_VEC_F32 <= k; i += VELRI_VEC_F32) {                                       \
-            vf32_t xa = VLOAD_X(xr + i);                                                           \
-            s0a = s0a + xa * VLOAD_W(w0 + i);                                                      \
-            s1a = s1a + xa * VLOAD_W(w1 + i);                                                      \
-            s2a = s2a + xa * VLOAD_W(w2 + i);                                                      \
-            s3a = s3a + xa * VLOAD_W(w3 + i);                                                      \
-        }                                                                                          \
-        float r0 = hsum_f32(s0a + s0b);                                                            \
-        float r1 = hsum_f32(s1a + s1b);                                                            \
-        float r2 = hsum_f32(s2a + s2b);                                                            \
-        float r3 = hsum_f32(s3a + s3b);                                                            \
-        for (; i < k; ++i) {                                                                       \
-            float xv = SLOAD_X(xr[i]);                                                             \
-            r0 += xv * SLOAD_W(w0[i]);                                                             \
-            r1 += xv * SLOAD_W(w1[i]);                                                             \
-            r2 += xv * SLOAD_W(w2[i]);                                                             \
-            r3 += xv * SLOAD_W(w3[i]);                                                             \
-        }                                                                                          \
-        if (has_bias) {                                                                            \
-            r0 += bias[col + 0u];                                                                  \
-            r1 += bias[col + 1u];                                                                  \
-            r2 += bias[col + 2u];                                                                  \
-            r3 += bias[col + 3u];                                                                  \
-        }                                                                                          \
-        yr[col + 0u] = r0;                                                                         \
-        yr[col + 1u] = r1;                                                                         \
-        yr[col + 2u] = r2;                                                                         \
-        yr[col + 3u] = r3;                                                                         \
-    }                                                                                              \
-                                                                                                   \
-    static inline void NAME##_mc_step(const TX_T *x, uint32_t x_stride, float *ap,                 \
-                                      const float *bp, float *c_tile, float *y, uint32_t y_stride, \
-                                      uint32_t row0, uint32_t mr, uint32_t col0, uint32_t nr,      \
-                                      uint32_t k0, uint32_t kc, bool first, bool last,             \
-                                      const float *bias, bool has_bias) {                          \
-        bool direct_y = last && !has_bias && (nr == (uint32_t)VELRI_NR_F32);                       \
-        float *c_dst =                                                                             \
-            direct_y ? (y + (uint64_t)row0 * (uint64_t)y_stride + (uint64_t)col0) : c_tile;        \
-        uint32_t ldd = direct_y ? y_stride : (uint32_t)VELRI_NR_F32;                               \
+#if VELRI_HAS_BF16_DP
+#define VELRI_BP_ELEM_T     uint16_t
+#define VELRI_AP_BYTES_VAL  0u
+#define VELRI_MC_STEP_CALL(TX_NATIVE, PACK_A_FN, x, x_stride, ap, bp, c_tile, c_dst, ldd, row0,    \
+                           mr, k0, kc, first)                                                      \
+    do {                                                                                           \
+        (void)(ap);                                                                                \
+        bf16_dp_mk((mr), (x) + (uint64_t)(row0) * (uint64_t)(x_stride) + (uint64_t)(k0),           \
+                   (x_stride), (bp), (c_tile), VELRI_NR_F32, (c_dst), (ldd), (kc), (first));       \
+    } while (0)
+#define VELRI_DEFINE_BLIS_LARGE(NAME, TX_T, TW_T, TX_NATIVE, PACK_A_FN, PACK_B_FN)
+#define VELRI_TRY_BLIS_LARGE(NAME, TX_NATIVE, nrows, x, x_stride, w, w_stride, y, y_stride, r0,    \
+                             r1, c0, c1, k, bias, has_bias, scratch)                               \
+    do {                                                                                           \
+    } while (0)
+#else
+#define VELRI_BP_ELEM_T float
+#define VELRI_AP_BYTES_VAL                                                                         \
+    ((((uint32_t)VELRI_MR * VELRI_AP_STRIDE_F32 * (uint32_t)sizeof(float)) + 63u) & ~63u)
+#define VELRI_MC_STEP_CALL(TX_NATIVE, PACK_A_FN, x, x_stride, ap, bp, c_tile, c_dst, ldd, row0,    \
+                           mr, k0, kc, first)                                                      \
+    do {                                                                                           \
         if (TX_NATIVE) {                                                                           \
-            const float *xp =                                                                      \
-                (const float *)(const void *)x + (uint64_t)row0 * (uint64_t)x_stride + (uint64_t)k0; \
-            gemm_mk_f32_4v(mr, xp, x_stride, bp, VELRI_NR_F32, c_tile, VELRI_NR_F32, c_dst, ldd,   \
-                           kc, first);                                                             \
+            const float *xp = (const float *)(const void *)(x) +                                   \
+                              (uint64_t)(row0) * (uint64_t)(x_stride) + (uint64_t)(k0);            \
+            gemm_mk_f32_4v((mr), xp, (x_stride), (bp), VELRI_NR_F32, (c_tile), VELRI_NR_F32,       \
+                           (c_dst), (ldd), (kc), (first));                                         \
         } else {                                                                                   \
-            PACK_A_FN(x, x_stride, row0, mr, k0, kc, ap, VELRI_AP_STRIDE_F32);                     \
-            gemm_mk_f32_4v(mr, ap, VELRI_AP_STRIDE_F32, bp, VELRI_NR_F32, c_tile, VELRI_NR_F32,    \
-                           c_dst, ldd, kc, first);                                                 \
+            PACK_A_FN((x), (x_stride), (row0), (mr), (k0), (kc), (ap), VELRI_AP_STRIDE_F32);       \
+            gemm_mk_f32_4v((mr), (ap), VELRI_AP_STRIDE_F32, (bp), VELRI_NR_F32, (c_tile),          \
+                           VELRI_NR_F32, (c_dst), (ldd), (kc), (first));                           \
         }                                                                                          \
-        if (last && !direct_y) {                                                                   \
-            epilogue_store_f32(c_tile, VELRI_NR_F32, y, y_stride, row0, mr, col0, nr, bias,        \
-                               has_bias);                                                          \
-        }                                                                                          \
-    }                                                                                              \
-                                                                                                   \
+    } while (0)
+#define VELRI_DEFINE_BLIS_LARGE(NAME, TX_T, TW_T, TX_NATIVE, PACK_A_FN, PACK_B_FN)                 \
     static inline void NAME##_blis_large(                                                          \
         const TX_T *x, uint32_t x_stride, const TW_T *w, uint32_t w_stride, float *y,              \
         uint32_t y_stride, uint32_t r0, uint32_t r1, uint32_t c0, uint32_t c1, uint32_t k,         \
@@ -395,7 +539,118 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
                 jc += nc;                                                                          \
             }                                                                                      \
         }                                                                                          \
+    }
+#define VELRI_TRY_BLIS_LARGE(NAME, TX_NATIVE, nrows, x, x_stride, w, w_stride, y, y_stride, r0,    \
+                             r1, c0, c1, k, bias, has_bias, scratch)                               \
+    do {                                                                                           \
+        if (VELRI_MR == 6 && ((!(TX_NATIVE) && (nrows) > 264u) || ((TX_NATIVE) && (nrows) > 1024u))) { \
+            NAME##_blis_large((x), (x_stride), (w), (w_stride), (y), (y_stride), (r0), (r1),       \
+                              (c0), (c1), (k), (bias), (has_bias), (scratch));                     \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+#endif
+
+#define VELRI_DEFINE_LINEAR_F32_FAMILY(NAME, TX_T, TW_T, TX_NATIVE, VLOAD_X, SLOAD_X, VLOAD_W,     \
+                                       SLOAD_W, PACK_A_FN, PACK_B_FN)                              \
+    static void NAME##_gemv_1row(const TX_T *xr, const TW_T *wc, float *yr, uint32_t col,          \
+                                 uint32_t k, const float *bias, bool has_bias) {                   \
+        vf32_t s0 = v_splat_f32(0.0f);                                                             \
+        vf32_t s1 = v_splat_f32(0.0f);                                                             \
+        vf32_t s2 = v_splat_f32(0.0f);                                                             \
+        vf32_t s3 = v_splat_f32(0.0f);                                                             \
+        uint32_t i = 0u;                                                                           \
+        for (; i + 4u * VELRI_VEC_F32 <= k; i += 4u * VELRI_VEC_F32) {                             \
+            s0 = s0 + VLOAD_X(xr + i + 0u * VELRI_VEC_F32) * VLOAD_W(wc + i + 0u * VELRI_VEC_F32); \
+            s1 = s1 + VLOAD_X(xr + i + 1u * VELRI_VEC_F32) * VLOAD_W(wc + i + 1u * VELRI_VEC_F32); \
+            s2 = s2 + VLOAD_X(xr + i + 2u * VELRI_VEC_F32) * VLOAD_W(wc + i + 2u * VELRI_VEC_F32); \
+            s3 = s3 + VLOAD_X(xr + i + 3u * VELRI_VEC_F32) * VLOAD_W(wc + i + 3u * VELRI_VEC_F32); \
+        }                                                                                          \
+        for (; i + VELRI_VEC_F32 <= k; i += VELRI_VEC_F32) {                                       \
+            s0 = s0 + VLOAD_X(xr + i) * VLOAD_W(wc + i);                                           \
+        }                                                                                          \
+        float sum = hsum_f32((s0 + s1) + (s2 + s3));                                               \
+        for (; i < k; ++i) {                                                                       \
+            sum += SLOAD_X(xr[i]) * SLOAD_W(wc[i]);                                                \
+        }                                                                                          \
+        if (has_bias) {                                                                            \
+            sum += bias[col];                                                                      \
+        }                                                                                          \
+        yr[col] = sum;                                                                             \
     }                                                                                              \
+                                                                                                   \
+    static void NAME##_gemv_4rows(const TX_T *xr, const TW_T *w, uint32_t w_stride, float *yr,     \
+                                  uint32_t col, uint32_t k, const float *bias, bool has_bias) {    \
+        uint64_t ws = (uint64_t)w_stride;                                                          \
+        const TW_T *w0 = w + (uint64_t)(col + 0u) * ws;                                            \
+        const TW_T *w1 = w + (uint64_t)(col + 1u) * ws;                                            \
+        const TW_T *w2 = w + (uint64_t)(col + 2u) * ws;                                            \
+        const TW_T *w3 = w + (uint64_t)(col + 3u) * ws;                                            \
+        vf32_t s0a = v_splat_f32(0.0f), s0b = v_splat_f32(0.0f);                                   \
+        vf32_t s1a = v_splat_f32(0.0f), s1b = v_splat_f32(0.0f);                                   \
+        vf32_t s2a = v_splat_f32(0.0f), s2b = v_splat_f32(0.0f);                                   \
+        vf32_t s3a = v_splat_f32(0.0f), s3b = v_splat_f32(0.0f);                                   \
+        uint32_t i = 0u;                                                                           \
+        for (; i + 2u * VELRI_VEC_F32 <= k; i += 2u * VELRI_VEC_F32) {                             \
+            vf32_t xa = VLOAD_X(xr + i);                                                           \
+            vf32_t xb = VLOAD_X(xr + i + VELRI_VEC_F32);                                           \
+            s0a = s0a + xa * VLOAD_W(w0 + i);                                                      \
+            s0b = s0b + xb * VLOAD_W(w0 + i + VELRI_VEC_F32);                                      \
+            s1a = s1a + xa * VLOAD_W(w1 + i);                                                      \
+            s1b = s1b + xb * VLOAD_W(w1 + i + VELRI_VEC_F32);                                      \
+            s2a = s2a + xa * VLOAD_W(w2 + i);                                                      \
+            s2b = s2b + xb * VLOAD_W(w2 + i + VELRI_VEC_F32);                                      \
+            s3a = s3a + xa * VLOAD_W(w3 + i);                                                      \
+            s3b = s3b + xb * VLOAD_W(w3 + i + VELRI_VEC_F32);                                      \
+        }                                                                                          \
+        for (; i + VELRI_VEC_F32 <= k; i += VELRI_VEC_F32) {                                       \
+            vf32_t xa = VLOAD_X(xr + i);                                                           \
+            s0a = s0a + xa * VLOAD_W(w0 + i);                                                      \
+            s1a = s1a + xa * VLOAD_W(w1 + i);                                                      \
+            s2a = s2a + xa * VLOAD_W(w2 + i);                                                      \
+            s3a = s3a + xa * VLOAD_W(w3 + i);                                                      \
+        }                                                                                          \
+        float r0 = hsum_f32(s0a + s0b);                                                            \
+        float r1 = hsum_f32(s1a + s1b);                                                            \
+        float r2 = hsum_f32(s2a + s2b);                                                            \
+        float r3 = hsum_f32(s3a + s3b);                                                            \
+        for (; i < k; ++i) {                                                                       \
+            float xv = SLOAD_X(xr[i]);                                                             \
+            r0 += xv * SLOAD_W(w0[i]);                                                             \
+            r1 += xv * SLOAD_W(w1[i]);                                                             \
+            r2 += xv * SLOAD_W(w2[i]);                                                             \
+            r3 += xv * SLOAD_W(w3[i]);                                                             \
+        }                                                                                          \
+        if (has_bias) {                                                                            \
+            r0 += bias[col + 0u];                                                                  \
+            r1 += bias[col + 1u];                                                                  \
+            r2 += bias[col + 2u];                                                                  \
+            r3 += bias[col + 3u];                                                                  \
+        }                                                                                          \
+        yr[col + 0u] = r0;                                                                         \
+        yr[col + 1u] = r1;                                                                         \
+        yr[col + 2u] = r2;                                                                         \
+        yr[col + 3u] = r3;                                                                         \
+    }                                                                                              \
+                                                                                                   \
+    static inline void NAME##_mc_step(const TX_T *x, uint32_t x_stride, float *ap,                 \
+                                      const VELRI_BP_ELEM_T *bp, float *c_tile, float *y,          \
+                                      uint32_t y_stride, uint32_t row0, uint32_t mr,               \
+                                      uint32_t col0, uint32_t nr, uint32_t k0, uint32_t kc,        \
+                                      bool first, bool last, const float *bias, bool has_bias) {   \
+        bool direct_y = last && !has_bias && (nr == (uint32_t)VELRI_NR_F32);                       \
+        float *c_dst =                                                                             \
+            direct_y ? (y + (uint64_t)row0 * (uint64_t)y_stride + (uint64_t)col0) : c_tile;        \
+        uint32_t ldd = direct_y ? y_stride : (uint32_t)VELRI_NR_F32;                               \
+        VELRI_MC_STEP_CALL(TX_NATIVE, PACK_A_FN, x, x_stride, ap, bp, c_tile, c_dst, ldd, row0,    \
+                           mr, k0, kc, first);                                                     \
+        if (last && !direct_y) {                                                                   \
+            epilogue_store_f32(c_tile, VELRI_NR_F32, y, y_stride, row0, mr, col0, nr, bias,        \
+                               has_bias);                                                          \
+        }                                                                                          \
+    }                                                                                              \
+                                                                                                   \
+    VELRI_DEFINE_BLIS_LARGE(NAME, TX_T, TW_T, TX_NATIVE, PACK_A_FN, PACK_B_FN)                     \
                                                                                                    \
     void VELRI_CPU_FN(NAME)(const TX_T *x, uint32_t x_stride, const TW_T *w, uint32_t w_stride,    \
                             const float *bias, uint32_t flags, float *y, uint32_t y_stride,        \
@@ -403,9 +658,10 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
                             uint8_t *scratch) {                                                    \
         if (r0 >= r1 || c0 >= c1) return;                                                          \
         bool has_bias = (flags & VELRI_MATH_EP_FLAG_BIAS) != 0u;                                   \
+        bool direct_order = (flags & VELRI_CPU_LINEAR_FLAG_DIRECT_ORDER) != 0u;                    \
         bool stream_weights = (flags & VELRI_CPU_LINEAR_FLAG_STREAM_WEIGHTS) != 0u;                \
         uint32_t nrows = r1 - r0;                                                                  \
-        if (nrows < VELRI_CPU_GEMV_ROW_THRESHOLD || k == 0u) {                                     \
+        if (nrows < VELRI_CPU_GEMV_ROW_THRESHOLD || k == 0u || direct_order || !scratch) {         \
             for (uint32_t r = r0; r < r1; ++r) {                                                   \
                 const TX_T *xr = x + (uint64_t)r * (uint64_t)x_stride;                             \
                 float *yr = y + (uint64_t)r * (uint64_t)y_stride;                                  \
@@ -427,20 +683,15 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
             }                                                                                      \
             return;                                                                                \
         }                                                                                          \
-        if (VELRI_MR == 6 && ((!(TX_NATIVE) && nrows > 264u) || ((TX_NATIVE) && nrows > 1024u))) { \
-            NAME##_blis_large(x, x_stride, w, w_stride, y, y_stride, r0, r1, c0, c1, k, bias,      \
-                              has_bias, scratch);                                                  \
-            return;                                                                                \
-        }                                                                                          \
+        VELRI_TRY_BLIS_LARGE(NAME, TX_NATIVE, nrows, x, x_stride, w, w_stride, y, y_stride, r0,    \
+                             r1, c0, c1, k, bias, has_bias, scratch);                              \
         enum {                                                                                     \
-            kBpBytes = VELRI_KC * (uint32_t)VELRI_NR_F32 * (uint32_t)sizeof(float),                \
-            kApBytes =                                                                             \
-                ((((uint32_t)VELRI_MR * VELRI_AP_STRIDE_F32 * (uint32_t)sizeof(float)) + 63u) &    \
-                 ~63u),                                                                            \
+            kBpBytes = VELRI_KC * (uint32_t)VELRI_NR_F32 * (uint32_t)sizeof(VELRI_BP_ELEM_T),      \
+            kApBytes = VELRI_AP_BYTES_VAL,                                                         \
             kCbBytes = VELRI_MC_BUF_ROWS * (uint32_t)VELRI_NR_F32 * (uint32_t)sizeof(float)        \
         };                                                                                         \
         static_assert(kBpBytes + kApBytes + kCbBytes <= VELRI_CPU_SCRATCH_BYTES);                  \
-        float *bp = (float *)(void *)scratch;                                                      \
+        VELRI_BP_ELEM_T *bp = (VELRI_BP_ELEM_T *)(void *)scratch;                                  \
         float *ap = (float *)(void *)(scratch + kBpBytes);                                         \
         float *cb_ptr = (float *)(void *)(scratch + kBpBytes + kApBytes);                          \
         for (uint32_t cb = c0; cb < c1;) {                                                         \
@@ -459,7 +710,7 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
                         uint32_t pf_per = (n_steps > 0u) ? ((nr + n_steps - 1u) / n_steps) : 0u;   \
                         uint32_t pf_k0 = last ? 0u : (k0 + kc);                                    \
                         uint32_t pf_cb = last ? (cb + nr) : cb;                                    \
-                        bool do_pf = (n_steps >= 4u) && (!last || pf_cb < c1);                     \
+                        bool do_pf = (!VELRI_HAS_BF16_DP) && (n_steps >= 4u) && (!last || pf_cb < c1); \
                         uint32_t pf_nr =                                                           \
                             (pf_cb < c1) ? (((c1 - pf_cb) < (uint32_t)VELRI_NR_F32)                \
                                                 ? (c1 - pf_cb)                                     \
@@ -516,6 +767,13 @@ static inline void epilogue_add_bias_inplace_f64(double *ytile, uint32_t y_strid
         }                                                                                          \
     }
 
+#if VELRI_HAS_BF16_DP
+VELRI_DEFINE_LINEAR_F32_FAMILY(linear_bf16_f32, uint16_t, uint16_t, 0, v_load_bf16_f32, bf16_to_f32,
+                               v_load_bf16_f32, bf16_to_f32, 0, pack_b_bf16_pairs)
+#elif defined(VELRI_CPU_ONLY_BF16_DP)
+VELRI_DEFINE_LINEAR_F32_FAMILY(linear_bf16_f32, uint16_t, uint16_t, 0, v_load_bf16_f32, bf16_to_f32,
+                               v_load_bf16_f32, bf16_to_f32, pack_a_rows_bf16_f32, pack_b_bf16_f32)
+#else
 static inline void velri_pack_a_noop(const float *src, uint32_t stride, uint32_t row0,
                                      uint32_t rows, uint32_t k0, uint32_t kc, float *dst,
                                      uint32_t ap_stride) {
@@ -532,9 +790,16 @@ VELRI_DEFINE_LINEAR_F32_FAMILY(linear_f32x_f16w, float, uint16_t, 1, v_load_f32,
                                v_load_f16_f32, f16_to_f32, velri_pack_a_noop, pack_b_f16_f32)
 VELRI_DEFINE_LINEAR_F32_FAMILY(linear_f32x_bf16w, float, uint16_t, 1, v_load_f32, velri_id_f32,
                                v_load_bf16_f32, bf16_to_f32, velri_pack_a_noop, pack_b_bf16_f32)
+#endif
 
 #undef VELRI_DEFINE_LINEAR_F32_FAMILY
+#undef VELRI_TRY_BLIS_LARGE
+#undef VELRI_DEFINE_BLIS_LARGE
+#undef VELRI_MC_STEP_CALL
+#undef VELRI_AP_BYTES_VAL
+#undef VELRI_BP_ELEM_T
 
+#if !defined(VELRI_CPU_ONLY_BF16_DP)
 /* ============================================================================
  * 3. FP64 Linear (`linear_f64`)
  * ============================================================================ */
@@ -745,9 +1010,10 @@ void VELRI_CPU_FN(linear_f64)(const double *x, uint32_t x_stride, const double *
                               uint32_t k, uint8_t *scratch) {
     if (r0 >= r1 || c0 >= c1) return;
     bool has_bias = (flags & VELRI_MATH_EP_FLAG_BIAS) != 0u;
+    bool direct_order = (flags & VELRI_CPU_LINEAR_FLAG_DIRECT_ORDER) != 0u;
     bool stream_weights = (flags & VELRI_CPU_LINEAR_FLAG_STREAM_WEIGHTS) != 0u;
     uint32_t nrows = r1 - r0;
-    if (nrows < VELRI_CPU_GEMV_ROW_THRESHOLD || k == 0u) {
+    if (nrows < VELRI_CPU_GEMV_ROW_THRESHOLD || k == 0u || direct_order || !scratch) {
         for (uint32_t r = r0; r < r1; ++r) {
             const double *xr = x + (uint64_t)r * (uint64_t)x_stride;
             double *yr = y + (uint64_t)r * (uint64_t)y_stride;
@@ -826,3 +1092,4 @@ void VELRI_CPU_FN(linear_f64)(const double *x, uint32_t x_stride, const double *
         cb += nr;
     }
 }
+#endif /* !defined(VELRI_CPU_ONLY_BF16_DP) */
