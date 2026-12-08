@@ -61,6 +61,10 @@ velri_status velri_cpu_query_operation(const velri_backend_device *dev,
     if (st != VELRI_OK) {
         return st;
     }
+    if (op->kind == VELRI_OP_DELTA_RULE &&
+        (op->raw.attr.delta_rule.head_dim_k > 512U || op->raw.attr.delta_rule.head_dim_v > 512U)) {
+        return VELRI_ERR_UNSUPPORTED;
+    }
     if (op->kind == VELRI_OP_CUSTOM) {
         size_t psize = 0U;
         const velri_ext_host_provider_v1 *prov = (const velri_ext_host_provider_v1 *)

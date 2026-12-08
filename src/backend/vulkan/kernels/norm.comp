@@ -97,11 +97,15 @@ void main() {
 
     for (uint row = gid_x; row < a.rows; row += step) {
         uint64_t xoff, yoff;
+        uint64_t wr = a.w;
         if (a.n_heads > 0u) {
             uint t = row / a.n_heads;
             uint h = row - t * a.n_heads;
             xoff = uint64_t(t) * uint64_t(a.x_tok_stride) + uint64_t(h) * uint64_t(a.x_stride);
             yoff = uint64_t(t) * uint64_t(a.y_tok_stride) + uint64_t(h) * uint64_t(a.y_stride);
+            if (a.w_group_stride > 0u) {
+                wr = a.w + uint64_t(h) * uint64_t(a.w_group_stride) * kElemBytes;
+            }
         } else {
             xoff = uint64_t(row) * uint64_t(a.x_stride);
             yoff = uint64_t(row) * uint64_t(a.y_stride);
@@ -111,7 +115,7 @@ void main() {
 
         bool aligned_vec = ((a.dim & (kVecElems - 1u)) == 0u) &&
                            is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
-                           ((a.has_weight == 0u) || is_ptr_aligned16(a.w));
+                           ((a.has_weight == 0u) || is_ptr_aligned16(wr));
 
         if (aligned_vec) {
             uint n_vec = a.dim / kVecElems;
@@ -145,7 +149,7 @@ void main() {
                     if (idx < n_vec) {
                         vec4 lo = (kWide != 0u) ? reg[s * 2u] : reg[s];
                         vec4 hi = (kWide != 0u) ? reg[s * 2u + 1u] : vec4(0.0f);
-                        rmsnorm_store_vec(a.w, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
+                        rmsnorm_store_vec(wr, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
                     }
                 }
                 continue;
@@ -162,7 +166,7 @@ void main() {
             for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
                 vec4 lo, hi;
                 unpack_vec(PtrU32v4RO(xr).v[idx], lo, hi);
-                rmsnorm_store_vec(a.w, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
+                rmsnorm_store_vec(wr, yr, idx, lo, hi, inv_rms, uoff, a.has_weight);
             }
             continue;
         }
@@ -177,7 +181,7 @@ void main() {
             float val = load_scalar(xr, d);
             float wv = 1.0f;
             if (a.has_weight != 0u) {
-                float w_raw = load_scalar(a.w, d);
+                float w_raw = load_scalar(wr, d);
                 wv = (a.unit_offset != 0u) ? (w_raw + 1.0f) : w_raw;
             }
             store_scalar(yr, d, val * inv_rms * wv);

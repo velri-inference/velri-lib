@@ -538,7 +538,9 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                     record_acc_use(plan, meta, rr->inputs[i].storage_id, u->dev, high_reuse, is_w);
                 }
                 for (uint32_t o = 0U; o < rr->num_outputs; ++o) {
-                    record_dyn_row_view(plan, meta, &rr->outputs[o], is_dyn, static_rows);
+                    record_dyn_row_view(plan, meta, &rr->outputs[o],
+                                        is_dyn && !velri_region_output_is_rmw(rr->kind, o),
+                                        static_rows);
                     record_kv_state_view(plan, meta, &rr->outputs[o], false, false, 0U, false, 0U,
                                          false);
                     record_acc_use(plan, meta, rr->outputs[o].storage_id, u->dev, false, false);
@@ -552,7 +554,7 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
         bool is_dyn = velri_op_is_dynamic_seq(op);
         size_t srows = velri_op_static_rows(op);
         bool dense_w_op = (op->kind == VELRI_OP_LINEAR || op->kind == VELRI_OP_BATCHED_MATMUL ||
-                           op->kind == VELRI_OP_CUSTOM);
+                           op->kind == VELRI_OP_INDEXED_LINEAR || op->kind == VELRI_OP_CUSTOM);
         bool high_reuse_w = (srows > 1U) && dense_w_op;
 
         for (uint32_t i = 0U; i < op->num_inputs; ++i) {
@@ -571,13 +573,15 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                                  (uint32_t)srows, is_dyn);
             bool is_weight_mat = (op->kind == VELRI_OP_LINEAR && i == 1U) ||
                                  (op->kind == VELRI_OP_BATCHED_MATMUL && i == 1U) ||
+                                 (op->kind == VELRI_OP_INDEXED_LINEAR && i == 1U) ||
                                  (op->kind == VELRI_OP_CUSTOM);
             record_acc_use(plan, meta, iv->storage_id, exec_dev, high_reuse_w && is_weight_mat,
                            dense_w_op && is_weight_mat);
         }
         for (uint32_t o = 0U; o < op->num_outputs; ++o) {
             const velri_tensor_view *ov = &op->outputs[o];
-            record_dyn_row_view(plan, meta, ov, is_dyn, srows);
+            record_dyn_row_view(plan, meta, ov, is_dyn && !velri_op_output_is_rmw(op->kind, o),
+                                srows);
             bool is_kv_wr = (op->kind == VELRI_OP_SLICE_WRITE && o == 0U);
             record_kv_state_view(plan, meta, ov, is_kv_wr, is_kv_wr,
                                  is_kv_wr ? (uint32_t)velri_op_kv_logical_max_ctx(op) : 0U,

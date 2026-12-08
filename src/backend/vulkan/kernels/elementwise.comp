@@ -19,6 +19,8 @@
 #if defined(VK_ENTRY_vk_activation_silu_f32) || defined(VK_ENTRY_vk_activation_gelu_f32) ||        \
     defined(VK_ENTRY_vk_activation_gelu_exact_f32) || defined(VK_ENTRY_vk_activation_relu_f32) ||  \
     defined(VK_ENTRY_vk_activation_relu2_f32) || defined(VK_ENTRY_vk_activation_identity_f32) ||   \
+    defined(VK_ENTRY_vk_activation_sigmoid_f32) || defined(VK_ENTRY_vk_activation_softplus_f32) || \
+    defined(VK_ENTRY_vk_activation_signed_sqrt_f32) || defined(VK_ENTRY_vk_activation_exp_f32) ||  \
     defined(VK_ENTRY_vk_softmax_f32)
 #include "activations.glsl"
 #endif
@@ -31,7 +33,9 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(VK_ENTRY_vk_activation_silu_f32) || defined(VK_ENTRY_vk_activation_gelu_f32) ||        \
     defined(VK_ENTRY_vk_activation_gelu_exact_f32) || defined(VK_ENTRY_vk_activation_relu_f32) ||  \
-    defined(VK_ENTRY_vk_activation_relu2_f32) || defined(VK_ENTRY_vk_activation_identity_f32)
+    defined(VK_ENTRY_vk_activation_relu2_f32) || defined(VK_ENTRY_vk_activation_identity_f32) ||   \
+    defined(VK_ENTRY_vk_activation_sigmoid_f32) || defined(VK_ENTRY_vk_activation_softplus_f32) || \
+    defined(VK_ENTRY_vk_activation_signed_sqrt_f32) || defined(VK_ENTRY_vk_activation_exp_f32)
 
 VK_PUSH_CONST(VK_FIELDS_activation_args, a);
 
@@ -48,6 +52,14 @@ float apply_act(float x) {
     return act_relu2(x);
 #elif defined(VK_ENTRY_vk_activation_identity_f32)
     return act_identity(x);
+#elif defined(VK_ENTRY_vk_activation_sigmoid_f32)
+    return act_sigmoid(x);
+#elif defined(VK_ENTRY_vk_activation_softplus_f32)
+    return act_softplus(x);
+#elif defined(VK_ENTRY_vk_activation_signed_sqrt_f32)
+    return act_signed_sqrt(x);
+#elif defined(VK_ENTRY_vk_activation_exp_f32)
+    return act_exp(x);
 #endif
 }
 
@@ -152,6 +164,11 @@ void main() {
     uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.y_t_stride) + uint64_t(h) * uint64_t(a.y_h_stride)) * 4ul;
     PtrF32RO xp = PtrF32RO(x_row);
     PtrF32 yp = PtrF32(y_row);
+    uint64_t sparse_budget = uint64_t(a.k_blocks) * uint64_t(a.sparse_block_size);
+    bool use_sparse = (a.sparse_block_size > 0u) && (a.sparse_blocks != 0ul) &&
+                      (uint64_t(max_j) > sparse_budget);
+    uint tail_start = use_sparse ? ((max_j / a.sparse_block_size) * a.sparse_block_size) : 0u;
+    uint64_t sb_row = use_sparse ? (a.sparse_blocks + uint64_t(t) * uint64_t(a.sb_stride) * 4ul) : 0ul;
     for (uint k = gl_WorkGroupID.x * kRowWgSize + gl_LocalInvocationID.x; k < a.kv_end; k += stride) {
         uint logical_k = k;
         if (is_ring != 0u && total_kv > a.kv_end) {
@@ -160,6 +177,20 @@ void main() {
             logical_k = (k < rem) ? (base + k) : (base - a.kv_end + k);
         }
         bool masked = (logical_k < min_j) || (logical_k >= max_j);
+        if (!masked && use_sparse) {
+            bool vis = (a.sparse_keep_tail != 0u) && (logical_k >= tail_start);
+            if (!vis) {
+                int blk = int(logical_k / a.sparse_block_size);
+                PtrI32RO sbp = PtrI32RO(sb_row);
+                for (uint bi = 0u; bi < a.k_blocks; ++bi) {
+                    if (sbp.v[bi] == blk) {
+                        vis = true;
+                        break;
+                    }
+                }
+            }
+            if (!vis) masked = true;
+        }
         yp.v[k] = masked ? VELRI_MATH_NEG_INF_SENTINEL : xp.v[k];
     }
 }

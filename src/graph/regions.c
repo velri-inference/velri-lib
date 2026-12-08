@@ -61,9 +61,10 @@ static bool emit_sdpa_bmm(velri_builder *b, velri_device_id dev, velri_bmm_layou
     return true;
 }
 
-velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
-                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
-                               const velri_sdpa_params *params) {
+static velri_tensor emit_region_sdpa_impl(velri_builder *b, velri_tensor q, velri_tensor k_in,
+                                          velri_tensor v_in, velri_tensor k_cache,
+                                          velri_tensor v_cache, velri_tensor sparse_blocks,
+                                          const velri_sdpa_params *params) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
@@ -81,9 +82,16 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     const uint32_t logical_max_ctx = params->max_ctx;
     const bool ring_kv = params->ring_kv;
     const bool inplace = params->inplace_q && dv == head_dim_k;
+    const uint32_t sparse_block_size = params->sparse_block_size;
+    const bool sparse_keep_tail = params->sparse_keep_tail;
 
     if (!q.valid || !k_in.valid || !v_in.valid || !k_cache.valid || !v_cache.valid ||
         q.rank != 2U || k_cache.rank != 3U || v_cache.rank != 3U) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return VELRI_TENSOR_NONE;
+    }
+    if ((sparse_block_size > 0U && (!sparse_blocks.valid || sparse_blocks.rank != 2U || ring_kv)) ||
+        (sparse_block_size == 0U && sparse_blocks.valid)) {
         velri_b_set_error(b, VELRI_ERR_INVALID);
         return VELRI_TENSOR_NONE;
     }
@@ -114,18 +122,6 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     }
     out.is_seq_dynamic = true;
 
-    /* Express SDPA purely via MatOps, wrapped in a semantic VELRI_REGION_SDPA hint:
-     *   1. SLICE_WRITE(k_in -> k_cache)
-     *   2. [optional] SLICE_WRITE(v_in -> v_cache) unless k_cache & v_cache share/prefix-alias
-     *   3. scores [max_t, n_heads, cache_len] = BATCHED_MATMUL(SEQ_NT, Q, K_cache, scale)
-     *   4. [if causal || sliding_window > 0] MASK(scores -> scores)
-     *   5. SOFTMAX(scores -> scores, dynamic_kv=true)
-     *   6. out = BATCHED_MATMUL(SEQ_NN, scores, V_cache)
-     *
-     * Backends implementing `prepare_region` (e.g. FlashAttention / Split-KV) collapse
-     * [first_node..last_node] BEFORE scratch packing, allocating 0 B for `scores`. Backends
-     * implementing the 15 pure MatOps execute the graph directly with zero extra code
-     * (`VELRI_OP_CUSTOM` is only needed for registered extension ops). */
     const size_t max_t = q.dims[0];
     const float eff_scale = (scale > 0.0f) ? scale : (1.0f / sqrtf((float)head_dim_k));
 
@@ -160,15 +156,21 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
         return VELRI_TENSOR_NONE;
     }
 
-    if (causal || sliding_window > 0U) {
-        velri_op_desc mask_op = velri_b_int_init_op_desc(VELRI_OP_MASK, 1U, 1U);
+    if (causal || sliding_window > 0U || sparse_block_size > 0U) {
+        velri_op_desc mask_op =
+            velri_b_int_init_op_desc(VELRI_OP_MASK, sparse_block_size > 0U ? 2U : 1U, 1U);
         mask_op.dynamic_seq = true;
         mask_op.inputs[0] = scores.view_id;
+        if (sparse_block_size > 0U) {
+            mask_op.inputs[1] = sparse_blocks.view_id;
+        }
         mask_op.outputs[0] = scores.view_id;
         mask_op.attr.mask.causal = causal;
         mask_op.attr.mask.sliding_window = sliding_window;
         mask_op.attr.mask.max_ctx = eff_max_ctx;
         mask_op.attr.mask.ring_kv = ring_kv;
+        mask_op.attr.mask.sparse_block_size = sparse_block_size;
+        mask_op.attr.mask.sparse_keep_tail = sparse_keep_tail;
         if (!velri_b_int_emit_op_on(b, &mask_op, compute_dev)) {
             return VELRI_TENSOR_NONE;
         }
@@ -190,11 +192,14 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
         return VELRI_TENSOR_NONE;
     }
 
-    velri_graph_region reg = velri_b_int_init_region_desc(VELRI_REGION_SDPA, first_node, last_node,
-                                                          3U, 3U, true);
+    velri_graph_region reg = velri_b_int_init_region_desc(
+        VELRI_REGION_SDPA, first_node, last_node, sparse_block_size > 0U ? 6U : 3U, 3U, true);
     reg.inputs[0] = q.view_id;
     reg.inputs[1] = k_in.view_id;
     reg.inputs[2] = v_in.view_id;
+    if (sparse_block_size > 0U) {
+        reg.inputs[5] = sparse_blocks.view_id;
+    }
     reg.outputs[0] = out.view_id;
     reg.outputs[1] = k_cache.view_id;
     reg.outputs[2] = v_cache.view_id;
@@ -207,6 +212,8 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
     reg.attr.sdpa.causal = causal;
     reg.attr.sdpa.max_ctx = eff_max_ctx;
     reg.attr.sdpa.ring_kv = ring_kv;
+    reg.attr.sdpa.sparse_block_size = sparse_block_size;
+    reg.attr.sdpa.sparse_keep_tail = sparse_keep_tail;
 
     velri_status st = velri_graph_add_region(b->graph, &reg);
     if (st != VELRI_OK) {
@@ -214,6 +221,18 @@ velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_
         return VELRI_TENSOR_NONE;
     }
     return out;
+}
+
+velri_tensor velri_region_sdpa(velri_builder *b, velri_tensor q, velri_tensor k_in,
+                               velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
+                               const velri_sdpa_params *params) {
+    return emit_region_sdpa_impl(b, q, k_in, v_in, k_cache, v_cache, VELRI_TENSOR_NONE, params);
+}
+
+velri_tensor velri_region_sdpa_sparse(velri_builder *b, velri_tensor q, velri_tensor k_in,
+                                      velri_tensor v_in, velri_tensor k_cache, velri_tensor v_cache,
+                                      velri_tensor sparse_blocks, const velri_sdpa_params *params) {
+    return emit_region_sdpa_impl(b, q, k_in, v_in, k_cache, v_cache, sparse_blocks, params);
 }
 
 static bool emit_region_op(velri_builder *b, const velri_op_desc *op, velri_device_id dev,

@@ -57,7 +57,8 @@ typedef struct {
 
 static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_submit_item *it,
                                         uint32_t item_idx, vk_capture_sdpa_layer *out) {
-    if (!it->region || it->region->kind != VELRI_REGION_SDPA) {
+    if (!it->region || it->region->kind != VELRI_REGION_SDPA ||
+        it->region->raw.attr.sdpa.sparse_block_size > 0U) {
         return false;
     }
     const velri_resolved_region *reg = it->region;
@@ -554,6 +555,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             const velri_resolved_op *op = items[i].op;
             if (op->kind == VELRI_OP_MASK ||
                 (op->kind == VELRI_OP_SOFTMAX && op->raw.attr.softmax.dynamic_kv) ||
+                (op->kind == VELRI_OP_TOPK && op->raw.attr.topk.dynamic_kv) ||
+                (op->kind == VELRI_OP_SLICE_WRITE && op->raw.attr.slice_write.stride_div > 1U) ||
                 (op->kind == VELRI_OP_BATCHED_MATMUL &&
                  op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
                  op->raw.attr.batched_matmul.dynamic_kv)) {

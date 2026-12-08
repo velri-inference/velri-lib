@@ -148,6 +148,10 @@ velri_vk_pipe(ACT_GELU_EXACT_F32        "${_vk_kernels}/elementwise.comp" activa
 velri_vk_pipe(ACT_RELU_F32              "${_vk_kernels}/elementwise.comp" activation_relu_f32       "VK_CAP_NONE")
 velri_vk_pipe(ACT_RELU2_F32             "${_vk_kernels}/elementwise.comp" activation_relu2_f32      "VK_CAP_NONE")
 velri_vk_pipe(ACT_IDENTITY_F32          "${_vk_kernels}/elementwise.comp" activation_identity_f32   "VK_CAP_NONE")
+velri_vk_pipe(ACT_SIGMOID_F32           "${_vk_kernels}/elementwise.comp" activation_sigmoid_f32    "VK_CAP_NONE")
+velri_vk_pipe(ACT_SOFTPLUS_F32          "${_vk_kernels}/elementwise.comp" activation_softplus_f32   "VK_CAP_NONE")
+velri_vk_pipe(ACT_SIGNED_SQRT_F32       "${_vk_kernels}/elementwise.comp" activation_signed_sqrt_f32 "VK_CAP_NONE")
+velri_vk_pipe(ACT_EXP_F32               "${_vk_kernels}/elementwise.comp" activation_exp_f32        "VK_CAP_NONE")
 velri_vk_pipe(GATED_SILU_F32            "${_vk_kernels}/fused/batch_fusion.comp" gated_silu_f32     "VK_CAP_NONE")
 velri_vk_pipe(GATED_GELU_F32            "${_vk_kernels}/fused/batch_fusion.comp" gated_gelu_f32     "VK_CAP_NONE")
 velri_vk_pipe(VEC_AXPBY_F32             "${_vk_kernels}/elementwise.comp" vec_axpby_f32             "VK_CAP_NONE")
@@ -244,7 +248,20 @@ velri_vk_pipe(ATTENTION_SPLITKV_REDUCE_F32 "${_vk_kernels}/fused/sdpa_decode.com
 velri_vk_pipe(ATTENTION_GROUPED_F16KV      "${_vk_kernels}/fused/sdpa_decode.comp" attention_grouped_f16kv      "VK_CAP_F16_KV"
     ENTRY vk_attention_grouped_f32 FLAGS "-DVELRI_F16_KV=1")
 velri_vk_pipe_f16kv_pair(ATTENTION_PAGED   "${_vk_kernels}/fused/sdpa_decode.comp" attention_paged   "VK_CAP_NONE" "VK_CAP_F16_KV")
+velri_vk_pipe_f16kv_pair(ATTENTION_SPARSE  "${_vk_kernels}/fused/sdpa_sparse.comp" attention_sparse  "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(SDPA_INDIRECT_SETUP          "${_vk_kernels}/fused/sdpa_decode.comp" sdpa_indirect_setup "VK_CAP_NONE")
+
+# Sequence & Sparse Routing MatOps (Conv1D, DeltaRule, TopK, IndexedLinear, AxisOp)
+velri_vk_pipe(CONV1D_F32                   "${_vk_kernels}/conv1d.comp" conv1d_f32                   "VK_CAP_NONE")
+velri_vk_pipe(CONV1D_F16W                  "${_vk_kernels}/conv1d.comp" conv1d_f16w                  "VK_CAP_F16_KV")
+velri_vk_pipe(CONV1D_BF16W                 "${_vk_kernels}/conv1d.comp" conv1d_bf16w                 "VK_CAP_INT16")
+velri_vk_pipe(DELTA_RULE_F32               "${_vk_kernels}/delta_rule.comp" delta_rule_f32           "VK_CAP_NONE")
+velri_vk_pipe(TOPK_F32                     "${_vk_kernels}/topk.comp" topk_f32                       "VK_CAP_NONE")
+velri_vk_pipe(INDEXED_LINEAR_F32           "${_vk_kernels}/indexed_linear.comp" indexed_linear_f32   "VK_CAP_NONE")
+velri_vk_pipe(INDEXED_LINEAR_F16W          "${_vk_kernels}/indexed_linear.comp" indexed_linear_f16w  "VK_CAP_F16_KV")
+velri_vk_pipe(INDEXED_LINEAR_BF16W         "${_vk_kernels}/indexed_linear.comp" indexed_linear_bf16w "VK_CAP_INT16")
+velri_vk_pipe(AXIS_SUM_D_F32               "${_vk_kernels}/axis_op.comp" axis_sum_d_f32              "VK_CAP_NONE")
+velri_vk_pipe(AXIS_ELEM_F32                "${_vk_kernels}/axis_op.comp" axis_elem_f32               "VK_CAP_NONE")
 
 # Batched Linear & BMM-Seq
 velri_vk_pipe(BATCHED_LINEAR_NT_F32        "${_vk_kernels}/batched_linear.comp" batched_linear_nt_f32 "VK_CAP_NONE")

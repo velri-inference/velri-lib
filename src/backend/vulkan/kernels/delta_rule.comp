@@ -1,0 +1,151 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Vulkan Gated Delta Rule Linear Recurrence (`VELRI_OP_DELTA_RULE`).
+ * Grid: x = hv (0..n_v_heads-1), y = j_tile (0..ceil(d_v/128)-1).
+ * Fast register-resident state column path for d_k <= 128; coalesced streaming path for 128 < d_k <= 512.
+ */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+
+#include "vk_common.glsl"
+#include "reductions.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_delta_rule_args, a);
+
+const uint kWg = 128u;
+const uint kMaxDk = 512u;
+
+shared float s_q[kMaxDk];
+shared float s_k[kMaxDk];
+
+void load_norm_qk(uint t, uint hk, uint tid) {
+    uint64_t qr = a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul;
+    uint64_t kr = a.k + (uint64_t(t) * uint64_t(a.k_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul;
+    PtrF32RO qp = PtrF32RO(qr);
+    PtrF32RO kp = PtrF32RO(kr);
+
+    float local_qq = 0.0f;
+    float local_kk = 0.0f;
+    for (uint i = tid; i < a.d_k; i += kWg) {
+        float qv = qp.v[i];
+        float kv = kp.v[i];
+        s_q[i] = qv;
+        s_k[i] = kv;
+        local_qq = fma(qv, qv, local_qq);
+        local_kk = fma(kv, kv, local_kk);
+    }
+
+    float q_mult = a.q_scale;
+    float k_mult = 1.0f;
+    if (a.l2_norm_qk != 0u) {
+        float qq = wg_reduce_sum(local_qq, tid, kWg);
+        float kk = wg_reduce_sum(local_kk, tid, kWg);
+        q_mult = a.q_scale * inversesqrt(qq + a.eps);
+        k_mult = inversesqrt(kk + a.eps);
+    }
+    for (uint i = tid; i < a.d_k; i += kWg) {
+        s_q[i] *= q_mult;
+        s_k[i] *= k_mult;
+    }
+    wg_barrier();
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint j_tile = gl_WorkGroupID.y;
+    if (hv >= a.n_v_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint j = j_tile * kWg + tid;
+    bool j_valid = j < a.d_v;
+    uint gqa = a.n_v_heads / a.n_k_heads;
+    uint hk = hv / gqa;
+
+    uint64_t state_head_bytes = uint64_t(a.d_k) * uint64_t(a.d_v) * 4ul;
+    uint64_t s_in_head = a.state_in + uint64_t(hv) * state_head_bytes;
+    uint64_t s_out_head = a.state_out + uint64_t(hv) * state_head_bytes;
+    uint64_t s_row_bytes = uint64_t(a.d_v) * 4ul;
+
+    if (a.d_k <= 128u) {
+        float s_col[128];
+        if (j_valid) {
+            for (uint i = 0u; i < a.d_k; ++i) {
+                s_col[i] = PtrF32RO(s_in_head + uint64_t(i) * s_row_bytes).v[j];
+            }
+        }
+
+        for (uint t = 0u; t < a.active_t; ++t) {
+            load_norm_qk(t, hk, tid);
+            if (j_valid) {
+                float decay = exp(PtrF32RO(a.g + uint64_t(t) * uint64_t(a.g_stride) * 4ul).v[hv]);
+                float b = PtrF32RO(a.beta + uint64_t(t) * uint64_t(a.beta_stride) * 4ul).v[hv];
+                uint64_t v_row = a.v + (uint64_t(t) * uint64_t(a.v_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+                uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.y_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+                float vj = PtrF32RO(v_row).v[j];
+
+                float kv_mem = 0.0f;
+                for (uint i = 0u; i < a.d_k; ++i) {
+                    float sv = s_col[i] * decay;
+                    s_col[i] = sv;
+                    kv_mem = fma(sv, s_k[i], kv_mem);
+                }
+                float delta_j = (vj - kv_mem) * b;
+                float y_val = 0.0f;
+                for (uint i = 0u; i < a.d_k; ++i) {
+                    float sv = fma(s_k[i], delta_j, s_col[i]);
+                    s_col[i] = sv;
+                    y_val = fma(sv, s_q[i], y_val);
+                }
+                PtrF32(y_row).v[j] = y_val;
+            }
+            wg_barrier();
+        }
+
+        if (j_valid) {
+            for (uint i = 0u; i < a.d_k; ++i) {
+                PtrF32(s_out_head + uint64_t(i) * s_row_bytes).v[j] = s_col[i];
+            }
+        }
+        return;
+    }
+
+    /* Streaming path for 128 < d_k <= 512. */
+    if (j_valid && s_in_head != s_out_head) {
+        for (uint i = 0u; i < a.d_k; ++i) {
+            uint64_t row_off = uint64_t(i) * s_row_bytes;
+            PtrF32(s_out_head + row_off).v[j] = PtrF32RO(s_in_head + row_off).v[j];
+        }
+    }
+    for (uint t = 0u; t < a.active_t; ++t) {
+        load_norm_qk(t, hk, tid);
+        if (j_valid) {
+            float decay = exp(PtrF32RO(a.g + uint64_t(t) * uint64_t(a.g_stride) * 4ul).v[hv]);
+            float b = PtrF32RO(a.beta + uint64_t(t) * uint64_t(a.beta_stride) * 4ul).v[hv];
+            uint64_t v_row = a.v + (uint64_t(t) * uint64_t(a.v_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+            uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.y_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+            float vj = PtrF32RO(v_row).v[j];
+
+            float kv_mem = 0.0f;
+            for (uint i = 0u; i < a.d_k; ++i) {
+                uint64_t s_row = s_out_head + uint64_t(i) * s_row_bytes;
+                float sv = PtrF32(s_row).v[j] * decay;
+                PtrF32(s_row).v[j] = sv;
+                kv_mem = fma(sv, s_k[i], kv_mem);
+            }
+            float delta_j = (vj - kv_mem) * b;
+            float y_val = 0.0f;
+            for (uint i = 0u; i < a.d_k; ++i) {
+                uint64_t s_row = s_out_head + uint64_t(i) * s_row_bytes;
+                float sv = fma(s_k[i], delta_j, PtrF32(s_row).v[j]);
+                PtrF32(s_row).v[j] = sv;
+                y_val = fma(sv, s_q[i], y_val);
+            }
+            PtrF32(y_row).v[j] = y_val;
+        }
+        wg_barrier();
+    }
+}

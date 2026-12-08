@@ -1,0 +1,485 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Vulkan Row-Wise Top-K Selection (`VELRI_OP_TOPK`).
+ * Supports pre-activations (NONE=0, SOFTMAX=1, SIGMOID=2), renormalization,
+ * dynamic KV width (`kv_block_div`, `kv_causal`), and deterministic tie-breaking (lower index wins).
+ *
+ * Algorithmic tiers (0 B extra global memory):
+ *  - `eff_k <= 16`: fast iterative parallel argmax + shared-memory renormalization (e.g. MoE K=8).
+ *  - `16 < eff_k <= 512`: scalable O(V) 4-pass 8-bit IEEE-754 order-preserving radix select +
+ *    shared-memory bitonic sort + shared-memory renormalization (e.g. QSA V=65536, K=512).
+ *  - `eff_k > 512`: iterative fallback with coherent buffer barrier for renormalization.
+ */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+
+#include "vk_common.glsl"
+#include "reductions.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer PtrF32Coh { float v[]; };
+
+VK_PUSH_CONST(VK_FIELDS_topk_args, a);
+
+const uint kRadixMaxK = 512u;
+
+shared uint s_hist[kRowWgSize];
+shared uint s_keys[kRadixMaxK];
+shared int s_idxs[kRadixMaxK];
+shared float s_val[kRowWgSize];
+shared uint s_shared_u0;
+shared uint s_shared_u1;
+shared uint s_shared_u2;
+shared uint s_collect_cnt;
+shared float s_renorm_sum;
+
+float topk_eval(float raw, float row_max, float inv_sum) {
+    if (a.pre_act == 1u) {
+        return (raw > VELRI_MATH_NEG_INF_CUTOFF) ? (exp(raw - row_max) * inv_sum) : 0.0f;
+    }
+    if (a.pre_act == 2u) {
+        if (raw < -87.0f) return 0.0f;
+        if (raw > 87.0f) return 1.0f;
+        return 1.0f / (1.0f + exp(-raw));
+    }
+    return raw;
+}
+
+/* Strict total order: non-NaN > NaN, higher value > lower value, lower index > higher index. */
+bool topk_better(float va, int ia, float vb, int ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    bool a_nan = isnan(va);
+    bool b_nan = isnan(vb);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return ia < ib;
+    if (va != vb) return va > vb;
+    return ia < ib;
+}
+
+/* Order-preserving IEEE-754 F32 -> u32 key:
+ * NaN -> 0u (strictly below -inf = 0x007FFFFFu); -0.0f and +0.0f both map to 0x80000000u. */
+uint float_to_ord_key(float v) {
+    if (isnan(v)) return 0u;
+    if (v == 0.0f) return 0x80000000u;
+    uint u = floatBitsToUint(v);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);
+}
+
+bool key_idx_better(uint ka, int ia, uint kb, int ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    if (ka != kb) return ka > kb;
+    return ia < ib;
+}
+
+uint next_pow2_k(uint n) {
+    uint p = 1u;
+    while (p < n && p < kRadixMaxK) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint step = (a.grid_x > 0u) ? a.grid_x : a.rows;
+    uint kv_pos = step_word_or(a.step_params, 2u, a.kv_pos, a.scores);
+
+    for (uint row = gl_WorkGroupID.x; row < a.rows; row += step) {
+        uint64_t sr_addr = a.scores + uint64_t(row) * uint64_t(a.scores_stride) * 4ul;
+        uint64_t ir_addr = a.indices + uint64_t(row) * uint64_t(a.idx_stride) * 4ul;
+        uint64_t vr_addr = a.values + uint64_t(row) * uint64_t(a.val_stride) * 4ul;
+        PtrF32RO sr = PtrF32RO(sr_addr);
+        PtrI32 ir = PtrI32(ir_addr);
+        PtrF32 vr = PtrF32(vr_addr);
+
+        uint active_v = a.cols;
+        if (a.dynamic_kv != 0u && a.kv_block_div > 0u) {
+            uint64_t tok_lim = (a.kv_causal != 0u)
+                                   ? (uint64_t(kv_pos) + uint64_t(row) + 1ul)
+                                   : (uint64_t(kv_pos) + uint64_t(a.rows));
+            uint64_t av = tok_lim / uint64_t(a.kv_block_div);
+            active_v = (av < uint64_t(a.cols)) ? uint(av) : a.cols;
+        }
+
+        float row_max = VELRI_MATH_NEG_INF_SENTINEL;
+        float inv_sum = 0.0f;
+        if (a.pre_act == 1u && active_v > 0u) {
+            float lmax = VELRI_MATH_NEG_INF_SENTINEL;
+            for (uint c = tid; c < active_v; c += kRowWgSize) {
+                float v = sr.v[c];
+                if (v > lmax) lmax = v;
+            }
+            row_max = wg_reduce_max(lmax, tid, kRowWgSize);
+            if (row_max > VELRI_MATH_NEG_INF_CUTOFF) {
+                float lsum = 0.0f;
+                for (uint c = tid; c < active_v; c += kRowWgSize) {
+                    float v = sr.v[c];
+                    if (v > VELRI_MATH_NEG_INF_CUTOFF) {
+                        lsum += exp(v - row_max);
+                    }
+                }
+                float total = wg_reduce_sum(lsum, tid, kRowWgSize);
+                inv_sum = (total > 0.0f) ? (1.0f / total) : 0.0f;
+            }
+        }
+
+        /* Fast-path: dynamic_kv with active_v <= k emits unsorted identity [0..active_v-1] + -1 pad. */
+        if (a.dynamic_kv != 0u && active_v <= a.k) {
+            float scale = 1.0f;
+            if (a.renormalize != 0u && active_v > 0u) {
+                float lsum = 0.0f;
+                for (uint j = tid; j < active_v; j += kRowWgSize) {
+                    lsum += topk_eval(sr.v[j], row_max, inv_sum);
+                }
+                float total = wg_reduce_sum(lsum, tid, kRowWgSize);
+                if (total > 0.0f) scale = 1.0f / total;
+            }
+            for (uint j = tid; j < a.k; j += kRowWgSize) {
+                if (j < active_v) {
+                    ir.v[j] = int(j);
+                    vr.v[j] = topk_eval(sr.v[j], row_max, inv_sum) * scale;
+                } else {
+                    ir.v[j] = -1;
+                    vr.v[j] = 0.0f;
+                }
+            }
+            wg_barrier();
+            continue;
+        }
+
+        uint eff_k = min(a.k, active_v);
+
+        if (eff_k <= 16u) {
+            /* Path A: small K (e.g. MoE K=8) — iterative argmax stored in shared memory. */
+            bool has_prev = false;
+            float prev_val = 0.0f;
+            int prev_idx = -1;
+
+            for (uint ki = 0u; ki < eff_k; ++ki) {
+                float best_v = 0.0f;
+                int best_i = -1;
+                for (uint c = tid; c < active_v; c += kRowWgSize) {
+                    int ci = int(c);
+                    float v = topk_eval(sr.v[c], row_max, inv_sum);
+                    if (has_prev && !topk_better(prev_val, prev_idx, v, ci)) {
+                        continue;
+                    }
+                    if (topk_better(v, ci, best_v, best_i)) {
+                        best_v = v;
+                        best_i = ci;
+                    }
+                }
+                s_val[tid] = best_v;
+                s_idxs[kRowWgSize + tid] = best_i;
+                wg_barrier();
+
+                for (uint off = kRowWgSize >> 1u; off > 0u; off >>= 1u) {
+                    if (tid < off) {
+                        float ov = s_val[tid + off];
+                        int oi = s_idxs[kRowWgSize + tid + off];
+                        if (topk_better(ov, oi, s_val[tid], s_idxs[kRowWgSize + tid])) {
+                            s_val[tid] = ov;
+                            s_idxs[kRowWgSize + tid] = oi;
+                        }
+                    }
+                    wg_barrier();
+                }
+
+                prev_val = s_val[0];
+                prev_idx = s_idxs[kRowWgSize];
+                has_prev = true;
+                if (tid == 0u) {
+                    s_idxs[ki] = prev_idx;
+                    s_keys[ki] = floatBitsToUint(prev_val);
+                }
+                wg_barrier();
+            }
+
+            float scale = 1.0f;
+            if (a.renormalize != 0u && eff_k > 0u) {
+                float lsum = (tid < eff_k) ? uintBitsToFloat(s_keys[tid]) : 0.0f;
+                float total = wg_reduce_sum(lsum, tid, kRowWgSize);
+                if (total > 0.0f) scale = 1.0f / total;
+            }
+            for (uint j = tid; j < a.k; j += kRowWgSize) {
+                if (j < eff_k) {
+                    ir.v[j] = s_idxs[j];
+                    vr.v[j] = uintBitsToFloat(s_keys[j]) * scale;
+                } else {
+                    ir.v[j] = -1;
+                    vr.v[j] = 0.0f;
+                }
+            }
+            wg_barrier();
+            continue;
+        }
+
+        if (eff_k <= kRadixMaxK) {
+            /* Path B: O(V) 4-pass 8-bit IEEE-754 order-preserving radix select + SMEM bitonic sort. */
+            uint prefix = 0u;
+            uint rem_k = eff_k;
+            uint eq_total = 0u;
+
+            for (uint pass = 0u; pass < 4u; ++pass) {
+                uint shift = 24u - pass * 8u;
+                uint mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (32u - pass * 8u));
+                s_hist[tid] = 0u;
+                wg_barrier();
+
+                for (uint c = tid; c < active_v; c += kRowWgSize) {
+                    uint k = float_to_ord_key(topk_eval(sr.v[c], row_max, inv_sum));
+                    if ((k & mask) == prefix) {
+                        uint bucket = (k >> shift) & 0xFFu;
+                        atomicAdd(s_hist[bucket], 1u);
+                    }
+                }
+                wg_barrier();
+
+                if (tid == 0u) {
+                    uint acc = 0u;
+                    uint chosen_b = 0u;
+                    uint chosen_cnt = 0u;
+                    for (int b = 255; b >= 0; --b) {
+                        uint cnt = s_hist[uint(b)];
+                        if (acc + cnt >= rem_k) {
+                            chosen_b = uint(b);
+                            chosen_cnt = cnt;
+                            break;
+                        }
+                        acc += cnt;
+                    }
+                    s_shared_u0 = prefix | (chosen_b << shift);
+                    s_shared_u1 = rem_k - acc;
+                    s_shared_u2 = chosen_cnt;
+                }
+                wg_barrier();
+                prefix = s_shared_u0;
+                rem_k = s_shared_u1;
+                eq_total = s_shared_u2;
+            }
+
+            uint thresh_key = prefix;
+            uint c_cut = active_v; /* Inclusive max index allowed for `key == thresh_key`. */
+            if (eq_total > rem_k) {
+                /* Narrow [lo_c, hi_c) in 256-way index chunks to find exact `rem_k`-th tied index. */
+                uint lo_c = 0u;
+                uint hi_c = active_v;
+                uint need_eq = rem_k;
+                while (hi_c - lo_c > kRowWgSize) {
+                    uint span = hi_c - lo_c;
+                    uint blk = (span + 255u) >> 8u;
+                    s_hist[tid] = 0u;
+                    wg_barrier();
+                    for (uint c = lo_c + tid; c < hi_c; c += kRowWgSize) {
+                        uint k = float_to_ord_key(topk_eval(sr.v[c], row_max, inv_sum));
+                        if (k == thresh_key) {
+                            atomicAdd(s_hist[(c - lo_c) / blk], 1u);
+                        }
+                    }
+                    wg_barrier();
+                    if (tid == 0u) {
+                        uint acc = 0u;
+                        uint chosen = 0u;
+                        for (uint b = 0u; b < 256u; ++b) {
+                            uint cnt = s_hist[b];
+                            if (acc + cnt >= need_eq) {
+                                chosen = b;
+                                break;
+                            }
+                            acc += cnt;
+                        }
+                        uint next_lo = lo_c + chosen * blk;
+                        uint next_hi = min(hi_c, next_lo + blk);
+                        s_shared_u0 = next_lo;
+                        s_shared_u1 = next_hi;
+                        s_shared_u2 = need_eq - acc;
+                    }
+                    wg_barrier();
+                    lo_c = s_shared_u0;
+                    hi_c = s_shared_u1;
+                    need_eq = s_shared_u2;
+                }
+                uint c_probe = lo_c + tid;
+                uint is_eq = 0u;
+                if (c_probe < hi_c) {
+                    uint k = float_to_ord_key(topk_eval(sr.v[c_probe], row_max, inv_sum));
+                    if (k == thresh_key) is_eq = 1u;
+                }
+                s_hist[tid] = is_eq;
+                wg_barrier();
+                if (tid == 0u) {
+                    uint acc = 0u;
+                    uint cut = lo_c;
+                    uint lim = hi_c - lo_c;
+                    for (uint i = 0u; i < lim; ++i) {
+                        acc += s_hist[i];
+                        if (acc == need_eq) {
+                            cut = lo_c + i;
+                            break;
+                        }
+                    }
+                    s_shared_u0 = cut;
+                }
+                wg_barrier();
+                c_cut = s_shared_u0;
+            }
+
+            /* Collect exact `eff_k` winning (key, idx) pairs into shared memory.
+             * Uses dedicated `s_collect_cnt` (disjoint from `s_shared_u0`) to avoid WAR races. */
+            if (tid == 0u) {
+                s_collect_cnt = 0u;
+            }
+            wg_barrier();
+            for (uint c = tid; c < active_v; c += kRowWgSize) {
+                uint k = float_to_ord_key(topk_eval(sr.v[c], row_max, inv_sum));
+                if (k > thresh_key || (k == thresh_key && c <= c_cut)) {
+                    uint pos = atomicAdd(s_collect_cnt, 1u);
+                    if (pos < eff_k) {
+                        s_keys[pos] = k;
+                        s_idxs[pos] = int(c);
+                    }
+                }
+            }
+            wg_barrier();
+
+            /* Pad to next power of 2 <= 512 and run parallel shared-memory bitonic sort. */
+            uint pow2_k = next_pow2_k(eff_k);
+            for (uint j = eff_k + tid; j < pow2_k; j += kRowWgSize) {
+                s_keys[j] = 0u;
+                s_idxs[j] = -1;
+            }
+            wg_barrier();
+
+            uint half_n = pow2_k >> 1u;
+            for (uint size = 2u; size <= pow2_k; size <<= 1u) {
+                for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                    if (tid < half_n) {
+                        uint block = tid / stride;
+                        uint offset = tid - block * stride;
+                        uint i = block * (stride << 1u) + offset;
+                        uint j = i + stride;
+                        bool desc_dir = ((i & size) == 0u);
+                        bool j_better = key_idx_better(s_keys[j], s_idxs[j], s_keys[i], s_idxs[i]);
+                        if (desc_dir ? j_better : !j_better) {
+                            uint tk = s_keys[i];
+                            s_keys[i] = s_keys[j];
+                            s_keys[j] = tk;
+                            int ti = s_idxs[i];
+                            s_idxs[i] = s_idxs[j];
+                            s_idxs[j] = ti;
+                        }
+                    }
+                    wg_barrier();
+                }
+            }
+
+            /* Evaluate values & optional renormalization in registers/SMEM (zero global readback). */
+            float v0 = 0.0f, v1 = 0.0f;
+            int i0 = -1, i1 = -1;
+            if (tid < eff_k) {
+                i0 = s_idxs[tid];
+                if (i0 >= 0) {
+                    v0 = topk_eval(sr.v[uint(i0)], row_max, inv_sum);
+                }
+            }
+            if (tid + kRowWgSize < eff_k) {
+                i1 = s_idxs[tid + kRowWgSize];
+                if (i1 >= 0) {
+                    v1 = topk_eval(sr.v[uint(i1)], row_max, inv_sum);
+                }
+            }
+            float scale = 1.0f;
+            if (a.renormalize != 0u && eff_k > 0u) {
+                float total = wg_reduce_sum(v0 + v1, tid, kRowWgSize);
+                if (total > 0.0f) scale = 1.0f / total;
+            }
+            if (tid < eff_k) {
+                ir.v[tid] = i0;
+                vr.v[tid] = v0 * scale;
+            }
+            if (tid + kRowWgSize < eff_k) {
+                ir.v[tid + kRowWgSize] = i1;
+                vr.v[tid + kRowWgSize] = v1 * scale;
+            }
+            for (uint j = eff_k + tid; j < a.k; j += kRowWgSize) {
+                ir.v[j] = -1;
+                vr.v[j] = 0.0f;
+            }
+            wg_barrier();
+            continue;
+        }
+
+        /* Path C: fallback for rare eff_k > 512 with coherent buffer visibility for renormalization. */
+        PtrF32Coh vrc = PtrF32Coh(vr_addr);
+        bool has_prev = false;
+        float prev_val = 0.0f;
+        int prev_idx = -1;
+        if (tid == 0u) {
+            s_renorm_sum = 0.0f;
+        }
+        wg_barrier();
+
+        for (uint ki = 0u; ki < eff_k; ++ki) {
+            float best_v = 0.0f;
+            int best_i = -1;
+            for (uint c = tid; c < active_v; c += kRowWgSize) {
+                int ci = int(c);
+                float v = topk_eval(sr.v[c], row_max, inv_sum);
+                if (has_prev && !topk_better(prev_val, prev_idx, v, ci)) {
+                    continue;
+                }
+                if (topk_better(v, ci, best_v, best_i)) {
+                    best_v = v;
+                    best_i = ci;
+                }
+            }
+            s_val[tid] = best_v;
+            s_idxs[tid] = best_i;
+            wg_barrier();
+
+            for (uint off = kRowWgSize >> 1u; off > 0u; off >>= 1u) {
+                if (tid < off) {
+                    float ov = s_val[tid + off];
+                    int oi = s_idxs[tid + off];
+                    if (topk_better(ov, oi, s_val[tid], s_idxs[tid])) {
+                        s_val[tid] = ov;
+                        s_idxs[tid] = oi;
+                    }
+                }
+                wg_barrier();
+            }
+
+            prev_val = s_val[0];
+            prev_idx = s_idxs[0];
+            has_prev = true;
+            if (tid == 0u) {
+                ir.v[ki] = prev_idx;
+                vrc.v[ki] = prev_val;
+                s_renorm_sum += prev_val;
+            }
+            wg_barrier();
+        }
+
+        for (uint j = eff_k + tid; j < a.k; j += kRowWgSize) {
+            ir.v[j] = -1;
+            vrc.v[j] = 0.0f;
+        }
+        if (a.renormalize != 0u && eff_k > 0u) {
+            memoryBarrierBuffer();
+            barrier();
+            float total = s_renorm_sum;
+            if (total > 0.0f) {
+                float inv = 1.0f / total;
+                for (uint j = tid; j < eff_k; j += kRowWgSize) {
+                    vrc.v[j] *= inv;
+                }
+            }
+        }
+        wg_barrier();
+    }
+}

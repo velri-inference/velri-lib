@@ -187,6 +187,13 @@ void main() {
     } else {
         uint eff_kv_pos = step_word_or(a.step_params, 2u, a.kv_pos, a.k_in);
         pos64 = uint64_t(eff_kv_pos) + uint64_t(t);
+        uint stride_div = a.same_kv_cache >> 16u;
+        if (stride_div > 1u) {
+            if ((pos64 % uint64_t(stride_div)) != uint64_t(stride_div - 1u)) {
+                return;
+            }
+            pos64 = pos64 / uint64_t(stride_div);
+        }
         if ((a.same_kv_cache & 2u) != 0u) {
             if (a.max_ctx == 0u) return;
             pos64 = pos64 % uint64_t(a.max_ctx);

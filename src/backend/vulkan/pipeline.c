@@ -858,6 +858,10 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
             {VELRI_ACT_RELU, PIPE_ACT_RELU_F32},
             {VELRI_ACT_RELU2, PIPE_ACT_RELU2_F32},
             {VELRI_ACT_IDENTITY, PIPE_ACT_IDENTITY_F32},
+            {VELRI_ACT_SIGMOID, PIPE_ACT_SIGMOID_F32},
+            {VELRI_ACT_SOFTPLUS, PIPE_ACT_SOFTPLUS_F32},
+            {VELRI_ACT_SIGNED_SQRT, PIPE_ACT_SIGNED_SQRT_F32},
+            {VELRI_ACT_EXP, PIPE_ACT_EXP_F32},
         };
         for (size_t i = 0U; i < sizeof(k_act_pipes) / sizeof(k_act_pipes[0]); ++i) {
             if (op->raw.attr.activation.kind == k_act_pipes[i].k) {
@@ -948,6 +952,29 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
         default:
             break;
         }
+        break;
+    case VELRI_OP_CONV1D:
+        if (op->inputs[1].dtype == VELRI_DTYPE_F16) out_plan->pipe_id = PIPE_CONV1D_F16W;
+        else if (op->inputs[1].dtype == VELRI_DTYPE_BF16) out_plan->pipe_id = PIPE_CONV1D_BF16W;
+        else out_plan->pipe_id = PIPE_CONV1D_F32;
+        break;
+    case VELRI_OP_DELTA_RULE:
+        if (op->raw.attr.delta_rule.head_dim_k <= 512U &&
+            op->raw.attr.delta_rule.head_dim_v <= 512U) {
+            out_plan->pipe_id = PIPE_DELTA_RULE_F32;
+        }
+        break;
+    case VELRI_OP_TOPK:
+        out_plan->pipe_id = PIPE_TOPK_F32;
+        break;
+    case VELRI_OP_INDEXED_LINEAR:
+        if (op->inputs[1].dtype == VELRI_DTYPE_F16) out_plan->pipe_id = PIPE_INDEXED_LINEAR_F16W;
+        else if (op->inputs[1].dtype == VELRI_DTYPE_BF16) out_plan->pipe_id = PIPE_INDEXED_LINEAR_BF16W;
+        else out_plan->pipe_id = PIPE_INDEXED_LINEAR_F32;
+        break;
+    case VELRI_OP_AXIS_OP:
+        out_plan->pipe_id = (op->raw.attr.axis_op.op == VELRI_AXIS_SUM_D) ? PIPE_AXIS_SUM_D_F32
+                                                                          : PIPE_AXIS_ELEM_F32;
         break;
     case VELRI_OP_CUSTOM: {
         const velri_ext_op_desc *ext = op->ext_op;
@@ -1278,6 +1305,18 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
                                 velri_align_up((max_kv / 16U + 64U) * sizeof(uint32_t), 16U);
     const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;
     out_plan->pipe_id = f16 ? PIPE_KV_APPEND_F16KV : PIPE_KV_APPEND_F32;
+    if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
+        if (dk > 512U || dv > 512U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        out_plan->stage2_decode_pipe_id =
+            f16 ? PIPE_ATTENTION_SPARSE_F16KV : PIPE_ATTENTION_SPARSE_F32;
+        out_plan->stage2_prefill_pipe_id = out_plan->stage2_decode_pipe_id;
+        return (has_pipe_caps(dev, out_plan->pipe_id) &&
+                has_pipe_caps(dev, out_plan->stage2_decode_pipe_id))
+                   ? VELRI_OK
+                   : VELRI_ERR_UNSUPPORTED;
+    }
     if (!vk_attn_is_wide(dk, dv)) {
         out_plan->stage2_decode_pipe_id =
             f16 ? PIPE_ATTENTION_DECODE_F16KV : PIPE_ATTENTION_DECODE_F32;
@@ -1530,6 +1569,10 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
         return;
     }
     if (reg->kind != VELRI_REGION_SDPA) {
+        return;
+    }
+    if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
+        *out_n = n;
         return;
     }
     const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;

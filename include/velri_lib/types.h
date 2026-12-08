@@ -47,8 +47,26 @@ typedef enum {
     VELRI_ACT_RELU2 = 2,
     VELRI_ACT_IDENTITY = 3,
     VELRI_ACT_GELU_EXACT = 4,
-    VELRI_ACT_RELU = 5
+    VELRI_ACT_RELU = 5,
+    VELRI_ACT_SIGMOID = 6,
+    VELRI_ACT_SOFTPLUS = 7,
+    VELRI_ACT_SIGNED_SQRT = 8,
+    VELRI_ACT_EXP = 9
 } velri_act_kind;
+
+typedef enum {
+    VELRI_TOPK_ACT_NONE = 0,
+    VELRI_TOPK_ACT_SOFTMAX = 1,
+    VELRI_TOPK_ACT_SIGMOID = 2
+} velri_topk_act;
+
+typedef enum {
+    VELRI_AXIS_SUM_D = 0,
+    VELRI_AXIS_MEAN_G = 1,
+    VELRI_AXIS_BCAST_MUL = 2,
+    VELRI_AXIS_BCAST_ADD = 3,
+    VELRI_AXIS_REPEAT_G = 4
+} velri_axis_op_kind;
 
 /*
  * Typed Linear operation descriptor:

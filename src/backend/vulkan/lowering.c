@@ -388,7 +388,8 @@ static bool parse_rms_f32(const velri_submit_item *it, vk_rms_info *out) {
     if (!item_is_op(it, VELRI_OP_RMSNORM)) return false;
     const velri_resolved_op *op = it->op;
     uint32_t rows = 0U;
-    if (op->inputs[0].rank != 2U || op->inputs[0].dtype != VELRI_DTYPE_F32 ||
+    if (op->inputs[0].rank != 2U || op->raw.attr.rmsnorm.num_groups > 1U ||
+        op->inputs[0].dtype != VELRI_DTYPE_F32 ||
         op->outputs[0].dtype != VELRI_DTYPE_F32 ||
         (op->num_inputs > 1U && op->input_present[1] && op->inputs[1].dtype != VELRI_DTYPE_F32) ||
         velri_op_active_rows(op, it->params, &rows) != VELRI_OK || rows != 1U) {
@@ -561,6 +562,7 @@ static bool parse_sdpa_target(const velri_submit_item *it, uint32_t exp_t, uint3
                               uint32_t exp_nkvh, uint32_t exp_hd, vk_sdpa_info *out) {
     if (!item_is_region(it, VELRI_REGION_SDPA)) return false;
     const velri_resolved_region *sr = it->region;
+    if (sr->raw.attr.sdpa.sparse_block_size > 0U) return false;
     velri_sdpa_step_args aa;
     const bool f16 = (sr->outputs[1].dtype == VELRI_DTYPE_F16);
     uint64_t sq = 0ULL, sk = 0ULL, sv = 0ULL, sy = 0ULL, kc = 0ULL, vc = 0ULL;

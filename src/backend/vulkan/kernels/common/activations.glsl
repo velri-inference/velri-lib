@@ -65,6 +65,28 @@ float act_identity(float x) {
     return x;
 }
 
+float act_sigmoid(float x) {
+    float y = 1.0f / (1.0f + fast_exp2f(x * (-VELRI_MATH_LOG2E)));
+    return (x < -87.0f) ? 0.0f : ((x > 87.0f) ? 1.0f : y);
+}
+
+float act_softplus(float x) {
+    if (x > 20.0f) return x;
+    if (x < -88.0f) return 0.0f;
+    if (x < -20.0f) return exp(x);
+    return log(1.0f + exp(x));
+}
+
+float act_signed_sqrt(float x) {
+    if (isnan(x)) return x;
+    float s = (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+    return s * sqrt(max(abs(x), 1.0e-6f));
+}
+
+float act_exp(float x) {
+    return exp(x);
+}
+
 float apply_symmetric_clamp(float x, float limit) {
     if (limit > 0.0f) {
         return fast_clampf(x, -limit, limit);

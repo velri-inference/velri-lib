@@ -20,6 +20,7 @@ set(VELRI_CPU_C_KERNEL_SRCS
     "${_cpu_kernels}/linear.c"
     "${_cpu_kernels}/batched_linear.c"
     "${_cpu_kernels}/flash_sdpa.c"
+    "${_cpu_kernels}/sequence_ops.c"
 )
 function(velri_add_cpu_kernel_variant isa mr nr32 nr64 soft_f16)
     set(target velri_cpu_kernels_${isa})

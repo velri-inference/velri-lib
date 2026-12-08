@@ -453,6 +453,15 @@ static inline velri_status velri_resolve_kv_window_for(size_t static_rows, bool 
 static inline size_t velri_op_kv_logical_max_ctx(const velri_resolved_op *op) {
     switch (op->kind) {
     case VELRI_OP_SLICE_WRITE:
+        if (op->raw.attr.slice_write.stride_div > 1U) {
+            if (op->raw.attr.slice_write.max_ctx > 0U) {
+                return (size_t)op->raw.attr.slice_write.max_ctx;
+            }
+            size_t sd = (size_t)op->raw.attr.slice_write.stride_div;
+            return (op->outputs[0].dims[0] <= (SIZE_MAX - (sd - 1U)) / sd)
+                       ? (op->outputs[0].dims[0] * sd + (sd - 1U))
+                       : SIZE_MAX;
+        }
         if (op->raw.attr.slice_write.ring_wrap && op->raw.attr.slice_write.max_ctx > 0U) {
             return (size_t)op->raw.attr.slice_write.max_ctx;
         }
@@ -468,6 +477,15 @@ static inline size_t velri_op_kv_logical_max_ctx(const velri_resolved_op *op) {
         }
         return op->inputs[0].dims[2];
     case VELRI_OP_BATCHED_MATMUL:
+        if (op->raw.attr.batched_matmul.kv_div > 1U) {
+            if (op->raw.attr.batched_matmul.max_ctx > 0U) {
+                return (size_t)op->raw.attr.batched_matmul.max_ctx;
+            }
+            size_t kd = (size_t)op->raw.attr.batched_matmul.kv_div;
+            return (op->inputs[1].dims[0] <= (SIZE_MAX - (kd - 1U)) / kd)
+                       ? (op->inputs[1].dims[0] * kd + (kd - 1U))
+                       : SIZE_MAX;
+        }
         if (op->raw.attr.batched_matmul.ring_kv && op->raw.attr.batched_matmul.max_ctx > 0U) {
             return (size_t)op->raw.attr.batched_matmul.max_ctx;
         }
@@ -729,12 +747,23 @@ static inline bool velri_op_input_is_seq_dynamic(const velri_resolved_op *op, ui
     case VELRI_OP_ROPE:
     case VELRI_OP_ACTIVATION:
     case VELRI_OP_SOFTMAX:
-    case VELRI_OP_MASK:
     case VELRI_OP_FWHT:
     case VELRI_OP_QUANTIZE_ROW:
     case VELRI_OP_SLICE_READ:
     case VELRI_OP_SLICE_WRITE:
+    case VELRI_OP_CONV1D:
+    case VELRI_OP_TOPK:
         return i == 0U;
+    case VELRI_OP_MASK:
+        return i == 0U || i == 1U;
+    case VELRI_OP_DELTA_RULE:
+        return i <= 4U;
+    case VELRI_OP_INDEXED_LINEAR:
+        return i == 0U || i == 2U || i == 3U;
+    case VELRI_OP_AXIS_OP:
+        return i == 0U || (i == 1U && op->input_present[1] &&
+                           op->inputs[1].dims[0] == op->inputs[0].dims[0] &&
+                           op->inputs[1].dims[0] > 1U);
     case VELRI_OP_VEC_AXPBY:
     case VELRI_OP_VEC_MUL:
         return i == 0U || i == 1U;
@@ -754,7 +783,7 @@ static inline bool velri_region_input_is_seq_dynamic(const velri_resolved_region
     }
     switch (rr->kind) {
     case VELRI_REGION_SDPA:
-        return i <= 2U;
+        return i <= 2U || i == 5U;
     case VELRI_REGION_ADD_RMSNORM:
     case VELRI_REGION_GATED_ACT:
     case VELRI_REGION_MULTI_LINEAR:

@@ -1146,3 +1146,299 @@ VELRI_DEFINE_ATTN_PAGED(attention_paged_wide_f16kv, VELRI_MATH_ATTN_MAX_HEAD_DIM
                         attn_core_paged_wide_f16kv)
 
 #undef VELRI_DEFINE_ATTN_PAGED
+
+/* ============================================================================
+ * 8. Exported Sparse-Block Flash Attention Entrypoints (4 symbols)
+ * ============================================================================ */
+
+enum { CPU_SPARSE_DEDUP_CAP = 1024u };
+
+static inline bool sparse_block_seen_before(const int32_t *sb_row, uint32_t k, int32_t b) {
+    for (uint32_t p = 0u; p < k; ++p) {
+        if (sb_row[p] == b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Filter valid visible blocks into `out_blks`, sort ascending with 0-alloc heapsort, and
+ * compact duplicates in O(K log K). Returns count of unique valid blocks (`<= cap`). */
+static uint32_t sparse_dedup_blocks(const int32_t *sb_row, uint32_t k_blocks, uint32_t block_size,
+                                    uint32_t min_j, uint32_t eff_lim, uint32_t *out_blks) {
+    uint32_t n = 0u;
+    for (uint32_t k = 0u; k < k_blocks; ++k) {
+        int32_t b = sb_row[k];
+        if (b < 0) continue;
+        uint32_t ub = (uint32_t)b;
+        uint64_t b_start = (uint64_t)ub * (uint64_t)block_size;
+        if (b_start >= (uint64_t)eff_lim) continue;
+        uint64_t b_end = b_start + (uint64_t)block_size;
+        if (b_end <= (uint64_t)min_j) continue;
+        out_blks[n++] = ub;
+    }
+    if (n <= 1u) {
+        return n;
+    }
+    /* In-place max-heapsort ascending (0 B heap alloc, O(n log n) worst-case). */
+    for (uint32_t i = n / 2u; i > 0u; --i) {
+        uint32_t p = i - 1u;
+        for (;;) {
+            uint32_t l = 2u * p + 1u;
+            if (l >= n) break;
+            uint32_t r = l + 1u;
+            uint32_t best = (r < n && out_blks[r] > out_blks[l]) ? r : l;
+            if (out_blks[p] >= out_blks[best]) break;
+            uint32_t tmp = out_blks[p];
+            out_blks[p] = out_blks[best];
+            out_blks[best] = tmp;
+            p = best;
+        }
+    }
+    for (uint32_t end = n; end > 1u; --end) {
+        uint32_t tmp = out_blks[0];
+        out_blks[0] = out_blks[end - 1u];
+        out_blks[end - 1u] = tmp;
+        uint32_t m = end - 1u;
+        uint32_t p = 0u;
+        for (;;) {
+            uint32_t l = 2u * p + 1u;
+            if (l >= m) break;
+            uint32_t r = l + 1u;
+            uint32_t best = (r < m && out_blks[r] > out_blks[l]) ? r : l;
+            if (out_blks[p] >= out_blks[best]) break;
+            uint32_t t2 = out_blks[p];
+            out_blks[p] = out_blks[best];
+            out_blks[best] = t2;
+            p = best;
+        }
+    }
+    /* Adjacent compaction of duplicates. */
+    uint32_t uniq = 1u;
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (out_blks[i] != out_blks[uniq - 1u]) {
+            out_blks[uniq++] = out_blks[i];
+        }
+    }
+    return uniq;
+}
+
+#define VELRI_DEFINE_ATTN_SPARSE_BATCH(BATCH_FN, KV_T, VLOAD_KV, SLOAD_KV)                         \
+    static inline void BATCH_FN(const float *q_ptr, const KV_T *k_head, uint64_t krs64,            \
+                                const KV_T *v_head, uint64_t vrs64, const uint32_t *key_ids,       \
+                                uint32_t bk, uint32_t d_k, uint32_t d_v, float scale, float *acc,  \
+                                float *m_io, float *l_io) {                                        \
+        alignas(64) float scores[16];                                                              \
+        alignas(64) float probs[16];                                                               \
+        float blk_max = VELRI_MATH_NEG_INF_SENTINEL;                                               \
+        for (uint32_t kj = 0u; kj < bk; ++kj) {                                                    \
+            const KV_T *k_row = k_head + (uint64_t)key_ids[kj] * krs64;                            \
+            vf32_t va0 = v_splat_f32(0.0f);                                                        \
+            vf32_t va1 = v_splat_f32(0.0f);                                                        \
+            uint32_t d = 0u;                                                                       \
+            for (; d + 2u * VELRI_VEC_F32 <= d_k; d += 2u * VELRI_VEC_F32) {                       \
+                va0 = va0 + v_load_f32(q_ptr + d) * VLOAD_KV(k_row + d);                           \
+                va1 = va1 + v_load_f32(q_ptr + d + VELRI_VEC_F32) *                                \
+                                VLOAD_KV(k_row + d + VELRI_VEC_F32);                               \
+            }                                                                                      \
+            for (; d + VELRI_VEC_F32 <= d_k; d += VELRI_VEC_F32) {                                 \
+                va0 = va0 + v_load_f32(q_ptr + d) * VLOAD_KV(k_row + d);                           \
+            }                                                                                      \
+            float dot = hsum_f32(va0 + va1);                                                       \
+            for (; d < d_k; ++d) {                                                                 \
+                dot += q_ptr[d] * SLOAD_KV(k_row[d]);                                              \
+            }                                                                                      \
+            float s = dot * scale;                                                                 \
+            scores[kj] = s;                                                                        \
+            if (s > blk_max) blk_max = s;                                                          \
+        }                                                                                          \
+        float m = *m_io;                                                                           \
+        float l = *l_io;                                                                           \
+        float m_new = (blk_max > m) ? blk_max : m;                                                 \
+        if (l > 0.0f && m_new > m) {                                                               \
+            float alpha = fast_expf(m - m_new);                                                    \
+            l *= alpha;                                                                            \
+            vf32_t va = v_splat_f32(alpha);                                                        \
+            uint32_t d = 0u;                                                                       \
+            for (; d + VELRI_VEC_F32 <= d_v; d += VELRI_VEC_F32) {                                 \
+                v_store_f32(acc + d, v_load_f32(acc + d) * va);                                    \
+            }                                                                                      \
+            for (; d < d_v; ++d) acc[d] *= alpha;                                                  \
+        }                                                                                          \
+        vf32_t vm_new = v_splat_f32(m_new);                                                        \
+        vf32_t vsum = v_splat_f32(0.0f);                                                           \
+        uint32_t j = 0u;                                                                           \
+        for (; j + VELRI_VEC_F32 <= bk; j += VELRI_VEC_F32) {                                      \
+            vf32_t vp = v_fast_expf(v_load_f32(scores + j) - vm_new);                              \
+            v_store_f32(probs + j, vp);                                                            \
+            vsum = vsum + vp;                                                                      \
+        }                                                                                          \
+        float blk_l = hsum_f32(vsum);                                                              \
+        for (; j < bk; ++j) {                                                                      \
+            float p = fast_expf(scores[j] - m_new);                                                \
+            probs[j] = p;                                                                          \
+            blk_l += p;                                                                            \
+        }                                                                                          \
+        l += blk_l;                                                                                \
+        for (uint32_t vj = 0u; vj < bk; ++vj) {                                                    \
+            float pj = probs[vj];                                                                  \
+            vf32_t vpj = v_splat_f32(pj);                                                          \
+            const KV_T *v_row = v_head + (uint64_t)key_ids[vj] * vrs64;                            \
+            uint32_t d = 0u;                                                                       \
+            for (; d + VELRI_VEC_F32 <= d_v; d += VELRI_VEC_F32) {                                 \
+                v_store_f32(acc + d, v_load_f32(acc + d) + vpj * VLOAD_KV(v_row + d));             \
+            }                                                                                      \
+            for (; d < d_v; ++d) acc[d] += pj * SLOAD_KV(v_row[d]);                                \
+        }                                                                                          \
+        *m_io = m_new;                                                                             \
+        *l_io = l;                                                                                 \
+    }
+
+VELRI_DEFINE_ATTN_SPARSE_BATCH(attn_sparse_batch_f32, float, v_load_f32, attn_id_f32)
+VELRI_DEFINE_ATTN_SPARSE_BATCH(attn_sparse_batch_f16kv, uint16_t, v_load_f16_f32, f16_to_f32)
+#undef VELRI_DEFINE_ATTN_SPARSE_BATCH
+
+#define VELRI_DEFINE_ATTN_SPARSE(EXPORT_NAME, MAX_D, KV_T, DENSE_CORE, BATCH_FN)                   \
+    static VELRI_ATTN_NOINLINE void EXPORT_NAME##_row(                                             \
+        const float *q_ptr, const KV_T *k_head, uint64_t krs64, const KV_T *v_head,                \
+        uint64_t vrs64, const int32_t *sb_row, uint32_t k_blocks, const uint32_t *uniq_blks,       \
+        uint32_t n_uniq, uint32_t block_size, bool keep_tail, uint32_t min_j, uint32_t lim,        \
+        uint32_t d_k, uint32_t d_v, float scale, float *o_ptr) {                                   \
+        alignas(64) float acc[MAX_D];                                                              \
+        memset(acc, 0, (size_t)d_v * sizeof(float));                                               \
+        float m = VELRI_MATH_NEG_INF_SENTINEL;                                                     \
+        float l = 0.0f;                                                                            \
+        uint32_t tail_start = (lim / block_size) * block_size;                                     \
+        uint32_t eff_lim = keep_tail ? tail_start : lim;                                           \
+        uint32_t key_ids[16];                                                                      \
+        uint32_t bk = 0u;                                                                          \
+        if (uniq_blks) {                                                                           \
+            for (uint32_t ui = 0u; ui < n_uniq; ++ui) {                                            \
+                uint64_t b_start = (uint64_t)uniq_blks[ui] * (uint64_t)block_size;                 \
+                uint64_t b_end = b_start + (uint64_t)block_size;                                   \
+                if (b_end > (uint64_t)eff_lim) b_end = (uint64_t)eff_lim;                          \
+                uint32_t j0 = (b_start < (uint64_t)min_j) ? min_j : (uint32_t)b_start;             \
+                uint32_t j1 = (uint32_t)b_end;                                                     \
+                for (uint32_t j = j0; j < j1; ++j) {                                               \
+                    key_ids[bk++] = j;                                                             \
+                    if (bk == 16u) {                                                               \
+                        BATCH_FN(q_ptr, k_head, krs64, v_head, vrs64, key_ids, bk, d_k, d_v,       \
+                                 scale, acc, &m, &l);                                              \
+                        bk = 0u;                                                                   \
+                    }                                                                              \
+                }                                                                                  \
+            }                                                                                      \
+        } else {                                                                                   \
+            for (uint32_t k = 0u; k < k_blocks; ++k) {                                             \
+                int32_t b = sb_row[k];                                                             \
+                if (b < 0) continue;                                                               \
+                uint64_t b_start = (uint64_t)(uint32_t)b * (uint64_t)block_size;                   \
+                if (b_start >= (uint64_t)eff_lim) continue;                                        \
+                uint64_t b_end = b_start + (uint64_t)block_size;                                   \
+                if (b_end > (uint64_t)eff_lim) b_end = (uint64_t)eff_lim;                          \
+                if (b_end <= (uint64_t)min_j) continue;                                            \
+                if (sparse_block_seen_before(sb_row, k, b)) continue;                              \
+                uint32_t j0 = (b_start < (uint64_t)min_j) ? min_j : (uint32_t)b_start;             \
+                uint32_t j1 = (uint32_t)b_end;                                                     \
+                for (uint32_t j = j0; j < j1; ++j) {                                               \
+                    key_ids[bk++] = j;                                                             \
+                    if (bk == 16u) {                                                               \
+                        BATCH_FN(q_ptr, k_head, krs64, v_head, vrs64, key_ids, bk, d_k, d_v,       \
+                                 scale, acc, &m, &l);                                              \
+                        bk = 0u;                                                                   \
+                    }                                                                              \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+        if (keep_tail && lim > tail_start) {                                                       \
+            uint32_t j0 = (tail_start < min_j) ? min_j : tail_start;                               \
+            for (uint32_t j = j0; j < lim; ++j) {                                                  \
+                key_ids[bk++] = j;                                                                 \
+                if (bk == 16u) {                                                                   \
+                    BATCH_FN(q_ptr, k_head, krs64, v_head, vrs64, key_ids, bk, d_k, d_v, scale,    \
+                             acc, &m, &l);                                                         \
+                    bk = 0u;                                                                       \
+                }                                                                                  \
+            }                                                                                      \
+        }                                                                                          \
+        if (bk > 0u) {                                                                             \
+            BATCH_FN(q_ptr, k_head, krs64, v_head, vrs64, key_ids, bk, d_k, d_v, scale, acc, &m,   \
+                     &l);                                                                          \
+        }                                                                                          \
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;                                              \
+        vf32_t vinv = v_splat_f32(inv_l);                                                          \
+        uint32_t d = 0u;                                                                           \
+        for (; d + VELRI_VEC_F32 <= d_v; d += VELRI_VEC_F32) {                                     \
+            v_store_f32(o_ptr + d, v_load_f32(acc + d) * vinv);                                    \
+        }                                                                                          \
+        for (; d < d_v; ++d) o_ptr[d] = acc[d] * inv_l;                                            \
+    }                                                                                              \
+    void VELRI_CPU_FN(EXPORT_NAME)(                                                                \
+        const float *q, uint32_t q_stride, const KV_T *k_cache, uint32_t k_head_stride,            \
+        uint32_t k_row_stride, const KV_T *v_cache, uint32_t v_head_stride,                        \
+        uint32_t v_row_stride, const int32_t *sparse_blocks, uint32_t sb_stride,                   \
+        uint32_t k_blocks, uint32_t block_size, uint32_t keep_tail, float *out,                    \
+        uint32_t out_stride, uint32_t work0, uint32_t work1, uint32_t active_rows,                 \
+        uint32_t n_heads, uint32_t n_kv_heads, uint32_t d_k, uint32_t d_v, uint32_t kv_pos,        \
+        float scale, uint32_t sliding_window, uint32_t causal_flags, uint32_t cache_cap) {         \
+        if (d_k == 0u || d_k > (MAX_D) || d_v == 0u || d_v > (MAX_D) || n_heads == 0u ||           \
+            n_kv_heads == 0u || n_heads < n_kv_heads || work0 >= work1) {                          \
+            return;                                                                                \
+        }                                                                                          \
+        uint32_t heads_per_kv = n_heads / n_kv_heads;                                              \
+        uint64_t qs64 = (uint64_t)q_stride;                                                        \
+        uint64_t os64 = (uint64_t)out_stride;                                                      \
+        uint64_t khs64 = (uint64_t)k_head_stride;                                                  \
+        uint64_t krs64 = (uint64_t)k_row_stride;                                                   \
+        uint64_t vhs64 = (uint64_t)v_head_stride;                                                  \
+        uint64_t vrs64 = (uint64_t)v_row_stride;                                                   \
+        uint64_t dk64 = (uint64_t)d_k;                                                             \
+        uint64_t dv64 = (uint64_t)d_v;                                                             \
+        uint64_t budget = (uint64_t)k_blocks * (uint64_t)block_size;                               \
+        uint32_t uniq_buf[CPU_SPARSE_DEDUP_CAP];                                                   \
+        uint32_t cached_t = UINT32_MAX;                                                            \
+        uint32_t cached_n_uniq = 0u;                                                               \
+        for (uint32_t w = work0; w < work1; ++w) {                                                 \
+            uint32_t t = w / n_heads;                                                              \
+            uint32_t h = w - t * n_heads;                                                          \
+            uint32_t kvh = h / heads_per_kv;                                                       \
+            const float *qp = q + (uint64_t)t * qs64 + (uint64_t)h * dk64;                         \
+            float *op = out + (uint64_t)t * os64 + (uint64_t)h * dv64;                             \
+            const KV_T *kh = k_cache + (uint64_t)kvh * khs64;                                      \
+            const KV_T *vh = v_cache + (uint64_t)kvh * vhs64;                                      \
+            velri_logical_key_range r = velri_make_logical_key_range(                              \
+                kv_pos, t, active_rows, cache_cap, sliding_window, causal_flags);                  \
+            uint32_t lim = r.start + r.len;                                                        \
+            if (block_size == 0u || !sparse_blocks || (uint64_t)lim <= budget) {                   \
+                velri_dense_key_iter it = velri_make_dense_key_iter(                               \
+                    kv_pos, t, active_rows, cache_cap, sliding_window, causal_flags);              \
+                DENSE_CORE(qp, kh, krs64, vh, vrs64, op, d_k, d_v, scale, it, false);              \
+            } else {                                                                               \
+                const int32_t *sb_row = sparse_blocks + (uint64_t)t * (uint64_t)sb_stride;         \
+                const uint32_t *u_ptr = nullptr;                                                   \
+                if (k_blocks <= CPU_SPARSE_DEDUP_CAP) {                                            \
+                    if (t != cached_t) {                                                           \
+                        uint32_t tail_start = (lim / block_size) * block_size;                     \
+                        uint32_t eff_lim = (keep_tail != 0u) ? tail_start : lim;                   \
+                        cached_n_uniq = sparse_dedup_blocks(sb_row, k_blocks, block_size, r.start, \
+                                                            eff_lim, uniq_buf);                    \
+                        cached_t = t;                                                              \
+                    }                                                                              \
+                    u_ptr = uniq_buf;                                                              \
+                }                                                                                  \
+                EXPORT_NAME##_row(qp, kh, krs64, vh, vrs64, sb_row, k_blocks, u_ptr,               \
+                                  cached_n_uniq, block_size, keep_tail != 0u, r.start, lim, d_k,   \
+                                  d_v, scale, op);                                                 \
+            }                                                                                      \
+        }                                                                                          \
+    }
+
+VELRI_DEFINE_ATTN_SPARSE(attention_sparse_small_f32, VELRI_MATH_ATTN_FAST_HEAD_DIM, float,
+                         attn_core_dense_small_f32, attn_sparse_batch_f32)
+VELRI_DEFINE_ATTN_SPARSE(attention_sparse_small_f16kv, VELRI_MATH_ATTN_FAST_HEAD_DIM, uint16_t,
+                         attn_core_dense_small_f16kv, attn_sparse_batch_f16kv)
+VELRI_DEFINE_ATTN_SPARSE(attention_sparse_wide_f32, VELRI_MATH_ATTN_MAX_HEAD_DIM, float,
+                         attn_core_dense_wide_f32, attn_sparse_batch_f32)
+VELRI_DEFINE_ATTN_SPARSE(attention_sparse_wide_f16kv, VELRI_MATH_ATTN_MAX_HEAD_DIM, uint16_t,
+                         attn_core_dense_wide_f16kv, attn_sparse_batch_f16kv)
+#undef VELRI_DEFINE_ATTN_SPARSE

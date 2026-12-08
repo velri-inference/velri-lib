@@ -42,6 +42,18 @@
     (const float *, const T *, uint32_t, uint32_t, const T *, uint32_t, uint32_t, float *,         \
      const uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,       \
      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t)
+#define CPU_SIG_ATTN_SPARSE(T)                                                                     \
+    (const float *, uint32_t, const T *, uint32_t, uint32_t, const T *, uint32_t, uint32_t,        \
+     const int32_t *, uint32_t, uint32_t, uint32_t, uint32_t, float *, uint32_t, uint32_t,         \
+     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,        \
+     uint32_t, uint32_t)
+#define CPU_SIG_CONV1D(TW)                                                                         \
+    (const float *, uint32_t, const TW *, uint32_t, const float *, uint32_t, float *, uint32_t,    \
+     float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
+#define CPU_SIG_INDEXED_LINEAR(TW)                                                                 \
+    (const float *, uint32_t, uint32_t, uint32_t, const TW *, const int32_t *, uint32_t,           \
+     const float *, uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, \
+     uint32_t, uint32_t, uint32_t, uint32_t)
 #define CPU_SIG_BMM_NT(T)                                                                          \
     (const float *, uint32_t, const T *, uint32_t, uint32_t, float *, uint32_t, uint32_t,          \
      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float)
@@ -82,8 +94,13 @@
     X(activation_relu_f32, CPU_SIG_ACT)                                                            \
     X(activation_relu2_f32, CPU_SIG_ACT)                                                           \
     X(activation_identity_f32, CPU_SIG_ACT)                                                        \
-    X(mask_scores_f32, (const float *, uint32_t, uint32_t, float *, uint32_t, uint32_t, uint32_t,  \
-                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))     \
+    X(activation_sigmoid_f32, CPU_SIG_ACT)                                                         \
+    X(activation_softplus_f32, CPU_SIG_ACT)                                                        \
+    X(activation_signed_sqrt_f32, CPU_SIG_ACT)                                                     \
+    X(activation_exp_f32, CPU_SIG_ACT)                                                             \
+    X(mask_scores_f32, (const float *, uint32_t, uint32_t, const int32_t *, uint32_t, uint32_t,    \
+                        uint32_t, uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t,       \
+                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))               \
     X(gated_silu_f32, CPU_SIG_GATED)                                                               \
     X(gated_gelu_f32, CPU_SIG_GATED)                                                               \
     X(softmax_f32, (const float *, uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t))     \
@@ -115,12 +132,32 @@
     X(attention_paged_small_f16kv, CPU_SIG_ATTN_PAGED(uint16_t))                                   \
     X(attention_paged_wide_f32, CPU_SIG_ATTN_PAGED(float))                                         \
     X(attention_paged_wide_f16kv, CPU_SIG_ATTN_PAGED(uint16_t))                                    \
+    X(attention_sparse_small_f32, CPU_SIG_ATTN_SPARSE(float))                                      \
+    X(attention_sparse_small_f16kv, CPU_SIG_ATTN_SPARSE(uint16_t))                                 \
+    X(attention_sparse_wide_f32, CPU_SIG_ATTN_SPARSE(float))                                       \
+    X(attention_sparse_wide_f16kv, CPU_SIG_ATTN_SPARSE(uint16_t))                                  \
     X(batched_linear_f32, (const float *, uint32_t, const float *, uint32_t, const float *,        \
                            uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,    \
                            uint32_t, uint32_t, uint32_t, float))                                   \
     X(bmm_seq_nt_f32, CPU_SIG_BMM_NT(float))                                                       \
     X(bmm_seq_nt_f16kv, CPU_SIG_BMM_NT(uint16_t))                                                  \
     X(bmm_seq_nn_f32, CPU_SIG_BMM_NN(float))                                                       \
-    X(bmm_seq_nn_f16kv, CPU_SIG_BMM_NN(uint16_t))
+    X(bmm_seq_nn_f16kv, CPU_SIG_BMM_NN(uint16_t))                                                  \
+    X(conv1d_f32, CPU_SIG_CONV1D(float))                                                           \
+    X(conv1d_f16w, CPU_SIG_CONV1D(uint16_t))                                                       \
+    X(conv1d_bf16w, CPU_SIG_CONV1D(uint16_t))                                                      \
+    X(delta_rule_f32, (const float *, uint32_t, const float *, uint32_t, const float *, uint32_t,  \
+                       const float *, uint32_t, const float *, uint32_t, const float *, float *,   \
+                       uint32_t, float *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,        \
+                       uint32_t, uint32_t, float, float, uint32_t))                                \
+    X(topk_f32, (const float *, uint32_t, int32_t *, uint32_t, float *, uint32_t, uint32_t,        \
+                 uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,   \
+                 uint32_t, uint32_t))                                                              \
+    X(indexed_linear_f32, CPU_SIG_INDEXED_LINEAR(float))                                           \
+    X(indexed_linear_f16w, CPU_SIG_INDEXED_LINEAR(uint16_t))                                       \
+    X(indexed_linear_bf16w, CPU_SIG_INDEXED_LINEAR(uint16_t))                                      \
+    X(axis_op_f32, (const float *, uint32_t, uint32_t, const float *, uint32_t, uint32_t, float *, \
+                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,          \
+                    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float))
 
 #endif /* VELRI_CPU_KERNELS_TABLE_H */
