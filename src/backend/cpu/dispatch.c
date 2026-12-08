@@ -18,7 +18,7 @@
 
 enum {
     CPU_GEMV_ROW_THRESHOLD         = VELRI_CPU_GEMV_ROW_THRESHOLD,
-    CPU_W8A8_DIRECT_ORDER          = 1U << 3, /* CPU W8A8 direct-order C flag (w8a8.c only) */
+    CPU_W8A8_DIRECT_ORDER          = VELRI_CPU_LINEAR_FLAG_DIRECT_ORDER,
     CPU_LINEAR_STREAM_WEIGHTS      = VELRI_CPU_LINEAR_FLAG_STREAM_WEIGHTS,
     CPU_GEMV_STREAM_MIN_K          = 256U,
     CPU_GEMM_COL_ALIGN_SMALL       = 4U,
@@ -526,16 +526,8 @@ static inline void cpu_exec_linear_rect(const velri_backend_device *dev, velri_l
                            flags, (float *)y, ys, r0, r1, c0, c1, k, scratch);
         break;
     case VELRI_LIN_BF16_F32:
-        if (dev->linear_bf16_dp && (r1 - r0) >= CPU_GEMV_ROW_THRESHOLD &&
-            (flags & CPU_W8A8_DIRECT_ORDER) == 0U && scratch != nullptr) {
-            dev->linear_bf16_dp((const uint16_t *)x, xs, (const uint16_t *)w, ws,
-                                (const float *)bias, flags, (float *)y, ys, r0, r1, c0, c1, k,
-                                scratch);
-        } else {
-            vt->linear_bf16_f32((const uint16_t *)x, xs, (const uint16_t *)w, ws,
-                                (const float *)bias, flags, (float *)y, ys, r0, r1, c0, c1, k,
-                                scratch);
-        }
+        vt->linear_bf16_f32((const uint16_t *)x, xs, (const uint16_t *)w, ws, (const float *)bias,
+                            flags, (float *)y, ys, r0, r1, c0, c1, k, scratch);
         break;
     case VELRI_LIN_F32X_F16W:
         vt->linear_f32x_f16w((const float *)x, xs, (const uint16_t *)w, ws, (const float *)bias,
@@ -1721,8 +1713,7 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             ctx->linear_flags |= CPU_LINEAR_STREAM_WEIGHTS;
         }
 #endif
-        if ((ctx->linear_mode == VELRI_LIN_W8A8_F32 || ctx->linear_mode == VELRI_LIN_BF16_F32) &&
-            overlaps) {
+        if (overlaps) {
             ctx->linear_flags |= CPU_W8A8_DIRECT_ORDER;
         }
         work_units = cpu_linear_work_units(dev, ctx->linear_mode, ctx->active_rows,

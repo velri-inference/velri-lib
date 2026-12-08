@@ -51,6 +51,8 @@ static inline uint32_t velri_mc_split_m6(uint32_t mc) {
     return (rem == 2u && mc >= 8u) ? (mc - 8u) : (mc - rem);
 }
 
+#if !(defined(VELRI_CPU_ONLY_BF16_DP) && defined(__AVX512BF16__))
+
 /* ============================================================================
  * 1. Scatter-Free & Gather-Free Register-Blocked B Packers
  * ============================================================================ */
@@ -736,5 +738,7 @@ static inline void gemm_mk_f64_4v(uint32_t mr, const double *ap, uint32_t lda, c
 #undef VELRI_MK64_FMA_COL_C
 #undef VELRI_MK64_RANK1_4V
 #undef VELRI_DEFINE_GEMM_MK_F64_4V
+
+#endif /* !(defined(VELRI_CPU_ONLY_BF16_DP) && defined(__AVX512BF16__)) */
 
 #endif /* VELRI_CPU_KERNELS_LINEAR_SHARED_H */
