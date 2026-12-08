@@ -5,8 +5,8 @@
 ## Canonical Facts
 
 - **API & implementation:** Public C23 umbrella header `<velri_lib/velri_lib.h>` (`C_STANDARD=23`, no C++ types across API); zero Python, PyTorch, CUDA, LLVM, or runtime shader-compiler dependencies (`glslc`/`glslangValidator` is build-time AOT only for Vulkan).
-- **CPU backend (`cpu` in `VELRI_BACKENDS`):** Portable multi-ISA C23 kernels (`src/backend/cpu/kernels/*.c` sharing `src/math/math_constants.h`) compiled natively by Clang or GCC across x86-64 (`base`, `avx2`, `avx512` with canonical `w8a8.c` VNNI), ARM64 (`aarch64`), and RISC-V 64 (`rv64gc` / `rv64gcv` RVV 1.0), dispatched over a persistent 1-to-1 core-pinned worker pool (`velri_pool`) with `0 B` hot-path heap allocations.
-- **Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** modular GLSL 460 → `spirv-val`-verified SPIR-V 1.6 compute shaders (`src/backend/vulkan/kernels/*.comp`, single-source C23/GLSL `vk_abi_types.h`) supporting `VK_KHR_cooperative_matrix`, tiled FlashAttention-2, Split-KV decode, fused QKV+RoPE and gate/up+SiLU, DAG barrier elision, and async 8-slot fence rings.
+- **CPU backend (`cpu` in `VELRI_BACKENDS`):** 59 portable multi-ISA C23 kernels (`src/backend/cpu/kernels/*.c` sharing `src/math/math_constants.h`) compiled natively by Clang or GCC across x86-64 (`base`, `avx2`, `avx512`, plus `vdpbf16ps` BF16 folded into `kernels/linear.c` and canonical `w8a8.c` VNNI), ARM64 (`aarch64`), and RISC-V 64 (`rv64gc` / `rv64gcv` RVV 1.0), dispatched over a persistent 1-to-1 core-pinned worker pool (`velri_pool`, CCD home-task bitmap) with `0 B` hot-path heap allocations.
+- **Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** 117 modular GLSL 460 → `spirv-val`-verified SPIR-V 1.6 compute pipelines (`src/backend/vulkan/kernels/*.comp`, 45 single-source C23/GLSL `vk_abi_types.h` structs) supporting `VK_KHR_cooperative_matrix` + Split-K, XOR-swizzled F32 & strict-F32 F16W/BF16W tiled GEMMs, tiled FlashAttention-2, Split-KV decode, fused LayerNorm+Linear(+GELU), QKV+RoPE, and gate/up+SiLU, DAG barrier elision, and async 8-slot fence rings.
 - **Cross-compilation targets:** Linux (x86-64, AArch64, RISC-V 64), Windows (x86-64, ARM64), Android (`arm64-v8a`, `x86_64`), and macOS.
 - **License:** MIT License (`MIT`).
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
@@ -14,10 +14,12 @@
 ## Measured Throughput (Verified)
 
 - **CPU (`bench_cpu --workers 16`, AMD Ryzen 9 9950X, 16 physical cores, DDR5-6000):**
-  - `1024×4096×4096` GEMM: FP32 `4.019 TFLOPS`, FP16->FP32 `4.067 TFLOPS`, BF16->FP32 `4.197 TFLOPS`, F32×BF16 `4.156 TFLOPS` (`4.293 TFLOPS` at 256 rows), FP64 `2.022 TFLOPS` (`2.052` at 256 rows), W8A8 raw `17.152 TOPS`, W8A8 packed `17.866 TOPS` (`80.3%` of measured VNNI peak).
-  - Cold-DRAM single-token GEMV: `66.4–71.3 GB/s` across all 7 float and W8A8 modes.
-- **Vulkan (`decode64`, NVIDIA RTX 5070 Ti, GDDR7, TinyLlama-1.1B W8A8):**
-  - Full-session decode: `563.16 tok/s` (`113.64 ms` / 64 tokens); W8A8 projections reach `1.280 TOPS` weighted (`76.69%` of streaming ceiling) and `1.600 TOPS` (`95.84%`) on `32000×2048`.
+  - `1024×4096×4096` GEMM: FP32 `4.363 TFLOPS`, FP16->FP32 `4.246 TFLOPS` (`4.263` at 512 rows), BF16->FP32 `8.64–8.78 TFLOPS` (AVX-512 `vdpbf16ps`), F32×BF16 `4.465 TFLOPS` (`4.490` at 512 rows, `80.5%` FP32 FMA), FP64 `2.031 TFLOPS`, W8A8 raw `17.351 TOPS`, W8A8 packed `18.164 TOPS` (`82.0%` of measured VNNI peak).
+  - Cold-DRAM single-token GEMV: `66.7–71.2 GB/s` across float and W8A8 modes.
+- **Vulkan (`bench_vulkan` & `decode64`, NVIDIA RTX 5070 Ti, GDDR7):**
+  - `14336×4096` GEMV: `799.8 GB/s` F32 (`98.2%` of `814.2 GB/s` Read BW), `793.1 GB/s` F16 (`97.4%`), `794.8 GB/s` BF16 (`97.6%`), `790.0 GB/s` W8A8 (`97.0%`).
+  - `512×14336×4096` GEMM: `25.14 TFLOPS` F32, `86.78 TFLOPS` CoopMat F16 (`90.5%` silicon), `86.35 TFLOPS` CoopMat BF16 (`90.3%` silicon), `236.47 TOPS` W8A8 (`512×4096²`).
+  - TinyLlama-1.1B W8A8 full-session decode (`decode64`): `563.16 tok/s` (`113.64 ms` / 64 tokens; `1.600 TOPS` / `95.84%` on `32000×2048`).
 
 ## Core Documentation
 
