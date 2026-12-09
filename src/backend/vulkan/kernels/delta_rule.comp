@@ -3,11 +3,21 @@
 
 /*
  * Vulkan Gated Delta Rule Linear Recurrence (`VELRI_OP_DELTA_RULE`).
- * Grid: x = hv (0..n_v_heads-1), y = j_tile (0..ceil(d_v/128)-1).
- * Fast register-resident state column path for d_k <= 128; coalesced streaming path for 128 < d_k <= 512.
+ * Three specialized entries, 0 B extra VRAM scratch:
+ *  1. `vk_delta_rule_decode_f32`:  spill-free warp-tiled T=1 decode (`d_k <= 128`, `d_v % 4 == 0`),
+ *     Grid: x = hv (0..n_v_heads-1), y = j_tile (0..ceil(d_v/16)-1), 128T (~4.5 KiB SMEM, 3 barriers).
+ *  2. `vk_delta_rule_prefill_f32`: chunkwise parallel WY-representation prefill (`C=16`, `V_TILE=16`,
+ *     `d_k <= 128`), Grid: x = hv, y = j_tile (0..ceil(d_v/16)-1), 128T (~23.0 KiB SMEM, 4 WGs/SM).
+ *  3. `vk_delta_rule_f32`:         general fallback (`128 < d_k <= 512`, unaligned `d_v`, small T).
  */
 
 #define VK_NEED_SUBGROUP_ARITH 1
+#if defined(VK_ENTRY_vk_delta_rule_decode_f32) || defined(VK_ENTRY_vk_delta_rule_prefill_f32)
+#define VK_NEED_SUBGROUP_SHUFFLE 1
+#endif
+#if defined(VK_ENTRY_vk_delta_rule_prefill_f32)
+#define VK_NEED_SUBGROUP_SMEM_BARRIER 1
+#endif
 
 #include "vk_common.glsl"
 #include "reductions.glsl"
@@ -17,6 +27,683 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 VK_PUSH_CONST(VK_FIELDS_delta_rule_args, a);
 
 const uint kWg = 128u;
+
+#if defined(VK_ENTRY_vk_delta_rule_decode_f32)
+
+shared float s_q[128];
+shared float s_k[128];
+shared vec2 s_qk_norm[32];
+shared vec4 s_red_kv[4][32];
+shared vec4 s_red_y[4][32];
+
+vec4 reduce_ri32_kv(vec4 v, uint ri, uint cj) {
+    if (gl_SubgroupSize == 32u) {
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        if ((ri & 7u) == 0u) {
+            s_red_kv[cj][ri >> 3u] = v;
+        }
+        wg_barrier();
+        return (s_red_kv[cj][0] + s_red_kv[cj][1]) + (s_red_kv[cj][2] + s_red_kv[cj][3]);
+    }
+    s_red_kv[cj][ri] = v;
+    wg_barrier();
+    vec4 res = vec4(0.0f);
+    for (uint r = 0u; r < 32u; ++r) {
+        res += s_red_kv[cj][r];
+    }
+    return res;
+}
+
+vec4 reduce_ri32_y(vec4 v, uint ri, uint cj) {
+    if (gl_SubgroupSize == 32u) {
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        if ((ri & 7u) == 0u) {
+            s_red_y[cj][ri >> 3u] = v;
+        }
+        wg_barrier();
+        return (s_red_y[cj][0] + s_red_y[cj][1]) + (s_red_y[cj][2] + s_red_y[cj][3]);
+    }
+    s_red_y[cj][ri] = v;
+    wg_barrier();
+    vec4 res = vec4(0.0f);
+    for (uint r = 0u; r < 32u; ++r) {
+        res += s_red_y[cj][r];
+    }
+    return res;
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint j_tile = gl_WorkGroupID.y;
+    if (hv >= a.n_v_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint ri = tid >> 2u;
+    uint cj = tid & 3u;
+    uint j4 = j_tile * 16u + (cj << 2u);
+    bool col_valid = (j4 + 4u <= a.d_v);
+    uint hk = hv / (a.n_v_heads / a.n_k_heads);
+
+    /* Issue state S loads upfront to overlap DRAM latency with q/k L2-norm reduction. */
+    float decay = exp(PtrF32RO(a.g).v[hv]);
+    float b = PtrF32RO(a.beta).v[hv];
+    uint64_t state_head_bytes = uint64_t(a.d_k) * uint64_t(a.d_v) * 4ul;
+    uint64_t s_in_head = a.state_in + uint64_t(hv) * state_head_bytes;
+    uint64_t s_out_head = a.state_out + uint64_t(hv) * state_head_bytes;
+    uint64_t s_row_bytes = uint64_t(a.d_v) * 4ul;
+    uint64_t col_byte_off = uint64_t(j4) * 4ul;
+    bool s_in_a16 = is_ptr_aligned16(s_in_head) && ((a.d_v & 3u) == 0u);
+    bool s_out_a16 = is_ptr_aligned16(s_out_head) && ((a.d_v & 3u) == 0u);
+
+    uint i0 = ri;
+    uint i1 = ri + 32u;
+    uint i2 = ri + 64u;
+    uint i3 = ri + 96u;
+    vec4 sv0 = vec4(0.0f), sv1 = vec4(0.0f), sv2 = vec4(0.0f), sv3 = vec4(0.0f);
+    if (col_valid) {
+        if (s_in_a16) {
+            if (i0 < a.d_k) sv0 = load_f32x4_a16(s_in_head + uint64_t(i0) * s_row_bytes + col_byte_off) * decay;
+            if (i1 < a.d_k) sv1 = load_f32x4_a16(s_in_head + uint64_t(i1) * s_row_bytes + col_byte_off) * decay;
+            if (i2 < a.d_k) sv2 = load_f32x4_a16(s_in_head + uint64_t(i2) * s_row_bytes + col_byte_off) * decay;
+            if (i3 < a.d_k) sv3 = load_f32x4_a16(s_in_head + uint64_t(i3) * s_row_bytes + col_byte_off) * decay;
+        } else {
+            if (i0 < a.d_k) sv0 = load_f32x4_maybe_a16(s_in_head + uint64_t(i0) * s_row_bytes + col_byte_off) * decay;
+            if (i1 < a.d_k) sv1 = load_f32x4_maybe_a16(s_in_head + uint64_t(i1) * s_row_bytes + col_byte_off) * decay;
+            if (i2 < a.d_k) sv2 = load_f32x4_maybe_a16(s_in_head + uint64_t(i2) * s_row_bytes + col_byte_off) * decay;
+            if (i3 < a.d_k) sv3 = load_f32x4_maybe_a16(s_in_head + uint64_t(i3) * s_row_bytes + col_byte_off) * decay;
+        }
+    }
+
+    uint64_t v_row = a.v + uint64_t(hv) * uint64_t(a.d_v) * 4ul;
+    uint64_t y_row = a.y + uint64_t(hv) * uint64_t(a.d_v) * 4ul;
+    vec4 v4 = col_valid ? load_f32x4_maybe_a16(v_row + col_byte_off) : vec4(0.0f);
+
+    /* Load q, k and fuse both L2 norms into a single vec2 reduction (1 barrier total). */
+    uint64_t qr = a.q + uint64_t(hk) * uint64_t(a.d_k) * 4ul;
+    uint64_t kr = a.k + uint64_t(hk) * uint64_t(a.d_k) * 4ul;
+    float qv = (tid < a.d_k) ? PtrF32RO(qr).v[tid] : 0.0f;
+    float kv = (tid < a.d_k) ? PtrF32RO(kr).v[tid] : 0.0f;
+    s_q[tid] = qv;
+    s_k[tid] = kv;
+    float q_mult = a.q_scale;
+    float k_mult = 1.0f;
+    if (a.l2_norm_qk != 0u) {
+        vec2 wsum = subgroupAdd(vec2(qv * qv, kv * kv));
+        uint lc = gl_SubgroupSize;
+        uint wid = tid / lc;
+        uint nw = (kWg + lc - 1u) / lc;
+        if (gl_SubgroupInvocationID == 0u) {
+            s_qk_norm[wid] = wsum;
+        }
+        wg_barrier();
+        vec2 tot = vec2(0.0f);
+        for (uint w = 0u; w < nw; ++w) {
+            tot += s_qk_norm[w];
+        }
+        q_mult = a.q_scale * inversesqrt(tot.x + a.eps);
+        k_mult = inversesqrt(tot.y + a.eps);
+    } else {
+        wg_barrier();
+    }
+
+    vec4 kv_mem = vec4(0.0f);
+    if (col_valid) {
+        if (i0 < a.d_k) kv_mem = fma(vec4(s_k[i0] * k_mult), sv0, kv_mem);
+        if (i1 < a.d_k) kv_mem = fma(vec4(s_k[i1] * k_mult), sv1, kv_mem);
+        if (i2 < a.d_k) kv_mem = fma(vec4(s_k[i2] * k_mult), sv2, kv_mem);
+        if (i3 < a.d_k) kv_mem = fma(vec4(s_k[i3] * k_mult), sv3, kv_mem);
+    }
+
+    kv_mem = reduce_ri32_kv(kv_mem, ri, cj);
+    vec4 delta = (v4 - kv_mem) * b;
+
+    vec4 y_part = vec4(0.0f);
+    if (col_valid) {
+        if (s_out_a16) {
+            if (i0 < a.d_k) {
+                sv0 = fma(vec4(s_k[i0] * k_mult), delta, sv0);
+                store_f32x4_a16(s_out_head + uint64_t(i0) * s_row_bytes + col_byte_off, sv0);
+                y_part = fma(vec4(s_q[i0] * q_mult), sv0, y_part);
+            }
+            if (i1 < a.d_k) {
+                sv1 = fma(vec4(s_k[i1] * k_mult), delta, sv1);
+                store_f32x4_a16(s_out_head + uint64_t(i1) * s_row_bytes + col_byte_off, sv1);
+                y_part = fma(vec4(s_q[i1] * q_mult), sv1, y_part);
+            }
+            if (i2 < a.d_k) {
+                sv2 = fma(vec4(s_k[i2] * k_mult), delta, sv2);
+                store_f32x4_a16(s_out_head + uint64_t(i2) * s_row_bytes + col_byte_off, sv2);
+                y_part = fma(vec4(s_q[i2] * q_mult), sv2, y_part);
+            }
+            if (i3 < a.d_k) {
+                sv3 = fma(vec4(s_k[i3] * k_mult), delta, sv3);
+                store_f32x4_a16(s_out_head + uint64_t(i3) * s_row_bytes + col_byte_off, sv3);
+                y_part = fma(vec4(s_q[i3] * q_mult), sv3, y_part);
+            }
+        } else {
+            if (i0 < a.d_k) {
+                sv0 = fma(vec4(s_k[i0] * k_mult), delta, sv0);
+                store_f32x4_maybe_a16(s_out_head + uint64_t(i0) * s_row_bytes + col_byte_off, sv0);
+                y_part = fma(vec4(s_q[i0] * q_mult), sv0, y_part);
+            }
+            if (i1 < a.d_k) {
+                sv1 = fma(vec4(s_k[i1] * k_mult), delta, sv1);
+                store_f32x4_maybe_a16(s_out_head + uint64_t(i1) * s_row_bytes + col_byte_off, sv1);
+                y_part = fma(vec4(s_q[i1] * q_mult), sv1, y_part);
+            }
+            if (i2 < a.d_k) {
+                sv2 = fma(vec4(s_k[i2] * k_mult), delta, sv2);
+                store_f32x4_maybe_a16(s_out_head + uint64_t(i2) * s_row_bytes + col_byte_off, sv2);
+                y_part = fma(vec4(s_q[i2] * q_mult), sv2, y_part);
+            }
+            if (i3 < a.d_k) {
+                sv3 = fma(vec4(s_k[i3] * k_mult), delta, sv3);
+                store_f32x4_maybe_a16(s_out_head + uint64_t(i3) * s_row_bytes + col_byte_off, sv3);
+                y_part = fma(vec4(s_q[i3] * q_mult), sv3, y_part);
+            }
+        }
+    }
+
+    vec4 y4 = reduce_ri32_y(y_part, ri, cj);
+    if (ri == 0u && col_valid) {
+        store_f32x4_maybe_a16(y_row + col_byte_off, y4);
+    }
+}
+
+#elif defined(VK_ENTRY_vk_delta_rule_prefill_f32)
+
+const uint kChunk = 16u;
+const uint kVTile = 16u;
+
+/* Total SMEM = 8704 + 8192 + 4096 + 1024 + 1024 + 256 + 4 + 256 (g_reduce_buf) = 23556 B (~23.0 KiB).
+ * Fits 4 WGs/SM on 100 KiB SMEM GPUs -> all 256 WGs for H=32, V=128 run in 1 wave! */
+shared float s_S[128][17];
+shared float s_K[16][128];
+shared float s_Q8[8][128];
+shared float s_A[16][16];
+shared float s_U[16][16];
+shared float s_G[16];
+shared float s_beta[16];
+shared float s_expG[16];
+shared float s_invExpG[16];
+shared uint s_chunk_safe;
+
+void fallback_chunk_step_by_step(uint c0, uint L, uint hv, uint hk, uint j0, uint tid) {
+    for (uint lt = 0u; lt < L; ++lt) {
+        uint t = c0 + lt;
+        uint64_t qr = a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul;
+        uint64_t kr = a.k + (uint64_t(t) * uint64_t(a.k_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul;
+        float qv = (tid < a.d_k) ? PtrF32RO(qr).v[tid] : 0.0f;
+        float kv = (tid < a.d_k) ? PtrF32RO(kr).v[tid] : 0.0f;
+        float q_mult = a.q_scale;
+        float k_mult = 1.0f;
+        if (a.l2_norm_qk != 0u) {
+            float qq = wg_reduce_sum(qv * qv, tid, kWg);
+            float kk = wg_reduce_sum(kv * kv, tid, kWg);
+            q_mult = a.q_scale * inversesqrt(qq + a.eps);
+            k_mult = inversesqrt(kk + a.eps);
+        }
+        s_Q8[0][tid] = qv * q_mult;
+        s_K[0][tid] = kv * k_mult;
+        wg_barrier();
+
+        if (tid < kVTile) {
+            uint j = j0 + tid;
+            if (j < a.d_v) {
+                float decay = exp(PtrF32RO(a.g + uint64_t(t) * uint64_t(a.g_stride) * 4ul).v[hv]);
+                float b = PtrF32RO(a.beta + uint64_t(t) * uint64_t(a.beta_stride) * 4ul).v[hv];
+                uint64_t v_row = a.v + (uint64_t(t) * uint64_t(a.v_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+                uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.y_stride) + uint64_t(hv) * uint64_t(a.d_v)) * 4ul;
+                float vj = PtrF32RO(v_row).v[j];
+                float kv_mem = 0.0f;
+                for (uint d = 0u; d < a.d_k; ++d) {
+                    float sv = s_S[d][tid] * decay;
+                    s_S[d][tid] = sv;
+                    kv_mem = fma(sv, s_K[0][d], kv_mem);
+                }
+                float delta_j = (vj - kv_mem) * b;
+                float y_val = 0.0f;
+                for (uint d = 0u; d < a.d_k; ++d) {
+                    float sv = fma(s_K[0][d], delta_j, s_S[d][tid]);
+                    s_S[d][tid] = sv;
+                    y_val = fma(sv, s_Q8[0][d], y_val);
+                }
+                PtrF32(y_row).v[j] = y_val;
+            }
+        }
+        wg_barrier();
+    }
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint j_tile = gl_WorkGroupID.y;
+    if (hv >= a.n_v_heads) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint j0 = j_tile * kVTile;
+    if (j0 >= a.d_v) return;
+    uint hk = hv / (a.n_v_heads / a.n_k_heads);
+
+    uint64_t state_head_bytes = uint64_t(a.d_k) * uint64_t(a.d_v) * 4ul;
+    uint64_t s_in_head = a.state_in + uint64_t(hv) * state_head_bytes;
+    uint64_t s_out_head = a.state_out + uint64_t(hv) * state_head_bytes;
+    uint64_t s_row_bytes = uint64_t(a.d_v) * 4ul;
+    bool s_in_vec = is_ptr_aligned16(s_in_head) && ((a.d_v & 3u) == 0u) && (j0 + kVTile <= a.d_v);
+    bool s_out_vec = is_ptr_aligned16(s_out_head) && ((a.d_v & 3u) == 0u) && (j0 + kVTile <= a.d_v);
+
+    /* Load initial state tile S[0..d_k-1, j0..j0+15] into s_S (zero-padded for d >= d_k). */
+    if (s_in_vec) {
+        uint ri = tid >> 2u;
+        uint cj = tid & 3u;
+        uint c_base = cj << 2u;
+        uint64_t col_off = uint64_t(j0 + c_base) * 4ul;
+        for (uint m = 0u; m < 4u; ++m) {
+            uint d = ri + (m << 5u);
+            vec4 sv = (d < a.d_k) ? load_f32x4_a16(s_in_head + uint64_t(d) * s_row_bytes + col_off)
+                                  : vec4(0.0f);
+            s_S[d][c_base + 0u] = sv.x;
+            s_S[d][c_base + 1u] = sv.y;
+            s_S[d][c_base + 2u] = sv.z;
+            s_S[d][c_base + 3u] = sv.w;
+        }
+    } else {
+        uint c_init = tid & 15u;
+        uint d_grp = tid >> 4u;
+        for (uint d = d_grp; d < 128u; d += 8u) {
+            s_S[d][c_init] = (d < a.d_k && j0 + c_init < a.d_v)
+                                 ? PtrF32RO(s_in_head + uint64_t(d) * s_row_bytes).v[j0 + c_init]
+                                 : 0.0f;
+        }
+    }
+    wg_barrier();
+
+    uint d_k_pad4 = (a.d_k + 3u) & ~3u;
+    uint c = tid & 15u;
+    uint row_g = tid >> 4u;
+    uint r0 = row_g;
+    uint r1 = row_g + 8u;
+    bool c_valid = (j0 + c < a.d_v);
+    uint64_t v_head_off = uint64_t(hv) * uint64_t(a.d_v) * 4ul;
+    uint64_t y_head_off = uint64_t(hv) * uint64_t(a.d_v) * 4ul;
+
+    /* Precompute strictly lower-triangular (i, j) mapping for 16x16 (120 pairs <= 128 threads). */
+    uint tri_i = 0u;
+    uint tri_j = 0u;
+    if (tid < 120u) {
+        uint rem = tid;
+        for (uint ii = 1u; ii < 16u; ++ii) {
+            if (rem < ii) {
+                tri_i = ii;
+                tri_j = rem;
+                break;
+            }
+            rem -= ii;
+        }
+    }
+
+    for (uint c0 = 0u; c0 < a.active_t; c0 += kChunk) {
+        uint L = min(kChunk, a.active_t - c0);
+
+        /* Step 0: Load g, beta, compute cumulative G, safety check, exp(G) and exp(-G). */
+        if (tid < L) {
+            uint t = c0 + tid;
+            s_G[tid] = PtrF32RO(a.g + uint64_t(t) * uint64_t(a.g_stride) * 4ul).v[hv];
+            s_beta[tid] = PtrF32RO(a.beta + uint64_t(t) * uint64_t(a.beta_stride) * 4ul).v[hv];
+        }
+        wg_barrier();
+
+        if (tid == 0u) {
+            float acc_g = 0.0f;
+            float min_g = 0.0f;
+            float max_g = 0.0f;
+            float run_min = 0.0f;
+            float max_rise = 0.0f;
+            bool safe = true;
+            for (uint i = 0u; i < L; ++i) {
+                float gi = s_G[i];
+                if (isnan(gi) || isinf(gi)) safe = false;
+                acc_g += gi;
+                s_G[i] = acc_g;
+                if (i == 0u) {
+                    min_g = acc_g;
+                    max_g = acc_g;
+                    run_min = min(0.0f, acc_g);
+                    max_rise = max(0.0f, acc_g);
+                } else {
+                    min_g = min(min_g, acc_g);
+                    max_g = max(max_g, acc_g);
+                    max_rise = max(max_rise, acc_g - run_min);
+                    run_min = min(run_min, acc_g);
+                }
+            }
+            s_chunk_safe =
+                (safe && min_g >= -60.0f && max_g <= 8.0f && max_rise <= 8.0f &&
+                 (max_g - min_g) <= 60.0f)
+                    ? 1u
+                    : 0u;
+        }
+        wg_barrier();
+
+        if (s_chunk_safe == 0u) {
+            fallback_chunk_step_by_step(c0, L, hv, hk, j0, tid);
+            continue;
+        }
+        if (tid < L) {
+            float gi = s_G[tid];
+            s_expG[tid] = exp(gi);
+            s_invExpG[tid] = exp(-gi);
+        }
+
+        /* Step 1: Load & L2-normalize K[0..L-1, 0..d_k-1] into s_K (coalesced, zero-padded). */
+        if (gl_SubgroupSize == 32u) {
+            uint warp_id = tid >> 5u;
+            uint lane = tid & 31u;
+            for (uint i = warp_id; i < L; i += 4u) {
+                uint t = c0 + i;
+                PtrF32RO kp = PtrF32RO(
+                    a.k + (uint64_t(t) * uint64_t(a.k_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul);
+                float k0 = (lane < a.d_k) ? kp.v[lane] : 0.0f;
+                float k1 = (lane + 32u < a.d_k) ? kp.v[lane + 32u] : 0.0f;
+                float k2 = (lane + 64u < a.d_k) ? kp.v[lane + 64u] : 0.0f;
+                float k3 = (lane + 96u < a.d_k) ? kp.v[lane + 96u] : 0.0f;
+                if (a.l2_norm_qk != 0u) {
+                    float kk = subgroupAdd(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                    float km = inversesqrt(kk + a.eps);
+                    k0 *= km; k1 *= km; k2 *= km; k3 *= km;
+                }
+                s_K[i][lane] = k0;
+                s_K[i][lane + 32u] = k1;
+                s_K[i][lane + 64u] = k2;
+                s_K[i][lane + 96u] = k3;
+            }
+        } else {
+            for (uint i = 0u; i < L; ++i) {
+                uint t = c0 + i;
+                PtrF32RO kp = PtrF32RO(
+                    a.k + (uint64_t(t) * uint64_t(a.k_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul);
+                float kv = (tid < a.d_k) ? kp.v[tid] : 0.0f;
+                if (a.l2_norm_qk != 0u) {
+                    float kk = wg_reduce_sum(kv * kv, tid, kWg);
+                    kv *= inversesqrt(kk + a.eps);
+                }
+                s_K[i][tid] = kv;
+            }
+        }
+        wg_barrier();
+
+        /* Step 2: 120 lower-tri pairs in 1 parallel shot (0 exp() calls!), then 16x16 inverse. */
+        if (tid < 120u && tri_i < L) {
+            float acc = 0.0f;
+            for (uint d = 0u; d < d_k_pad4; d += 4u) {
+                acc = fma(s_K[tri_i][d + 0u], s_K[tri_j][d + 0u], acc);
+                acc = fma(s_K[tri_i][d + 1u], s_K[tri_j][d + 1u], acc);
+                acc = fma(s_K[tri_i][d + 2u], s_K[tri_j][d + 2u], acc);
+                acc = fma(s_K[tri_i][d + 3u], s_K[tri_j][d + 3u], acc);
+            }
+            s_A[tri_i][tri_j] = s_beta[tri_i] * (s_expG[tri_i] * s_invExpG[tri_j]) * acc;
+        }
+        if (tid < L) {
+            s_A[tid][tid] = 1.0f;
+        }
+        wg_barrier();
+
+        if (gl_SubgroupSize >= 16u) {
+            if (tid < gl_SubgroupSize) {
+                for (uint i = 1u; i < L; ++i) {
+                    float t_ij = 0.0f;
+                    if (tid < i) {
+                        for (uint m = tid; m < i; ++m) {
+                            t_ij = fma(-s_A[i][m], s_A[m][tid], t_ij);
+                        }
+                    }
+                    subgroup_smem_barrier();
+                    if (tid < i) {
+                        s_A[i][tid] = t_ij;
+                    }
+                    subgroup_smem_barrier();
+                }
+            }
+            wg_barrier();
+        } else {
+            for (uint i = 1u; i < L; ++i) {
+                float t_ij = 0.0f;
+                if (tid < i) {
+                    for (uint m = tid; m < i; ++m) {
+                        t_ij = fma(-s_A[i][m], s_A[m][tid], t_ij);
+                    }
+                }
+                wg_barrier();
+                if (tid < i) {
+                    s_A[i][tid] = t_ij;
+                }
+                wg_barrier();
+            }
+        }
+
+        /* Step 3: B_rhs = beta * (V - exp(G) * (K @ S)), then U = T @ B_rhs in s_U. */
+        bool h0 = (r0 < L);
+        bool h1 = (r1 < L);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (uint d = 0u; d < a.d_k; ++d) {
+            float sv = s_S[d][c];
+            if (h0) acc0 = fma(s_K[r0][d], sv, acc0);
+            if (h1) acc1 = fma(s_K[r1][d], sv, acc1);
+        }
+        if (h0) {
+            float v0 = c_valid ? PtrF32RO(a.v + uint64_t(c0 + r0) * uint64_t(a.v_stride) * 4ul + v_head_off).v[j0 + c] : 0.0f;
+            s_U[r0][c] = s_beta[r0] * (v0 - s_expG[r0] * acc0);
+        }
+        if (h1) {
+            float v1 = c_valid ? PtrF32RO(a.v + uint64_t(c0 + r1) * uint64_t(a.v_stride) * 4ul + v_head_off).v[j0 + c] : 0.0f;
+            s_U[r1][c] = s_beta[r1] * (v1 - s_expG[r1] * acc1);
+        }
+        wg_barrier();
+
+        float u0 = h0 ? s_U[r0][c] : 0.0f;
+        float u1 = h1 ? s_U[r1][c] : 0.0f;
+        if (h0) {
+            for (uint j = 0u; j < r0; ++j) u0 = fma(s_A[r0][j], s_U[j][c], u0);
+        }
+        if (h1) {
+            for (uint j = 0u; j < r1; ++j) u1 = fma(s_A[r1][j], s_U[j][c], u1);
+        }
+        wg_barrier();
+        if (h0) s_U[r0][c] = u0;
+        if (h1) s_U[r1][c] = u1;
+        wg_barrier();
+
+        /* Step 4: Y = exp(G) * (Q @ S) + M_qk @ U in 8-token sub-tiles via s_Q8[8][128].
+         * Only 2 sub-passes per chunk, 2x register-blocked Q@S, zero exp() calls, 0 bank conflicts! */
+        for (uint q0 = 0u; q0 < L; q0 += 8u) {
+            uint ql = min(8u, L - q0);
+
+            /* 4a: Load & L2-normalize up to 8 rows of Q into s_Q8[0..ql-1][0..127]. */
+            if (gl_SubgroupSize == 32u) {
+                uint warp_id = tid >> 5u;
+                uint lane = tid & 31u;
+                for (uint qi = warp_id; qi < ql; qi += 4u) {
+                    uint t = c0 + q0 + qi;
+                    PtrF32RO qp = PtrF32RO(
+                        a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul);
+                    float x0 = (lane < a.d_k) ? qp.v[lane] : 0.0f;
+                    float x1 = (lane + 32u < a.d_k) ? qp.v[lane + 32u] : 0.0f;
+                    float x2 = (lane + 64u < a.d_k) ? qp.v[lane + 64u] : 0.0f;
+                    float x3 = (lane + 96u < a.d_k) ? qp.v[lane + 96u] : 0.0f;
+                    float qm = a.q_scale;
+                    if (a.l2_norm_qk != 0u) {
+                        float qq = subgroupAdd(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+                        qm = a.q_scale * inversesqrt(qq + a.eps);
+                    }
+                    s_Q8[qi][lane] = x0 * qm;
+                    s_Q8[qi][lane + 32u] = x1 * qm;
+                    s_Q8[qi][lane + 64u] = x2 * qm;
+                    s_Q8[qi][lane + 96u] = x3 * qm;
+                }
+            } else {
+                for (uint qi = 0u; qi < ql; ++qi) {
+                    uint t = c0 + q0 + qi;
+                    PtrF32RO qp = PtrF32RO(
+                        a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(hk) * uint64_t(a.d_k)) * 4ul);
+                    float qv = (tid < a.d_k) ? qp.v[tid] : 0.0f;
+                    float qm = a.q_scale;
+                    if (a.l2_norm_qk != 0u) {
+                        float qq = wg_reduce_sum(qv * qv, tid, kWg);
+                        qm = a.q_scale * inversesqrt(qq + a.eps);
+                    }
+                    s_Q8[qi][tid] = qv * qm;
+                }
+            }
+            wg_barrier();
+
+            /* 4b: Compute M_qk[q0+qi][j] for qi=0..ql-1, j <= q0+qi into s_A[q0+qi][j].
+             * 8 * 16 = 128 threads -> 1 thread per (qi, j) pair! */
+            {
+                uint qi = tid >> 4u;
+                uint j = tid & 15u;
+                uint i = q0 + qi;
+                if (qi < ql && j <= i) {
+                    float qk = 0.0f;
+                    for (uint d = 0u; d < d_k_pad4; d += 4u) {
+                        qk = fma(s_Q8[qi][d + 0u], s_K[j][d + 0u], qk);
+                        qk = fma(s_Q8[qi][d + 1u], s_K[j][d + 1u], qk);
+                        qk = fma(s_Q8[qi][d + 2u], s_K[j][d + 2u], qk);
+                        qk = fma(s_Q8[qi][d + 3u], s_K[j][d + 3u], qk);
+                    }
+                    s_A[i][j] = (s_expG[i] * s_invExpG[j]) * qk;
+                }
+            }
+            wg_barrier();
+
+            /* 4c: Compute Y[q0+qi][col] = exp(G[i])*(Q[i]@S[:,col]) + M_qk[i]@U[:,col].
+             * 128 threads = 8 rows x 16 cols (or 4 warps x 2 rows register-blocked on s_S!). */
+            if (gl_SubgroupSize == 32u) {
+                uint warp_id = tid >> 5u;
+                uint lane = tid & 31u;
+                uint col = lane & 15u;
+                uint half_id = lane >> 4u;
+                uint qi0 = warp_id;
+                uint qi1 = warp_id + 4u;
+                uint i0 = q0 + qi0;
+                uint i1 = q0 + qi1;
+                bool ok0 = (qi0 < ql);
+                bool ok1 = (qi1 < ql);
+                float qs0 = 0.0f, qs1 = 0.0f;
+                for (uint d = half_id; d < a.d_k; d += 2u) {
+                    float sv = s_S[d][col];
+                    if (ok0) qs0 = fma(s_Q8[qi0][d], sv, qs0);
+                    if (ok1) qs1 = fma(s_Q8[qi1][d], sv, qs1);
+                }
+                qs0 += subgroupShuffleXor(qs0, 16u);
+                qs1 += subgroupShuffleXor(qs1, 16u);
+
+                float mu0 = 0.0f, mu1 = 0.0f;
+                if (ok0) {
+                    for (uint jj = half_id; jj <= i0; jj += 2u) {
+                        mu0 = fma(s_A[i0][jj], s_U[jj][col], mu0);
+                    }
+                }
+                if (ok1) {
+                    for (uint jj = half_id; jj <= i1; jj += 2u) {
+                        mu1 = fma(s_A[i1][jj], s_U[jj][col], mu1);
+                    }
+                }
+                mu0 += subgroupShuffleXor(mu0, 16u);
+                mu1 += subgroupShuffleXor(mu1, 16u);
+
+                if (half_id == 0u && j0 + col < a.d_v) {
+                    if (ok0) {
+                        PtrF32(a.y + uint64_t(c0 + i0) * uint64_t(a.y_stride) * 4ul + y_head_off)
+                            .v[j0 + col] = fma(s_expG[i0], qs0, mu0);
+                    }
+                    if (ok1) {
+                        PtrF32(a.y + uint64_t(c0 + i1) * uint64_t(a.y_stride) * 4ul + y_head_off)
+                            .v[j0 + col] = fma(s_expG[i1], qs1, mu1);
+                    }
+                }
+            } else {
+                uint qi = tid >> 4u;
+                uint col = tid & 15u;
+                uint i = q0 + qi;
+                if (qi < ql && j0 + col < a.d_v) {
+                    float qs = 0.0f;
+                    for (uint d = 0u; d < a.d_k; ++d) {
+                        qs = fma(s_Q8[qi][d], s_S[d][col], qs);
+                    }
+                    float mu = 0.0f;
+                    for (uint jj = 0u; jj <= i; ++jj) {
+                        mu = fma(s_A[i][jj], s_U[jj][col], mu);
+                    }
+                    PtrF32(a.y + uint64_t(c0 + i) * uint64_t(a.y_stride) * 4ul + y_head_off)
+                        .v[j0 + col] = fma(s_expG[i], qs, mu);
+                }
+            }
+            wg_barrier();
+        }
+
+        /* Step 5: State update S = exp(G[L-1]) * S + K^T @ U_scaled (0 exp() calls!). */
+        float decay_chunk = s_expG[L - 1u];
+        if (h0) s_U[r0][c] *= decay_chunk * s_invExpG[r0];
+        if (h1) s_U[r1][c] *= decay_chunk * s_invExpG[r1];
+        wg_barrier();
+
+        for (uint blk = 0u; blk < 128u; blk += 32u) {
+            uint d0 = blk + row_g;
+            uint d1 = d0 + 8u;
+            uint d2 = d0 + 16u;
+            uint d3 = d0 + 24u;
+            if (d0 >= a.d_k) break;
+            bool ok1 = (d1 < a.d_k);
+            bool ok2 = (d2 < a.d_k);
+            bool ok3 = (d3 < a.d_k);
+            float a0 = s_S[d0][c] * decay_chunk;
+            float a1 = ok1 ? (s_S[d1][c] * decay_chunk) : 0.0f;
+            float a2 = ok2 ? (s_S[d2][c] * decay_chunk) : 0.0f;
+            float a3 = ok3 ? (s_S[d3][c] * decay_chunk) : 0.0f;
+            for (uint j = 0u; j < L; ++j) {
+                float uv = s_U[j][c];
+                a0 = fma(s_K[j][d0], uv, a0);
+                if (ok1) a1 = fma(s_K[j][d1], uv, a1);
+                if (ok2) a2 = fma(s_K[j][d2], uv, a2);
+                if (ok3) a3 = fma(s_K[j][d3], uv, a3);
+            }
+            s_S[d0][c] = a0;
+            if (ok1) s_S[d1][c] = a1;
+            if (ok2) s_S[d2][c] = a2;
+            if (ok3) s_S[d3][c] = a3;
+        }
+        wg_barrier();
+    }
+
+    /* Store final state tile s_S[0..d_k-1, j0..j0+15] to state_out. */
+    if (s_out_vec) {
+        uint ri = tid >> 2u;
+        uint cj = tid & 3u;
+        uint c_base = cj << 2u;
+        uint64_t col_off = uint64_t(j0 + c_base) * 4ul;
+        for (uint m = 0u; m < 4u; ++m) {
+            uint d = ri + (m << 5u);
+            if (d < a.d_k) {
+                vec4 sv = vec4(s_S[d][c_base + 0u], s_S[d][c_base + 1u],
+                               s_S[d][c_base + 2u], s_S[d][c_base + 3u]);
+                store_f32x4_a16(s_out_head + uint64_t(d) * s_row_bytes + col_off, sv);
+            }
+        }
+    } else {
+        for (uint d = row_g; d < a.d_k; d += 8u) {
+            if (c_valid) {
+                PtrF32(s_out_head + uint64_t(d) * s_row_bytes).v[j0 + c] = s_S[d][c];
+            }
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_delta_rule_f32)
+
 const uint kMaxDk = 512u;
 
 shared float s_q[kMaxDk];
@@ -149,3 +836,7 @@ void main() {
         wg_barrier();
     }
 }
+
+#else
+#error "Unknown delta_rule.comp entry macro"
+#endif

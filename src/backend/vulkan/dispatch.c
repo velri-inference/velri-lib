@@ -731,6 +731,13 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
         sk = w8a8_sk;
         reduce_id = PIPE_SPLITK_REDUCE_W8A8;
     } else if ((allow_splitk || reject_wanted_splitk) &&
+               active_pipe_id == PIPE_GEMV_F32X_BF16W &&
+               (flags & VELRI_VK_LIN_FLAG_ACT_GELU) == 0U) {
+        sk = velri_vk_choose_gemv_split_k(dev, rows, m, k);
+        if (sk > 1U) {
+            reduce_id = PIPE_SPLITK_REDUCE;
+        }
+    } else if ((allow_splitk || reject_wanted_splitk) &&
                (active_pipe_id == PIPE_GEMM_F32 || tile_128 || short_tile || cm_f16_128 ||
                 cm_f16_64) &&
                plan->split_k > 1U && plan->reduce_pipe_id >= 0) {
@@ -989,6 +996,7 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
 
 static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPipeline pipe0,
                                              const uint64_t *ib, const uint64_t *ob,
+                                             uint64_t step_params_bda,
                                              vk_encoded_dispatch *out) {
     const velri_resolved_op *op = item->op;
     velri_status st = VELRI_OK;
@@ -1028,12 +1036,20 @@ static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPi
     case VELRI_BMM_SEQ_NT:
     case VELRI_BMM_SEQ_NN: {
         const bool is_nn = (op->raw.attr.batched_matmul.layout == VELRI_BMM_SEQ_NN);
+        const bool dyn_nt_captured =
+            (!is_nn && op->raw.attr.batched_matmul.dynamic_kv && step_params_bda != 0ULL);
         uint32_t active_t = 0U, dyn_dim = is_nn ? in_dim : out_dim;
-        if (op->raw.attr.batched_matmul.dynamic_kv) {
+        uint32_t kv_div = (op->raw.attr.batched_matmul.kv_div > 1U)
+                              ? op->raw.attr.batched_matmul.kv_div
+                              : 1U;
+        if (dyn_nt_captured) {
+            st = velri_op_active_rows(op, item->params, &active_t);
+            dyn_dim = (uint32_t)op->inputs[1].dims[0];
+        } else if (op->raw.attr.batched_matmul.dynamic_kv) {
             st = velri_op_resolve_kv_window(op, item->params, velri_op_kv_logical_max_ctx(op),
                                             &active_t, nullptr, &dyn_dim);
-            if (st == VELRI_OK && !is_nn && op->raw.attr.batched_matmul.kv_div > 1U) {
-                dyn_dim = dyn_dim / op->raw.attr.batched_matmul.kv_div;
+            if (st == VELRI_OK && !is_nn && kv_div > 1U) {
+                dyn_dim = dyn_dim / kv_div;
                 if (dyn_dim > (uint32_t)op->inputs[1].dims[0]) {
                     dyn_dim = (uint32_t)op->inputs[1].dims[0];
                 }
@@ -1045,12 +1061,13 @@ static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPi
             st = velri_op_active_rows(op, item->params, &active_t);
         }
         if (st != VELRI_OK) return st;
-        if (!is_nn && dyn_dim == 0U) {
+        if (!is_nn && !dyn_nt_captured && dyn_dim == 0U) {
             out->num_stages = 0U;
             return VELRI_OK;
         }
         vk_bmm_seq_args args = {
             .a = ib[0], .b = ib[1], .y = ob[0],
+            .step_params = dyn_nt_captured ? step_params_bda : 0ULL,
             .rows = active_t, .n_heads = nh, .n_groups = ng,
             .inner_dim = is_nn ? dyn_dim : in_dim,
             .out_dim = is_nn ? out_dim : dyn_dim,
@@ -1060,7 +1077,9 @@ static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPi
             .b_r_stride = (uint32_t)op->inputs[1].strides[0],
             .y_t_stride = (uint32_t)op->outputs[0].strides[0],
             .y_h_stride = is_nn ? out_dim : (uint32_t)op->outputs[0].strides[1],
-            .scale = sc, .pad = 0U,
+            .scale = sc,
+            .kv_pos = 0U,
+            .kv_div = dyn_nt_captured ? kv_div : 1U,
         };
         uint32_t gx =
             is_nn ? velri_div_ceil_u32(out_dim, 256U) : velri_div_ceil_u32(dyn_dim, 4U);
@@ -1074,8 +1093,10 @@ static velri_status encode_batched_matmul_op(const velri_submit_item *item, VkPi
     return VELRI_OK;
 }
 
-static velri_status encode_elementwise_misc_op(const velri_backend_device *dev,
-                                               const velri_submit_item *item, VkPipeline pipe0,
+static velri_status encode_elementwise_misc_op(velri_backend_device *dev,
+                                               const velri_submit_item *item,
+                                               const struct velri_prepared_op *plan,
+                                               VkPipeline pipe0,
                                                const uint64_t *ib, const uint64_t *ob,
                                                uint64_t step_params_bda,
                                                const vk_paged_batch_bdas *paged,
@@ -1363,7 +1384,23 @@ static velri_status encode_elementwise_misc_op(const velri_backend_device *dev,
         };
         uint32_t gx = op->raw.attr.delta_rule.n_v_heads;
         uint32_t gy = velri_div_ceil_u32(dv, 128U);
-        set_dispatch_stage(&out->stages[0], pipe0, &args, sizeof(args), gx, gy, 1U);
+        VkPipeline dr_pipe = pipe0;
+        if (active_t == 1U && dk <= 128U && (dv & 3U) == 0U && plan &&
+            plan->alt_pipe_id == PIPE_DELTA_RULE_DECODE_F32) {
+            VkPipeline dp = velri_vk_get_pipe(dev, PIPE_DELTA_RULE_DECODE_F32);
+            if (dp != VK_NULL_HANDLE) {
+                dr_pipe = dp;
+                gy = velri_div_ceil_u32(dv, 16U);
+            }
+        } else if (active_t >= 16U && dk <= 128U && plan &&
+                   plan->stage2_prefill_pipe_id == PIPE_DELTA_RULE_PREFILL_F32) {
+            VkPipeline pp = velri_vk_get_pipe(dev, PIPE_DELTA_RULE_PREFILL_F32);
+            if (pp != VK_NULL_HANDLE) {
+                dr_pipe = pp;
+                gy = velri_div_ceil_u32(dv, 16U);
+            }
+        }
+        set_dispatch_stage(&out->stages[0], dr_pipe, &args, sizeof(args), gx, gy, 1U);
         break;
     }
     case VELRI_OP_TOPK: {
@@ -2315,12 +2352,12 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
                     op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D) {
                     st = VELRI_ERR_UNSUPPORTED;
                 } else {
-                    st = encode_batched_matmul_op(item, pipe0, ib, ob, out);
+                    st = encode_batched_matmul_op(item, pipe0, ib, ob, step_params_bda, out);
                 }
                 break;
             default:
-                st = encode_elementwise_misc_op(dev, item, pipe0, ib, ob, step_params_bda, paged,
-                                                out);
+                st = encode_elementwise_misc_op(dev, item, &plan, pipe0, ib, ob, step_params_bda,
+                                                paged, out);
                 break;
             }
         }

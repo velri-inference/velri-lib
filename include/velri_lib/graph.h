@@ -93,10 +93,11 @@ void velri_plan_destroy(velri_plan *plan);
 velri_status velri_plan_bind_weight_host(velri_plan *plan, velri_storage_id storage_id,
                                          const void *host_ptr, size_t byte_size);
 
-/* Stream immutable weight bytes into a non-host device storage in contiguous chunks without
- * requiring a full-tensor host buffer (e.g. O_DIRECT disk streaming or on-the-fly conversion).
- * Returns `VELRI_ERR_UNSUPPORTED` when the target storage resides in host memory, requires host
- * weight packing, or requires a full-buffer custom-op bind validation snapshot. */
+/* Stream immutable weight bytes into a non-host device storage in disjoint chunks summing to
+ * `byte_size` without requiring a full-tensor host buffer (e.g. O_DIRECT disk-order streaming or
+ * on-the-fly conversion). Returns `VELRI_ERR_UNSUPPORTED` when the target storage resides in host
+ * memory, requires host weight packing, or requires a full-buffer custom-op bind validation
+ * snapshot. */
 typedef velri_status (*velri_weight_write_fn)(void *write_ctx, size_t dst_offset, const void *data,
                                               size_t bytes);
 typedef velri_status (*velri_weight_stream_fn)(void *user_ctx, size_t total_bytes,

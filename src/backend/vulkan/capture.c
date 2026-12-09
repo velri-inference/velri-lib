@@ -345,9 +345,21 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
             if (items[i].op->kind == VELRI_OP_LAYERNORM && dev->subgroup_size == 32U) {
                 push_unique_pipe(ids, seen, &n, PIPE_LN_GEMV_F32);
             }
-            if (items[i].op->kind == VELRI_OP_LINEAR &&
-                velri_linear_classify(&items[i].op->raw.attr.linear.desc) == VELRI_LIN_W8A8_F32) {
-                has_w8 = true;
+            if (items[i].op->kind == VELRI_OP_LINEAR) {
+                velri_linear_mode lm = velri_linear_classify(&items[i].op->raw.attr.linear.desc);
+                if (lm == VELRI_LIN_W8A8_F32) {
+                    has_w8 = true;
+                } else if (lm == VELRI_LIN_F32X_BF16W &&
+                           velri_vk_choose_gemv_split_k(
+                               dev, 1U, (uint32_t)items[i].op->inputs[1].dims[0],
+                               (uint32_t)items[i].op->inputs[0].dims[1]) > 1U) {
+                    push_unique_pipe(ids, seen, &n, PIPE_SPLITK_REDUCE);
+                }
+            }
+            if (items[i].op->kind == VELRI_OP_DELTA_RULE &&
+                items[i].op->raw.attr.delta_rule.head_dim_k <= 128U &&
+                (items[i].op->raw.attr.delta_rule.head_dim_v & 3U) == 0U) {
+                push_unique_pipe(ids, seen, &n, PIPE_DELTA_RULE_DECODE_F32);
             }
             if (!items[i].prepared) {
                 struct velri_prepared_op plan;
@@ -520,6 +532,7 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     vk_capture_sdpa_layer *sdpa_layers = nullptr;
     uint32_t num_sdpa = 0U;
     size_t max_skv_bytes = 0U;
+    size_t max_capture_scratch = 0U;
     vk_premeta_plan pm_plan;
     memset(&pm_plan, 0, sizeof(pm_plan));
     vk_encoded_dispatch *enc_arr = nullptr;
@@ -555,10 +568,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             const velri_resolved_op *op = items[i].op;
             if (op->kind == VELRI_OP_MASK ||
                 (op->kind == VELRI_OP_SOFTMAX && op->raw.attr.softmax.dynamic_kv) ||
-                (op->kind == VELRI_OP_TOPK && op->raw.attr.topk.dynamic_kv) ||
-                (op->kind == VELRI_OP_SLICE_WRITE && op->raw.attr.slice_write.stride_div > 1U) ||
                 (op->kind == VELRI_OP_BATCHED_MATMUL &&
-                 op->raw.attr.batched_matmul.layout != VELRI_BMM_PACKED_2D &&
+                 op->raw.attr.batched_matmul.layout == VELRI_BMM_SEQ_NN &&
                  op->raw.attr.batched_matmul.dynamic_kv)) {
                 st = VELRI_ERR_UNSUPPORTED;
                 goto fail;
@@ -586,7 +597,10 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 const uint32_t lim = (rem > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)rem;
                 cg->has_pos_bound = true;
                 if (lim < cg->max_pos_offset) cg->max_pos_offset = lim;
-            } else if (op->kind == VELRI_OP_SLICE_WRITE) {
+            } else if (op->kind == VELRI_OP_SLICE_WRITE ||
+                       (op->kind == VELRI_OP_BATCHED_MATMUL &&
+                        op->raw.attr.batched_matmul.layout == VELRI_BMM_SEQ_NT &&
+                        op->raw.attr.batched_matmul.dynamic_kv)) {
                 uint32_t nt = 1U;
                 (void)velri_op_active_rows(op, items[i].params, &nt);
                 size_t logical_max = velri_op_kv_logical_max_ctx(op);
@@ -595,6 +609,21 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 uint32_t kv_lim = (max_ctx >= nt) ? (max_ctx - nt) : 0U;
                 cg->has_kv_bound = true;
                 if (kv_lim < cg->max_kv_pos) cg->max_kv_pos = kv_lim;
+            } else if (op->kind == VELRI_OP_CUSTOM && items[i].prepared &&
+                       items[i].prepared->splitk_bytes > max_capture_scratch) {
+                max_capture_scratch = items[i].prepared->splitk_bytes;
+            } else if (op->kind == VELRI_OP_LINEAR &&
+                       velri_linear_classify(&op->raw.attr.linear.desc) == VELRI_LIN_F32X_BF16W) {
+                uint32_t gsk = velri_vk_choose_gemv_split_k(
+                    dev, 1U, (uint32_t)op->inputs[1].dims[0], (uint32_t)op->inputs[0].dims[1]);
+                size_t gsk_bytes = 0U;
+                if (gsk > 1U &&
+                    velri_vk_splitk_layout(gsk, 1U, (uint32_t)op->inputs[1].dims[0], nullptr,
+                                           &gsk_bytes)) {
+                    size_t wave_b = velri_align_up(gsk_bytes, 256U) * 4U;
+                    if (wave_b > (size_t)VK_SPLITK_MAX_BYTES) wave_b = gsk_bytes;
+                    if (wave_b > max_capture_scratch) max_capture_scratch = wave_b;
+                }
             }
         } else if (items[i].region) {
             const velri_resolved_region *reg = items[i].region;
@@ -655,9 +684,14 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
     }
 
     VkPipeline setup_pipe = VK_NULL_HANDLE;
+    const size_t capture_scratch_bytes =
+        (max_capture_scratch > max_skv_bytes) ? max_capture_scratch : max_skv_bytes;
     if (!use_premeta) {
-        st = init_generic_indirect_sdpa_locked(dev, cg, sdpa_layers, num_sdpa, max_skv_bytes,
-                                               &setup_pipe);
+        st = init_generic_indirect_sdpa_locked(dev, cg, sdpa_layers, num_sdpa,
+                                               capture_scratch_bytes, &setup_pipe);
+        if (st == VELRI_OK && !cg->splitkv_buf && max_capture_scratch > 0U) {
+            st = velri_vk_alloc_buf_locked(dev, max_capture_scratch, 256U, &cg->splitkv_buf);
+        }
         if (st != VELRI_OK) goto fail;
     }
 
@@ -716,7 +750,11 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 use_premeta = false;
                 n_passes = 1U;
                 st = init_generic_indirect_sdpa_locked(dev, cg, sdpa_layers, num_sdpa,
-                                                       max_skv_bytes, &setup_pipe);
+                                                       capture_scratch_bytes, &setup_pipe);
+                if (st == VELRI_OK && !cg->splitkv_buf && max_capture_scratch > 0U) {
+                    st = velri_vk_alloc_buf_locked(dev, max_capture_scratch, 256U,
+                                                   &cg->splitkv_buf);
+                }
                 if (st != VELRI_OK) goto fail;
             }
         }
@@ -747,8 +785,12 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 .next_layer = 0U,
             };
             uint32_t num_body = 0U;
+            const bool allow_cap_scratch = (cg->splitkv_buf != nullptr && max_capture_scratch > 0U);
+            const uint64_t cap_sk_bda = allow_cap_scratch ? (uint64_t)cg->splitkv_buf->bda : 0ULL;
+            const size_t cap_sk_sz = allow_cap_scratch ? cg->splitkv_buf->size : 0U;
             st = velri_vk_encode_batch(
-                dev, items, count, (uint64_t)cg->step_bda, false, true, 0ULL, 0U, &arg_w,
+                dev, items, count, (uint64_t)cg->step_bda, allow_cap_scratch, !allow_cap_scratch,
+                cap_sk_bda, cap_sk_sz, &arg_w,
                 (cg->num_sdpa_layers > 0U) ? encode_indirect_sdpa_override : nullptr, &ind_ctx,
                 enc_arr + enc_off, enc_cap - enc_off, &num_body, nullptr);
             num_enc = enc_off + num_body;
@@ -760,7 +802,12 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
             st = VELRI_ERR_EXEC;
             goto fail;
         }
-        velri_vk_record_encoded_dispatches(dev, cmd, items, count, enc_arr, num_enc, 0ULL, 0U);
+        const uint64_t rec_sk_bda =
+            (!use_premeta && cg->splitkv_buf && max_capture_scratch > 0U) ? (uint64_t)cg->splitkv_buf->bda : 0ULL;
+        const size_t rec_sk_sz =
+            (!use_premeta && cg->splitkv_buf && max_capture_scratch > 0U) ? cg->splitkv_buf->size : 0U;
+        velri_vk_record_encoded_dispatches(dev, cmd, items, count, enc_arr, num_enc, rec_sk_bda,
+                                           rec_sk_sz);
         if (dev->vkEndCommandBuffer(cmd) != VK_SUCCESS) {
             st = VELRI_ERR_EXEC;
             goto fail;

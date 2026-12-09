@@ -227,9 +227,22 @@ void main() {
     uint row = gl_WorkGroupID.y;
     if (row >= a.rows) return;
 
-    uint64_t xr = a.x + uint64_t(row) * uint64_t(a.x_stride) * kXElemBytes;
+    uint sk = max(a.split_k, 1u);
+    uint sk_idx = (sk > 1u) ? gl_WorkGroupID.z : 0u;
+    uint k_start = 0u;
+    uint k_end = a.k;
+    if (sk > 1u) {
+        uint total_v = (a.k + kVecElems - 1u) / kVecElems;
+        uint v_per = (total_v + sk - 1u) / sk;
+        uint k_chunk = v_per * kVecElems;
+        k_start = min(a.k, sk_idx * k_chunk);
+        k_end = min(a.k, k_start + k_chunk);
+    }
+    uint k_len = k_end - k_start;
+
+    uint64_t xr = a.x + (uint64_t(row) * uint64_t(a.x_stride) + uint64_t(k_start)) * kXElemBytes;
     bool xr_a16 = is_ptr_aligned16(xr);
-    uint k_vec = a.k & ~(kVecElems - 1u);
+    uint k_vec = k_len & ~(kVecElems - 1u);
     uint n_vec = k_vec / kVecElems;
     bool apply_gelu = (a.flags & VELRI_VK_LIN_FLAG_ACT_GELU) != 0u;
 
@@ -238,8 +251,10 @@ void main() {
          col0 < a.m; col0 += col_stride) {
         uint col1 = col0 + 1u;
         bool has1 = col1 < a.m;
-        uint64_t wc0 = a.w + uint64_t(col0) * uint64_t(a.w_stride) * kWElemBytes;
-        uint64_t wc1 = has1 ? (a.w + uint64_t(col1) * uint64_t(a.w_stride) * kWElemBytes) : wc0;
+        uint64_t wc0 = a.w + (uint64_t(col0) * uint64_t(a.w_stride) + uint64_t(k_start)) * kWElemBytes;
+        uint64_t wc1 =
+            has1 ? (a.w + (uint64_t(col1) * uint64_t(a.w_stride) + uint64_t(k_start)) * kWElemBytes)
+                 : wc0;
         GEMV_ACC_T acc = GEMV_ACC_ZERO;
         if (xr_a16 && is_ptr_aligned16(wc0) && (!has1 || is_ptr_aligned16(wc1))) {
             uint i = lane;
@@ -249,15 +264,26 @@ void main() {
             for (; i < n_vec; i += lane_cnt) {
                 gemv_dot1(xr, wc0, wc1, i, acc);
             }
-            for (uint j = k_vec + lane; j < a.k; j += lane_cnt) {
+            for (uint j = k_vec + lane; j < k_len; j += lane_cnt) {
                 gemv_dot_scalar(xr, wc0, wc1, j, acc);
             }
         } else {
-            for (uint j = lane; j < a.k; j += lane_cnt) {
+            for (uint j = lane; j < k_len; j += lane_cnt) {
                 gemv_dot_scalar(xr, wc0, wc1, j, acc);
             }
         }
         vec2 total = gemv_reduce(acc);
+        if (sk > 1u) {
+            if (lane == 0u) {
+                uint64_t y_row = (uint64_t(sk_idx) * uint64_t(a.rows) + uint64_t(row)) *
+                                 uint64_t(a.y_stride);
+                PtrF32(a.y + (y_row + uint64_t(col0)) * 4ul).v[0] = total.x;
+                if (has1) {
+                    PtrF32(a.y + (y_row + uint64_t(col1)) * 4ul).v[0] = total.y;
+                }
+            }
+            continue;
+        }
         precise float y0 = 0.0f;
         precise float y1 = 0.0f;
         if (lane == 0u) {

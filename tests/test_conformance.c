@@ -3380,11 +3380,19 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
     uint64_t rng = 0x1102ULL;
     const struct {
         uint32_t t, nkh, nvh, dk, dv;
-        bool l2, strided;
+        bool l2, strided, pos_g, out_of_place;
     } cases[] = {
-        {5U, 2U, 4U, 64U, 64U, true, true},
-        {4U, 2U, 4U, 128U, 128U, true, false},
-        {3U, 1U, 2U, 144U, 144U, false, false}, /* exercises Vulkan streaming path dk > 128 */
+        {1U, 2U, 4U, 128U, 128U, true, false, false, false},    /* decode fast-path dk=128 dv=128 */
+        {1U, 2U, 4U, 96U, 64U, false, false, false, true},      /* decode non-128 dk, out-of-place */
+        {5U, 2U, 4U, 64U, 64U, true, true, false, false},       /* small T strided */
+        {7U, 2U, 4U, 96U, 64U, true, false, false, true},       /* small T non-chunked */
+        {16U, 2U, 4U, 64U, 64U, true, false, false, false},     /* WY prefill exact chunk C=16 */
+        {32U, 2U, 4U, 96U, 24U, false, false, false, true},     /* WY prefill non-16 dv tail */
+        {33U, 2U, 4U, 128U, 128U, true, true, false, false},    /* WY prefill multi-chunk + tail */
+        {64U, 2U, 4U, 128U, 128U, true, false, false, true},    /* WY prefill 4 chunks out-of-place */
+        {20U, 1U, 2U, 64U, 64U, true, false, true, false},      /* WY adversarial large +g fallback */
+        {3U, 1U, 2U, 144U, 144U, false, false, false, false},   /* Vulkan streaming path dk > 128 */
+        {33U, 2U, 4U, 37U, 21U, true, false, false, false},     /* WY prefill odd dk & non-4 dv */
     };
     for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
         const uint32_t T = cases[ci].t, nkh = cases[ci].nkh, nvh = cases[ci].nvh;
@@ -3409,10 +3417,16 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
         fill_f32(hk, (size_t)T * qk_dim, &rng, 0.8f);
         fill_f32(hv, (size_t)T * v_dim, &rng, 0.8f);
         for (size_t i = 0U; i < (size_t)T * nvh; ++i) {
-            hg[i] = -0.1f - 0.5f * ((float)(conf_rng_next(&rng) & 0xFFFFU) / 65535.0f);
-            hb[i] = 0.05f + 0.9f * ((float)(conf_rng_next(&rng) & 0xFFFFU) / 65535.0f);
+            if (cases[ci].pos_g) {
+                /* Adversarial positive g (>60 cumulative in chunk) triggers overflow guard safely. */
+                hg[i] = (i % 4U == 0U) ? 4.2f : -0.3f;
+                hb[i] = 0.05f;
+            } else {
+                hg[i] = -0.1f - 0.5f * ((float)(conf_rng_next(&rng) & 0xFFFFU) / 65535.0f);
+                hb[i] = 0.05f + 0.9f * ((float)(conf_rng_next(&rng) & 0xFFFFU) / 65535.0f);
+            }
         }
-        fill_f32(hst0, st_elems, &rng, 0.2f);
+        fill_f32(hst0, st_elems, &rng, cases[ci].pos_g ? 1e-4f : 0.2f);
         for (size_t t = 0U; t < T; ++t) {
             memcpy(hqkv + t * qkv_pack, hq + t * qk_dim, qk_dim * sizeof(float));
             memcpy(hqkv + t * qkv_pack + qk_dim, hk + t * qk_dim, qk_dim * sizeof(float));
@@ -3450,10 +3464,45 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
             velri_tensor tb = velri_b_input(b, VELRI_DTYPE_F32, 2U, dg);
             tg.is_seq_dynamic = tb.is_seq_dynamic = true;
             velri_tensor ts = velri_b_state_ex(b, 10U, VELRI_DTYPE_F32, 3U, ds, 0U);
-            velri_tensor ty = conf_export_f32(
-                b, g, devs[pass],
-                velri_b_delta_rule(b, tq, tk, tv, tg, tb, ts, nkh, nvh, dk, dv, 1e-6f, 0.0f,
-                                   cases[ci].l2));
+            velri_tensor ts_out = ts;
+            velri_tensor ty;
+            if (cases[ci].out_of_place) {
+                velri_storage_id s_so = VELRI_INVALID_ID, s_yo = VELRI_INVALID_ID;
+                velri_view_id v_so = VELRI_INVALID_ID, v_yo = VELRI_INVALID_ID;
+                const size_t dy2[2] = {T, v_dim};
+                velri_storage_desc sd_s = {.kind = VELRI_STORAGE_OUTPUT, .dtype = VELRI_DTYPE_F32,
+                                           .byte_size = st_elems * sizeof(float), .align = 256U,
+                                           .device_id = devs[pass]};
+                velri_storage_desc sd_y = {.kind = VELRI_STORAGE_OUTPUT, .dtype = VELRI_DTYPE_F32,
+                                           .byte_size = (size_t)T * v_dim * sizeof(float), .align = 256U,
+                                           .device_id = devs[pass]};
+                CONF_OK(velri_graph_add_storage(g, &sd_s, &s_so), "dr so");
+                CONF_OK(velri_graph_add_storage(g, &sd_y, &s_yo), "dr yo");
+                velri_tensor_view tv_s, tv_y;
+                CONF_OK(velri_tensor_view_contiguous(s_so, VELRI_DTYPE_F32, 3U, ds, 0U, &tv_s), "vso");
+                CONF_OK(velri_tensor_view_contiguous(s_yo, VELRI_DTYPE_F32, 2U, dy2, 0U, &tv_y), "vyo");
+                CONF_OK(velri_graph_add_view(g, &tv_s, &v_so), "add vso");
+                CONF_OK(velri_graph_add_view(g, &tv_y, &v_yo), "add vyo");
+                velri_op_desc dop = {
+                    .kind = VELRI_OP_DELTA_RULE,
+                    .dynamic_seq = true,
+                    .num_inputs = 6U,
+                    .num_outputs = 2U,
+                    .inputs = {tq.view_id, tk.view_id, tv.view_id, tg.view_id, tb.view_id, ts.view_id},
+                    .outputs = {v_yo, v_so},
+                    .attr.delta_rule = {.n_k_heads = nkh, .n_v_heads = nvh, .head_dim_k = dk,
+                                        .head_dim_v = dv, .eps = 1e-6f, .q_scale = 0.0f,
+                                        .l2_norm_qk = cases[ci].l2},
+                };
+                CONF_OK(velri_graph_add_op(g, &dop, devs[pass], nullptr), "add oop dr");
+                ts_out.storage_id = s_so;
+                ty.storage_id = s_yo;
+            } else {
+                ty = conf_export_f32(
+                    b, g, devs[pass],
+                    velri_b_delta_rule(b, tq, tk, tv, tg, tb, ts, nkh, nvh, dk, dv, 1e-6f, 0.0f,
+                                       cases[ci].l2));
+            }
             CONF_OK(velri_b_status(b), "dr b status");
             velri_b_destroy(b);
 
@@ -3467,13 +3516,19 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
             }
             bind_add_io(&bl, tg.storage_id, hg, (size_t)T * nvh * sizeof(float));
             bind_add_io(&bl, tb.storage_id, hb, (size_t)T * nvh * sizeof(float));
-            bind_add_state(&bl, ts.storage_id, sts[pass], st_elems * sizeof(float));
+            if (cases[ci].out_of_place) {
+                bind_add_state(&bl, ts.storage_id, hst0, st_elems * sizeof(float));
+                bind_add_io(&bl, ts_out.storage_id, sts[pass], st_elems * sizeof(float));
+            } else {
+                bind_add_state(&bl, ts.storage_id, sts[pass], st_elems * sizeof(float));
+            }
             bind_add_io(&bl, ty.storage_id, ys[pass], (size_t)T * v_dim * sizeof(float));
             CONF_OK(run_graph_once(ctx, g, &bl, nullptr, nullptr, 0U), "run dr");
             velri_graph_destroy(g);
         }
-        check_f32_close(y_dev, y_ref, (size_t)T * v_dim, 1e-4f, 1e-4f, "delta_rule_y");
-        check_f32_close(st_dev, st_ref, st_elems, 1e-4f, 1e-4f, "delta_rule_state");
+        const float tol = cases[ci].pos_g ? 2e-3f : 1e-4f;
+        check_f32_close(y_dev, y_ref, (size_t)T * v_dim, tol, tol, "delta_rule_y");
+        check_f32_close(st_dev, st_ref, st_elems, tol, tol, "delta_rule_state");
 
         free(hqkv); free(hq); free(hk); free(hv); free(hg); free(hb);
         free(hst0); free(y_dev); free(y_ref); free(st_dev); free(st_ref);
@@ -3604,6 +3659,113 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
         free(hq); free(hk); free(hv); free(hg); free(hb); free(hst0);
         free(y_full); free(y_chunk); free(y_tok); free(st_full); free(st_chunk); free(st_tok);
         free(bq); free(bk); free(bv); free(bg); free(bb); free(bs); free(by);
+    }
+
+    /* Small-M F32xBF16W Split-K GEMV parity + captured decode replay (Qwen4 HC/GDN shapes). */
+    {
+        const struct {
+            uint32_t m, k;
+            bool has_bias;
+        } bf16_cases[] = {
+            {4U, 8192U, false},
+            {256U, 8192U, true},
+            {32U, 2048U, false},
+            {32U, 2051U, true},
+            {3U, 2048U, true},
+        };
+        for (size_t ci = 0U; ci < sizeof(bf16_cases) / sizeof(bf16_cases[0]); ++ci) {
+            const uint32_t M = bf16_cases[ci].m, K = bf16_cases[ci].k;
+            const bool has_bias = bf16_cases[ci].has_bias;
+            float *hx = (float *)calloc(K, sizeof(float));
+            float *hw_f = (float *)calloc((size_t)M * K, sizeof(float));
+            uint16_t *hw_bf = (uint16_t *)calloc((size_t)M * K, sizeof(uint16_t));
+            float *hb = (float *)calloc(M, sizeof(float));
+            float *y_dev = (float *)calloc(M, sizeof(float));
+            float *y_ref = (float *)calloc(M, sizeof(float));
+            fill_f32(hx, K, &rng, 0.5f);
+            fill_f32(hw_f, (size_t)M * K, &rng, 0.25f);
+            fill_f32(hb, M, &rng, 0.2f);
+            for (size_t i = 0U; i < (size_t)M * K; ++i) {
+                uint32_t u = 0U;
+                memcpy(&u, &hw_f[i], sizeof(u));
+                hw_bf[i] = (uint16_t)(u >> 16U);
+            }
+
+            velri_device_id devs[2] = {dev, ref_dev};
+            float *ys[2] = {y_dev, y_ref};
+            for (int pass = 0; pass < 2; ++pass) {
+                velri_graph *g = nullptr;
+                CONF_OK(velri_graph_create(&g), "bf16 sk g");
+                velri_storage_id sx, sw, sb = VELRI_INVALID_ID, sy;
+                velri_view_id vx, vw, vb = VELRI_INVALID_ID, vy;
+                velri_storage_desc sdx = {.kind = VELRI_STORAGE_INPUT, .dtype = VELRI_DTYPE_F32,
+                                          .byte_size = (size_t)K * sizeof(float), .align = 256U,
+                                          .device_id = devs[pass]};
+                velri_storage_desc sdw = {.kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_BF16,
+                                          .byte_size = (size_t)M * K * sizeof(uint16_t), .align = 256U,
+                                          .device_id = devs[pass]};
+                velri_storage_desc sdy = {.kind = VELRI_STORAGE_OUTPUT, .dtype = VELRI_DTYPE_F32,
+                                          .byte_size = (size_t)M * sizeof(float), .align = 256U,
+                                          .device_id = devs[pass]};
+                CONF_OK(velri_graph_add_storage(g, &sdx, &sx), "bf16 sx");
+                CONF_OK(velri_graph_add_storage(g, &sdw, &sw), "bf16 sw");
+                CONF_OK(velri_graph_add_storage(g, &sdy, &sy), "bf16 sy");
+                const size_t dx[2] = {1U, K}, dw[2] = {M, K}, dy[2] = {1U, M};
+                velri_tensor_view tvx, tvw, tvy;
+                CONF_OK(velri_tensor_view_contiguous(sx, VELRI_DTYPE_F32, 2U, dx, 0U, &tvx), "vx");
+                CONF_OK(velri_tensor_view_contiguous(sw, VELRI_DTYPE_BF16, 2U, dw, 0U, &tvw), "vw");
+                CONF_OK(velri_tensor_view_contiguous(sy, VELRI_DTYPE_F32, 2U, dy, 0U, &tvy), "vy");
+                CONF_OK(velri_graph_add_view(g, &tvx, &vx), "add vx");
+                CONF_OK(velri_graph_add_view(g, &tvw, &vw), "add vw");
+                CONF_OK(velri_graph_add_view(g, &tvy, &vy), "add vy");
+                if (has_bias) {
+                    velri_storage_desc sdb = {.kind = VELRI_STORAGE_WEIGHT, .dtype = VELRI_DTYPE_F32,
+                                              .byte_size = (size_t)M * sizeof(float), .align = 256U,
+                                              .device_id = devs[pass]};
+                    CONF_OK(velri_graph_add_storage(g, &sdb, &sb), "bf16 sb");
+                    const size_t db[1] = {M};
+                    velri_tensor_view tvb;
+                    CONF_OK(velri_tensor_view_contiguous(sb, VELRI_DTYPE_F32, 1U, db, 0U, &tvb), "vb");
+                    CONF_OK(velri_graph_add_view(g, &tvb, &vb), "add vb");
+                }
+                velri_op_desc lop = {
+                    .kind = VELRI_OP_LINEAR,
+                    .num_inputs = 5U,
+                    .num_outputs = 1U,
+                    .inputs = {vx, vw, vb, VELRI_INVALID_ID, VELRI_INVALID_ID},
+                    .outputs = {vy},
+                    .attr.linear.desc = {.x_dtype = VELRI_DTYPE_F32, .w_dtype = VELRI_DTYPE_BF16,
+                                         .y_dtype = VELRI_DTYPE_F32},
+                };
+                CONF_OK(velri_graph_add_op(g, &lop, devs[pass], nullptr), "add bf16 sk lin");
+                velri_plan *pl = nullptr;
+                CONF_OK(velri_plan_prepare(ctx, g, nullptr, &pl), "prep bf16 sk");
+                CONF_OK(velri_plan_bind_weight_host(pl, sw, hw_bf, (size_t)M * K * sizeof(uint16_t)),
+                        "bind sw");
+                if (has_bias) {
+                    CONF_OK(velri_plan_bind_weight_host(pl, sb, hb, (size_t)M * sizeof(float)), "bind sb");
+                }
+                velri_slot *sl = nullptr;
+                CONF_OK(velri_slot_create(pl, &sl), "slot bf16 sk");
+                CONF_OK(velri_slot_bind_host(sl, sx, hx, (size_t)K * sizeof(float)), "bind sx");
+                CONF_OK(velri_slot_bind_host(sl, sy, ys[pass], (size_t)M * sizeof(float)), "bind sy");
+                CONF_OK(velri_slot_run(sl, nullptr, nullptr), "run bf16 sk");
+                CONF_CHECK(velri_slot_last_run_allocs(sl) == 0U, "bf16 sk 0 B allocs");
+                if (pass == 0) {
+                    velri_device_caps dc;
+                    if (velri_context_device_caps(ctx, dev, &dc) == VELRI_OK &&
+                        dc.max_readback_bytes > 0U) {
+                        CONF_CHECK(velri_slot_last_run_graph_replays(sl) >= 1U,
+                                   "bf16 sk small-M replays captured graph on capture-capable device");
+                    }
+                }
+                velri_slot_destroy(sl);
+                velri_plan_destroy(pl);
+                velri_graph_destroy(g);
+            }
+            check_f32_close(y_dev, y_ref, M, 2e-4f, 2e-4f, "bf16_splitk_gemv");
+            free(hx); free(hw_f); free(hw_bf); free(hb); free(y_dev); free(y_ref);
+        }
     }
 }
 

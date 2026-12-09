@@ -142,11 +142,20 @@ void main() {
     uint h = gl_WorkGroupID.z;
     if (t >= p.rows || h >= p.n_heads) return;
 
+    uint eff_out_dim = p.out_dim;
+    if (p.step_params != 0ul) {
+        uint eff_kv = step_word_or(p.step_params, 2u, p.kv_pos, p.a);
+        uint64_t kv_end = uint64_t(eff_kv) + uint64_t(p.rows);
+        uint64_t div_end = kv_end / uint64_t(max(p.kv_div, 1u));
+        eff_out_dim = (div_end < uint64_t(p.out_dim)) ? uint(div_end) : p.out_dim;
+    }
+    if (gl_WorkGroupID.x * 4u >= eff_out_dim) return;
+
     uint tid = gl_LocalInvocationID.x;
     uint part = tid >> 5u;
     uint lane = tid & 31u;
     uint l = gl_WorkGroupID.x * 4u + part;
-    bool valid = (l < p.out_dim);
+    bool valid = (l < eff_out_dim);
 
     uint g = h / (p.n_heads / p.n_groups);
     float acc = 0.0f;

@@ -256,6 +256,8 @@ velri_vk_pipe(CONV1D_F32                   "${_vk_kernels}/conv1d.comp" conv1d_f
 velri_vk_pipe(CONV1D_F16W                  "${_vk_kernels}/conv1d.comp" conv1d_f16w                  "VK_CAP_F16_KV")
 velri_vk_pipe(CONV1D_BF16W                 "${_vk_kernels}/conv1d.comp" conv1d_bf16w                 "VK_CAP_INT16")
 velri_vk_pipe(DELTA_RULE_F32               "${_vk_kernels}/delta_rule.comp" delta_rule_f32           "VK_CAP_NONE")
+velri_vk_pipe(DELTA_RULE_DECODE_F32        "${_vk_kernels}/delta_rule.comp" delta_rule_decode_f32    "VK_CAP_NONE")
+velri_vk_pipe(DELTA_RULE_PREFILL_F32       "${_vk_kernels}/delta_rule.comp" delta_rule_prefill_f32   "VK_CAP_SHARED_32K")
 velri_vk_pipe(TOPK_F32                     "${_vk_kernels}/topk.comp" topk_f32                       "VK_CAP_NONE")
 velri_vk_pipe(INDEXED_LINEAR_F32           "${_vk_kernels}/indexed_linear.comp" indexed_linear_f32   "VK_CAP_NONE")
 velri_vk_pipe(INDEXED_LINEAR_F16W          "${_vk_kernels}/indexed_linear.comp" indexed_linear_f16w  "VK_CAP_F16_KV")

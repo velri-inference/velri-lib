@@ -25,6 +25,8 @@ static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_f16w_f32 <= 32768U, "gemm_f32x_f16w
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_bf16w_f32 <= 32768U, "gemm_f32x_bf16w_f32 exceeds 32 KiB smem cap");
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_short_f32 <= 16384U, "gemm_short_f32 exceeds 16 KiB baseline smem");
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8_128_k128 <= 40960U, "w8a8_128_k128 exceeds 40 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_decode_f32 <= 16384U, "delta_rule_decode_f32 exceeds 16 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_prefill_f32 <= 32768U, "delta_rule_prefill_f32 exceeds 32 KiB smem cap");
 
 static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
 #define VK_PIPE_SPEC(NAME, SPV, CAPS, REQ_SG)                                                      \
@@ -200,6 +202,10 @@ void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spi
         (VK_CAP_CM_F16 | VK_CAP_SHARED_32K)) {
         out->caps_mask |= VELRI_EXT_SPIRV_CAP_COOPMAT_F16;
     }
+    if ((dev->subgroup_size == 32U || velri_vk_flash_supports_sg(dev, 32U)) &&
+        (dev->max_wg_subgroups == 0U || (uint64_t)dev->max_wg_subgroups * 32ULL >= 256ULL)) {
+        out->caps_mask |= VELRI_EXT_SPIRV_CAP_SUBGROUP_32;
+    }
     out->max_wg_count[0] = dev->max_wg_count[0];
     out->max_wg_count[1] = dev->max_wg_count[1];
     out->max_wg_count[2] = dev->max_wg_count[2];
@@ -258,7 +264,9 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
         .requiredSubgroupSize = 32U,
     };
-    if (dev->force_subgroup_32 && (sh->req_caps & VELRI_EXT_SPIRV_CAP_COOPMAT_F16) != 0U) {
+    if ((sh->req_caps & (VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_SUBGROUP_32)) != 0U &&
+        (dev->force_subgroup_32 ||
+         (dev->has_subgroup_size_control && dev->native_subgroup_size != 32U))) {
         spnext = &sg_ci;
         if (dev->compute_full_subgroups) {
             sflags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
@@ -329,6 +337,41 @@ uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t
     if (sk > 8U) sk = 8U;
     if (sk > k_tiles / 4U) sk = k_tiles / 4U;
     if (sk < 2U) return 1U;
+    size_t part_bytes = 0U;
+    if (!velri_vk_splitk_layout(sk, rows, m, nullptr, &part_bytes) ||
+        (uint64_t)part_bytes > VK_SPLITK_MAX_BYTES) {
+        return 1U;
+    }
+    return sk;
+}
+
+uint32_t velri_vk_choose_gemv_split_k(const velri_backend_device *dev, uint32_t rows, uint32_t m,
+                                      uint32_t k) {
+    if (!dev || rows != 1U || m == 0U || m > 512U || k < 2048U || dev->max_wg_count[2] < 2U) {
+        return 1U;
+    }
+    const uint32_t warps_per_wg =
+        (dev->subgroup_size > 0U && dev->subgroup_size <= VK_GEMV_WG_SIZE)
+            ? (VK_GEMV_WG_SIZE / dev->subgroup_size)
+            : 1U;
+    const uint32_t base_wgs = velri_div_ceil_u32(m, 2U * warps_per_wg);
+    const uint32_t target =
+        dev->sm_count ? (dev->sm_count * 4U) : (dev->target_wgs ? dev->target_wgs : 128U);
+    if (base_wgs == 0U || base_wgs >= target) {
+        return 1U;
+    }
+    uint32_t sk = velri_div_ceil_u32(target, base_wgs);
+    /* Keep >= 256 BF16 elements (1 full Wave32 x 8-elem vector pass) per split. */
+    const uint32_t max_by_k = k / 256U;
+    if (sk > max_by_k) sk = max_by_k;
+    if (sk > 32U) sk = 32U;
+    if (sk > dev->max_wg_count[2]) sk = dev->max_wg_count[2];
+    uint32_t p2 = 1U;
+    while ((p2 << 1U) <= sk) p2 <<= 1U;
+    sk = p2;
+    if (sk < 2U) {
+        return 1U;
+    }
     size_t part_bytes = 0U;
     if (!velri_vk_splitk_layout(sk, rows, m, nullptr, &part_bytes) ||
         (uint64_t)part_bytes > VK_SPLITK_MAX_BYTES) {
@@ -798,6 +841,15 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
                     out_plan->splitk_bytes = max_sk_bytes;
                 }
             }
+            if (lin_mode == VELRI_LIN_F32X_BF16W && (rows == 1U || velri_op_is_dynamic_seq(op))) {
+                uint32_t gsk = velri_vk_choose_gemv_split_k(dev, 1U, m, k);
+                size_t gsk_bytes = 0U;
+                if (gsk > 1U && velri_vk_splitk_layout(gsk, 1U, m, nullptr, &gsk_bytes)) {
+                    if (gsk > out_plan->split_k) out_plan->split_k = gsk;
+                    out_plan->reduce_pipe_id = PIPE_SPLITK_REDUCE;
+                    if (gsk_bytes > out_plan->splitk_bytes) out_plan->splitk_bytes = gsk_bytes;
+                }
+            }
             break;
         case VELRI_LIN_W8A8_F32:
             select_coopmat_plan(dev, lin_mode, rows, m, k, out_plan);
@@ -962,6 +1014,16 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
         if (op->raw.attr.delta_rule.head_dim_k <= 512U &&
             op->raw.attr.delta_rule.head_dim_v <= 512U) {
             out_plan->pipe_id = PIPE_DELTA_RULE_F32;
+            if (op->raw.attr.delta_rule.head_dim_k <= 128U) {
+                if ((op->raw.attr.delta_rule.head_dim_v & 3U) == 0U &&
+                    has_pipe_caps(dev, PIPE_DELTA_RULE_DECODE_F32)) {
+                    out_plan->alt_pipe_id = PIPE_DELTA_RULE_DECODE_F32;
+                }
+                if (op->inputs[0].dims[0] >= 16U &&
+                    has_pipe_caps(dev, PIPE_DELTA_RULE_PREFILL_F32)) {
+                    out_plan->stage2_prefill_pipe_id = PIPE_DELTA_RULE_PREFILL_F32;
+                }
+            }
         }
         break;
     case VELRI_OP_TOPK:
@@ -1410,6 +1472,9 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
     }
     if (op->kind == VELRI_OP_LAYERNORM && may_decode && dev->subgroup_size == 32U) {
         out_ids[n++] = PIPE_LN_GEMV_F32;
+    }
+    if (op->kind == VELRI_OP_DELTA_RULE && plan->stage2_prefill_pipe_id >= 0) {
+        out_ids[n++] = plan->stage2_prefill_pipe_id;
     }
     if (op->kind == VELRI_OP_LINEAR && velri_op_is_dynamic_seq(op) && rows > 2U &&
         plan->alt_pipe_id >= 0) {

@@ -405,8 +405,8 @@ static velri_status weight_stream_write_chunk(void *raw_ctx, size_t dst_offset, 
     if (!c || (bytes > 0U && !data)) {
         return VELRI_ERR_INVALID;
     }
-    if (dst_offset != c->written || dst_offset > c->total_bytes ||
-        bytes > c->total_bytes - dst_offset) {
+    if (dst_offset > c->total_bytes || bytes > c->total_bytes - dst_offset ||
+        bytes > c->total_bytes - c->written) {
         return VELRI_ERR_INVALID;
     }
     if (bytes == 0U) {
