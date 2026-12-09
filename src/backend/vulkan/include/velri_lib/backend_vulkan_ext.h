@@ -27,9 +27,11 @@ enum {
     VELRI_EXT_SPIRV_CAP_FP16_INT8   = 1U << 0,
     VELRI_EXT_SPIRV_CAP_COOPMAT_F16 = 1U << 1,
     VELRI_EXT_SPIRV_CAP_SUBGROUP_32 = 1U << 2,
+    VELRI_EXT_SPIRV_CAP_INT_DOT     = 1U << 3,
     VELRI_EXT_SPIRV_CAP_ALL_MASK    = VELRI_EXT_SPIRV_CAP_FP16_INT8 |
                                       VELRI_EXT_SPIRV_CAP_COOPMAT_F16 |
-                                      VELRI_EXT_SPIRV_CAP_SUBGROUP_32,
+                                      VELRI_EXT_SPIRV_CAP_SUBGROUP_32 |
+                                      VELRI_EXT_SPIRV_CAP_INT_DOT,
 
     /* Built-in compute stage bitmask reported by `velri_ext_spirv_provider_v1.query`. */
     VELRI_EXT_SPIRV_BUILTIN_BIT_GEMM_F32X_F16W = 1U << 0,
