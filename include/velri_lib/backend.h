@@ -262,7 +262,12 @@ typedef enum {
     VELRI_REGION_QKV_PROJ = 6,
     VELRI_REGION_GATED_MLP = 7,
     VELRI_REGION_LINEAR_RESIDUAL = 8,
-    VELRI_REGION_KIND_COUNT = 9
+    VELRI_REGION_STREAM_MIX = 9,
+    VELRI_REGION_STREAM_COMBINE = 10,
+    VELRI_REGION_RECURRENT_GATE = 11,
+    VELRI_REGION_CONV1D_ACT = 12,
+    VELRI_REGION_GATED_RMSNORM = 13,
+    VELRI_REGION_KIND_COUNT = 14
 } velri_region_kind;
 
 typedef struct {
@@ -333,6 +338,32 @@ typedef struct {
         struct {
             velri_linear_desc desc;  /* Linear dtype & scale config for residual projection */
         } linear_residual;
+        struct {
+            uint32_t num_streams;    /* Number of parallel streams G >= 1 */
+            float eps;               /* Grouped RMSNorm epsilon (> 0) */
+            bool unit_offset;        /* Grouped RMSNorm unit_offset */
+            float down_scale;        /* Pre-SiLU scale on down projection (e.g. 1/G) */
+            float inject_in_scale;   /* Pre-sigmoid scale on injection gate (e.g. 1/G) */
+            float inject_out_scale;  /* Post-sigmoid scale on injection gate (e.g. 2.0f) */
+            bool has_inject;         /* True => inputs[4]=w_inject, outputs[1]=out_inject */
+        } stream_mix;
+        struct {
+            uint32_t num_streams;    /* Number of parallel streams G >= 1 */
+        } stream_combine;
+        struct {
+            velri_dtype w_dtype;     /* Shared weight dtype for w_b and w_a (F32/F16/BF16) */
+        } recurrent_gate;
+        struct {
+            uint32_t kernel_size;    /* Causal depthwise conv kernel width (>= 1) */
+            uint32_t dilation;       /* Causal dilation (>= 1) */
+            velri_act_kind act_kind; /* Trailing elementwise activation */
+        } conv1d_act;
+        struct {
+            uint32_t num_groups;     /* Number of normalized groups/heads G >= 1 */
+            float eps;               /* Per-group RMSNorm epsilon (> 0) */
+            bool unit_offset;        /* RMSNorm weight unit_offset */
+            velri_act_kind act_kind; /* Gate activation applied to z */
+        } gated_rmsnorm;
     } attr;
 } velri_graph_region;
 

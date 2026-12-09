@@ -1,5 +1,6 @@
 #version 460 core
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 /*
  * Vulkan Row-Wise Top-K Selection (`VELRI_OP_TOPK`).
@@ -14,6 +15,7 @@
  */
 
 #define VK_NEED_SUBGROUP_ARITH 1
+#define VK_NEED_SUBGROUP_SHUFFLE 1
 
 #include "vk_common.glsl"
 #include "reductions.glsl"
@@ -104,6 +106,105 @@ void main() {
                                    : (uint64_t(kv_pos) + uint64_t(a.rows));
             uint64_t av = tok_lim / uint64_t(a.kv_block_div);
             active_v = (av < uint64_t(a.cols)) ? uint(av) : a.cols;
+        }
+
+        uint eff_k_pre = min(a.k, active_v);
+        if (gl_SubgroupSize == 32u && active_v > 0u && active_v <= 256u && eff_k_pre <= 16u &&
+            !(a.dynamic_kv != 0u && active_v <= a.k)) {
+            /* Wave32 1-subgroup scalar-register fast path: 0 wg_barrier(), 0 SMEM, 0 local spills. */
+            if (tid < 32u) {
+                float r0 = (tid + 0u < active_v) ? sr.v[tid + 0u] : 0.0f;
+                float r1 = (tid + 32u < active_v) ? sr.v[tid + 32u] : 0.0f;
+                float r2 = (tid + 64u < active_v) ? sr.v[tid + 64u] : 0.0f;
+                float r3 = (tid + 96u < active_v) ? sr.v[tid + 96u] : 0.0f;
+                float r4 = (tid + 128u < active_v) ? sr.v[tid + 128u] : 0.0f;
+                float r5 = (tid + 160u < active_v) ? sr.v[tid + 160u] : 0.0f;
+                float r6 = (tid + 192u < active_v) ? sr.v[tid + 192u] : 0.0f;
+                float r7 = (tid + 224u < active_v) ? sr.v[tid + 224u] : 0.0f;
+                if (a.pre_act == 1u) {
+                    float lmax = VELRI_MATH_NEG_INF_SENTINEL;
+                    if (tid + 0u < active_v && r0 > lmax) lmax = r0;
+                    if (tid + 32u < active_v && r1 > lmax) lmax = r1;
+                    if (tid + 64u < active_v && r2 > lmax) lmax = r2;
+                    if (tid + 96u < active_v && r3 > lmax) lmax = r3;
+                    if (tid + 128u < active_v && r4 > lmax) lmax = r4;
+                    if (tid + 160u < active_v && r5 > lmax) lmax = r5;
+                    if (tid + 192u < active_v && r6 > lmax) lmax = r6;
+                    if (tid + 224u < active_v && r7 > lmax) lmax = r7;
+                    float rmax = subgroupMax(lmax);
+                    if (rmax > VELRI_MATH_NEG_INF_CUTOFF) {
+                        r0 = (tid + 0u < active_v && r0 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r0 - rmax) : 0.0f;
+                        r1 = (tid + 32u < active_v && r1 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r1 - rmax) : 0.0f;
+                        r2 = (tid + 64u < active_v && r2 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r2 - rmax) : 0.0f;
+                        r3 = (tid + 96u < active_v && r3 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r3 - rmax) : 0.0f;
+                        r4 = (tid + 128u < active_v && r4 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r4 - rmax) : 0.0f;
+                        r5 = (tid + 160u < active_v && r5 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r5 - rmax) : 0.0f;
+                        r6 = (tid + 192u < active_v && r6 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r6 - rmax) : 0.0f;
+                        r7 = (tid + 224u < active_v && r7 > VELRI_MATH_NEG_INF_CUTOFF) ? exp(r7 - rmax) : 0.0f;
+                        float total = subgroupAdd(r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7);
+                        float isum = (total > 0.0f) ? (1.0f / total) : 0.0f;
+                        r0 *= isum; r1 *= isum; r2 *= isum; r3 *= isum;
+                        r4 *= isum; r5 *= isum; r6 *= isum; r7 *= isum;
+                    } else {
+                        r0 = 0.0f; r1 = 0.0f; r2 = 0.0f; r3 = 0.0f;
+                        r4 = 0.0f; r5 = 0.0f; r6 = 0.0f; r7 = 0.0f;
+                    }
+                } else if (a.pre_act == 2u) {
+                    if (tid + 0u < active_v) r0 = topk_eval(r0, 0.0f, 0.0f);
+                    if (tid + 32u < active_v) r1 = topk_eval(r1, 0.0f, 0.0f);
+                    if (tid + 64u < active_v) r2 = topk_eval(r2, 0.0f, 0.0f);
+                    if (tid + 96u < active_v) r3 = topk_eval(r3, 0.0f, 0.0f);
+                    if (tid + 128u < active_v) r4 = topk_eval(r4, 0.0f, 0.0f);
+                    if (tid + 160u < active_v) r5 = topk_eval(r5, 0.0f, 0.0f);
+                    if (tid + 192u < active_v) r6 = topk_eval(r6, 0.0f, 0.0f);
+                    if (tid + 224u < active_v) r7 = topk_eval(r7, 0.0f, 0.0f);
+                }
+                uint used_mask = 0u;
+                int out_i = -1;
+                float out_v = 0.0f;
+                for (uint ki = 0u; ki < eff_k_pre; ++ki) {
+                    float best_v = 0.0f;
+                    int best_i = -1;
+                    if (tid + 0u < active_v && (used_mask & 1u) == 0u && topk_better(r0, int(tid + 0u), best_v, best_i)) { best_v = r0; best_i = int(tid + 0u); }
+                    if (tid + 32u < active_v && (used_mask & 2u) == 0u && topk_better(r1, int(tid + 32u), best_v, best_i)) { best_v = r1; best_i = int(tid + 32u); }
+                    if (tid + 64u < active_v && (used_mask & 4u) == 0u && topk_better(r2, int(tid + 64u), best_v, best_i)) { best_v = r2; best_i = int(tid + 64u); }
+                    if (tid + 96u < active_v && (used_mask & 8u) == 0u && topk_better(r3, int(tid + 96u), best_v, best_i)) { best_v = r3; best_i = int(tid + 96u); }
+                    if (tid + 128u < active_v && (used_mask & 16u) == 0u && topk_better(r4, int(tid + 128u), best_v, best_i)) { best_v = r4; best_i = int(tid + 128u); }
+                    if (tid + 160u < active_v && (used_mask & 32u) == 0u && topk_better(r5, int(tid + 160u), best_v, best_i)) { best_v = r5; best_i = int(tid + 160u); }
+                    if (tid + 192u < active_v && (used_mask & 64u) == 0u && topk_better(r6, int(tid + 192u), best_v, best_i)) { best_v = r6; best_i = int(tid + 192u); }
+                    if (tid + 224u < active_v && (used_mask & 128u) == 0u && topk_better(r7, int(tid + 224u), best_v, best_i)) { best_v = r7; best_i = int(tid + 224u); }
+                    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+                        float ov = subgroupShuffleXor(best_v, off);
+                        int oi = subgroupShuffleXor(best_i, off);
+                        if (topk_better(ov, oi, best_v, best_i)) {
+                            best_v = ov;
+                            best_i = oi;
+                        }
+                    }
+                    if (best_i >= 0 && (uint(best_i) & 31u) == tid) {
+                        used_mask |= (1u << (uint(best_i) >> 5u));
+                    }
+                    if (tid == ki) {
+                        out_i = best_i;
+                        out_v = best_v;
+                    }
+                }
+                float scale = 1.0f;
+                if (a.renormalize != 0u && eff_k_pre > 0u) {
+                    float total = subgroupAdd((tid < eff_k_pre) ? out_v : 0.0f);
+                    if (total > 0.0f) scale = 1.0f / total;
+                }
+                for (uint j = tid; j < a.k; j += 32u) {
+                    if (j < eff_k_pre) {
+                        ir.v[j] = out_i;
+                        vr.v[j] = out_v * scale;
+                    } else {
+                        ir.v[j] = -1;
+                        vr.v[j] = 0.0f;
+                    }
+                }
+            }
+            continue;
         }
 
         float row_max = VELRI_MATH_NEG_INF_SENTINEL;

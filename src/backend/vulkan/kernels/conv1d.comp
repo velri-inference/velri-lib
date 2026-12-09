@@ -15,6 +15,7 @@
 #endif
 
 #include "vk_common.glsl"
+#include "activations.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -63,6 +64,9 @@ void main() {
                     xv = PtrF32RO(x_row).v[c];
                 }
                 acc = fma(wk[k], xv, acc);
+            }
+            if (a.act_kind > 0u) {
+                acc = act_apply_by_kind(acc, a.act_kind - 1u);
             }
             uint64_t y_row = a.y + uint64_t(t) * uint64_t(a.y_stride) * 4ul;
             PtrF32(y_row).v[c] = acc;

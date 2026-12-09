@@ -280,4 +280,58 @@ velri_tensor velri_region_linear_residual(velri_builder *b, velri_tensor x,
                                           const velri_linear_proj_arg *proj,
                                           velri_tensor residual);
 
+typedef struct {
+    uint32_t num_streams;   /* Number of parallel streams G >= 1 */
+    float eps;              /* Grouped RMSNorm epsilon (> 0) */
+    bool unit_offset;       /* Grouped RMSNorm weight unit_offset */
+    float down_scale;       /* Pre-SiLU scale on w_down @ xn (e.g. 1/G) */
+    float inject_in_scale;  /* Pre-sigmoid scale on w_inject @ xn (e.g. 1/G) */
+    float inject_out_scale; /* Post-sigmoid scale on inject gate (e.g. 2.0f) */
+    bool has_inject;        /* True => also compute out_inject from w_inject_or_none */
+} velri_stream_mix_params;
+
+/* Emit grouped RMSNorm + low-rank gated stream mean + optional residual injection gate,
+ * wrapped in `VELRI_REGION_STREAM_MIX`. Returns `[T, D]` F32 mixed stream output and
+ * writes optional `[T, G]` F32 injection weights into `out_inject_or_null`. */
+velri_tensor velri_region_stream_mix(velri_builder *b, velri_tensor x, velri_tensor norm_w,
+                                     velri_tensor w_down, velri_tensor w_up,
+                                     velri_tensor w_inject_or_none,
+                                     const velri_stream_mix_params *params,
+                                     velri_tensor *out_inject_or_null);
+
+/* Emit in-place multi-stream residual combine:
+ * `res_streams[t, g*D + d] += inject[t, g] * block_out[t, d]`,
+ * wrapped in `VELRI_REGION_STREAM_COMBINE`. Updates `res_streams` in place and returns it. */
+velri_tensor velri_region_stream_combine(velri_builder *b, velri_tensor res_streams,
+                                         velri_tensor block_out, velri_tensor inject,
+                                         uint32_t num_streams);
+
+/* Emit recurrent gate projections:
+ *   `beta[t, h] = sigmoid(dot(x[t], w_b[h]))`
+ *   `g[t, h]    = -exp(a_log[h]) * softplus(dot(x[t], w_a[h]) + dt_bias[h])`
+ * wrapped in `VELRI_REGION_RECURRENT_GATE`. `dt_bias` and `a_log` may be 1D `[H]` or 3D `[1, 1, H]`. */
+bool velri_region_recurrent_gate(velri_builder *b, velri_tensor x, velri_tensor w_b,
+                                 velri_tensor w_a, velri_tensor dt_bias, velri_tensor a_log,
+                                 velri_tensor *out_beta, velri_tensor *out_g);
+
+/* Emit depthwise causal 1D convolution with optional persistent state + fused activation,
+ * wrapped in `VELRI_REGION_CONV1D_ACT`. Updates `state_or_none` in place when valid. */
+velri_tensor velri_region_conv1d_act(velri_builder *b, velri_tensor x, velri_tensor w,
+                                     velri_tensor state_or_none, uint32_t kernel_size,
+                                     uint32_t dilation, velri_act_kind act_kind);
+
+typedef struct {
+    uint32_t num_groups;     /* Number of normalized groups/heads G >= 1 */
+    float eps;               /* Per-group RMSNorm epsilon (> 0) */
+    bool unit_offset;        /* RMSNorm weight unit_offset */
+    velri_act_kind act_kind; /* Gate activation applied to z */
+    bool inplace_x;          /* Reuse `x` storage for output when on compute_dev */
+} velri_gated_rmsnorm_params;
+
+/* Emit per-group RMSNorm on `x [T, G*D]` with optional `weight_or_none [D]` multiplied by
+ * `act(z [T, G*D])`, wrapped in `VELRI_REGION_GATED_RMSNORM`. */
+velri_tensor velri_region_gated_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor z,
+                                        velri_tensor weight_or_none,
+                                        const velri_gated_rmsnorm_params *params);
+
 #endif /* VELRI_LIB_BUILDER_H */

@@ -6,19 +6,22 @@
  * Pure MatOp execution does not depend on this file; dispatch falls back cleanly if not fused. */
 
 #if defined(VK_ENTRY_vk_fused_add_rmsnorm_f32) || defined(VK_ENTRY_vk_rms_quant) ||                \
-    defined(VK_ENTRY_vk_add_rms_quant) || defined(VK_ENTRY_vk_gated_silu_quant)
+    defined(VK_ENTRY_vk_add_rms_quant) || defined(VK_ENTRY_vk_gated_silu_quant) ||                 \
+    defined(VK_ENTRY_vk_recurrent_gate_f32) || defined(VK_ENTRY_vk_gated_rmsnorm_f32)
 #define VK_NEED_SUBGROUP_ARITH 1
 #endif
 
 #include "vk_common.glsl"
 
 #if defined(VK_ENTRY_vk_gated_silu_f32) || defined(VK_ENTRY_vk_gated_gelu_f32) ||                  \
-    defined(VK_ENTRY_vk_gated_silu_quant)
+    defined(VK_ENTRY_vk_gated_silu_quant) || defined(VK_ENTRY_vk_recurrent_gate_f32) ||            \
+    defined(VK_ENTRY_vk_gated_rmsnorm_f32)
 #include "activations.glsl"
 #endif
 
 #if defined(VK_ENTRY_vk_fused_add_rmsnorm_f32) || defined(VK_ENTRY_vk_rms_quant) ||                \
-    defined(VK_ENTRY_vk_add_rms_quant) || defined(VK_ENTRY_vk_gated_silu_quant)
+    defined(VK_ENTRY_vk_add_rms_quant) || defined(VK_ENTRY_vk_gated_silu_quant) ||                 \
+    defined(VK_ENTRY_vk_recurrent_gate_f32) || defined(VK_ENTRY_vk_gated_rmsnorm_f32)
 #include "reductions.glsl"
 #endif
 
@@ -137,8 +140,39 @@ vec4 apply_gated_act4(vec4 v) {
 }
 
 void main() {
-    uint n4 = (a.count + 3u) >> 2u;
     uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    if (a.col_dim > 0u) {
+        uint col_n4 = (a.col_dim + 3u) >> 2u;
+        uint num_rows = a.count / a.col_dim;
+        uint total_v4 = num_rows * col_n4;
+        for (uint t = gl_GlobalInvocationID.x; t < total_v4; t += stride) {
+            uint row = t / col_n4;
+            uint c4 = t - row * col_n4;
+            uint col = c4 << 2u;
+            uint64_t gr = a.gate + uint64_t(row) * uint64_t(a.gate_row_stride) * 4ul;
+            uint64_t ur = a.up + uint64_t(row) * uint64_t(a.up_row_stride) * 4ul;
+            uint64_t yr = a.y + uint64_t(row) * uint64_t(a.col_dim) * 4ul;
+            if (col + 4u <= a.col_dim && is_ptr_aligned16(gr) && is_ptr_aligned16(ur) &&
+                is_ptr_aligned16(yr)) {
+                vec4 g = apply_symmetric_clamp4(PtrF32v4RO(gr).v[c4], a.clamp_limit);
+                vec4 u = apply_symmetric_clamp4(PtrF32v4RO(ur).v[c4], a.clamp_limit);
+                PtrF32v4(yr).v[c4] = apply_gated_act4(g) * u;
+            } else {
+                uint end = min(col + 4u, a.col_dim);
+                PtrF32RO gp = PtrF32RO(gr);
+                PtrF32RO up = PtrF32RO(ur);
+                PtrF32 yp = PtrF32(yr);
+                for (uint i = col; i < end; ++i) {
+                    float g = apply_symmetric_clamp(gp.v[i], a.clamp_limit);
+                    float u = apply_symmetric_clamp(up.v[i], a.clamp_limit);
+                    yp.v[i] = apply_gated_act(g) * u;
+                }
+            }
+        }
+        return;
+    }
+
+    uint n4 = (a.count + 3u) >> 2u;
     bool aligned = is_ptr_aligned16(a.gate) && is_ptr_aligned16(a.up) && is_ptr_aligned16(a.y);
 
     for (uint t = gl_GlobalInvocationID.x; t < n4; t += stride) {
@@ -424,6 +458,227 @@ void main() {
                 uint64_t dst = uint64_t(h) * uint64_t(a.v_head_stride) + cache_row * uint64_t(a.v_row_stride);
                 store_cache4(a.v_cache, dst + uint64_t(i << 2u), PtrF32v4RO(vh).v[i]);
                 store_cache4(a.v_cache, dst + uint64_t(half_dim + (i << 2u)), PtrF32v4RO(vh_hi).v[i]);
+            }
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_stream_combine_f32)
+
+VK_PUSH_CONST(VK_FIELDS_stream_combine_args, a);
+
+void main() {
+    uint n4 = (a.dim + 3u) >> 2u;
+    uint total = a.rows * a.num_streams * n4;
+    uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+
+    for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
+        uint tg = idx / n4;
+        uint c4 = idx - tg * n4;
+        uint t = tg / a.num_streams;
+        uint g = tg - t * a.num_streams;
+        uint col = c4 << 2u;
+
+        float w = PtrF32RO(a.inject + (uint64_t(t) * uint64_t(a.inj_stride) + uint64_t(g)) * 4ul).v[0];
+        uint64_t r_ptr =
+            a.res_inout + (uint64_t(t) * uint64_t(a.res_stride) + uint64_t(g) * uint64_t(a.dim)) * 4ul;
+        uint64_t o_ptr = a.block_out + uint64_t(t) * uint64_t(a.out_stride) * 4ul;
+
+        if (col + 4u <= a.dim && is_ptr_aligned16(r_ptr) && is_ptr_aligned16(o_ptr)) {
+            vec4 r = PtrF32v4RO(r_ptr).v[c4];
+            vec4 o = PtrF32v4RO(o_ptr).v[c4];
+            PtrF32v4(r_ptr).v[c4] = fma(vec4(w), o, r);
+        } else {
+            uint end = min(col + 4u, a.dim);
+            PtrF32 rp = PtrF32(r_ptr);
+            PtrF32RO op = PtrF32RO(o_ptr);
+            for (uint d = col; d < end; ++d) {
+                rp.v[d] = fma(w, op.v[d], rp.v[d]);
+            }
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_recurrent_gate_f32)
+
+VK_PUSH_CONST(VK_FIELDS_recurrent_gate_args, a);
+
+void main() {
+    uint col = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    bool is_a = (col >= a.n_heads);
+    uint h = is_a ? (col - a.n_heads) : col;
+
+    uint64_t xr = a.x + uint64_t(t) * uint64_t(a.x_stride) * 4ul;
+    uint64_t w_elem_bytes = (a.w_fmt == 0u) ? 4ul : 2ul;
+    uint64_t wr = (is_a ? a.w_a : a.w_b) +
+                  uint64_t(h) * uint64_t(is_a ? a.wa_stride : a.wb_stride) * w_elem_bytes;
+
+    float sum = 0.0f;
+    PtrF32v4RO xp4 = PtrF32v4RO(xr);
+    if (a.w_fmt == 0u) {
+        uint d4 = a.d_dim >> 2u;
+        PtrF32v4RO wp4 = PtrF32v4RO(wr);
+        uint i = tid;
+        for (; i + kRowWgSize < d4; i += 2u * kRowWgSize) {
+            sum += dot(xp4.v[i], wp4.v[i]) + dot(xp4.v[i + kRowWgSize], wp4.v[i + kRowWgSize]);
+        }
+        for (; i < d4; i += kRowWgSize) {
+            sum += dot(xp4.v[i], wp4.v[i]);
+        }
+    } else {
+        uint d8 = a.d_dim >> 3u;
+        PtrU32v4RO wp8 = PtrU32v4RO(wr);
+        uint i = tid;
+        for (; i + kRowWgSize < d8; i += 2u * kRowWgSize) {
+            uint i1 = i + kRowWgSize;
+            vec4 w0lo, w0hi, w1lo, w1hi;
+            if (a.w_fmt == 1u) {
+                unpack_f16x8_u4(wp8.v[i], w0lo, w0hi);
+                unpack_f16x8_u4(wp8.v[i1], w1lo, w1hi);
+            } else {
+                unpack_bf16x8_u4(wp8.v[i], w0lo, w0hi);
+                unpack_bf16x8_u4(wp8.v[i1], w1lo, w1hi);
+            }
+            sum += dot(xp4.v[i << 1u], w0lo) + dot(xp4.v[(i << 1u) + 1u], w0hi) +
+                   dot(xp4.v[i1 << 1u], w1lo) + dot(xp4.v[(i1 << 1u) + 1u], w1hi);
+        }
+        for (; i < d8; i += kRowWgSize) {
+            vec4 wlo, whi;
+            if (a.w_fmt == 1u) {
+                unpack_f16x8_u4(wp8.v[i], wlo, whi);
+            } else {
+                unpack_bf16x8_u4(wp8.v[i], wlo, whi);
+            }
+            sum += dot(xp4.v[i << 1u], wlo) + dot(xp4.v[(i << 1u) + 1u], whi);
+        }
+    }
+
+    float acc = wg_reduce_sum(sum, tid, kRowWgSize);
+    if (tid == 0u) {
+        if (!is_a) {
+            PtrF32(a.beta + (uint64_t(t) * uint64_t(a.beta_stride) + uint64_t(h)) * 4ul).v[0] =
+                act_sigmoid(acc);
+        } else {
+            float dtb = PtrF32RO(a.dt_bias).v[h];
+            float al = PtrF32RO(a.a_log).v[h];
+            PtrF32(a.g_out + (uint64_t(t) * uint64_t(a.g_stride) + uint64_t(h)) * 4ul).v[0] =
+                -exp(al) * act_softplus(acc + dtb);
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_gated_rmsnorm_f32)
+
+VK_PUSH_CONST(VK_FIELDS_gated_rmsnorm_args, a);
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    bool has_w = (a.flags & 1u) != 0u;
+    float uoff = ((a.flags & 2u) != 0u) ? 1.0f : 0.0f;
+    uint total_pairs = a.rows * a.num_groups;
+
+    if ((a.flags & 4u) != 0u && gl_SubgroupSize == 32u && a.group_dim <= 256u) {
+        uint warp = tid >> 5u;
+        uint lane = gl_SubgroupInvocationID;
+        uint stride_pairs = (a.grid_x > 0u ? a.grid_x : 1u) * 8u;
+        for (uint pair = gl_WorkGroupID.x * 8u + warp; pair < total_pairs; pair += stride_pairs) {
+            uint t = pair / a.num_groups;
+            uint g = pair - t * a.num_groups;
+            uint64_t x_ptr =
+                a.x + (uint64_t(t) * uint64_t(a.x_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+            uint64_t z_ptr =
+                a.z + (uint64_t(t) * uint64_t(a.z_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+            uint64_t y_ptr =
+                a.y + (uint64_t(t) * uint64_t(a.y_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+
+            if ((a.group_dim & 3u) == 0u && is_ptr_aligned16(x_ptr) && is_ptr_aligned16(z_ptr) &&
+                is_ptr_aligned16(y_ptr) && (!has_w || is_ptr_aligned16(a.w))) {
+                uint n4 = a.group_dim >> 2u;
+                vec4 x0 = (lane < n4) ? PtrF32v4RO(x_ptr).v[lane] : vec4(0.0f);
+                vec4 x1 = (lane + 32u < n4) ? PtrF32v4RO(x_ptr).v[lane + 32u] : vec4(0.0f);
+                float ss = dot(x0, x0) + dot(x1, x1);
+                float inv_rms = inversesqrt(subgroupAdd(ss) / float(a.group_dim) + a.eps);
+                if (lane < n4) {
+                    vec4 w0 = has_w ? (PtrF32v4RO(a.w).v[lane] + vec4(uoff)) : vec4(1.0f);
+                    vec4 z0 = act_apply_by_kind4(PtrF32v4RO(z_ptr).v[lane], a.act_kind);
+                    PtrF32v4(y_ptr).v[lane] = (x0 * (inv_rms * w0)) * z0;
+                }
+                if (lane + 32u < n4) {
+                    uint idx1 = lane + 32u;
+                    vec4 w1 = has_w ? (PtrF32v4RO(a.w).v[idx1] + vec4(uoff)) : vec4(1.0f);
+                    vec4 z1 = act_apply_by_kind4(PtrF32v4RO(z_ptr).v[idx1], a.act_kind);
+                    PtrF32v4(y_ptr).v[idx1] = (x1 * (inv_rms * w1)) * z1;
+                }
+            } else {
+                PtrF32RO xp = PtrF32RO(x_ptr);
+                PtrF32RO zp = PtrF32RO(z_ptr);
+                PtrF32 yp = PtrF32(y_ptr);
+                float rx[8];
+                float ss = 0.0f;
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint d = lane + (s << 5u);
+                    if (d < a.group_dim) {
+                        float xv = xp.v[d];
+                        rx[s] = xv;
+                        ss += xv * xv;
+                    }
+                }
+                float inv_rms = inversesqrt(subgroupAdd(ss) / float(a.group_dim) + a.eps);
+                for (uint s = 0u; s < 8u; ++s) {
+                    uint d = lane + (s << 5u);
+                    if (d < a.group_dim) {
+                        float wv = has_w ? (PtrF32RO(a.w).v[d] + uoff) : 1.0f;
+                        float zv = act_apply_by_kind(zp.v[d], a.act_kind);
+                        yp.v[d] = (rx[s] * inv_rms * wv) * zv;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    uint step = a.grid_x > 0u ? a.grid_x : total_pairs;
+    for (uint pair = gl_WorkGroupID.x; pair < total_pairs; pair += step) {
+        uint t = pair / a.num_groups;
+        uint g = pair - t * a.num_groups;
+        uint64_t x_ptr =
+            a.x + (uint64_t(t) * uint64_t(a.x_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+        uint64_t z_ptr =
+            a.z + (uint64_t(t) * uint64_t(a.z_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+        uint64_t y_ptr =
+            a.y + (uint64_t(t) * uint64_t(a.y_stride) + uint64_t(g) * uint64_t(a.group_dim)) * 4ul;
+
+        if ((a.group_dim & 3u) == 0u && is_ptr_aligned16(x_ptr) && is_ptr_aligned16(z_ptr) &&
+            is_ptr_aligned16(y_ptr) && (!has_w || is_ptr_aligned16(a.w))) {
+            uint n4 = a.group_dim >> 2u;
+            float partial = 0.0f;
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                vec4 v = PtrF32v4RO(x_ptr).v[idx];
+                partial += dot(v, v);
+            }
+            float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.group_dim) + a.eps);
+            for (uint idx = tid; idx < n4; idx += kRowWgSize) {
+                vec4 v = PtrF32v4RO(x_ptr).v[idx];
+                vec4 wv = has_w ? (PtrF32v4RO(a.w).v[idx] + vec4(uoff)) : vec4(1.0f);
+                vec4 zv = act_apply_by_kind4(PtrF32v4RO(z_ptr).v[idx], a.act_kind);
+                PtrF32v4(y_ptr).v[idx] = (v * (inv_rms * wv)) * zv;
+            }
+        } else {
+            PtrF32RO xp = PtrF32RO(x_ptr);
+            PtrF32RO zp = PtrF32RO(z_ptr);
+            PtrF32 yp = PtrF32(y_ptr);
+            float partial = 0.0f;
+            for (uint d = tid; d < a.group_dim; d += kRowWgSize) {
+                float v = xp.v[d];
+                partial += v * v;
+            }
+            float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.group_dim) + a.eps);
+            for (uint d = tid; d < a.group_dim; d += kRowWgSize) {
+                float wv = has_w ? (PtrF32RO(a.w).v[d] + uoff) : 1.0f;
+                float zv = act_apply_by_kind(zp.v[d], a.act_kind);
+                yp.v[d] = (xp.v[d] * inv_rms * wv) * zv;
             }
         }
     }

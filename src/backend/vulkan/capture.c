@@ -339,6 +339,8 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
                     push_unique_pipe(ids, seen, &n, plan.pipe_id);
                     push_unique_pipe(ids, seen, &n, plan.alt_pipe_id);
                     push_unique_pipe(ids, seen, &n, plan.stage2_quant_pipe_id);
+                    push_unique_pipe(ids, seen, &n, plan.stage2_decode_pipe_id);
+                    push_unique_pipe(ids, seen, &n, plan.stage2_prefill_pipe_id);
                 }
             }
         } else if (items[i].op) {
@@ -639,6 +641,20 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 update_capture_rope_pos_bounds(cg, &seen_pos_op, reg->raw.attr.qkv_proj.pos_offset,
                                                nt, reg->raw.attr.qkv_proj.rotary_dim,
                                                &reg->inputs[11], &reg->inputs[12]);
+            } else if (reg->kind == VELRI_REGION_STREAM_MIX) {
+                size_t sm_need = 0U;
+                if (items[i].prepared) {
+                    sm_need = items[i].prepared->splitk_bytes;
+                } else {
+                    struct velri_prepared_op plan;
+                    if (velri_region_validate(reg) == VELRI_OK &&
+                        velri_vk_resolve_region_pipes(dev, reg, &plan) == VELRI_OK) {
+                        sm_need = plan.splitk_bytes;
+                    }
+                }
+                if (sm_need > max_capture_scratch) {
+                    max_capture_scratch = sm_need;
+                }
             } else if (reg->kind == VELRI_REGION_SDPA) {
                 size_t logical_max = velri_region_sdpa_logical_max_ctx(reg);
                 uint32_t max_ctx =

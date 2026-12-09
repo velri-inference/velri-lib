@@ -18,7 +18,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 VK_PUSH_CONST(VK_FIELDS_ortho_dct_fwht_args, a);
 
 const uint kOrthoWgSize = 256u;
-const uint kOrthoMaxSmem = 4096u;
+const uint kOrthoMaxSmem = 4224u; /* 128 * 33 bank-conflict-free padded layout for p2 <= 4096 */
 const float kPi = 3.14159265358979323846f;
 
 shared float s_ortho[kOrthoMaxSmem];
@@ -131,6 +131,99 @@ void main() {
     uint p_base = p_hi * a.p2;
 
     bool use_sg32 = (gl_SubgroupSize >= 32u && a.p2 >= 32u);
+    if (q == 1u && gl_SubgroupSize == 32u && a.p2 >= 256u && a.p2 <= 4096u) {
+        /* 2-pass 32 x (p2/32) register butterfly: 2 wg_barrier(), 0 bank conflicts, 100% coalesced. */
+        uint warp = tid >> 5u;
+        uint lane = gl_SubgroupInvocationID;
+        uint h_rows = a.p2 >> 5u; /* 8, 16, 32, 64, or 128 */
+
+        /* Pass 1: bits 0..4 via Wave32 subgroup butterfly, store padded stride-33 to SMEM. */
+        for (uint hi = warp; hi < h_rows; hi += 8u) {
+            uint p = (hi << 5u) | lane;
+            uint col = p_base + p;
+            float v = (col < a.x_cols) ? xr.v[col] : 0.0f;
+            if (!inverse && a.suh_mode != 0u && col < a.x_cols) {
+                v *= ortho_load_suh(a.suh, a.suh_mode, col);
+            }
+            v = ortho_hadamard_sg32(v, lane);
+            s_ortho[hi * 33u + lane] = v;
+        }
+        wg_barrier();
+
+        /* Pass 2: transpose roles and transform bits 5..(log2(p2)-1) in registers. */
+        if (h_rows == 8u) {
+            uint lo = warp + (lane >> 3u) * 8u;
+            uint hi = lane & 7u;
+            float v = s_ortho[hi * 33u + lo];
+            float p0 = subgroupShuffleXor(v, 1u);
+            v = ((lane & 1u) == 0u) ? (v + p0) : (p0 - v);
+            p0 = subgroupShuffleXor(v, 2u);
+            v = ((lane & 2u) == 0u) ? (v + p0) : (p0 - v);
+            p0 = subgroupShuffleXor(v, 4u);
+            v = ((lane & 4u) == 0u) ? (v + p0) : (p0 - v);
+            s_ortho[hi * 33u + lo] = v;
+        } else if (h_rows == 16u) {
+            uint hi = lane & 15u;
+            uint sub = lane >> 4u;
+            for (uint k = 0u; k < 2u; ++k) {
+                uint lo = (warp * 2u + k) + sub * 16u;
+                float v = s_ortho[hi * 33u + lo];
+                float p0 = subgroupShuffleXor(v, 1u);
+                v = ((lane & 1u) == 0u) ? (v + p0) : (p0 - v);
+                p0 = subgroupShuffleXor(v, 2u);
+                v = ((lane & 2u) == 0u) ? (v + p0) : (p0 - v);
+                p0 = subgroupShuffleXor(v, 4u);
+                v = ((lane & 4u) == 0u) ? (v + p0) : (p0 - v);
+                p0 = subgroupShuffleXor(v, 8u);
+                v = ((lane & 8u) == 0u) ? (v + p0) : (p0 - v);
+                s_ortho[hi * 33u + lo] = v;
+            }
+        } else if (h_rows == 32u) {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint lo = warp * 4u + k;
+                float v = ortho_hadamard_sg32(s_ortho[lane * 33u + lo], lane);
+                s_ortho[lane * 33u + lo] = v;
+            }
+        } else if (h_rows == 64u) {
+            for (uint k = 0u; k < 4u; ++k) {
+                uint lo = warp * 4u + k;
+                float v0 = s_ortho[lane * 33u + lo];
+                float v1 = s_ortho[(lane + 32u) * 33u + lo];
+                float a0 = ortho_hadamard_sg32(v0 + v1, lane);
+                float a1 = ortho_hadamard_sg32(v0 - v1, lane);
+                s_ortho[lane * 33u + lo] = a0;
+                s_ortho[(lane + 32u) * 33u + lo] = a1;
+            }
+        } else {
+            /* h_rows == 128u (p2 == 4096u) */
+            for (uint k = 0u; k < 4u; ++k) {
+                uint lo = warp * 4u + k;
+                vec4 v = vec4(s_ortho[lane * 33u + lo],
+                              s_ortho[(lane + 32u) * 33u + lo],
+                              s_ortho[(lane + 64u) * 33u + lo],
+                              s_ortho[(lane + 96u) * 33u + lo]);
+                v = hadamard4(v);
+                s_ortho[lane * 33u + lo] = ortho_hadamard_sg32(v.x, lane);
+                s_ortho[(lane + 32u) * 33u + lo] = ortho_hadamard_sg32(v.y, lane);
+                s_ortho[(lane + 64u) * 33u + lo] = ortho_hadamard_sg32(v.z, lane);
+                s_ortho[(lane + 96u) * 33u + lo] = ortho_hadamard_sg32(v.w, lane);
+            }
+        }
+        wg_barrier();
+
+        /* Coalesced global store with inv_sqrt and optional inverse suh. */
+        for (uint hi = warp; hi < h_rows; hi += 8u) {
+            uint p = (hi << 5u) | lane;
+            uint col = p_base + p;
+            float outv = s_ortho[hi * 33u + lane] * a.inv_sqrt;
+            if (inverse && !defer_inv_suh && a.suh_mode != 0u) {
+                outv *= ortho_load_suh(a.suh, a.suh_mode, col);
+            }
+            yr.v[col] = outv;
+        }
+        return;
+    }
+
     if (q == 1u) {
         for (uint base = 0u; base < a.p2; base += kOrthoWgSize) {
             uint p = base + tid;
