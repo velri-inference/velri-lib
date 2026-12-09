@@ -21,8 +21,9 @@
 
 typedef uint32_t velri_ext_op_id;
 
+#define VELRI_EXT_OP_INVALID_ID ((velri_ext_op_id)0xFFFFFFFFU)
+
 enum {
-    VELRI_EXT_OP_INVALID_ID     = 0xFFFFFFFFU,
     VELRI_EXT_OP_MAX_REGISTERED = 64U,
     VELRI_EXT_OP_MAX_PROVIDERS  = 8U,
     VELRI_EXT_PROVIDER_ABI_MAX  = 64U,

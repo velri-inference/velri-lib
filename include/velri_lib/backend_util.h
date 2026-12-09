@@ -722,6 +722,10 @@ static inline uint32_t velri_region_weight_input_mask(const velri_resolved_regio
         return (1U << 2U) | (1U << 5U);
     case VELRI_REGION_LINEAR_RESIDUAL:
         return (1U << 1U);
+    case VELRI_REGION_STREAM_MIX:
+        return (1U << 2U) | (1U << 3U) | (reg->raw.attr.stream_mix.has_inject ? (1U << 4U) : 0U);
+    case VELRI_REGION_RECURRENT_GATE:
+        return (1U << 1U) | (1U << 2U);
     default:
         return 0U;
     }
@@ -795,6 +799,14 @@ static inline bool velri_region_input_is_seq_dynamic(const velri_resolved_region
         return i == 0U;
     case VELRI_REGION_LINEAR_RESIDUAL:
         return i == 0U || i == 3U || i == 5U;
+    case VELRI_REGION_STREAM_MIX:
+    case VELRI_REGION_RECURRENT_GATE:
+    case VELRI_REGION_CONV1D_ACT:
+        return i == 0U;
+    case VELRI_REGION_STREAM_COMBINE:
+        return i <= 2U;
+    case VELRI_REGION_GATED_RMSNORM:
+        return i <= 1U;
     default:
         return false;
     }

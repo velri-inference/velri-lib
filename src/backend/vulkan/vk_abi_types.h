@@ -138,7 +138,9 @@
     VK_F_U32(count)                                                                                \
     VK_F_F32(clamp_limit)                                                                          \
     VK_F_U32(grid_x)                                                                               \
-    VK_F_U32(pad)
+    VK_F_U32(col_dim)                                                                              \
+    VK_F_U32(gate_row_stride)                                                                      \
+    VK_F_U32(up_row_stride)
 
 #define VK_FIELDS_vec_axpby_args                                                                   \
     VK_F_U64(a)                                                                                    \
@@ -851,14 +853,16 @@ static_assert(offsetof(vk_activation_args, grid_x) == 24);
 static_assert(offsetof(vk_activation_args, pad) == 28);
 
 VK_ABI_PC_STRUCT(vk_gated_mlp_args, VK_FIELDS_gated_mlp_args);
-static_assert(sizeof(vk_gated_mlp_args) == 40);
+static_assert(sizeof(vk_gated_mlp_args) == 48);
 static_assert(offsetof(vk_gated_mlp_args, gate) == 0);
 static_assert(offsetof(vk_gated_mlp_args, up) == 8);
 static_assert(offsetof(vk_gated_mlp_args, y) == 16);
 static_assert(offsetof(vk_gated_mlp_args, count) == 24);
 static_assert(offsetof(vk_gated_mlp_args, clamp_limit) == 28);
 static_assert(offsetof(vk_gated_mlp_args, grid_x) == 32);
-static_assert(offsetof(vk_gated_mlp_args, pad) == 36);
+static_assert(offsetof(vk_gated_mlp_args, col_dim) == 36);
+static_assert(offsetof(vk_gated_mlp_args, gate_row_stride) == 40);
+static_assert(offsetof(vk_gated_mlp_args, up_row_stride) == 44);
 
 VK_ABI_PC_STRUCT(vk_vec_axpby_args, VK_FIELDS_vec_axpby_args);
 static_assert(sizeof(vk_vec_axpby_args) == 48);
@@ -1573,7 +1577,9 @@ static_assert(offsetof(vk_fast_gated_direct_args, grid_x) == 112);
     VK_F_U32(so_stride)                                                                            \
     VK_F_U32(kernel_size)                                                                          \
     VK_F_U32(dilation)                                                                             \
-    VK_F_U32(grid_x)
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(act_kind)                                                                             \
+    VK_F_U32(pad)
 
 #define VK_FIELDS_delta_rule_args                                                                  \
     VK_F_U64(q)                                                                                    \
@@ -1665,6 +1671,79 @@ static_assert(offsetof(vk_fast_gated_direct_args, grid_x) == 112);
     VK_F_U32(grid_x)                                                                               \
     VK_F_U32(pad)
 
+#define VK_FIELDS_stream_mix_down_args                                                             \
+    VK_F_U64(xn)                                                                                   \
+    VK_F_U64(w_down)                                                                               \
+    VK_F_U64(w_inject)                                                                             \
+    VK_F_U64(lo)                                                                                   \
+    VK_F_U64(out_inject)                                                                           \
+    VK_F_U32(gd)                                                                                   \
+    VK_F_U32(r_dim)                                                                                \
+    VK_F_U32(num_streams)                                                                          \
+    VK_F_U32(w_fmt)                                                                                \
+    VK_F_F32(down_scale)                                                                           \
+    VK_F_F32(inject_in_scale)                                                                      \
+    VK_F_F32(inject_out_scale)                                                                     \
+    VK_F_U32(inj_stride)
+
+#define VK_FIELDS_stream_mix_up_args                                                               \
+    VK_F_U64(xn)                                                                                   \
+    VK_F_U64(lo)                                                                                   \
+    VK_F_U64(w_up)                                                                                 \
+    VK_F_U64(out_y)                                                                                \
+    VK_F_U32(d_dim)                                                                                \
+    VK_F_U32(r_dim)                                                                                \
+    VK_F_U32(num_streams)                                                                          \
+    VK_F_U32(w_fmt)                                                                                \
+    VK_F_U32(out_stride)                                                                           \
+    VK_F_F32(inv_streams)
+
+#define VK_FIELDS_stream_combine_args                                                              \
+    VK_F_U64(res_inout)                                                                            \
+    VK_F_U64(block_out)                                                                            \
+    VK_F_U64(inject)                                                                               \
+    VK_F_U32(rows)                                                                                 \
+    VK_F_U32(num_streams)                                                                          \
+    VK_F_U32(dim)                                                                                  \
+    VK_F_U32(res_stride)                                                                           \
+    VK_F_U32(out_stride)                                                                           \
+    VK_F_U32(inj_stride)                                                                           \
+    VK_F_U32(grid_x)                                                                               \
+    VK_F_U32(pad)
+
+#define VK_FIELDS_recurrent_gate_args                                                              \
+    VK_F_U64(x)                                                                                    \
+    VK_F_U64(w_b)                                                                                  \
+    VK_F_U64(w_a)                                                                                  \
+    VK_F_U64(dt_bias)                                                                              \
+    VK_F_U64(a_log)                                                                                \
+    VK_F_U64(beta)                                                                                 \
+    VK_F_U64(g_out)                                                                                \
+    VK_F_U32(d_dim)                                                                                \
+    VK_F_U32(n_heads)                                                                              \
+    VK_F_U32(w_fmt)                                                                                \
+    VK_F_U32(x_stride)                                                                             \
+    VK_F_U32(wb_stride)                                                                            \
+    VK_F_U32(wa_stride)                                                                            \
+    VK_F_U32(beta_stride)                                                                          \
+    VK_F_U32(g_stride)
+
+#define VK_FIELDS_gated_rmsnorm_args                                                               \
+    VK_F_U64(x)                                                                                    \
+    VK_F_U64(z)                                                                                    \
+    VK_F_U64(w)                                                                                    \
+    VK_F_U64(y)                                                                                    \
+    VK_F_U32(rows)                                                                                 \
+    VK_F_U32(num_groups)                                                                           \
+    VK_F_U32(group_dim)                                                                            \
+    VK_F_U32(x_stride)                                                                             \
+    VK_F_U32(z_stride)                                                                             \
+    VK_F_U32(y_stride)                                                                             \
+    VK_F_F32(eps)                                                                                  \
+    VK_F_U32(flags)                                                                                \
+    VK_F_U32(act_kind)                                                                             \
+    VK_F_U32(grid_x)
+
 #ifndef GL_core_profile
 
 VK_ABI_PC_STRUCT(vk_sparse_sdpa_args, VK_FIELDS_sparse_sdpa_args);
@@ -1675,9 +1754,11 @@ static_assert(offsetof(vk_sparse_sdpa_args, scale) == 100);
 static_assert(offsetof(vk_sparse_sdpa_args, keep_tail) == 124);
 
 VK_ABI_PC_STRUCT(vk_conv1d_args, VK_FIELDS_conv1d_args);
-static_assert(sizeof(vk_conv1d_args) == 80);
+static_assert(sizeof(vk_conv1d_args) == 88);
 static_assert(offsetof(vk_conv1d_args, state_out) == 32);
 static_assert(offsetof(vk_conv1d_args, grid_x) == 76);
+static_assert(offsetof(vk_conv1d_args, act_kind) == 80);
+static_assert(offsetof(vk_conv1d_args, pad) == 84);
 
 VK_ABI_PC_STRUCT(vk_delta_rule_args, VK_FIELDS_delta_rule_args);
 static_assert(sizeof(vk_delta_rule_args) == 120);
@@ -1699,6 +1780,31 @@ static_assert(sizeof(vk_axis_op_args) == 96);
 static_assert(offsetof(vk_axis_op_args, y) == 16);
 static_assert(offsetof(vk_axis_op_args, scale) == 84);
 static_assert(offsetof(vk_axis_op_args, pad) == 92);
+
+VK_ABI_PC_STRUCT(vk_stream_mix_down_args, VK_FIELDS_stream_mix_down_args);
+static_assert(sizeof(vk_stream_mix_down_args) == 72);
+static_assert(offsetof(vk_stream_mix_down_args, out_inject) == 32);
+static_assert(offsetof(vk_stream_mix_down_args, inj_stride) == 68);
+
+VK_ABI_PC_STRUCT(vk_stream_mix_up_args, VK_FIELDS_stream_mix_up_args);
+static_assert(sizeof(vk_stream_mix_up_args) == 56);
+static_assert(offsetof(vk_stream_mix_up_args, out_y) == 24);
+static_assert(offsetof(vk_stream_mix_up_args, inv_streams) == 52);
+
+VK_ABI_PC_STRUCT(vk_stream_combine_args, VK_FIELDS_stream_combine_args);
+static_assert(sizeof(vk_stream_combine_args) == 56);
+static_assert(offsetof(vk_stream_combine_args, inject) == 16);
+static_assert(offsetof(vk_stream_combine_args, pad) == 52);
+
+VK_ABI_PC_STRUCT(vk_recurrent_gate_args, VK_FIELDS_recurrent_gate_args);
+static_assert(sizeof(vk_recurrent_gate_args) == 88);
+static_assert(offsetof(vk_recurrent_gate_args, g_out) == 48);
+static_assert(offsetof(vk_recurrent_gate_args, g_stride) == 84);
+
+VK_ABI_PC_STRUCT(vk_gated_rmsnorm_args, VK_FIELDS_gated_rmsnorm_args);
+static_assert(sizeof(vk_gated_rmsnorm_args) == 72);
+static_assert(offsetof(vk_gated_rmsnorm_args, y) == 24);
+static_assert(offsetof(vk_gated_rmsnorm_args, grid_x) == 68);
 
 #endif /* !GL_core_profile */
 

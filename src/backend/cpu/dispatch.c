@@ -1201,7 +1201,28 @@ static void worker_fused_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw
         float *y = (float *)velri_binding_ptr(&c->out_b[0]);
         const bool is_silu = (reg->raw.attr.gated_act.act_kind == VELRI_ACT_SILU);
         const float clamp = reg->raw.attr.gated_act.clamp_limit;
-        if (reg->raw.attr.gated_act.quantize_out) {
+        const bool is_strided_3d =
+            reg->inputs[0].rank == 3U &&
+            (!velri_tensor_view_is_contiguous(&reg->inputs[0]) ||
+             !velri_tensor_view_is_contiguous(&reg->inputs[1]));
+        if (is_strided_3d) {
+            uint32_t r0 = 0U, r1 = 0U;
+            cpu_split_1d(c->active_rows, wid, nw, &r0, &r1);
+            if (r0 >= r1) return;
+            const size_t gs = reg->inputs[0].strides[1];
+            const size_t us = reg->inputs[1].strides[1];
+            const uint32_t cols = (uint32_t)reg->inputs[0].dims[2];
+            for (uint32_t row = r0; row < r1; ++row) {
+                const float *gr = gate + (size_t)row * gs;
+                const float *ur = up + (size_t)row * us;
+                float *yr = y + (size_t)row * (size_t)cols;
+                if (is_silu) {
+                    vt->gated_silu_f32(gr, ur, yr, 0U, cols, clamp);
+                } else {
+                    vt->gated_gelu_f32(gr, ur, yr, 0U, cols, clamp);
+                }
+            }
+        } else if (reg->raw.attr.gated_act.quantize_out) {
             uint32_t r0 = 0U, r1 = 0U;
             cpu_split_1d(c->active_rows, wid, nw, &r0, &r1);
             if (r0 >= r1) return;
@@ -1584,10 +1605,19 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             if (ak != VELRI_ACT_SILU && ak != VELRI_ACT_GELU_TANH) {
                 return VELRI_ERR_UNSUPPORTED;
             }
-            if (reg->raw.attr.gated_act.quantize_out) {
+            const bool is_strided_3d =
+                reg->inputs[0].rank == 3U &&
+                (!velri_tensor_view_is_contiguous(&reg->inputs[0]) ||
+                 !velri_tensor_view_is_contiguous(&reg->inputs[1]));
+            if (reg->raw.attr.gated_act.quantize_out || is_strided_3d) {
                 uint32_t rows = 0U;
                 velri_status st = velri_region_active_rows(reg, item->params, &rows);
                 if (st != VELRI_OK) return st;
+                if (is_strided_3d) {
+                    uint64_t nr64 = (uint64_t)rows * (uint64_t)reg->inputs[0].dims[1];
+                    if (nr64 > UINT32_MAX) return VELRI_ERR_OVERFLOW;
+                    rows = (uint32_t)nr64;
+                }
                 if (out) {
                     out->active_rows = rows;
                 }
@@ -1997,7 +2027,12 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             *out_work_units = (size_t)vs.attn_work;
             return VELRI_OK;
         }
-        if (reg->kind == VELRI_REGION_GATED_ACT && !reg->raw.attr.gated_act.quantize_out) {
+        const bool ga_strided_3d =
+            reg->kind == VELRI_REGION_GATED_ACT && reg->inputs[0].rank == 3U &&
+            (!velri_tensor_view_is_contiguous(&reg->inputs[0]) ||
+             !velri_tensor_view_is_contiguous(&reg->inputs[1]));
+        if (reg->kind == VELRI_REGION_GATED_ACT && !reg->raw.attr.gated_act.quantize_out &&
+            !ga_strided_3d) {
             *out_work_units = (vs.elem_count >= CPU_ELEMWISE_PARALLEL_MIN)
                                   ? ((size_t)vs.elem_count / CPU_ELEMWISE_CHUNK_ELEMS)
                                   : 1U;

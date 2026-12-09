@@ -104,4 +104,26 @@ vec4 apply_symmetric_clamp4(vec4 v, float lim) {
     return v;
 }
 
+float act_apply_by_kind(float x, uint kind) {
+    if (kind == 0u) return act_silu(x);
+    if (kind == 1u) return act_gelu_tanh(x);
+    if (kind == 2u) return act_relu2(x);
+    if (kind == 3u) return act_identity(x);
+    if (kind == 4u) return act_gelu_exact(x);
+    if (kind == 5u) return act_relu(x);
+    if (kind == 6u) return act_sigmoid(x);
+    if (kind == 7u) return act_softplus(x);
+    if (kind == 8u) return act_signed_sqrt(x);
+    if (kind == 9u) return act_exp(x);
+    return x;
+}
+
+vec4 act_apply_by_kind4(vec4 v, uint kind) {
+    if (kind == 0u) return vec4(act_silu(v.x), act_silu(v.y), act_silu(v.z), act_silu(v.w));
+    if (kind == 1u) return vec4(act_gelu_tanh(v.x), act_gelu_tanh(v.y), act_gelu_tanh(v.z), act_gelu_tanh(v.w));
+    if (kind == 6u) return vec4(act_sigmoid(v.x), act_sigmoid(v.y), act_sigmoid(v.z), act_sigmoid(v.w));
+    return vec4(act_apply_by_kind(v.x, kind), act_apply_by_kind(v.y, kind),
+                act_apply_by_kind(v.z, kind), act_apply_by_kind(v.w, kind));
+}
+
 #endif /* VELRI_VK_ACTIVATIONS_GLSL */

@@ -49,21 +49,53 @@ uint next_pow2_clamped(uint n) {
 }
 
 void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt, uint num_waves,
-                       uint64_t k_head, uint64_t v_head, inout float m, inout float l,
-                       inout float o0, inout float o1, inout float o2, inout float o3) {
+                       uint64_t k_head, uint64_t v_head, bool vec4_k, bool vec4_v,
+                       inout float m, inout float l, inout vec4 o) {
     if (bk == 0u) return;
 
+    const uint64_t k_stride_b = uint64_t(a.k_row_stride) * kCacheElemBytes;
+    const uint64_t v_stride_b = uint64_t(a.v_row_stride) * kCacheElemBytes;
+
     /* 1. Compute Q.K^T for each key in the batch using 1 subgroup per key (coalesced K loads). */
-    for (uint idx = wave_id; idx < bk; idx += num_waves) {
-        uint kj = s_keys[idx];
-        uint64_t k_row = k_head + uint64_t(kj) * uint64_t(a.k_row_stride) * kCacheElemBytes;
-        float dot_acc = 0.0f;
-        for (uint d = lane; d < a.d_k; d += lane_cnt) {
-            dot_acc = fma(s_q[d], load_cache1(k_row, d), dot_acc);
+    if (vec4_k) {
+        uint dk4 = a.d_k >> 2u;
+        for (uint idx = wave_id; idx < bk; idx += num_waves) {
+            uint kj = s_keys[idx];
+            uint64_t k_row = k_head + uint64_t(kj) * k_stride_b;
+            float dot_acc = 0.0f;
+            uint d4 = lane;
+            for (; d4 + lane_cnt < dk4; d4 += 2u * lane_cnt) {
+                uint d0 = d4 << 2u;
+                uint d1 = (d4 + lane_cnt) << 2u;
+                vec4 kv0 = load_cache4(k_row + uint64_t(d4) * kCacheVec4Bytes);
+                vec4 kv1 = load_cache4(k_row + uint64_t(d4 + lane_cnt) * kCacheVec4Bytes);
+                vec4 qv0 = vec4(s_q[d0], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
+                vec4 qv1 = vec4(s_q[d1], s_q[d1 + 1u], s_q[d1 + 2u], s_q[d1 + 3u]);
+                dot_acc += dot(qv0, kv0) + dot(qv1, kv1);
+            }
+            for (; d4 < dk4; d4 += lane_cnt) {
+                uint d0 = d4 << 2u;
+                vec4 kv0 = load_cache4(k_row + uint64_t(d4) * kCacheVec4Bytes);
+                vec4 qv0 = vec4(s_q[d0], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
+                dot_acc += dot(qv0, kv0);
+            }
+            float score = subgroupAdd(dot_acc) * a.scale;
+            if (lane == 0u) {
+                s_scores[idx] = score;
+            }
         }
-        float score = subgroupAdd(dot_acc) * a.scale;
-        if (lane == 0u) {
-            s_scores[idx] = score;
+    } else {
+        for (uint idx = wave_id; idx < bk; idx += num_waves) {
+            uint kj = s_keys[idx];
+            uint64_t k_row = k_head + uint64_t(kj) * k_stride_b;
+            float dot_acc = 0.0f;
+            for (uint d = lane; d < a.d_k; d += lane_cnt) {
+                dot_acc = fma(s_q[d], load_cache1(k_row, d), dot_acc);
+            }
+            float score = subgroupAdd(dot_acc) * a.scale;
+            if (lane == 0u) {
+                s_scores[idx] = score;
+            }
         }
     }
     wg_barrier();
@@ -79,31 +111,59 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
         float l_tile = wg_reduce_sum(p_i, tid, kWg);
         wg_barrier();
 
-        o0 *= alpha;
-        o1 *= alpha;
-        o2 *= alpha;
-        o3 *= alpha;
+        o *= alpha;
         l = l * alpha + l_tile;
         m = m_new;
 
-        /* 3. Coalesced V accumulation: each thread owns d = tid + s * 128 for s in 0..3. */
-        uint d0 = tid;
-        uint d1 = tid + kWg;
-        uint d2 = tid + 2u * kWg;
-        uint d3 = tid + 3u * kWg;
-        bool has0 = d0 < a.d_v;
-        bool has1 = d1 < a.d_v;
-        bool has2 = d2 < a.d_v;
-        bool has3 = d3 < a.d_v;
+        /* 3. Coalesced V accumulation: vec4 path owns channels [4*tid..4*tid+3] (kWg*4 == kMaxD). */
+        if (vec4_v) {
+            uint dv4 = a.d_v >> 2u;
+            if (tid < dv4) {
+                uint64_t v_off = uint64_t(tid) * kCacheVec4Bytes;
+                uint i = 0u;
+                for (; i + 3u < bk; i += 4u) {
+                    float p0 = s_scores[i];
+                    float p1 = s_scores[i + 1u];
+                    float p2 = s_scores[i + 2u];
+                    float p3 = s_scores[i + 3u];
+                    uint64_t vr0 = v_head + uint64_t(s_keys[i]) * v_stride_b + v_off;
+                    uint64_t vr1 = v_head + uint64_t(s_keys[i + 1u]) * v_stride_b + v_off;
+                    uint64_t vr2 = v_head + uint64_t(s_keys[i + 2u]) * v_stride_b + v_off;
+                    uint64_t vr3 = v_head + uint64_t(s_keys[i + 3u]) * v_stride_b + v_off;
+                    vec4 vv0 = load_cache4(vr0);
+                    vec4 vv1 = load_cache4(vr1);
+                    vec4 vv2 = load_cache4(vr2);
+                    vec4 vv3 = load_cache4(vr3);
+                    o = fma(vec4(p0), vv0, o);
+                    o = fma(vec4(p1), vv1, o);
+                    o = fma(vec4(p2), vv2, o);
+                    o = fma(vec4(p3), vv3, o);
+                }
+                for (; i < bk; ++i) {
+                    float pi = s_scores[i];
+                    uint64_t vr = v_head + uint64_t(s_keys[i]) * v_stride_b + v_off;
+                    o = fma(vec4(pi), load_cache4(vr), o);
+                }
+            }
+        } else {
+            uint d0 = tid;
+            uint d1 = tid + kWg;
+            uint d2 = tid + 2u * kWg;
+            uint d3 = tid + 3u * kWg;
+            bool has0 = d0 < a.d_v;
+            bool has1 = d1 < a.d_v;
+            bool has2 = d2 < a.d_v;
+            bool has3 = d3 < a.d_v;
 
-        for (uint i = 0u; i < bk; ++i) {
-            float pi = s_scores[i];
-            uint kj = s_keys[i];
-            uint64_t v_row = v_head + uint64_t(kj) * uint64_t(a.v_row_stride) * kCacheElemBytes;
-            if (has0) o0 = fma(pi, load_cache1(v_row, d0), o0);
-            if (has1) o1 = fma(pi, load_cache1(v_row, d1), o1);
-            if (has2) o2 = fma(pi, load_cache1(v_row, d2), o2);
-            if (has3) o3 = fma(pi, load_cache1(v_row, d3), o3);
+            for (uint i = 0u; i < bk; ++i) {
+                float pi = s_scores[i];
+                uint kj = s_keys[i];
+                uint64_t v_row = v_head + uint64_t(kj) * v_stride_b;
+                if (has0) o.x = fma(pi, load_cache1(v_row, d0), o.x);
+                if (has1) o.y = fma(pi, load_cache1(v_row, d1), o.y);
+                if (has2) o.z = fma(pi, load_cache1(v_row, d2), o.z);
+                if (has3) o.w = fma(pi, load_cache1(v_row, d3), o.w);
+            }
         }
     }
     wg_barrier();
@@ -139,9 +199,15 @@ void main() {
     uint min_j = r.start;
     uint lim = r.start + r.len;
 
+    const uint64_t kVec4AlignMask = kCacheVec4Bytes - 1ul;
+    bool vec4_k = ((a.d_k & 3u) == 0u) && ((a.k_row_stride & 3u) == 0u) &&
+                  ((k_head & kVec4AlignMask) == 0ul);
+    bool vec4_v = ((a.d_v & 3u) == 0u) && ((a.v_row_stride & 3u) == 0u) &&
+                  ((v_head & kVec4AlignMask) == 0ul);
+
     float m = VELRI_MATH_NEG_INF_SENTINEL;
     float l = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    vec4 o = vec4(0.0f);
 
     uint64_t budget = uint64_t(a.k_blocks) * uint64_t(a.block_size);
     bool use_sparse = (a.block_size > 0u) && (a.sparse_blocks != 0ul) && (uint64_t(lim) > budget);
@@ -154,7 +220,7 @@ void main() {
             }
             wg_barrier();
             process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, m, l, o0, o1, o2, o3);
+                              k_head, v_head, vec4_k, vec4_v, m, l, o);
         }
     } else if (a.k_blocks <= kMaxDedupBlks) {
         /* Fast O(K log K) parallel bitonic sort + adjacent compaction in shared memory. */
@@ -255,7 +321,7 @@ void main() {
             uint bk = s_bk;
             if (bk == 0u) break;
             process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, m, l, o0, o1, o2, o3);
+                              k_head, v_head, vec4_k, vec4_v, m, l, o);
         }
     } else {
         /* Fallback for k_blocks > 1024. */
@@ -313,14 +379,21 @@ void main() {
             uint bk = s_bk;
             if (bk == 0u) break;
             process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, m, l, o0, o1, o2, o3);
+                              k_head, v_head, vec4_k, vec4_v, m, l, o);
         }
     }
 
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    PtrF32 op = PtrF32(o_row);
-    if (tid < a.d_v) op.v[tid] = o0 * inv_l;
-    if (tid + kWg < a.d_v) op.v[tid + kWg] = o1 * inv_l;
-    if (tid + 2u * kWg < a.d_v) op.v[tid + 2u * kWg] = o2 * inv_l;
-    if (tid + 3u * kWg < a.d_v) op.v[tid + 3u * kWg] = o3 * inv_l;
+    if (vec4_v) {
+        uint dv4 = a.d_v >> 2u;
+        if (tid < dv4) {
+            store_f32x4_maybe_a16(o_row + uint64_t(tid) * 16ul, o * inv_l);
+        }
+    } else {
+        PtrF32 op = PtrF32(o_row);
+        if (tid < a.d_v) op.v[tid] = o.x * inv_l;
+        if (tid + kWg < a.d_v) op.v[tid + kWg] = o.y * inv_l;
+        if (tid + 2u * kWg < a.d_v) op.v[tid + 2u * kWg] = o.z * inv_l;
+        if (tid + 3u * kWg < a.d_v) op.v[tid + 3u * kWg] = o.w * inv_l;
+    }
 }

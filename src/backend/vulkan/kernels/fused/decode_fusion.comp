@@ -13,16 +13,25 @@
 #endif
 
 #include "vk_common.glsl"
-#if defined(VK_ENTRY_vk_rms_gated_gemv_f32) || defined(VK_ENTRY_vk_ln_gemv_f32)
+#if defined(VK_ENTRY_vk_rms_gated_gemv_f32) || defined(VK_ENTRY_vk_ln_gemv_f32) ||                 \
+    defined(VK_ENTRY_vk_stream_mix_down_f32) || defined(VK_ENTRY_vk_stream_mix_up_mean_f32)
 #include "activations.glsl"
 #endif
+#if !defined(VK_ENTRY_vk_stream_mix_up_mean_f32)
 #include "reductions.glsl"
+#endif
 
 #if defined(VK_ENTRY_vk_ln_gemv_f32)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 const uint kLnTile4 = 512u; /* 8 KiB SMEM = 2048 F32 elements (5 WGs/SM = 40 warps/SM!) */
 shared vec4 s_ln_x[kLnTile4];
 VK_PUSH_CONST(VK_FIELDS_ln_gemv_args, a);
+#elif defined(VK_ENTRY_vk_stream_mix_down_f32)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_stream_mix_down_args, a);
+#elif defined(VK_ENTRY_vk_stream_mix_up_mean_f32)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+VK_PUSH_CONST(VK_FIELDS_stream_mix_up_args, a);
 #else
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -40,7 +49,7 @@ VK_BDA_RO_STRUCT(PtrGatedGemvSlabRO, 8, VK_FIELDS_gated_gemv_slab_args);
 #endif
 #endif
 
-#if !defined(VK_ENTRY_vk_ln_gemv_f32)
+#if defined(VK_ENTRY_vk_rms_qkv_f32) || defined(VK_ENTRY_vk_rms_gated_gemv_f32)
 float compute_rms_scale(uint64_t x, uint k4, float eps, uint tid) {
     float partial = 0.0f;
     PtrF32v4RO xp = PtrF32v4RO(x);
@@ -537,6 +546,196 @@ void main() {
         }
         sums = subgroupAdd(sums);
         if (lane == 0u) ln_gemv_write_pair(col0, col1, has1, sums, has_bias, apply_gelu);
+    }
+#elif defined(VK_ENTRY_vk_stream_mix_down_f32)
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    bool is_inj = (row >= a.r_dim);
+    uint w_row_idx = is_inj ? (row - a.r_dim) : row;
+
+    uint64_t xn_t = a.xn + uint64_t(t) * uint64_t(a.gd) * 4ul;
+    uint64_t w_elem_bytes = (a.w_fmt == 0u) ? 4ul : 2ul;
+    uint64_t wr = (is_inj ? a.w_inject : a.w_down) +
+                  uint64_t(w_row_idx) * uint64_t(a.gd) * w_elem_bytes;
+
+    float sum = 0.0f;
+    PtrF32v4RO xp4 = PtrF32v4RO(xn_t);
+    if (a.w_fmt == 0u) {
+        uint gd4 = a.gd >> 2u;
+        PtrF32v4RO wp4 = PtrF32v4RO(wr);
+        uint i = tid;
+        for (; i + kRowWgSize < gd4; i += 2u * kRowWgSize) {
+            uint i1 = i + kRowWgSize;
+            vec4 w0 = wp4.v[i], w1 = wp4.v[i1];
+            vec4 x0 = xp4.v[i], x1 = xp4.v[i1];
+            sum += dot(x0, w0) + dot(x1, w1);
+        }
+        for (; i < gd4; i += kRowWgSize) {
+            sum += dot(xp4.v[i], wp4.v[i]);
+        }
+    } else {
+        uint gd8 = a.gd >> 3u;
+        PtrU32v4RO wp8 = PtrU32v4RO(wr);
+        uint i = tid;
+        for (; i + kRowWgSize < gd8; i += 2u * kRowWgSize) {
+            uint i1 = i + kRowWgSize;
+            uvec4 w0 = wp8.v[i];
+            uvec4 w1 = wp8.v[i1];
+            vec4 x0lo = xp4.v[i << 1u];
+            vec4 x0hi = xp4.v[(i << 1u) + 1u];
+            vec4 x1lo = xp4.v[i1 << 1u];
+            vec4 x1hi = xp4.v[(i1 << 1u) + 1u];
+            vec4 w0lo, w0hi, w1lo, w1hi;
+            unpack_w8_typed(w0, a.w_fmt, w0lo, w0hi);
+            unpack_w8_typed(w1, a.w_fmt, w1lo, w1hi);
+            sum += dot(x0lo, w0lo) + dot(x0hi, w0hi) + dot(x1lo, w1lo) + dot(x1hi, w1hi);
+        }
+        for (; i < gd8; i += kRowWgSize) {
+            vec4 wlo, whi;
+            unpack_w8_typed(wp8.v[i], a.w_fmt, wlo, whi);
+            sum += dot(xp4.v[i << 1u], wlo) + dot(xp4.v[(i << 1u) + 1u], whi);
+        }
+    }
+
+    float total = wg_reduce_sum(sum, tid, kRowWgSize);
+    if (tid == 0u) {
+        if (!is_inj) {
+            PtrF32(a.lo + (uint64_t(t) * uint64_t(a.r_dim) + uint64_t(row)) * 4ul).v[0] =
+                act_silu(total * a.down_scale);
+        } else {
+            PtrF32(a.out_inject + (uint64_t(t) * uint64_t(a.inj_stride) + uint64_t(w_row_idx)) * 4ul)
+                .v[0] = a.inject_out_scale * act_sigmoid(total * a.inject_in_scale);
+        }
+    }
+#elif defined(VK_ENTRY_vk_stream_mix_up_mean_f32)
+    uint warp = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_SubgroupInvocationID;
+    uint d = gl_WorkGroupID.x * 8u + warp;
+    uint t = gl_WorkGroupID.y;
+    if (d >= a.d_dim) return;
+
+    uint gd = a.num_streams * a.d_dim;
+    uint64_t xn_t = a.xn + uint64_t(t) * uint64_t(gd) * 4ul;
+    uint64_t lo_t = a.lo + uint64_t(t) * uint64_t(a.r_dim) * 4ul;
+    uint64_t w_row_bytes = uint64_t(a.r_dim) * ((a.w_fmt == 0u) ? 4ul : 2ul);
+    PtrF32RO xnp = PtrF32RO(xn_t);
+    PtrF32v4RO lop4 = PtrF32v4RO(lo_t);
+
+    float mean_acc = 0.0f;
+    if (a.w_fmt != 0u && a.r_dim <= 256u && a.num_streams == 4u) {
+        /* 4-stream register-pipelined fast path: issue all 4 stream uvec4 loads back-to-back. */
+        uint r8 = a.r_dim >> 3u;
+        vec4 lo_lo = (lane < r8) ? lop4.v[lane << 1u] : vec4(0.0f);
+        vec4 lo_hi = (lane < r8) ? lop4.v[(lane << 1u) + 1u] : vec4(0.0f);
+        uint r0 = d;
+        uint r1 = a.d_dim + d;
+        uint r2 = 2u * a.d_dim + d;
+        uint r3 = 3u * a.d_dim + d;
+        uvec4 wr0 = uvec4(0u), wr1 = uvec4(0u), wr2 = uvec4(0u), wr3 = uvec4(0u);
+        if (lane < r8) {
+            wr0 = PtrU32v4RO(a.w_up + uint64_t(r0) * w_row_bytes).v[lane];
+            wr1 = PtrU32v4RO(a.w_up + uint64_t(r1) * w_row_bytes).v[lane];
+            wr2 = PtrU32v4RO(a.w_up + uint64_t(r2) * w_row_bytes).v[lane];
+            wr3 = PtrU32v4RO(a.w_up + uint64_t(r3) * w_row_bytes).v[lane];
+        }
+        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+        if (lane == 0u) {
+            x0 = xnp.v[r0];
+            x1 = xnp.v[r1];
+            x2 = xnp.v[r2];
+            x3 = xnp.v[r3];
+        }
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        if (lane < r8) {
+            vec4 wlo, whi;
+            unpack_w8_typed(wr0, a.w_fmt, wlo, whi);
+            a0 = dot(lo_lo, wlo) + dot(lo_hi, whi);
+            unpack_w8_typed(wr1, a.w_fmt, wlo, whi);
+            a1 = dot(lo_lo, wlo) + dot(lo_hi, whi);
+            unpack_w8_typed(wr2, a.w_fmt, wlo, whi);
+            a2 = dot(lo_lo, wlo) + dot(lo_hi, whi);
+            unpack_w8_typed(wr3, a.w_fmt, wlo, whi);
+            a3 = dot(lo_lo, wlo) + dot(lo_hi, whi);
+        }
+        vec4 logits = subgroupAdd(vec4(a0, a1, a2, a3));
+        if (lane == 0u) {
+            mean_acc = fma(x0, act_sigmoid(logits.x), mean_acc);
+            mean_acc = fma(x1, act_sigmoid(logits.y), mean_acc);
+            mean_acc = fma(x2, act_sigmoid(logits.z), mean_acc);
+            mean_acc = fma(x3, act_sigmoid(logits.w), mean_acc);
+        }
+    } else if (a.w_fmt != 0u && a.r_dim <= 256u) {
+        /* Register-resident fast path (e.g. R=256 => 8 floats/lane, 0 SMEM, 0 wg_barrier). */
+        uint r8 = a.r_dim >> 3u;
+        vec4 lo_lo = (lane < r8) ? lop4.v[lane << 1u] : vec4(0.0f);
+        vec4 lo_hi = (lane < r8) ? lop4.v[(lane << 1u) + 1u] : vec4(0.0f);
+        for (uint g = 0u; g < a.num_streams; ++g) {
+            uint row_idx = g * a.d_dim + d;
+            uint64_t wr = a.w_up + uint64_t(row_idx) * w_row_bytes;
+            float acc = 0.0f;
+            if (lane < r8) {
+                vec4 wlo, whi;
+                unpack_w8_typed(PtrU32v4RO(wr).v[lane], a.w_fmt, wlo, whi);
+                acc = dot(lo_lo, wlo) + dot(lo_hi, whi);
+            }
+            float logit = subgroupAdd(acc);
+            if (lane == 0u) {
+                mean_acc = fma(xnp.v[row_idx], act_sigmoid(logit), mean_acc);
+            }
+        }
+    } else if (a.w_fmt == 0u && a.r_dim <= 256u) {
+        uint r4 = a.r_dim >> 2u;
+        vec4 lo0 = (lane < r4) ? lop4.v[lane] : vec4(0.0f);
+        vec4 lo1 = (lane + 32u < r4) ? lop4.v[lane + 32u] : vec4(0.0f);
+        for (uint g = 0u; g < a.num_streams; ++g) {
+            uint row_idx = g * a.d_dim + d;
+            uint64_t wr = a.w_up + uint64_t(row_idx) * w_row_bytes;
+            PtrF32v4RO wp4 = PtrF32v4RO(wr);
+            float acc = 0.0f;
+            if (lane < r4) acc += dot(lo0, wp4.v[lane]);
+            if (lane + 32u < r4) acc += dot(lo1, wp4.v[lane + 32u]);
+            float logit = subgroupAdd(acc);
+            if (lane == 0u) {
+                mean_acc = fma(xnp.v[row_idx], act_sigmoid(logit), mean_acc);
+            }
+        }
+    } else if (a.w_fmt != 0u) {
+        uint r8 = a.r_dim >> 3u;
+        for (uint g = 0u; g < a.num_streams; ++g) {
+            uint row_idx = g * a.d_dim + d;
+            uint64_t wr = a.w_up + uint64_t(row_idx) * w_row_bytes;
+            PtrU32v4RO wp8 = PtrU32v4RO(wr);
+            float acc = 0.0f;
+            for (uint i = lane; i < r8; i += 32u) {
+                vec4 wlo, whi;
+                unpack_w8_typed(wp8.v[i], a.w_fmt, wlo, whi);
+                acc += dot(lop4.v[i << 1u], wlo) + dot(lop4.v[(i << 1u) + 1u], whi);
+            }
+            float logit = subgroupAdd(acc);
+            if (lane == 0u) {
+                mean_acc = fma(xnp.v[row_idx], act_sigmoid(logit), mean_acc);
+            }
+        }
+    } else {
+        uint r4 = a.r_dim >> 2u;
+        for (uint g = 0u; g < a.num_streams; ++g) {
+            uint row_idx = g * a.d_dim + d;
+            uint64_t wr = a.w_up + uint64_t(row_idx) * w_row_bytes;
+            PtrF32v4RO wp4 = PtrF32v4RO(wr);
+            float acc = 0.0f;
+            for (uint i = lane; i < r4; i += 32u) {
+                acc += dot(lop4.v[i], wp4.v[i]);
+            }
+            float logit = subgroupAdd(acc);
+            if (lane == 0u) {
+                mean_acc = fma(xnp.v[row_idx], act_sigmoid(logit), mean_acc);
+            }
+        }
+    }
+    if (lane == 0u) {
+        PtrF32(a.out_y + (uint64_t(t) * uint64_t(a.out_stride) + uint64_t(d)) * 4ul).v[0] =
+            mean_acc * a.inv_streams;
     }
 #endif
 }
