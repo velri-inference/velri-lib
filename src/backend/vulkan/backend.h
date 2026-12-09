@@ -907,6 +907,8 @@ bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *ou
                             size_t *out_bytes);
 uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
                                  uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
+uint32_t velri_vk_choose_gemv_split_k(const velri_backend_device *dev, uint32_t rows, uint32_t m,
+                                      uint32_t k);
 bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, uint32_t m,
                                uint32_t k, bool allow_splitk, int *out_pipe, uint32_t *out_sk);
 int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_mode mode,

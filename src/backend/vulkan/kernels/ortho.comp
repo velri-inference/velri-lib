@@ -9,6 +9,7 @@
  */
 
 #define VK_NEED_F16 1
+#define VK_NEED_SUBGROUP_SHUFFLE 1
 
 #include "vk_common.glsl"
 
@@ -35,10 +36,25 @@ float ortho_load_suh(uint64_t suh, uint suh_mode, uint idx) {
     return 1.0f;
 }
 
-void ortho_hadamard_smem(uint n_pow2, uint tid) {
+float ortho_hadamard_sg32(float v, uint tid) {
+    float p = subgroupShuffleXor(v, 1u);
+    v = ((tid & 1u) == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 2u);
+    v = ((tid & 2u) == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 4u);
+    v = ((tid & 4u) == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 8u);
+    v = ((tid & 8u) == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 16u);
+    v = ((tid & 16u) == 0u) ? (v + p) : (p - v);
+    return v;
+}
+
+void ortho_hadamard_smem(uint n_pow2, uint tid, bool did_sg32) {
     uint half_n = n_pow2 >> 1u;
-    uint s = 0u;
-    for (uint h = 1u; h < n_pow2; h <<= 1u, ++s) {
+    uint h = did_sg32 ? 32u : 1u;
+    uint s = did_sg32 ? 5u : 0u;
+    for (; h < n_pow2; h <<= 1u, ++s) {
         uint mask = h - 1u;
         for (uint idx = tid; idx < half_n; idx += kOrthoWgSize) {
             uint blk = idx >> s;
@@ -81,16 +97,23 @@ void main() {
             return;
         }
         uint base = gl_WorkGroupID.x * a.block_size;
+        bool use_sg32 = (gl_SubgroupSize >= 32u && a.block_size >= 32u);
+        float v = 0.0f;
         if (tid < a.block_size) {
             uint col = base + tid;
-            float v = (col < a.x_cols) ? xr.v[col] : 0.0f;
+            v = (col < a.x_cols) ? xr.v[col] : 0.0f;
             if (!inverse && a.suh_mode != 0u && col < a.x_cols) {
                 v *= ortho_load_suh(a.suh, a.suh_mode, col);
             }
+        }
+        if (use_sg32) {
+            v = ortho_hadamard_sg32(v, tid);
+        }
+        if (tid < a.block_size) {
             s_ortho[tid] = v;
         }
         wg_barrier();
-        ortho_hadamard_smem(a.block_size, tid);
+        ortho_hadamard_smem(a.block_size, tid, use_sg32);
         if (tid < a.block_size) {
             uint col = base + tid;
             float v = s_ortho[tid] * a.inv_sqrt;
@@ -107,14 +130,24 @@ void main() {
     uint m = gl_WorkGroupID.x - p_hi * q;
     uint p_base = p_hi * a.p2;
 
+    bool use_sg32 = (gl_SubgroupSize >= 32u && a.p2 >= 32u);
     if (q == 1u) {
-        for (uint p = tid; p < a.p2; p += kOrthoWgSize) {
-            uint col = p_base + p;
-            float v = (col < a.x_cols) ? xr.v[col] : 0.0f;
-            if (!inverse && a.suh_mode != 0u && col < a.x_cols) {
-                v *= ortho_load_suh(a.suh, a.suh_mode, col);
+        for (uint base = 0u; base < a.p2; base += kOrthoWgSize) {
+            uint p = base + tid;
+            float v = 0.0f;
+            if (p < a.p2) {
+                uint col = p_base + p;
+                v = (col < a.x_cols) ? xr.v[col] : 0.0f;
+                if (!inverse && a.suh_mode != 0u && col < a.x_cols) {
+                    v *= ortho_load_suh(a.suh, a.suh_mode, col);
+                }
             }
-            s_ortho[p] = v;
+            if (use_sg32) {
+                v = ortho_hadamard_sg32(v, tid);
+            }
+            if (p < a.p2) {
+                s_ortho[p] = v;
+            }
         }
     } else {
         float c0 = sqrt(1.0f / float(q));
@@ -141,42 +174,50 @@ void main() {
             }
             wg_barrier();
         }
-        for (uint p = tid; p < a.p2; p += kOrthoWgSize) {
-            uint seg = (p_base + p) * q;
+        for (uint base = 0u; base < a.p2; base += kOrthoWgSize) {
+            uint p = base + tid;
             float acc = 0.0f;
-            if (!inverse) {
-                float sc = (m == 0u) ? c0 : c1;
-                for (uint n = 0u; n < q; ++n) {
-                    uint col = seg + n;
-                    if (col < a.x_cols) {
-                        float xv = xr.v[col];
-                        if (a.suh_mode != 0u) xv *= ortho_load_suh(a.suh, a.suh_mode, col);
-                        float w = cached_dct
-                                      ? s_dct_w[n]
-                                      : (sc * cos(pi_over_2q * float((m * (2u * n + 1u)) % period)));
-                        acc = fma(w, xv, acc);
+            if (p < a.p2) {
+                uint seg = (p_base + p) * q;
+                if (!inverse) {
+                    float sc = (m == 0u) ? c0 : c1;
+                    for (uint n = 0u; n < q; ++n) {
+                        uint col = seg + n;
+                        if (col < a.x_cols) {
+                            float xv = xr.v[col];
+                            if (a.suh_mode != 0u) xv *= ortho_load_suh(a.suh, a.suh_mode, col);
+                            float w = cached_dct
+                                          ? s_dct_w[n]
+                                          : (sc * cos(pi_over_2q * float((m * (2u * n + 1u)) % period)));
+                            acc = fma(w, xv, acc);
+                        }
                     }
-                }
-            } else {
-                if (seg < a.x_cols) {
-                    acc = (cached_dct ? s_dct_w[0] : c0) * xr.v[seg];
-                }
-                for (uint k = 1u; k < q; ++k) {
-                    uint col = seg + k;
-                    if (col < a.x_cols) {
-                        float w = cached_dct
-                                      ? s_dct_w[k]
-                                      : (c1 * cos(pi_over_2q * float((k * (2u * m + 1u)) % period)));
-                        acc = fma(w, xr.v[col], acc);
+                } else {
+                    if (seg < a.x_cols) {
+                        acc = (cached_dct ? s_dct_w[0] : c0) * xr.v[seg];
+                    }
+                    for (uint k = 1u; k < q; ++k) {
+                        uint col = seg + k;
+                        if (col < a.x_cols) {
+                            float w = cached_dct
+                                          ? s_dct_w[k]
+                                          : (c1 * cos(pi_over_2q * float((k * (2u * m + 1u)) % period)));
+                            acc = fma(w, xr.v[col], acc);
+                        }
                     }
                 }
             }
-            s_ortho[p] = acc;
+            if (use_sg32) {
+                acc = ortho_hadamard_sg32(acc, tid);
+            }
+            if (p < a.p2) {
+                s_ortho[p] = acc;
+            }
         }
     }
     wg_barrier();
 
-    ortho_hadamard_smem(a.p2, tid);
+    ortho_hadamard_smem(a.p2, tid, use_sg32);
 
     for (uint p = tid; p < a.p2; p += kOrthoWgSize) {
         uint col = (p_base + p) * q + m;
@@ -201,12 +242,20 @@ void main() {
     uint stride = a.b_stride * a.q;
     uint offset = gl_WorkGroupID.x;
 
-    for (uint p_hi = tid; p_hi < a.p2; p_hi += kOrthoWgSize) {
-        s_ortho[p_hi] = yr.v[p_hi * stride + offset];
+    bool use_sg32 = (gl_SubgroupSize >= 32u && a.p2 >= 32u);
+    for (uint base = 0u; base < a.p2; base += kOrthoWgSize) {
+        uint p_hi = base + tid;
+        float v = (p_hi < a.p2) ? yr.v[p_hi * stride + offset] : 0.0f;
+        if (use_sg32) {
+            v = ortho_hadamard_sg32(v, tid);
+        }
+        if (p_hi < a.p2) {
+            s_ortho[p_hi] = v;
+        }
     }
     wg_barrier();
 
-    ortho_hadamard_smem(a.p2, tid);
+    ortho_hadamard_smem(a.p2, tid, use_sg32);
 
     for (uint p_hi = tid; p_hi < a.p2; p_hi += kOrthoWgSize) {
         uint col = p_hi * stride + offset;

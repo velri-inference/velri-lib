@@ -626,6 +626,7 @@
     VK_F_U64(a)                                                                                    \
     VK_F_U64(b)                                                                                    \
     VK_F_U64(y)                                                                                    \
+    VK_F_U64(step_params)                                                                          \
     VK_F_U32(rows)                                                                                 \
     VK_F_U32(n_heads)                                                                              \
     VK_F_U32(n_groups)                                                                             \
@@ -638,7 +639,8 @@
     VK_F_U32(y_t_stride)                                                                           \
     VK_F_U32(y_h_stride)                                                                           \
     VK_F_F32(scale)                                                                                \
-    VK_F_U32(pad)
+    VK_F_U32(kv_pos)                                                                               \
+    VK_F_U32(kv_div)
 
 #define VK_FIELDS_fast_embed_args                                                                  \
     VK_F_U64(token_ids)                                                                            \
@@ -1371,23 +1373,25 @@ static_assert(offsetof(vk_batched_linear_args, flags) == 64);
 static_assert(offsetof(vk_batched_linear_args, scale) == 68);
 
 VK_ABI_PC_STRUCT(vk_bmm_seq_args, VK_FIELDS_bmm_seq_args);
-static_assert(sizeof(vk_bmm_seq_args) == 80);
+static_assert(sizeof(vk_bmm_seq_args) == 88);
 static_assert(offsetof(vk_bmm_seq_args, a) == 0);
 static_assert(offsetof(vk_bmm_seq_args, b) == 8);
 static_assert(offsetof(vk_bmm_seq_args, y) == 16);
-static_assert(offsetof(vk_bmm_seq_args, rows) == 24);
-static_assert(offsetof(vk_bmm_seq_args, n_heads) == 28);
-static_assert(offsetof(vk_bmm_seq_args, n_groups) == 32);
-static_assert(offsetof(vk_bmm_seq_args, inner_dim) == 36);
-static_assert(offsetof(vk_bmm_seq_args, out_dim) == 40);
-static_assert(offsetof(vk_bmm_seq_args, a_t_stride) == 44);
-static_assert(offsetof(vk_bmm_seq_args, a_h_stride) == 48);
-static_assert(offsetof(vk_bmm_seq_args, b_h_stride) == 52);
-static_assert(offsetof(vk_bmm_seq_args, b_r_stride) == 56);
-static_assert(offsetof(vk_bmm_seq_args, y_t_stride) == 60);
-static_assert(offsetof(vk_bmm_seq_args, y_h_stride) == 64);
-static_assert(offsetof(vk_bmm_seq_args, scale) == 68);
-static_assert(offsetof(vk_bmm_seq_args, pad) == 72);
+static_assert(offsetof(vk_bmm_seq_args, step_params) == 24);
+static_assert(offsetof(vk_bmm_seq_args, rows) == 32);
+static_assert(offsetof(vk_bmm_seq_args, n_heads) == 36);
+static_assert(offsetof(vk_bmm_seq_args, n_groups) == 40);
+static_assert(offsetof(vk_bmm_seq_args, inner_dim) == 44);
+static_assert(offsetof(vk_bmm_seq_args, out_dim) == 48);
+static_assert(offsetof(vk_bmm_seq_args, a_t_stride) == 52);
+static_assert(offsetof(vk_bmm_seq_args, a_h_stride) == 56);
+static_assert(offsetof(vk_bmm_seq_args, b_h_stride) == 60);
+static_assert(offsetof(vk_bmm_seq_args, b_r_stride) == 64);
+static_assert(offsetof(vk_bmm_seq_args, y_t_stride) == 68);
+static_assert(offsetof(vk_bmm_seq_args, y_h_stride) == 72);
+static_assert(offsetof(vk_bmm_seq_args, scale) == 76);
+static_assert(offsetof(vk_bmm_seq_args, kv_pos) == 80);
+static_assert(offsetof(vk_bmm_seq_args, kv_div) == 84);
 
 VK_ABI_PC_STRUCT(vk_fast_embed_args, VK_FIELDS_fast_embed_args);
 static_assert(sizeof(vk_fast_embed_args) == 64);
