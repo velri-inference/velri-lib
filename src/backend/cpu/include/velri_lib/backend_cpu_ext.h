@@ -17,9 +17,10 @@
 
 enum {
     /* `velri_ext_host_exec_ctx.host_isa_mask` */
-    VELRI_EXT_HOST_ISA_AVX2   = 1U << 0,
-    VELRI_EXT_HOST_ISA_AVX512 = 1U << 1,
-    VELRI_EXT_HOST_ISA_NEON   = 1U << 2
+    VELRI_EXT_HOST_ISA_AVX2        = 1U << 0,
+    VELRI_EXT_HOST_ISA_AVX512      = 1U << 1,
+    VELRI_EXT_HOST_ISA_NEON        = 1U << 2,
+    VELRI_EXT_HOST_ISA_AVX512_VNNI = 1U << 3
 };
 
 typedef struct {

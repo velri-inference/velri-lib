@@ -2134,7 +2134,13 @@ static velri_status prepare_dispatch_ctx(velri_backend_device *dev, const velri_
             ctx->host_isa_mask = VELRI_EXT_HOST_ISA_AVX2;
         } else if (dev->resolved_variant == CPU_ISA_AVX512) {
             ctx->host_isa_mask = VELRI_EXT_HOST_ISA_AVX2 | VELRI_EXT_HOST_ISA_AVX512;
+            if (velri_cpu_caps_info()->has_avx512_vnni) {
+                ctx->host_isa_mask |= VELRI_EXT_HOST_ISA_AVX512_VNNI;
+            }
         }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        ctx->host_isa_mask |= VELRI_EXT_HOST_ISA_NEON;
+#endif
         work_units = cpu_custom_outputs_overlap(item) ? 1U : dev->workers;
         break;
     default:

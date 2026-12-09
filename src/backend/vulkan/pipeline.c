@@ -206,6 +206,9 @@ void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spi
         (dev->max_wg_subgroups == 0U || (uint64_t)dev->max_wg_subgroups * 32ULL >= 256ULL)) {
         out->caps_mask |= VELRI_EXT_SPIRV_CAP_SUBGROUP_32;
     }
+    if ((dev->caps_mask & VK_CAP_INT_DOT) != 0U) {
+        out->caps_mask |= VELRI_EXT_SPIRV_CAP_INT_DOT;
+    }
     out->max_wg_count[0] = dev->max_wg_count[0];
     out->max_wg_count[1] = dev->max_wg_count[1];
     out->max_wg_count[2] = dev->max_wg_count[2];
