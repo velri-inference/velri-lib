@@ -81,6 +81,8 @@ typedef struct {
     uint64_t scratch_bda;
     size_t scratch_bytes;
     bool allow_scratch;
+    uint64_t atomic_counters_bda; /* Zero-initialized self-resetting uint32 atomic counters (or 0). */
+    size_t atomic_counters_bytes;
     velri_ext_spirv_caps caps;
     void *user_data;
 } velri_ext_spirv_encode_ctx;

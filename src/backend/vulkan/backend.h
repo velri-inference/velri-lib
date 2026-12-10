@@ -280,6 +280,7 @@ typedef struct {
     uint32_t consumed;       /* Number of consecutive submit items folded into this dispatch (>= 1). */
     bool fused;              /* True if produced by a multi-op fusion in lowering.c. */
     bool fused_sdpa_append;  /* True if this dispatch already appended K/V for the next SDPA item. */
+    bool wave_disjoint_sk;   /* True if assigned a disjoint scratch slice in a no_barrier wave. */
 } vk_encoded_dispatch;
 
 struct velri_completion {
@@ -468,6 +469,9 @@ struct velri_backend_device {
     /* Persistent scratch buffers for standalone `velri_vk_argmax_f32` (0-alloc hot path). */
     vk_buf *argmax_part_buf;
     vk_buf *argmax_out_buf;
+
+    /* Zero-initialized self-resetting uint32 atomic counters for single-pass Split-K (256 KiB). */
+    vk_buf *atomic_counters_buf;
 
     /* Coalescing block sub-allocator for small/medium Vulkan buffers. */
     vk_mem_block *mem_blocks;

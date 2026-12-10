@@ -611,9 +611,11 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 uint32_t kv_lim = (max_ctx >= nt) ? (max_ctx - nt) : 0U;
                 cg->has_kv_bound = true;
                 if (kv_lim < cg->max_kv_pos) cg->max_kv_pos = kv_lim;
-            } else if (op->kind == VELRI_OP_CUSTOM && items[i].prepared &&
-                       items[i].prepared->splitk_bytes > max_capture_scratch) {
-                max_capture_scratch = items[i].prepared->splitk_bytes;
+            } else if (op->kind == VELRI_OP_CUSTOM && items[i].prepared) {
+                size_t cb = velri_align_up(items[i].prepared->splitk_bytes, 256U);
+                size_t wave_cb = cb * 4U;
+                if (wave_cb > (size_t)VK_SPLITK_MAX_BYTES) wave_cb = cb;
+                if (wave_cb > max_capture_scratch) max_capture_scratch = wave_cb;
             } else if (op->kind == VELRI_OP_LINEAR &&
                        velri_linear_classify(&op->raw.attr.linear.desc) == VELRI_LIN_F32X_BF16W) {
                 uint32_t gsk = velri_vk_choose_gemv_split_k(

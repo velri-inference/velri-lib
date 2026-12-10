@@ -447,6 +447,7 @@ static velri_status encode_sdpa_region(velri_backend_device *dev, const velri_su
 static velri_status encode_custom_op(velri_backend_device *dev, const velri_submit_item *item,
                                      const uint64_t *ib, const uint64_t *ob, bool allow_splitk,
                                      uint64_t splitk_bda, size_t splitk_cap,
+                                     uint64_t atomic_ctr_bda, size_t atomic_ctr_cap,
                                      vk_encoded_dispatch *out) {
     const velri_resolved_op *op = item->op;
     const velri_ext_op_desc *ext = op->ext_op;
@@ -470,6 +471,10 @@ static velri_status encode_custom_op(velri_backend_device *dev, const velri_subm
     if (allow_splitk && splitk_bda != 0ULL) {
         ectx.scratch_bda = splitk_bda;
         ectx.scratch_bytes = splitk_cap;
+    }
+    if (allow_splitk && atomic_ctr_bda != 0ULL && atomic_ctr_cap > 0U) {
+        ectx.atomic_counters_bda = atomic_ctr_bda;
+        ectx.atomic_counters_bytes = atomic_ctr_cap;
     }
     velri_vk_fill_ext_spirv_caps(dev, &ectx.caps);
     ectx.user_data = ext->user_data;
@@ -2607,6 +2612,7 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
                                    uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
                                    bool allow_splitk, bool reject_wanted_splitk,
                                    uint64_t splitk_bda, size_t splitk_cap,
+                                   uint64_t atomic_ctr_bda, size_t atomic_ctr_cap,
                                    vk_arg_writer *args_w, bool skip_kv_append,
                                    vk_encoded_dispatch *out) {
     memset(out, 0, sizeof(*out));
@@ -2691,7 +2697,8 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
             if (st != VELRI_OK) return st;
         }
         if (op->kind == VELRI_OP_CUSTOM) {
-            st = encode_custom_op(dev, item, ib, ob, allow_splitk, splitk_bda, splitk_cap, out);
+            st = encode_custom_op(dev, item, ib, ob, allow_splitk, splitk_bda, splitk_cap,
+                                  atomic_ctr_bda, atomic_ctr_cap, out);
         } else if (op->kind == VELRI_OP_LINEAR) {
             st = encode_linear_op(dev, item, &plan, ib, ob, allow_splitk, reject_wanted_splitk,
                                   splitk_bda, splitk_cap, out);
@@ -2745,7 +2752,11 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
     size_t max_sk = 0U;
     bool skip_next_append = false;
     size_t wave_sk_off = 0U;
+    size_t wave_ctr_off = 0U;
     bool in_wave = false;
+    const uint64_t ctr_base = dev->atomic_counters_buf ? (uint64_t)dev->atomic_counters_buf->bda : 0ULL;
+    const size_t ctr_total = dev->atomic_counters_buf ? dev->atomic_counters_buf->size : 0U;
+    const size_t k_ctr_slice = 16U * 1024U; /* 4096 uint32 counters per wave op (16 concurrent ops) */
 
     vk_paged_batch_bdas paged;
     memset(&paged, 0, sizeof(paged));
@@ -2761,6 +2772,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
         }
         if (!items[i].no_barrier_before) {
             wave_sk_off = 0U;
+            wave_ctr_off = 0U;
             in_wave = false;
         }
         /* Validate item header before fusion attempt so malformed items always return INVALID. */
@@ -2778,6 +2790,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
         if (consumed > 0U) {
             skip_next_append = out_enc[n].fused_sdpa_append;
             wave_sk_off = 0U;
+            wave_ctr_off = 0U;
             in_wave = false;
             i += consumed;
             n++;
@@ -2792,6 +2805,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
             if (handled) {
                 skip_next_append = false;
                 wave_sk_off = 0U;
+                wave_ctr_off = 0U;
                 in_wave = false;
                 i += out_enc[n].consumed ? out_enc[n].consumed : 1U;
                 n++;
@@ -2799,25 +2813,49 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
             }
         }
 
-        /* Items that use VK_SPLITK_EXT_SCRATCH cannot participate in Split-K wave sub-slicing
-         * and must always receive the base splitk_bda with full splitk_cap. */
-        if ((items[i].region && items[i].region->kind == VELRI_REGION_STREAM_MIX) ||
-            (items[i].op && items[i].op->kind == VELRI_OP_CUSTOM)) {
+        /* STREAM_MIX uses multi-stage custom internal scratch layout; do not wave sub-slice it.
+         * 1-stage (atomic split-K) and 2-stage VELRI_OP_CUSTOM ops CAN share a wave when their
+         * declared scratch and atomic-counter slice fit in the remaining wave space. */
+        if (items[i].region && items[i].region->kind == VELRI_REGION_STREAM_MIX) {
             wave_sk_off = 0U;
+            wave_ctr_off = 0U;
             in_wave = false;
         }
+        if (items[i].op && items[i].op->kind == VELRI_OP_CUSTOM && in_wave && splitk_bda != 0ULL) {
+            size_t need_est =
+                items[i].prepared ? velri_align_up(items[i].prepared->splitk_bytes, 256U) : 0U;
+            if (need_est > splitk_cap - wave_sk_off ||
+                (ctr_base != 0ULL && wave_ctr_off + k_ctr_slice > ctr_total)) {
+                wave_sk_off = 0U;
+                wave_ctr_off = 0U;
+                in_wave = false;
+            }
+        }
+        const bool item_wave_disjoint = in_wave;
         uint64_t item_sk_bda = splitk_bda;
         size_t item_sk_cap = splitk_cap;
+        uint64_t item_ctr_bda = ctr_base;
+        size_t item_ctr_cap = (ctr_total >= k_ctr_slice) ? k_ctr_slice : ctr_total;
         if (in_wave && splitk_bda != 0ULL && wave_sk_off < splitk_cap) {
             item_sk_bda = splitk_bda + wave_sk_off;
             item_sk_cap = splitk_cap - wave_sk_off;
+            if (ctr_base != 0ULL && wave_ctr_off + k_ctr_slice <= ctr_total) {
+                item_ctr_bda = ctr_base + wave_ctr_off;
+                item_ctr_cap = k_ctr_slice;
+            } else {
+                item_ctr_bda = 0ULL;
+                item_ctr_cap = 0U;
+            }
         } else if (in_wave) {
             item_sk_bda = 0ULL;
             item_sk_cap = 0U;
+            item_ctr_bda = 0ULL;
+            item_ctr_cap = 0U;
         }
         velri_status st = encode_item_ex(dev, &items[i], step_params_bda,
                                          paged.active ? &paged : nullptr, allow_splitk,
-                                         reject_wanted_splitk, item_sk_bda, item_sk_cap, args_w,
+                                         reject_wanted_splitk, item_sk_bda, item_sk_cap,
+                                         item_ctr_bda, item_ctr_cap, args_w,
                                          skip_next_append, &out_enc[n]);
         if (st != VELRI_OK) return st;
         if (reject_wanted_splitk && out_enc[n].splitk_kind != VK_SPLITK_NONE) {
@@ -2825,16 +2863,28 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
         }
         skip_next_append = false;
 
-        if (out_enc[n].splitk_kind == VK_SPLITK_GEMM && out_enc[n].num_stages == 2U) {
+        const bool is_wave_1stage_ext =
+            (out_enc[n].splitk_kind == VK_SPLITK_EXT_SCRATCH && out_enc[n].num_stages == 1U);
+        const bool is_wave_2stage =
+            (out_enc[n].splitk_kind == VK_SPLITK_GEMM ||
+             out_enc[n].splitk_kind == VK_SPLITK_EXT_SCRATCH) &&
+            out_enc[n].num_stages == 2U && !out_enc[n].stages[1].no_barrier_before &&
+            !out_enc[n].stages[0].indirect_barrier_after;
+        if (is_wave_1stage_ext || is_wave_2stage) {
+            out_enc[n].wave_disjoint_sk = (item_wave_disjoint && wave_sk_off > 0U);
             size_t step_sz = velri_align_up(out_enc[n].splitk_bytes, 256U);
             if (wave_sk_off + step_sz > max_sk) {
                 max_sk = wave_sk_off + step_sz;
             }
             if (i + 1U < count && items[i + 1U].no_barrier_before) {
                 wave_sk_off += step_sz;
+                if (out_enc[n].splitk_kind == VK_SPLITK_EXT_SCRATCH) {
+                    wave_ctr_off += k_ctr_slice;
+                }
                 in_wave = true;
             } else {
                 wave_sk_off = 0U;
+                wave_ctr_off = 0U;
                 in_wave = false;
             }
         } else {
@@ -2843,6 +2893,7 @@ velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit
             }
             if (out_enc[n].splitk_kind != VK_SPLITK_NONE) {
                 wave_sk_off = 0U;
+                wave_ctr_off = 0U;
                 in_wave = false;
             } else if (i + 1U < count && items[i + 1U].no_barrier_before) {
                 in_wave = true;
@@ -2924,21 +2975,29 @@ void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuff
         const vk_encoded_dispatch *active = &enc[e];
         const bool no_bar = (item_idx < num_items) ? items[item_idx].no_barrier_before : false;
 
-        /* Rule 5: wave-schedule consecutive no_barrier_before Split-K GEMMs whose partials were
-         * already assigned disjoint slices during velri_vk_encode_batch (zero pc[128] mutation). */
+        /* Rule 5: wave-schedule consecutive no_barrier_before 2-stage Split-K GEMMs / Custom ops
+         * whose partials were already assigned disjoint slices during velri_vk_encode_batch. */
+        const bool active_is_2sk =
+            (active->splitk_kind == VK_SPLITK_GEMM ||
+             active->splitk_kind == VK_SPLITK_EXT_SCRATCH) &&
+            active->num_stages == 2U && !active->stages[1].no_barrier_before &&
+            !active->stages[0].indirect_barrier_after;
         if (!active->fused && e + 1U < num_enc && splitk_bda != 0ULL &&
             ((active->splitk_kind == VK_SPLITK_NONE && active->num_stages == 1U) ||
-             (active->splitk_kind == VK_SPLITK_GEMM && active->num_stages == 2U))) {
-            size_t total_sk =
-                (active->splitk_kind == VK_SPLITK_GEMM)
-                    ? velri_align_up(active->splitk_bytes, 256U)
-                    : 0U;
-            uint32_t sk_count = (active->splitk_kind == VK_SPLITK_GEMM) ? 1U : 0U;
+             active_is_2sk)) {
+            size_t total_sk = active_is_2sk ? velri_align_up(active->splitk_bytes, 256U) : 0U;
+            uint32_t sk_count = active_is_2sk ? 1U : 0U;
             uint32_t end = e + 1U;
             uint32_t probe_item = item_idx + active->consumed;
             while (end < num_enc && probe_item < num_items && items[probe_item].no_barrier_before &&
                    !enc[end].fused) {
-                if (enc[end].splitk_kind == VK_SPLITK_GEMM && enc[end].num_stages == 2U) {
+                const bool end_is_2sk =
+                    (enc[end].splitk_kind == VK_SPLITK_GEMM ||
+                     enc[end].splitk_kind == VK_SPLITK_EXT_SCRATCH) &&
+                    enc[end].num_stages == 2U && !enc[end].stages[1].no_barrier_before &&
+                    !enc[end].stages[0].indirect_barrier_after;
+                if (end_is_2sk) {
+                    if (sk_count > 0U && !enc[end].wave_disjoint_sk) break;
                     size_t step = velri_align_up(enc[end].splitk_bytes, 256U);
                     if (step > splitk_cap - total_sk) break;
                     total_sk += step;
@@ -2963,7 +3022,9 @@ void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuff
                 }
                 velri_vk_record_compute_barrier(dev, cmd);
                 for (uint32_t k = e; k < end; ++k) {
-                    if (enc[k].splitk_kind == VK_SPLITK_GEMM) {
+                    if ((enc[k].splitk_kind == VK_SPLITK_GEMM ||
+                         enc[k].splitk_kind == VK_SPLITK_EXT_SCRATCH) &&
+                        enc[k].num_stages == 2U) {
                         velri_vk_record_stage(dev, cmd, &enc[k].stages[1]);
                     }
                 }
@@ -2983,8 +3044,11 @@ void velri_vk_record_encoded_dispatches(velri_backend_device *dev, VkCommandBuff
                 /* Rule 3: intra-dispatch barrier unless explicitly suppressed. */
                 need_bar = !active->stages[s].no_barrier_before;
             } else if (any_dispatched) {
-                /* Rule 2: inter-dispatch barrier for fused/dependent/Split-K dispatches. */
-                if (active->fused || previous_fused || !no_bar || (item_uses_sk && splitk_dirty)) {
+                /* Rule 2: inter-dispatch barrier for fused/dependent/Split-K dispatches.
+                 * Single-stage wave-disjoint custom ops already hold disjoint scratch + counter
+                 * slices so they overlap with zero barrier between them. */
+                if (active->fused || previous_fused || !no_bar ||
+                    (item_uses_sk && splitk_dirty && !active->wave_disjoint_sk)) {
                     need_bar = true;
                 }
             }

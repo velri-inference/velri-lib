@@ -952,8 +952,10 @@ static void release_logical_device(velri_backend_device *dev) {
         velri_vk_free_splitk_pool_locked(dev);
         velri_vk_free_buf_locked(dev, dev->argmax_part_buf);
         velri_vk_free_buf_locked(dev, dev->argmax_out_buf);
+        velri_vk_free_buf_locked(dev, dev->atomic_counters_buf);
         dev->argmax_part_buf = nullptr;
         dev->argmax_out_buf = nullptr;
+        dev->atomic_counters_buf = nullptr;
         velri_vk_free_all_step_slabs_locked(dev);
         velri_vk_destroy_upload_ring_locked(dev);
 
@@ -1063,6 +1065,51 @@ static velri_status init_logical_resources(velri_backend_device *dev) {
     st = velri_vk_alloc_readback_locked(dev, 16U, &dev->argmax_out_buf);
     if (st != VELRI_OK) {
         return st;
+    }
+    st = velri_vk_alloc_buf_locked(dev, 256U * 1024U, 256U, &dev->atomic_counters_buf);
+    if (st != VELRI_OK) {
+        return st;
+    }
+    {
+        /* Zero-initialize `atomic_counters_buf` once on the compute queue so every
+         * self-resetting single-pass Split-K dispatch starts from 0 with 0 hot-path overhead. */
+        VkCommandBuffer zcmd = dev->ring[0].cmd;
+        VkFence zfence = dev->ring[0].fence;
+        VkCommandBufferBeginInfo zbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        if (dev->vkResetCommandBuffer(zcmd, 0U) != VK_SUCCESS ||
+            dev->vkBeginCommandBuffer(zcmd, &zbi) != VK_SUCCESS) {
+            return VELRI_ERR_EXEC;
+        }
+        dev->vkCmdFillBuffer(zcmd, dev->atomic_counters_buf->buffer, 0U,
+                             (VkDeviceSize)dev->atomic_counters_buf->size, 0U);
+        VkMemoryBarrier zbar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        dev->vkCmdPipelineBarrier(zcmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &zbar, 0U, nullptr,
+                                  0U, nullptr);
+        if (dev->vkEndCommandBuffer(zcmd) != VK_SUCCESS) {
+            return VELRI_ERR_EXEC;
+        }
+        dev->vkResetFences(dev->device, 1U, &zfence);
+        VkCommandBufferSubmitInfo zcb = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            .commandBuffer = zcmd,
+        };
+        VkSubmitInfo2 zsi = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .commandBufferInfoCount = 1U,
+            .pCommandBufferInfos = &zcb,
+        };
+        if (dev->vkQueueSubmit2(dev->queue, 1U, &zsi, zfence) != VK_SUCCESS ||
+            dev->vkWaitForFences(dev->device, 1U, &zfence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            return VELRI_ERR_EXEC;
+        }
     }
 
     VkPushConstantRange pcr = {
