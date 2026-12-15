@@ -1318,7 +1318,7 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     if (!out_dev) return VELRI_ERR_INVALID;
     *out_dev = nullptr;
 
-    bool defer_secondary = true, allow_f16_matmul = false, allow_f16_attention = false,
+    bool defer_secondary = true, allow_f16_matmul = true, allow_f16_attention = false,
          enable_uva = true;
     uint32_t prefill_chunk = 0U;
     for (uint32_t i = 0U; i < num_opts; ++i) {
@@ -1467,7 +1467,8 @@ static bool velri_vk_option_compatible(const char *key, const char *active_or_nu
         if (active_or_null && !parse_vk_bool(active_or_null, &act_b)) return false;
         return act_b == req_b;
     }
-    return strcmp(active_or_null ? active_or_null : "32", requested) == 0;
+    const char *def_bits = (sp->id == VK_OPT_PREFILL_MATMUL_BITS) ? "16" : "32";
+    return strcmp(active_or_null ? active_or_null : def_bits, requested) == 0;
 }
 
 static const velri_backend_vtable g_vk_vtable = {

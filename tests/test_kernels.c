@@ -4191,9 +4191,16 @@ int main(void) {
 
     if (velri_builtin_backend_exists("vulkan")) {
         const char *vk_only[1] = {"vulkan"};
+        /* Strict 32-bit prefill matmul checks exact FP32/FP22 kernels; LINEAR_F16_MATMUL
+         * explicitly exercises the default 16-bit CoopMat prefill path. */
+        velri_backend_option strict_opts[1] = {
+            {.backend_name = "vulkan", .key = "prefill-matmul-bits", .value = "32"},
+        };
         velri_context_config vcfg = {
             .enabled_backends = vk_only,
             .num_enabled_backends = 1U,
+            .options = strict_opts,
+            .num_options = 1U,
         };
         velri_context *vctx = nullptr;
         CHECK_OK(velri_context_create(&vcfg, &vctx), "vk ctx");

@@ -606,8 +606,18 @@ void cm_fallback_chunk_step_by_step(uint c0, uint L, uint hv, uint hk, uint j0, 
             s_S_hi[idx + 1u] = floatBitsToUint(v23.x);
             s_S_lo[idx + 1u] = floatBitsToUint(v23.y);
 #else
-            vec2 v01 = dr_unpack_hi(s_S_hi[idx + 0u]);
-            vec2 v23 = dr_unpack_hi(s_S_hi[idx + 1u]);
+            vec2 v01, v23;
+            if (c0 == 0u) {
+                uint64_t s_row_bytes = uint64_t(a.d_v) * 4ul;
+                uint64_t s_in_head = a.state_in + uint64_t(hv) * uint64_t(a.d_k) * s_row_bytes;
+                vec4 fv = (d < a.d_k) ? dr_cm_load_v4(s_in_head + uint64_t(d) * s_row_bytes, j0, c4, a.d_v)
+                                      : vec4(0.0f);
+                v01 = fv.xy;
+                v23 = fv.zw;
+            } else {
+                v01 = dr_unpack_hi(s_S_hi[idx + 0u]);
+                v23 = dr_unpack_hi(s_S_hi[idx + 1u]);
+            }
             s_S_hi[idx + 0u] = floatBitsToUint(v01.x);
             s_K_hi[idx + 0u] = floatBitsToUint(v01.y);
             s_S_hi[idx + 1u] = floatBitsToUint(v23.x);

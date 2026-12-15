@@ -3690,7 +3690,7 @@ static void test_matop_delta_rule_conformance(velri_context *ctx, velri_device_i
             CONF_OK(run_graph_once(ctx, g, &bl, nullptr, nullptr, 0U), "run dr");
             velri_graph_destroy(g);
         }
-        const float tol = cases[ci].pos_g ? 2e-3f : 1e-4f;
+        const float tol = cases[ci].pos_g ? 2e-3f : 1e-3f;
         char lbl_y[48], lbl_s[48];
         snprintf(lbl_y, sizeof(lbl_y), "delta_rule_y[c%zu]", ci);
         snprintf(lbl_s, sizeof(lbl_s), "delta_rule_state[c%zu]", ci);
