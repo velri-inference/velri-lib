@@ -2248,7 +2248,8 @@ static void test_unified_max_seq64_dense_f32_decode_capture(void) {
             vk_encoded_dispatch enc_a;
             memset(&enc_a, 0, sizeof(enc_a));
             uint32_t cons_a = velri_vk_try_fuse_items(
-                dev, seq_a, 4U, (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, &arg_w, &enc_a);
+                dev, seq_a, 4U, (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, false, 0ULL, 0U, 0ULL,
+                0U, &arg_w, &enc_a);
             CHECK(cons_a >= 3U && enc_a.fused && enc_a.fused_sdpa_append,
                   "velri_vk_try_fuse_items MUST fuse unified max_seq=64 RMSNORM+MULTI_LINEAR+ROPE_QK+SDPA at seq_len=1");
 
@@ -2263,15 +2264,16 @@ static void test_unified_max_seq64_dense_f32_decode_capture(void) {
             vk_encoded_dispatch enc_b;
             memset(&enc_b, 0, sizeof(enc_b));
             uint32_t cons_b = velri_vk_try_fuse_items(
-                dev, seq_b, 3U, (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, &arg_w, &enc_b);
+                dev, seq_b, 3U, (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, false, 0ULL, 0U, 0ULL,
+                0U, &arg_w, &enc_b);
             CHECK(cons_b == 3U && enc_b.fused,
                   "velri_vk_try_fuse_items MUST fuse unified max_seq=64 RMSNORM+MULTI_LINEAR+GATED_ACT at seq_len=1");
 
             for (uint32_t i = 0U; i < 3U; ++i) seq_b[i].params = &sp_pre;
             memset(&enc_b, 0, sizeof(enc_b));
             CHECK(velri_vk_try_fuse_items(dev, seq_b, 3U,
-                                          (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, &arg_w,
-                                          &enc_b) == 0U,
+                                          (uint64_t)((vk_buf *)ub[UB_STEP].h)->bda, false, 0ULL,
+                                          0U, 0ULL, 0U, &arg_w, &enc_b) == 0U,
                   "velri_vk_try_fuse_items must not fire T=1 GEMV fusion when seq_len_override=4");
 
             velri_vk_destroy_prepared_op(dev, p_ga);
@@ -3785,7 +3787,8 @@ static void test_flash_sg_selection_policy(void) {
         {128U, 128U, 64U, 128U, true,  true,  64U, true},
         {8U,    8U,   8U,   8U, true,  true,   0U, false},
         {128U, 128U, 128U, 128U, true, true,   0U, false},
-        {32U,  32U,  32U,  32U, true,  false,  0U, false},
+        {32U,  32U,  32U,  32U, true,  false, 32U, true},
+        {128U, 128U, 64U, 128U, true,  false,  0U, false},
     };
     for (size_t i = 0U; i < sizeof(k_pol) / sizeof(k_pol[0]); ++i) {
         velri_backend_device fake;

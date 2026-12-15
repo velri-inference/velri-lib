@@ -49,7 +49,6 @@ bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
         return out_idx == 1U || out_idx == 2U;
     case VELRI_REGION_ADD_RMSNORM:
     case VELRI_REGION_LINEAR_RESIDUAL:
-    case VELRI_REGION_STREAM_COMBINE:
         return out_idx == 0U;
     case VELRI_REGION_CONV1D_ACT:
         return out_idx == 1U;
@@ -60,6 +59,7 @@ bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
     case VELRI_REGION_QKV_PROJ:
     case VELRI_REGION_GATED_MLP:
     case VELRI_REGION_STREAM_MIX:
+    case VELRI_REGION_STREAM_COMBINE:
     case VELRI_REGION_RECURRENT_GATE:
     case VELRI_REGION_GATED_RMSNORM:
     default:
@@ -1662,9 +1662,10 @@ static velri_status validate_region_stream_combine(const velri_resolved_region *
     const velri_tensor_view *inj = &reg->inputs[2];
     const velri_tensor_view *out = &reg->outputs[0];
     if (!is_contiguous_2d(res) || !is_unit_inner_2d(bo) || !is_unit_inner_2d(inj) ||
-        !is_unit_inner_2d(out) || res->dtype != VELRI_DTYPE_F32 || bo->dtype != VELRI_DTYPE_F32 ||
+        !is_contiguous_2d(out) || res->dtype != VELRI_DTYPE_F32 || bo->dtype != VELRI_DTYPE_F32 ||
         inj->dtype != VELRI_DTYPE_F32 || out->dtype != VELRI_DTYPE_F32 ||
-        !velri_tensor_view_identical_layout(res, out)) {
+        res->dims[0] != out->dims[0] || res->dims[1] != out->dims[1] ||
+        !velri_tensor_view_no_partial_overlap(res, out)) {
         return VELRI_ERR_INVALID;
     }
     size_t gd = 0U;

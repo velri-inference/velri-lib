@@ -1,34 +1,49 @@
 #version 460 core
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 /*
  * Vulkan Sparse Block-Selected FlashSDPA (`VELRI_REGION_SDPA` with `sparse_block_size > 0`).
  * Supports both F32 and F16 KV caches (`VELRI_F16_KV`), arbitrary d_k, d_v <= 512,
- * causal + sliding-window + sparse block index list + optional trailing tail,
- * O(K log K) shared-memory bitonic sort + adjacent deduplication for K_blocks <= 1024,
- * and automatic dense fast-path when `lim <= k_blocks * block_size`.
+ * causal + sliding-window + sparse block index list + optional trailing tail:
+ *  - Fast Wave32 warp-streaming GQA-grouped path (`g_size <= 4`, `d_k, d_v <= 256`):
+ *    Q and O stay 100% in registers, K and V are loaded ONCE per key for all `g_size` Q-heads
+ *    with zero `wg_barrier()` inside the key loop, and 4 warps merge at split epilogue.
+ *  - 2-barrier shared-memory bitset deduplication for up to 32768 blocks (131K ctx at block=4),
+ *    with bitonic-sort / linear fallback for larger contexts.
+ *  - Portable single-head fallback for non-Wave32 or wide `d_k, d_v > 256` (<= 512).
  */
 
 #define VK_NEED_SUBGROUP_ARITH 1
 
 #include "sdpa_args.glsl"
+#include "activations.glsl"
 #include "reductions.glsl"
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = VELRI_VK_SPARSE_WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
-VK_PUSH_CONST(VK_FIELDS_sparse_sdpa_args, a);
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
+VK_BDA_RO_STRUCT(PtrSparseSdpaSlabRO, 16, VK_FIELDS_sparse_sdpa_slab);
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer PtrF32Coh { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer PtrF32x4Coh { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer PtrU32Coh { uint v[]; };
 
-const uint kWg = 128u;
-const uint kMaxD = 512u;
+const uint kWg = VELRI_VK_SPARSE_WG_SIZE;
+const uint kMaxD = VELRI_VK_SPARSE_CHANNELS;
+const uint kMaxG = 4u;
 const uint kMaxDedupBlks = 1024u;
+const uint kMaxBitsetBlks = kMaxDedupBlks * 32u;
 const uint kInvalidBlk = 0xFFFFFFFFu;
 
-shared float s_q[kMaxD];
-shared uint s_keys[kWg];
-shared float s_scores[kWg];
-shared uint s_blks[kMaxDedupBlks];
+shared float s_q[kMaxD];                 /* 2 KiB: single-head fallback only */
+shared uint s_keys[kWg];                 /* 512 B */
+shared float s_scores[kWg];              /* 512 B: single-head fallback only */
+shared uint s_blks[kMaxDedupBlks];       /* 4 KiB: 32768-bit dedup bitset / bitonic / atomic reduce weights */
+shared float s_wm[kMaxG][4];             /* 64 B */
+shared float s_wl[kMaxG][4];             /* 64 B */
+shared vec4 s_wo[kMaxG][4][32];          /* 8 KiB: 2-slab final warp merge (total SMEM < 16 KiB) */
 shared uint s_bk;
-shared uint s_n_uniq;
+shared uint s_is_last;
 
 bool sparse_block_seen(uint64_t sb_row, uint k_idx, int blk) {
     PtrI32RO sbp = PtrI32RO(sb_row);
@@ -48,34 +63,191 @@ uint next_pow2_clamped(uint n) {
     return p;
 }
 
-void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt, uint num_waves,
-                       uint64_t k_head, uint64_t v_head, bool vec4_k, bool vec4_v,
-                       inout float m, inout float l, inout vec4 o) {
+vec4 load_kv4_or_new(uint64_t row_base, uint64_t new_base, bool use_new,
+                     uint d4, uint dim4, bool aligned_vec4) {
+    if (d4 >= dim4) return vec4(0.0f);
+    if (use_new) {
+        uint d0 = d4 << 2u;
+        PtrF32RO np = PtrF32RO(new_base);
+        return round_to_cache4(vec4(np.v[d0], np.v[d0 + 1u], np.v[d0 + 2u], np.v[d0 + 3u]));
+    }
+    if (aligned_vec4) return load_cache4(row_base + uint64_t(d4) * kCacheVec4Bytes);
+    uint d0 = d4 << 2u;
+    return vec4(load_cache1(row_base, d0), load_cache1(row_base, d0 + 1u),
+                load_cache1(row_base, d0 + 2u), load_cache1(row_base, d0 + 3u));
+}
+
+float load_kv1_or_new(uint64_t row_base, uint64_t new_base, bool use_new, uint d) {
+    if (use_new) return round_to_cache1(PtrF32RO(new_base).v[d]);
+    return load_cache1(row_base, d);
+}
+
+vec4 apply_sparse_gate4(vec4 val, uint64_t gate_row, uint d0, uint gate_flags) {
+    if (gate_row == 0ul) return val;
+    vec4 gv = load_f32x4_maybe_a16(gate_row + uint64_t(d0) * 4ul);
+    if ((gate_flags & 1u) != 0u) {
+        gv = vec4(act_sigmoid(gv.x), act_sigmoid(gv.y), act_sigmoid(gv.z), act_sigmoid(gv.w));
+    }
+    return val * gv;
+}
+
+float apply_sparse_gate1(float val, uint64_t gate_row, uint d, uint gate_flags) {
+    if (gate_row == 0ul) return val;
+    float gv = PtrF32RO(gate_row).v[d];
+    if ((gate_flags & 1u) != 0u) {
+        gv = act_sigmoid(gv);
+    }
+    return val * gv;
+}
+
+void accum_key_gqa4(float scale_log2, uint g_size,
+                    vec4 k0, vec4 k1, vec4 v0, vec4 v1,
+                    vec4 q0[kMaxG], vec4 q1[kMaxG],
+                    inout float wm[kMaxG], inout float wl[kMaxG],
+                    inout vec4 wo0[kMaxG], inout vec4 wo1[kMaxG]) {
+    [[unroll]] for (uint gi = 0u; gi < kMaxG; ++gi) {
+        if (gi < g_size) {
+            float s = subgroupAdd(dot(q0[gi], k0) + dot(q1[gi], k1)) * scale_log2;
+            if (s > VELRI_MATH_NEG_INF_CUTOFF) {
+                float m_old = wm[gi];
+                float m_new = max(m_old, s);
+                float alpha = (m_old > VELRI_MATH_NEG_INF_CUTOFF) ? exp2(m_old - m_new) : 0.0f;
+                float p = exp2(s - m_new);
+                wm[gi] = m_new;
+                wl[gi] = wl[gi] * alpha + p;
+                wo0[gi] = fma(vec4(p), v0, wo0[gi] * alpha);
+                wo1[gi] = fma(vec4(p), v1, wo1[gi] * alpha);
+            }
+        }
+    }
+}
+
+void accum_key2_gqa4(float scale_log2, uint g_size,
+                     vec4 k0a, vec4 k1a, vec4 v0a, vec4 v1a,
+                     vec4 k0b, vec4 k1b, vec4 v0b, vec4 v1b,
+                     vec4 q0[kMaxG], vec4 q1[kMaxG],
+                     inout float wm[kMaxG], inout float wl[kMaxG],
+                     inout vec4 wo0[kMaxG], inout vec4 wo1[kMaxG]) {
+    [[unroll]] for (uint gi = 0u; gi < kMaxG; ++gi) {
+        if (gi < g_size) {
+            float sa = subgroupAdd(dot(q0[gi], k0a) + dot(q1[gi], k1a)) * scale_log2;
+            float sb = subgroupAdd(dot(q0[gi], k0b) + dot(q1[gi], k1b)) * scale_log2;
+            float smax = max(sa, sb);
+            if (smax > VELRI_MATH_NEG_INF_CUTOFF) {
+                float m_old = wm[gi];
+                float m_new = max(m_old, smax);
+                float alpha = (m_old > VELRI_MATH_NEG_INF_CUTOFF) ? exp2(m_old - m_new) : 0.0f;
+                float pa = (sa > VELRI_MATH_NEG_INF_CUTOFF) ? exp2(sa - m_new) : 0.0f;
+                float pb = (sb > VELRI_MATH_NEG_INF_CUTOFF) ? exp2(sb - m_new) : 0.0f;
+                wm[gi] = m_new;
+                wl[gi] = wl[gi] * alpha + pa + pb;
+                wo0[gi] = fma(vec4(pb), v0b, fma(vec4(pa), v0a, wo0[gi] * alpha));
+                wo1[gi] = fma(vec4(pb), v1b, fma(vec4(pa), v1a, wo1[gi] * alpha));
+            }
+        }
+    }
+}
+
+void stream_cached_key2_gqa4_vec4(float scale_log2, uint kja, uint kjb,
+                                  uint g_size, uint lane, uint dk4, uint dv4,
+                                  uint64_t k_head, uint64_t v_head,
+                                  uint64_t k_stride_b, uint64_t v_stride_b,
+                                  vec4 q0[kMaxG], vec4 q1[kMaxG],
+                                  inout float wm[kMaxG], inout float wl[kMaxG],
+                                  inout vec4 wo0[kMaxG], inout vec4 wo1[kMaxG]) {
+    uint64_t k_row_a = k_head + uint64_t(kja) * k_stride_b;
+    uint64_t k_row_b = k_head + uint64_t(kjb) * k_stride_b;
+    uint64_t v_row_a = v_head + uint64_t(kja) * v_stride_b;
+    uint64_t v_row_b = v_head + uint64_t(kjb) * v_stride_b;
+    vec4 k0a = (lane < dk4) ? load_cache4(k_row_a + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 k1a = (lane + 32u < dk4) ? load_cache4(k_row_a + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 k0b = (lane < dk4) ? load_cache4(k_row_b + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 k1b = (lane + 32u < dk4) ? load_cache4(k_row_b + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v0a = (lane < dv4) ? load_cache4(v_row_a + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v1a = (lane + 32u < dv4) ? load_cache4(v_row_a + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v0b = (lane < dv4) ? load_cache4(v_row_b + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v1b = (lane + 32u < dv4) ? load_cache4(v_row_b + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    accum_key2_gqa4(scale_log2, g_size, k0a, k1a, v0a, v1a, k0b, k1b, v0b, v1b,
+                    q0, q1, wm, wl, wo0, wo1);
+}
+
+void stream_cached_key_gqa4_vec4(float scale_log2, uint kj,
+                                 uint g_size, uint lane, uint dk4, uint dv4,
+                                 uint64_t k_head, uint64_t v_head,
+                                 uint64_t k_stride_b, uint64_t v_stride_b,
+                                 vec4 q0[kMaxG], vec4 q1[kMaxG],
+                                 inout float wm[kMaxG], inout float wl[kMaxG],
+                                 inout vec4 wo0[kMaxG], inout vec4 wo1[kMaxG]) {
+    uint64_t k_row = k_head + uint64_t(kj) * k_stride_b;
+    uint64_t v_row = v_head + uint64_t(kj) * v_stride_b;
+    vec4 k0 = (lane < dk4) ? load_cache4(k_row + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 k1 = (lane + 32u < dk4) ? load_cache4(k_row + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v0 = (lane < dv4) ? load_cache4(v_row + uint64_t(lane) * kCacheVec4Bytes) : vec4(0.0f);
+    vec4 v1 = (lane + 32u < dv4) ? load_cache4(v_row + uint64_t(lane + 32u) * kCacheVec4Bytes) : vec4(0.0f);
+    accum_key_gqa4(scale_log2, g_size, k0, k1, v0, v1, q0, q1, wm, wl, wo0, wo1);
+}
+
+void stream_one_key_gqa4(PtrSparseSdpaSlabRO a, float scale_log2, uint kj, uint kv_pos,
+                         bool do_inline_kv, uint64_t k_new_h, uint64_t v_new_h,
+                         uint g_size, uint lane, uint dk4, uint dv4,
+                         uint64_t k_head, uint64_t v_head,
+                         uint64_t k_stride_b, uint64_t v_stride_b,
+                         bool vec4_k, bool vec4_v,
+                         vec4 q0[kMaxG], vec4 q1[kMaxG],
+                         inout float wm[kMaxG], inout float wl[kMaxG],
+                         inout vec4 wo0[kMaxG], inout vec4 wo1[kMaxG]) {
+    vec4 k0 = vec4(0.0f), k1 = vec4(0.0f), v0 = vec4(0.0f), v1 = vec4(0.0f);
+    if (do_inline_kv && kj == kv_pos) {
+        if (lane < dk4) k0 = round_to_cache4(load_f32x4_maybe_a16(k_new_h + uint64_t(lane) * 16ul));
+        if (lane + 32u < dk4) k1 = round_to_cache4(load_f32x4_maybe_a16(k_new_h + uint64_t(lane + 32u) * 16ul));
+        if (lane < dv4) v0 = round_to_cache4(load_f32x4_maybe_a16(v_new_h + uint64_t(lane) * 16ul));
+        if (lane + 32u < dv4) v1 = round_to_cache4(load_f32x4_maybe_a16(v_new_h + uint64_t(lane + 32u) * 16ul));
+    } else {
+        uint phys_j = ((a.causal_flags & 2u) != 0u && a.max_ctx > 0u) ? (kj % a.max_ctx) : kj;
+        uint64_t k_row = k_head + uint64_t(phys_j) * k_stride_b;
+        uint64_t v_row = v_head + uint64_t(phys_j) * v_stride_b;
+        k0 = load_kv4_or_new(k_row, 0ul, false, lane, dk4, vec4_k);
+        k1 = load_kv4_or_new(k_row, 0ul, false, lane + 32u, dk4, vec4_k);
+        v0 = load_kv4_or_new(v_row, 0ul, false, lane, dv4, vec4_v);
+        v1 = load_kv4_or_new(v_row, 0ul, false, lane + 32u, dv4, vec4_v);
+    }
+    accum_key_gqa4(scale_log2, g_size, k0, k1, v0, v1, q0, q1, wm, wl, wo0, wo1);
+}
+
+/* Single-head portable fallback (`d_k, d_v <= 512`, any subgroup size). */
+void process_key_batch_single(PtrSparseSdpaSlabRO a, uint bk, uint kv_pos,
+                              bool do_inline_kv, uint64_t k_new_h, uint64_t v_new_h,
+                              uint tid, uint wave_id, uint lane, uint lane_cnt,
+                              uint num_waves, uint64_t k_head, uint64_t v_head,
+                              bool vec4_k, bool vec4_v,
+                              inout float m, inout float l, inout vec4 o) {
     if (bk == 0u) return;
 
     const uint64_t k_stride_b = uint64_t(a.k_row_stride) * kCacheElemBytes;
     const uint64_t v_stride_b = uint64_t(a.v_row_stride) * kCacheElemBytes;
+    bool ring = ((a.causal_flags & 2u) != 0u && a.max_ctx > 0u);
 
-    /* 1. Compute Q.K^T for each key in the batch using 1 subgroup per key (coalesced K loads). */
     if (vec4_k) {
         uint dk4 = a.d_k >> 2u;
         for (uint idx = wave_id; idx < bk; idx += num_waves) {
             uint kj = s_keys[idx];
-            uint64_t k_row = k_head + uint64_t(kj) * k_stride_b;
+            bool use_new = do_inline_kv && (kj == kv_pos);
+            uint phys_j = ring ? (kj % a.max_ctx) : kj;
+            uint64_t k_row = k_head + uint64_t(phys_j) * k_stride_b;
             float dot_acc = 0.0f;
             uint d4 = lane;
             for (; d4 + lane_cnt < dk4; d4 += 2u * lane_cnt) {
                 uint d0 = d4 << 2u;
                 uint d1 = (d4 + lane_cnt) << 2u;
-                vec4 kv0 = load_cache4(k_row + uint64_t(d4) * kCacheVec4Bytes);
-                vec4 kv1 = load_cache4(k_row + uint64_t(d4 + lane_cnt) * kCacheVec4Bytes);
+                vec4 kv0 = load_kv4_or_new(k_row, k_new_h, use_new, d4, dk4, true);
+                vec4 kv1 = load_kv4_or_new(k_row, k_new_h, use_new, d4 + lane_cnt, dk4, true);
                 vec4 qv0 = vec4(s_q[d0], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
                 vec4 qv1 = vec4(s_q[d1], s_q[d1 + 1u], s_q[d1 + 2u], s_q[d1 + 3u]);
                 dot_acc += dot(qv0, kv0) + dot(qv1, kv1);
             }
             for (; d4 < dk4; d4 += lane_cnt) {
                 uint d0 = d4 << 2u;
-                vec4 kv0 = load_cache4(k_row + uint64_t(d4) * kCacheVec4Bytes);
+                vec4 kv0 = load_kv4_or_new(k_row, k_new_h, use_new, d4, dk4, true);
                 vec4 qv0 = vec4(s_q[d0], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
                 dot_acc += dot(qv0, kv0);
             }
@@ -87,10 +259,12 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
     } else {
         for (uint idx = wave_id; idx < bk; idx += num_waves) {
             uint kj = s_keys[idx];
-            uint64_t k_row = k_head + uint64_t(kj) * k_stride_b;
+            bool use_new = do_inline_kv && (kj == kv_pos);
+            uint phys_j = ring ? (kj % a.max_ctx) : kj;
+            uint64_t k_row = k_head + uint64_t(phys_j) * k_stride_b;
             float dot_acc = 0.0f;
             for (uint d = lane; d < a.d_k; d += lane_cnt) {
-                dot_acc = fma(s_q[d], load_cache1(k_row, d), dot_acc);
+                dot_acc = fma(s_q[d], load_kv1_or_new(k_row, k_new_h, use_new, d), dot_acc);
             }
             float score = subgroupAdd(dot_acc) * a.scale;
             if (lane == 0u) {
@@ -100,7 +274,6 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
     }
     wg_barrier();
 
-    /* 2. Online softmax update across the batch. */
     float my_s = (tid < bk) ? s_scores[tid] : kNegInf;
     float m_tile = wg_reduce_max(my_s, tid, kWg);
     if (m_tile > VELRI_MATH_NEG_INF_CUTOFF) {
@@ -115,34 +288,16 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
         l = l * alpha + l_tile;
         m = m_new;
 
-        /* 3. Coalesced V accumulation: vec4 path owns channels [4*tid..4*tid+3] (kWg*4 == kMaxD). */
         if (vec4_v) {
             uint dv4 = a.d_v >> 2u;
             if (tid < dv4) {
-                uint64_t v_off = uint64_t(tid) * kCacheVec4Bytes;
-                uint i = 0u;
-                for (; i + 3u < bk; i += 4u) {
-                    float p0 = s_scores[i];
-                    float p1 = s_scores[i + 1u];
-                    float p2 = s_scores[i + 2u];
-                    float p3 = s_scores[i + 3u];
-                    uint64_t vr0 = v_head + uint64_t(s_keys[i]) * v_stride_b + v_off;
-                    uint64_t vr1 = v_head + uint64_t(s_keys[i + 1u]) * v_stride_b + v_off;
-                    uint64_t vr2 = v_head + uint64_t(s_keys[i + 2u]) * v_stride_b + v_off;
-                    uint64_t vr3 = v_head + uint64_t(s_keys[i + 3u]) * v_stride_b + v_off;
-                    vec4 vv0 = load_cache4(vr0);
-                    vec4 vv1 = load_cache4(vr1);
-                    vec4 vv2 = load_cache4(vr2);
-                    vec4 vv3 = load_cache4(vr3);
-                    o = fma(vec4(p0), vv0, o);
-                    o = fma(vec4(p1), vv1, o);
-                    o = fma(vec4(p2), vv2, o);
-                    o = fma(vec4(p3), vv3, o);
-                }
-                for (; i < bk; ++i) {
+                for (uint i = 0u; i < bk; ++i) {
                     float pi = s_scores[i];
-                    uint64_t vr = v_head + uint64_t(s_keys[i]) * v_stride_b + v_off;
-                    o = fma(vec4(pi), load_cache4(vr), o);
+                    uint kj = s_keys[i];
+                    bool use_new = do_inline_kv && (kj == kv_pos);
+                    uint phys_j = ring ? (kj % a.max_ctx) : kj;
+                    uint64_t v_row = v_head + uint64_t(phys_j) * v_stride_b;
+                    o = fma(vec4(pi), load_kv4_or_new(v_row, v_new_h, use_new, tid, dv4, true), o);
                 }
             }
         } else {
@@ -158,11 +313,13 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
             for (uint i = 0u; i < bk; ++i) {
                 float pi = s_scores[i];
                 uint kj = s_keys[i];
-                uint64_t v_row = v_head + uint64_t(kj) * v_stride_b;
-                if (has0) o.x = fma(pi, load_cache1(v_row, d0), o.x);
-                if (has1) o.y = fma(pi, load_cache1(v_row, d1), o.y);
-                if (has2) o.z = fma(pi, load_cache1(v_row, d2), o.z);
-                if (has3) o.w = fma(pi, load_cache1(v_row, d3), o.w);
+                bool use_new = do_inline_kv && (kj == kv_pos);
+                uint phys_j = ring ? (kj % a.max_ctx) : kj;
+                uint64_t v_row = v_head + uint64_t(phys_j) * v_stride_b;
+                if (has0) o.x = fma(pi, load_kv1_or_new(v_row, v_new_h, use_new, d0), o.x);
+                if (has1) o.y = fma(pi, load_kv1_or_new(v_row, v_new_h, use_new, d1), o.y);
+                if (has2) o.z = fma(pi, load_kv1_or_new(v_row, v_new_h, use_new, d2), o.z);
+                if (has3) o.w = fma(pi, load_kv1_or_new(v_row, v_new_h, use_new, d3), o.w);
             }
         }
     }
@@ -170,9 +327,13 @@ void process_key_batch(uint bk, uint tid, uint wave_id, uint lane, uint lane_cnt
 }
 
 void main() {
-    uint h = gl_WorkGroupID.x;
+    PtrSparseSdpaSlabRO a = PtrSparseSdpaSlabRO(push.slab);
+    uint g_size = a.n_heads / gl_NumWorkGroups.x;
+    uint h0 = gl_WorkGroupID.x * g_size;
+    uint split = gl_WorkGroupID.z;
+    uint splits = gl_NumWorkGroups.z;
     uint t = gl_WorkGroupID.y;
-    if (h >= a.n_heads || t >= a.rows) return;
+    if (h0 >= a.n_heads || t >= a.rows) return;
 
     uint tid = gl_LocalInvocationID.x;
     uint lane_cnt = gl_SubgroupSize;
@@ -180,24 +341,38 @@ void main() {
     uint wave_id = tid / lane_cnt;
     uint num_waves = (kWg + lane_cnt - 1u) / lane_cnt;
 
-    uint kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
-    uint kvh = h / (a.n_heads / a.n_kv_heads);
+    uint kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
+    uint q_per_kv = a.n_heads / a.n_kv_heads;
+    uint kvh = h0 / q_per_kv;
 
-    uint64_t q_row = a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(h) * uint64_t(a.d_k)) * 4ul;
-    uint64_t o_row = a.y + (uint64_t(t) * uint64_t(a.out_stride) + uint64_t(h) * uint64_t(a.d_v)) * 4ul;
     uint64_t k_head = a.k_cache + uint64_t(kvh) * uint64_t(a.k_head_stride) * kCacheElemBytes;
     uint64_t v_head = a.v_cache + uint64_t(kvh) * uint64_t(a.v_head_stride) * kCacheElemBytes;
+    const uint64_t k_stride_b = uint64_t(a.k_row_stride) * kCacheElemBytes;
+    const uint64_t v_stride_b = uint64_t(a.v_row_stride) * kCacheElemBytes;
 
-    PtrF32RO qp = PtrF32RO(q_row);
-    for (uint d = tid; d < a.d_k; d += kWg) {
-        s_q[d] = qp.v[d];
+    bool do_inline_kv = (a.k_new != 0ul);
+    bool same_kv = ((a.causal_flags & 4u) != 0u);
+    uint64_t k_new_h = do_inline_kv ? (a.k_new + uint64_t(kvh) * uint64_t(a.d_k) * 4ul) : 0ul;
+    uint64_t v_new_h = do_inline_kv
+                           ? (same_kv ? k_new_h : (a.v_new + uint64_t(kvh) * uint64_t(a.d_v) * 4ul))
+                           : 0ul;
+    if (do_inline_kv && split == 0u && ((h0 % q_per_kv) == 0u)) {
+        uint phys_kv = ((a.causal_flags & 2u) != 0u && a.max_ctx > 0u) ? (kv_pos % a.max_ctx) : kv_pos;
+        if (phys_kv < a.max_ctx) {
+            uint64_t k_dst = k_head + uint64_t(phys_kv) * k_stride_b;
+            PtrF32RO knp = PtrF32RO(k_new_h);
+            for (uint d = tid; d < a.d_k; d += kWg) {
+                store_cache1(k_dst, d, knp.v[d]);
+            }
+            if (!same_kv) {
+                uint64_t v_dst = v_head + uint64_t(phys_kv) * v_stride_b;
+                PtrF32RO vnp = PtrF32RO(v_new_h);
+                for (uint d = tid; d < a.d_v; d += kWg) {
+                    store_cache1(v_dst, d, vnp.v[d]);
+                }
+            }
+        }
     }
-    wg_barrier();
-
-    LogicalKeyRange r = make_logical_key_range(
-        kv_pos, t, a.rows, a.max_ctx, a.sliding_window, a.causal_flags);
-    uint min_j = r.start;
-    uint lim = r.start + r.len;
 
     const uint64_t kVec4AlignMask = kCacheVec4Bytes - 1ul;
     bool vec4_k = ((a.d_k & 3u) == 0u) && ((a.k_row_stride & 3u) == 0u) &&
@@ -205,195 +380,794 @@ void main() {
     bool vec4_v = ((a.d_v & 3u) == 0u) && ((a.v_row_stride & 3u) == 0u) &&
                   ((v_head & kVec4AlignMask) == 0ul);
 
+    const bool fast_stream = (lane_cnt == 32u) && (g_size <= kMaxG) &&
+                             (a.d_k <= 256u) && (a.d_v <= 256u) &&
+                             ((a.d_k & 3u) == 0u) && ((a.d_v & 3u) == 0u);
+
+    uint dk4 = a.d_k >> 2u;
+    uint dv4 = a.d_v >> 2u;
+    vec4 q0[kMaxG];
+    vec4 q1[kMaxG];
+    float wm[kMaxG];
+    float wl[kMaxG];
+    vec4 wo0[kMaxG];
+    vec4 wo1[kMaxG];
     float m = VELRI_MATH_NEG_INF_SENTINEL;
     float l = 0.0f;
     vec4 o = vec4(0.0f);
 
+    if (fast_stream) {
+        [[unroll]] for (uint gi = 0u; gi < kMaxG; ++gi) {
+            wm[gi] = VELRI_MATH_NEG_INF_SENTINEL;
+            wl[gi] = 0.0f;
+            wo0[gi] = vec4(0.0f);
+            wo1[gi] = vec4(0.0f);
+            q0[gi] = vec4(0.0f);
+            q1[gi] = vec4(0.0f);
+            if (gi < g_size) {
+                uint64_t q_row = a.q + (uint64_t(t) * uint64_t(a.q_stride) +
+                                        uint64_t(h0 + gi) * uint64_t(a.d_k)) * 4ul;
+                if (lane < dk4) {
+                    q0[gi] = load_f32x4_maybe_a16(q_row + uint64_t(lane) * 16ul);
+                }
+                if (lane + 32u < dk4) {
+                    q1[gi] = load_f32x4_maybe_a16(q_row + uint64_t(lane + 32u) * 16ul);
+                }
+            }
+        }
+    } else {
+        uint64_t q_row =
+            a.q + (uint64_t(t) * uint64_t(a.q_stride) + uint64_t(h0) * uint64_t(a.d_k)) * 4ul;
+        PtrF32RO qp = PtrF32RO(q_row);
+        for (uint d = tid; d < a.d_k; d += kWg) {
+            s_q[d] = qp.v[d];
+        }
+        wg_barrier();
+    }
+
+    LogicalKeyRange r = make_logical_key_range(
+        kv_pos, t, a.rows, a.max_ctx, a.sliding_window, a.causal_flags);
+    uint min_j = r.start;
+    uint lim = r.start + r.len;
+
+    float scale_log2 = a.scale * kLog2E;
+    bool linear_vec4 = vec4_k && vec4_v && ((a.causal_flags & 2u) == 0u || a.max_ctx == 0u);
     uint64_t budget = uint64_t(a.k_blocks) * uint64_t(a.block_size);
     bool use_sparse = (a.block_size > 0u) && (a.sparse_blocks != 0ul) && (uint64_t(lim) > budget);
 
     if (!use_sparse) {
-        for (uint base = min_j; base < lim; base += kWg) {
-            uint bk = min(kWg, lim - base);
-            if (tid < bk) {
-                s_keys[tid] = base + tid;
-            }
-            wg_barrier();
-            process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, vec4_k, vec4_v, m, l, o);
-        }
-    } else if (a.k_blocks <= kMaxDedupBlks) {
-        /* Fast O(K log K) parallel bitonic sort + adjacent compaction in shared memory. */
-        uint64_t sb_row = a.sparse_blocks + uint64_t(t) * uint64_t(a.sb_stride) * 4ul;
-        uint tail_start = (lim / a.block_size) * a.block_size;
-        uint eff_lim = (a.keep_tail != 0u) ? tail_start : lim;
-        uint pow2_k = next_pow2_clamped(a.k_blocks);
-
-        PtrI32RO sbp = PtrI32RO(sb_row);
-        for (uint i = tid; i < pow2_k; i += kWg) {
-            uint val = kInvalidBlk;
-            if (i < a.k_blocks) {
-                int b = sbp.v[i];
-                if (b >= 0) {
-                    uint ub = uint(b);
-                    uint64_t b_start = uint64_t(ub) * uint64_t(a.block_size);
-                    uint64_t b_end = b_start + uint64_t(a.block_size);
-                    if (b_start < uint64_t(eff_lim) && b_end > uint64_t(min_j)) {
-                        val = ub;
+        uint span = r.len / splits + uint((r.len % splits) != 0u);
+        uint begin = min_j + min(r.len, split * span);
+        uint end = begin + min(span, lim - begin);
+        if (fast_stream) {
+            if (linear_vec4) {
+                bool has_inline = do_inline_kv && (kv_pos >= begin) && (kv_pos < end);
+                uint end_pre = has_inline ? kv_pos : end;
+                uint j = begin + wave_id;
+                [[dont_unroll]] for (; j + 4u < end_pre; j += 8u) {
+                    stream_cached_key2_gqa4_vec4(scale_log2, j, j + 4u, g_size, lane, dk4, dv4,
+                                                 k_head, v_head, k_stride_b, v_stride_b,
+                                                 q0, q1, wm, wl, wo0, wo1);
+                }
+                if (j < end_pre) {
+                    stream_cached_key_gqa4_vec4(scale_log2, j, g_size, lane, dk4, dv4, k_head, v_head,
+                                                k_stride_b, v_stride_b, q0, q1, wm, wl, wo0, wo1);
+                }
+                if (has_inline) {
+                    if (wave_id == 0u) {
+                        stream_one_key_gqa4(a, scale_log2, kv_pos, kv_pos, true, k_new_h, v_new_h,
+                                            g_size, lane, dk4, dv4, k_head, v_head,
+                                            k_stride_b, v_stride_b, true, true,
+                                            q0, q1, wm, wl, wo0, wo1);
+                    }
+                    uint j2 = kv_pos + 1u + wave_id;
+                    [[dont_unroll]] for (; j2 + 4u < end; j2 += 8u) {
+                        stream_cached_key2_gqa4_vec4(scale_log2, j2, j2 + 4u, g_size, lane, dk4, dv4,
+                                                     k_head, v_head, k_stride_b, v_stride_b,
+                                                     q0, q1, wm, wl, wo0, wo1);
+                    }
+                    if (j2 < end) {
+                        stream_cached_key_gqa4_vec4(scale_log2, j2, g_size, lane, dk4, dv4,
+                                                    k_head, v_head, k_stride_b, v_stride_b,
+                                                    q0, q1, wm, wl, wo0, wo1);
                     }
                 }
+            } else {
+                [[dont_unroll]] for (uint j = begin + wave_id; j < end; j += 4u) {
+                    stream_one_key_gqa4(a, scale_log2, j, kv_pos, do_inline_kv, k_new_h, v_new_h,
+                                        g_size, lane, dk4, dv4, k_head, v_head,
+                                        k_stride_b, v_stride_b, vec4_k, vec4_v,
+                                        q0, q1, wm, wl, wo0, wo1);
+                }
             }
-            s_blks[i] = val;
-        }
-        wg_barrier();
-
-        uint half_n = pow2_k >> 1u;
-        for (uint size = 2u; size <= pow2_k; size <<= 1u) {
-            for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
-                for (uint pair_id = tid; pair_id < half_n; pair_id += kWg) {
-                    uint block = pair_id / stride;
-                    uint offset = pair_id - block * stride;
-                    uint i = block * (stride << 1u) + offset;
-                    uint j = i + stride;
-                    bool asc = ((i & size) == 0u);
-                    uint bi = s_blks[i];
-                    uint bj = s_blks[j];
-                    if (asc ? (bi > bj) : (bi < bj)) {
-                        s_blks[i] = bj;
-                        s_blks[j] = bi;
-                    }
+        } else {
+            [[dont_unroll]] for (uint base = begin; base < end; base += kWg) {
+                uint bk = min(kWg, end - base);
+                if (tid < bk) {
+                    s_keys[tid] = base + tid;
                 }
                 wg_barrier();
+                process_key_batch_single(a, bk, kv_pos, do_inline_kv, k_new_h, v_new_h,
+                                         tid, wave_id, lane, lane_cnt, num_waves,
+                                         k_head, v_head, vec4_k, vec4_v, m, l, o);
             }
-        }
-
-        if (tid == 0u) {
-            uint uniq = 0u;
-            uint prev = kInvalidBlk;
-            for (uint i = 0u; i < a.k_blocks; ++i) {
-                uint b = s_blks[i];
-                if (b == kInvalidBlk) break;
-                if (uniq == 0u || b != prev) {
-                    s_blks[uniq++] = b;
-                    prev = b;
-                }
-            }
-            s_n_uniq = uniq;
-        }
-        wg_barrier();
-
-        uint n_uniq = s_n_uniq;
-        uint cur_u = 0u;
-        uint cur_off = 0u;
-        bool in_tail = false;
-        for (;;) {
-            if (tid == 0u) {
-                uint bk = 0u;
-                while (!in_tail && bk < kWg) {
-                    if (cur_u >= n_uniq) {
-                        in_tail = true;
-                        cur_off = (tail_start < min_j) ? min_j : tail_start;
-                        break;
-                    }
-                    uint ub = s_blks[cur_u];
-                    uint64_t b_start = uint64_t(ub) * uint64_t(a.block_size);
-                    uint64_t b_end = b_start + uint64_t(a.block_size);
-                    uint j0 = (b_start < uint64_t(min_j)) ? min_j : uint(b_start);
-                    uint j1 = (b_end > uint64_t(eff_lim)) ? eff_lim : uint(b_end);
-                    uint j = j0 + cur_off;
-                    while (j < j1 && bk < kWg) {
-                        s_keys[bk++] = j++;
-                        cur_off++;
-                    }
-                    if (j >= j1) {
-                        cur_u++;
-                        cur_off = 0u;
-                    }
-                }
-                if (in_tail && a.keep_tail != 0u && bk < kWg) {
-                    while (cur_off < lim && bk < kWg) {
-                        s_keys[bk++] = cur_off++;
-                    }
-                }
-                s_bk = bk;
-            }
-            wg_barrier();
-            uint bk = s_bk;
-            if (bk == 0u) break;
-            process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, vec4_k, vec4_v, m, l, o);
         }
     } else {
-        /* Fallback for k_blocks > 1024. */
         uint64_t sb_row = a.sparse_blocks + uint64_t(t) * uint64_t(a.sb_stride) * 4ul;
         uint tail_start = (lim / a.block_size) * a.block_size;
         uint eff_lim = (a.keep_tail != 0u) ? tail_start : lim;
+        uint max_blks = (eff_lim > 0u) ? ((eff_lim - 1u) / a.block_size + 1u) : 0u;
 
-        uint cur_k = 0u;
-        uint cur_off = 0u;
-        bool in_tail = false;
-        for (;;) {
-            if (tid == 0u) {
-                uint bk = 0u;
-                PtrI32RO sbp = PtrI32RO(sb_row);
-                while (!in_tail && bk < kWg) {
-                    if (cur_k >= a.k_blocks) {
-                        in_tail = true;
-                        cur_off = (tail_start < min_j) ? min_j : tail_start;
-                        break;
-                    }
-                    int b = sbp.v[cur_k];
-                    if (b < 0) {
-                        cur_k++;
-                        cur_off = 0u;
-                        continue;
-                    }
-                    uint64_t b_start = uint64_t(uint(b)) * uint64_t(a.block_size);
-                    uint64_t b_end = b_start + uint64_t(a.block_size);
-                    if (b_start >= uint64_t(eff_lim) || b_end <= uint64_t(min_j) ||
-                        (cur_off == 0u && sparse_block_seen(sb_row, cur_k, b))) {
-                        cur_k++;
-                        cur_off = 0u;
-                        continue;
-                    }
-                    uint j0 = (b_start < uint64_t(min_j)) ? min_j : uint(b_start);
-                    uint j1 = (b_end > uint64_t(eff_lim)) ? eff_lim : uint(b_end);
-                    uint j = j0 + cur_off;
-                    while (j < j1 && bk < kWg) {
-                        s_keys[bk++] = j++;
-                        cur_off++;
-                    }
-                    if (j >= j1) {
-                        cur_k++;
-                        cur_off = 0u;
-                    }
-                }
-                if (in_tail && a.keep_tail != 0u && bk < kWg) {
-                    while (cur_off < lim && bk < kWg) {
-                        s_keys[bk++] = cur_off++;
-                    }
-                }
-                s_bk = bk;
+        if (max_blks <= kMaxBitsetBlks) {
+            /* Fast 2-barrier shared-memory bitset dedup (covers up to 32768 blocks = 131K ctx). */
+            uint cur_u = uint(uint64_t(a.k_blocks) * uint64_t(split) / uint64_t(splits));
+            uint stop = uint(uint64_t(a.k_blocks) * uint64_t(split + 1u) / uint64_t(splits));
+            uint n_words = (max_blks + 31u) >> 5u;
+            for (uint w = tid; w < n_words; w += kWg) {
+                s_blks[w] = 0u;
             }
             wg_barrier();
-            uint bk = s_bk;
-            if (bk == 0u) break;
-            process_key_batch(bk, tid, wave_id, lane, lane_cnt, num_waves,
-                              k_head, v_head, vec4_k, vec4_v, m, l, o);
+
+            PtrI32RO sbp = PtrI32RO(sb_row);
+            if (max_blks > 0u) {
+                for (uint i = tid; i < cur_u; i += kWg) {
+                    int b = sbp.v[i];
+                    if (b >= 0) {
+                        uint ub = uint(b);
+                        if (ub < max_blks) {
+                            uint64_t b_end = uint64_t(ub + 1u) * uint64_t(a.block_size);
+                            if (b_end > uint64_t(min_j)) {
+                                atomicOr(s_blks[ub >> 5u], 1u << (ub & 31u));
+                            }
+                        }
+                    }
+                }
+            }
+            wg_barrier();
+
+            uint cur_off = 0u;
+            bool in_tail = false;
+            for (;;) {
+                if (tid == 0u) {
+                    uint bk = 0u;
+                    while (!in_tail && bk < kWg) {
+                        if (cur_u >= stop || max_blks == 0u) {
+                            in_tail = true;
+                            cur_off = (tail_start < min_j) ? min_j : tail_start;
+                            break;
+                        }
+                        int b = sbp.v[cur_u];
+                        if (b < 0) {
+                            cur_u++;
+                            cur_off = 0u;
+                            continue;
+                        }
+                        uint ub = uint(b);
+                        if (ub >= max_blks) {
+                            cur_u++;
+                            cur_off = 0u;
+                            continue;
+                        }
+                        uint64_t b_start = uint64_t(ub) * uint64_t(a.block_size);
+                        uint64_t b_end = b_start + uint64_t(a.block_size);
+                        if (b_start >= uint64_t(eff_lim) || b_end <= uint64_t(min_j)) {
+                            cur_u++;
+                            cur_off = 0u;
+                            continue;
+                        }
+                        if (cur_off == 0u) {
+                            uint bit = 1u << (ub & 31u);
+                            if ((s_blks[ub >> 5u] & bit) != 0u) {
+                                cur_u++;
+                                continue;
+                            }
+                            s_blks[ub >> 5u] |= bit;
+                        }
+                        uint j0 = (b_start < uint64_t(min_j)) ? min_j : uint(b_start);
+                        uint j1 = (b_end > uint64_t(eff_lim)) ? eff_lim : uint(b_end);
+                        uint j = j0 + cur_off;
+                        while (j < j1 && bk < kWg) {
+                            s_keys[bk++] = j++;
+                            cur_off++;
+                        }
+                        if (j >= j1) {
+                            cur_u++;
+                            cur_off = 0u;
+                        }
+                    }
+                    if (in_tail && split + 1u == splits && a.keep_tail != 0u && bk < kWg) {
+                        while (cur_off < lim && bk < kWg) {
+                            s_keys[bk++] = cur_off++;
+                        }
+                    }
+                    s_bk = bk;
+                }
+                wg_barrier();
+                uint bk = s_bk;
+                if (bk == 0u) break;
+                if (fast_stream) {
+                    uint i = wave_id;
+                    if (linear_vec4) {
+                        [[dont_unroll]] for (; i + 4u < bk; i += 8u) {
+                            uint kja = s_keys[i];
+                            uint kjb = s_keys[i + 4u];
+                            if (!do_inline_kv || (kja != kv_pos && kjb != kv_pos)) {
+                                stream_cached_key2_gqa4_vec4(scale_log2, kja, kjb, g_size, lane,
+                                                             dk4, dv4, k_head, v_head,
+                                                             k_stride_b, v_stride_b,
+                                                             q0, q1, wm, wl, wo0, wo1);
+                            } else {
+                                stream_one_key_gqa4(a, scale_log2, kja, kv_pos, true, k_new_h,
+                                                    v_new_h, g_size, lane, dk4, dv4, k_head, v_head,
+                                                    k_stride_b, v_stride_b, true, true,
+                                                    q0, q1, wm, wl, wo0, wo1);
+                                stream_one_key_gqa4(a, scale_log2, kjb, kv_pos, true, k_new_h,
+                                                    v_new_h, g_size, lane, dk4, dv4, k_head, v_head,
+                                                    k_stride_b, v_stride_b, true, true,
+                                                    q0, q1, wm, wl, wo0, wo1);
+                            }
+                        }
+                    }
+                    for (; i < bk; i += 4u) {
+                        stream_one_key_gqa4(a, scale_log2, s_keys[i], kv_pos, do_inline_kv, k_new_h,
+                                            v_new_h, g_size, lane, dk4, dv4, k_head, v_head,
+                                            k_stride_b, v_stride_b, vec4_k, vec4_v,
+                                            q0, q1, wm, wl, wo0, wo1);
+                    }
+                    wg_barrier();
+                } else {
+                    process_key_batch_single(a, bk, kv_pos, do_inline_kv, k_new_h, v_new_h,
+                                             tid, wave_id, lane, lane_cnt, num_waves,
+                                             k_head, v_head, vec4_k, vec4_v, m, l, o);
+                }
+            }
+        } else if (a.k_blocks <= kMaxDedupBlks) {
+            /* Bitonic sort + adjacent dedup fallback for > 32768 blocks. */
+            uint pow2_k = next_pow2_clamped(a.k_blocks);
+            PtrI32RO sbp = PtrI32RO(sb_row);
+            for (uint i = tid; i < pow2_k; i += kWg) {
+                uint val = kInvalidBlk;
+                if (i < a.k_blocks) {
+                    int b = sbp.v[i];
+                    if (b >= 0) {
+                        uint ub = uint(b);
+                        uint64_t b_start = uint64_t(ub) * uint64_t(a.block_size);
+                        uint64_t b_end = b_start + uint64_t(a.block_size);
+                        if (b_start < uint64_t(eff_lim) && b_end > uint64_t(min_j)) {
+                            val = ub;
+                        }
+                    }
+                }
+                s_blks[i] = val;
+            }
+            wg_barrier();
+
+            uint half_n = pow2_k >> 1u;
+            for (uint size = 2u; size <= pow2_k; size <<= 1u) {
+                for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                    for (uint pair_id = tid; pair_id < half_n; pair_id += kWg) {
+                        uint block = pair_id / stride;
+                        uint offset = pair_id - block * stride;
+                        uint i = block * (stride << 1u) + offset;
+                        uint j = i + stride;
+                        bool asc = ((i & size) == 0u);
+                        uint bi = s_blks[i];
+                        uint bj = s_blks[j];
+                        if (asc ? (bi > bj) : (bi < bj)) {
+                            s_blks[i] = bj;
+                            s_blks[j] = bi;
+                        }
+                    }
+                    wg_barrier();
+                }
+            }
+
+            uint cur_u = a.k_blocks * split / splits;
+            uint stop = a.k_blocks * (split + 1u) / splits;
+            uint cur_off = 0u;
+            bool in_tail = false;
+            for (;;) {
+                if (tid == 0u) {
+                    uint bk = 0u;
+                    while (!in_tail && bk < kWg) {
+                        if (cur_u >= stop || s_blks[cur_u] == kInvalidBlk) {
+                            in_tail = true;
+                            cur_off = (tail_start < min_j) ? min_j : tail_start;
+                            break;
+                        }
+                        uint ub = s_blks[cur_u];
+                        if (cur_u > 0u && s_blks[cur_u - 1u] == ub) {
+                            cur_u++;
+                            continue;
+                        }
+                        uint64_t b_start = uint64_t(ub) * uint64_t(a.block_size);
+                        uint64_t b_end = b_start + uint64_t(a.block_size);
+                        uint j0 = (b_start < uint64_t(min_j)) ? min_j : uint(b_start);
+                        uint j1 = (b_end > uint64_t(eff_lim)) ? eff_lim : uint(b_end);
+                        uint j = j0 + cur_off;
+                        while (j < j1 && bk < kWg) {
+                            s_keys[bk++] = j++;
+                            cur_off++;
+                        }
+                        if (j >= j1) {
+                            cur_u++;
+                            cur_off = 0u;
+                        }
+                    }
+                    if (in_tail && split + 1u == splits && a.keep_tail != 0u && bk < kWg) {
+                        while (cur_off < lim && bk < kWg) {
+                            s_keys[bk++] = cur_off++;
+                        }
+                    }
+                    s_bk = bk;
+                }
+                wg_barrier();
+                uint bk = s_bk;
+                if (bk == 0u) break;
+                if (fast_stream) {
+                    for (uint i = wave_id; i < bk; i += 4u) {
+                        stream_one_key_gqa4(a, scale_log2, s_keys[i], kv_pos, do_inline_kv, k_new_h,
+                                            v_new_h, g_size, lane, dk4, dv4, k_head, v_head,
+                                            k_stride_b, v_stride_b, vec4_k, vec4_v,
+                                            q0, q1, wm, wl, wo0, wo1);
+                    }
+                    wg_barrier();
+                } else {
+                    process_key_batch_single(a, bk, kv_pos, do_inline_kv, k_new_h, v_new_h,
+                                             tid, wave_id, lane, lane_cnt, num_waves,
+                                             k_head, v_head, vec4_k, vec4_v, m, l, o);
+                }
+            }
+        } else {
+            /* Fallback for > 32768 blocks AND k_blocks > 1024. */
+            uint cur_k = uint(uint64_t(a.k_blocks) * split / splits);
+            uint stop = uint(uint64_t(a.k_blocks) * (split + 1u) / splits);
+            uint cur_off = 0u;
+            bool in_tail = false;
+            for (;;) {
+                if (tid == 0u) {
+                    uint bk = 0u;
+                    PtrI32RO sbp = PtrI32RO(sb_row);
+                    while (!in_tail && bk < kWg) {
+                        if (cur_k >= stop) {
+                            in_tail = true;
+                            cur_off = (tail_start < min_j) ? min_j : tail_start;
+                            break;
+                        }
+                        int b = sbp.v[cur_k];
+                        if (b < 0) {
+                            cur_k++;
+                            cur_off = 0u;
+                            continue;
+                        }
+                        uint64_t b_start = uint64_t(uint(b)) * uint64_t(a.block_size);
+                        uint64_t b_end = b_start + uint64_t(a.block_size);
+                        if (b_start >= uint64_t(eff_lim) || b_end <= uint64_t(min_j) ||
+                            (cur_off == 0u && sparse_block_seen(sb_row, cur_k, b))) {
+                            cur_k++;
+                            cur_off = 0u;
+                            continue;
+                        }
+                        uint j0 = (b_start < uint64_t(min_j)) ? min_j : uint(b_start);
+                        uint j1 = (b_end > uint64_t(eff_lim)) ? eff_lim : uint(b_end);
+                        uint j = j0 + cur_off;
+                        while (j < j1 && bk < kWg) {
+                            s_keys[bk++] = j++;
+                            cur_off++;
+                        }
+                        if (j >= j1) {
+                            cur_k++;
+                            cur_off = 0u;
+                        }
+                    }
+                    if (in_tail && split + 1u == splits && a.keep_tail != 0u && bk < kWg) {
+                        while (cur_off < lim && bk < kWg) {
+                            s_keys[bk++] = cur_off++;
+                        }
+                    }
+                    s_bk = bk;
+                }
+                wg_barrier();
+                uint bk = s_bk;
+                if (bk == 0u) break;
+                if (fast_stream) {
+                    for (uint i = wave_id; i < bk; i += 4u) {
+                        stream_one_key_gqa4(a, scale_log2, s_keys[i], kv_pos, do_inline_kv, k_new_h,
+                                            v_new_h, g_size, lane, dk4, dv4, k_head, v_head,
+                                            k_stride_b, v_stride_b, vec4_k, vec4_v,
+                                            q0, q1, wm, wl, wo0, wo1);
+                    }
+                    wg_barrier();
+                } else {
+                    process_key_batch_single(a, bk, kv_pos, do_inline_kv, k_new_h, v_new_h,
+                                             tid, wave_id, lane, lane_cnt, num_waves,
+                                             k_head, v_head, vec4_k, vec4_v, m, l, o);
+                }
+            }
         }
     }
 
+    bool do_atomic_red = (splits > 1u) && (a.counters != 0ul) && (a.rows == 1u);
+
+    if (fast_stream) {
+        [[unroll]] for (uint gi = 0u; gi < kMaxG; ++gi) {
+            if (gi < g_size) {
+                if (lane == 0u) {
+                    s_wm[gi][wave_id] = wm[gi];
+                    s_wl[gi][wave_id] = wl[gi];
+                }
+                s_wo[gi][wave_id][lane] = wo0[gi];
+            }
+        }
+        wg_barrier();
+
+        float w_fac[4];
+        [[unroll]] for (uint w = 0u; w < 4u; ++w) w_fac[w] = 0.0f;
+        float inv_l_tot = 0.0f;
+        uint64_t oh_row = 0ul;
+        uint64_t gh_row = 0ul;
+        if (wave_id < g_size) {
+            uint h = h0 + wave_id;
+            float m_tot = VELRI_MATH_NEG_INF_SENTINEL;
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                m_tot = max(m_tot, s_wm[wave_id][w]);
+            }
+            float l_tot = 0.0f;
+            vec4 acc0 = vec4(0.0f);
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                float mw = s_wm[wave_id][w];
+                float lw = s_wl[wave_id][w];
+                float f = (lw > 0.0f && m_tot > VELRI_MATH_NEG_INF_CUTOFF) ? exp2(mw - m_tot) : 0.0f;
+                w_fac[w] = f;
+                l_tot += f * lw;
+                acc0 = fma(vec4(f), s_wo[wave_id][w][lane], acc0);
+            }
+            inv_l_tot = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            if (splits > 1u) {
+                uint64_t slot =
+                    a.partials + uint64_t(h * splits + split) * uint64_t(a.part_stride) * 4ul;
+                float m_nat = (m_tot > VELRI_MATH_NEG_INF_CUTOFF) ? (m_tot * kLn2)
+                                                                  : VELRI_MATH_NEG_INF_SENTINEL;
+                if (lane == 0u) {
+                    PtrF32Coh(slot).v[0] = m_nat;
+                    PtrF32Coh(slot).v[1] = l_tot;
+                }
+                oh_row = slot + 16ul;
+                inv_l_tot = 1.0f;
+            } else {
+                oh_row = a.y + (uint64_t(t) * uint64_t(a.out_stride) +
+                                uint64_t(h) * uint64_t(a.d_v)) * 4ul;
+                if (a.gate != 0ul) {
+                    gh_row = a.gate + (uint64_t(t) * uint64_t(a.gate_tok_stride) +
+                                       uint64_t(h) * uint64_t(a.gate_head_stride)) * 4ul;
+                }
+            }
+            if (lane < dv4) {
+                vec4 out0 = acc0 * inv_l_tot;
+                if (gh_row != 0ul) {
+                    out0 = apply_sparse_gate4(out0, gh_row, lane << 2u, a.gate_flags);
+                }
+                if (splits > 1u) {
+                    PtrF32x4Coh(oh_row).v[lane] = out0;
+                } else {
+                    store_f32x4_maybe_a16(oh_row + uint64_t(lane) * 16ul, out0);
+                }
+            }
+        }
+        if (dv4 > 32u) {
+            wg_barrier();
+            [[unroll]] for (uint gi = 0u; gi < kMaxG; ++gi) {
+                if (gi < g_size) {
+                    s_wo[gi][wave_id][lane] = wo1[gi];
+                }
+            }
+            wg_barrier();
+            if (wave_id < g_size && (lane + 32u) < dv4) {
+                vec4 acc1 = vec4(0.0f);
+                [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                    acc1 = fma(vec4(w_fac[w]), s_wo[wave_id][w][lane], acc1);
+                }
+                vec4 out1 = acc1 * inv_l_tot;
+                if (gh_row != 0ul) {
+                    out1 = apply_sparse_gate4(out1, gh_row, (lane + 32u) << 2u, a.gate_flags);
+                }
+                if (splits > 1u) {
+                    PtrF32x4Coh(oh_row).v[lane + 32u] = out1;
+                } else {
+                    store_f32x4_maybe_a16(oh_row + uint64_t(lane + 32u) * 16ul, out1);
+                }
+            }
+        }
+        if (!do_atomic_red) return;
+
+        /* Fused last-split atomic Split-KV reduction + optional gate epilogue (0 extra barriers). */
+        memoryBarrierBuffer();
+        wg_barrier();
+        if (tid == 0u) {
+            uint done = atomicAdd(PtrU32Coh(a.counters).v[gl_WorkGroupID.x], 1u) + 1u;
+            if (done == splits) {
+                PtrU32Coh(a.counters).v[gl_WorkGroupID.x] = 0u;
+                s_is_last = 1u;
+            } else {
+                s_is_last = 0u;
+            }
+        }
+        wg_barrier();
+        if (s_is_last == 0u) return;
+        memoryBarrierBuffer();
+
+        if (wave_id < g_size) {
+            uint64_t sp_stride_b = uint64_t(a.part_stride) * 4ul;
+            uint h = h0 + wave_id;
+            uint64_t h_base = a.partials + uint64_t(h * splits) * sp_stride_b;
+            float ms0 = VELRI_MATH_NEG_INF_SENTINEL, ls0 = 0.0f;
+            float ms1 = VELRI_MATH_NEG_INF_SENTINEL, ls1 = 0.0f;
+            if (lane < splits) {
+                uint64_t s0 = h_base + uint64_t(lane) * sp_stride_b;
+                ms0 = PtrF32Coh(s0).v[0];
+                ls0 = PtrF32Coh(s0).v[1];
+            }
+            if (lane + 32u < splits) {
+                uint64_t s1 = h_base + uint64_t(lane + 32u) * sp_stride_b;
+                ms1 = PtrF32Coh(s1).v[0];
+                ls1 = PtrF32Coh(s1).v[1];
+            }
+            float local_m = max(ms0, ms1);
+            for (uint sp = lane + 64u; sp < splits; sp += 32u) {
+                local_m = max(local_m, PtrF32Coh(h_base + uint64_t(sp) * sp_stride_b).v[0]);
+            }
+            float m_max = subgroupMax(local_m);
+            float local_l = 0.0f;
+            uint w_base = wave_id * 256u;
+            if (lane < splits) {
+                float w0 = (ls0 > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF)
+                               ? exp2((ms0 - m_max) * kLog2E)
+                               : 0.0f;
+                local_l += w0 * ls0;
+                s_blks[w_base + lane] = floatBitsToUint(w0);
+            }
+            if (lane + 32u < splits) {
+                float w1 = (ls1 > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF)
+                               ? exp2((ms1 - m_max) * kLog2E)
+                               : 0.0f;
+                local_l += w1 * ls1;
+                s_blks[w_base + lane + 32u] = floatBitsToUint(w1);
+            }
+            for (uint sp = lane + 64u; sp < splits; sp += 32u) {
+                uint64_t slot = h_base + uint64_t(sp) * sp_stride_b;
+                float ms = PtrF32Coh(slot).v[0];
+                float ls = PtrF32Coh(slot).v[1];
+                float w = (ls > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF)
+                              ? exp2((ms - m_max) * kLog2E)
+                              : 0.0f;
+                local_l += w * ls;
+                if (sp < 256u) {
+                    s_blks[w_base + sp] = floatBitsToUint(w);
+                }
+            }
+            float l_sum = subgroupAdd(local_l);
+            float inv_l_red = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+
+            bool has0 = (lane < dv4);
+            bool has1 = (lane + 32u < dv4);
+            vec4 red0 = vec4(0.0f);
+            vec4 red1 = vec4(0.0f);
+            uint sp = 0u;
+            uint fast_end = min(splits, 256u);
+            [[dont_unroll]] for (; sp + 3u < fast_end; sp += 4u) {
+                float w0 = uintBitsToFloat(s_blks[w_base + sp + 0u]);
+                float w1 = uintBitsToFloat(s_blks[w_base + sp + 1u]);
+                float w2 = uintBitsToFloat(s_blks[w_base + sp + 2u]);
+                float w3 = uintBitsToFloat(s_blks[w_base + sp + 3u]);
+                uint64_t p0 = h_base + uint64_t(sp + 0u) * sp_stride_b + 16ul;
+                uint64_t p1 = p0 + sp_stride_b;
+                uint64_t p2 = p1 + sp_stride_b;
+                uint64_t p3 = p2 + sp_stride_b;
+                vec4 a0 = has0 ? PtrF32x4Coh(p0).v[lane] : vec4(0.0f);
+                vec4 a1 = has0 ? PtrF32x4Coh(p1).v[lane] : vec4(0.0f);
+                vec4 a2 = has0 ? PtrF32x4Coh(p2).v[lane] : vec4(0.0f);
+                vec4 a3 = has0 ? PtrF32x4Coh(p3).v[lane] : vec4(0.0f);
+                vec4 b0 = has1 ? PtrF32x4Coh(p0).v[lane + 32u] : vec4(0.0f);
+                vec4 b1 = has1 ? PtrF32x4Coh(p1).v[lane + 32u] : vec4(0.0f);
+                vec4 b2 = has1 ? PtrF32x4Coh(p2).v[lane + 32u] : vec4(0.0f);
+                vec4 b3 = has1 ? PtrF32x4Coh(p3).v[lane + 32u] : vec4(0.0f);
+                red0 = fma(vec4(w3), a3, fma(vec4(w2), a2, fma(vec4(w1), a1, fma(vec4(w0), a0, red0))));
+                red1 = fma(vec4(w3), b3, fma(vec4(w2), b2, fma(vec4(w1), b1, fma(vec4(w0), b0, red1))));
+            }
+            for (; sp < splits; ++sp) {
+                uint64_t slot = h_base + uint64_t(sp) * sp_stride_b;
+                float w;
+                if (sp < 256u) {
+                    w = uintBitsToFloat(s_blks[w_base + sp]);
+                } else {
+                    float ms = PtrF32Coh(slot).v[0];
+                    float ls = PtrF32Coh(slot).v[1];
+                    w = (ls > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF)
+                            ? exp2((ms - m_max) * kLog2E)
+                            : 0.0f;
+                }
+                if (w != 0.0f) {
+                    PtrF32x4Coh pp = PtrF32x4Coh(slot + 16ul);
+                    if (has0) red0 = fma(vec4(w), pp.v[lane], red0);
+                    if (has1) red1 = fma(vec4(w), pp.v[lane + 32u], red1);
+                }
+            }
+            uint64_t y_row = a.y + (uint64_t(t) * uint64_t(a.out_stride) +
+                                    uint64_t(h) * uint64_t(a.d_v)) * 4ul;
+            uint64_t g_row = (a.gate != 0ul)
+                                 ? (a.gate + (uint64_t(t) * uint64_t(a.gate_tok_stride) +
+                                              uint64_t(h) * uint64_t(a.gate_head_stride)) * 4ul)
+                                 : 0ul;
+            if (has0) {
+                vec4 out0 = red0 * inv_l_red;
+                if (g_row != 0ul) out0 = apply_sparse_gate4(out0, g_row, lane << 2u, a.gate_flags);
+                store_f32x4_maybe_a16(y_row + uint64_t(lane) * 16ul, out0);
+            }
+            if (has1) {
+                vec4 out1 = red1 * inv_l_red;
+                if (g_row != 0ul) {
+                    out1 = apply_sparse_gate4(out1, g_row, (lane + 32u) << 2u, a.gate_flags);
+                }
+                store_f32x4_maybe_a16(y_row + uint64_t(lane + 32u) * 16ul, out1);
+            }
+        }
+        return;
+    }
+
+    uint64_t o_row =
+        a.y + (uint64_t(t) * uint64_t(a.out_stride) + uint64_t(h0) * uint64_t(a.d_v)) * 4ul;
+    uint64_t g_row = 0ul;
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    if (splits > 1u) {
+        uint64_t slot =
+            a.partials + uint64_t(h0 * splits + split) * uint64_t(a.part_stride) * 4ul;
+        if (tid == 0u) {
+            PtrF32Coh(slot).v[0] = m;
+            PtrF32Coh(slot).v[1] = l;
+        }
+        o_row = slot + 16ul;
+        inv_l = 1.0f;
+    } else if (a.gate != 0ul) {
+        g_row = a.gate + (uint64_t(t) * uint64_t(a.gate_tok_stride) +
+                          uint64_t(h0) * uint64_t(a.gate_head_stride)) * 4ul;
+    }
     if (vec4_v) {
-        uint dv4 = a.d_v >> 2u;
         if (tid < dv4) {
-            store_f32x4_maybe_a16(o_row + uint64_t(tid) * 16ul, o * inv_l);
+            vec4 outv = o * inv_l;
+            if (g_row != 0ul) {
+                outv = apply_sparse_gate4(outv, g_row, tid << 2u, a.gate_flags);
+            }
+            if (splits > 1u) {
+                PtrF32x4Coh(o_row).v[tid] = outv;
+            } else {
+                store_f32x4_maybe_a16(o_row + uint64_t(tid) * 16ul, outv);
+            }
         }
     } else {
-        PtrF32 op = PtrF32(o_row);
-        if (tid < a.d_v) op.v[tid] = o.x * inv_l;
-        if (tid + kWg < a.d_v) op.v[tid + kWg] = o.y * inv_l;
-        if (tid + 2u * kWg < a.d_v) op.v[tid + 2u * kWg] = o.z * inv_l;
-        if (tid + 3u * kWg < a.d_v) op.v[tid + 3u * kWg] = o.w * inv_l;
+        if (splits > 1u) {
+            PtrF32Coh opc = PtrF32Coh(o_row);
+            if (tid < a.d_v) opc.v[tid] = o.x;
+            if (tid + kWg < a.d_v) opc.v[tid + kWg] = o.y;
+            if (tid + 2u * kWg < a.d_v) opc.v[tid + 2u * kWg] = o.z;
+            if (tid + 3u * kWg < a.d_v) opc.v[tid + 3u * kWg] = o.w;
+        } else {
+            PtrF32 op = PtrF32(o_row);
+            if (tid < a.d_v) op.v[tid] = apply_sparse_gate1(o.x * inv_l, g_row, tid, a.gate_flags);
+            if (tid + kWg < a.d_v) {
+                op.v[tid + kWg] = apply_sparse_gate1(o.y * inv_l, g_row, tid + kWg, a.gate_flags);
+            }
+            if (tid + 2u * kWg < a.d_v) {
+                op.v[tid + 2u * kWg] =
+                    apply_sparse_gate1(o.z * inv_l, g_row, tid + 2u * kWg, a.gate_flags);
+            }
+            if (tid + 3u * kWg < a.d_v) {
+                op.v[tid + 3u * kWg] =
+                    apply_sparse_gate1(o.w * inv_l, g_row, tid + 3u * kWg, a.gate_flags);
+            }
+        }
+    }
+    if (!do_atomic_red) return;
+
+    memoryBarrierBuffer();
+    wg_barrier();
+    if (tid == 0u) {
+        uint done = atomicAdd(PtrU32Coh(a.counters).v[gl_WorkGroupID.x], 1u) + 1u;
+        if (done == splits) {
+            PtrU32Coh(a.counters).v[gl_WorkGroupID.x] = 0u;
+            s_is_last = 1u;
+        } else {
+            s_is_last = 0u;
+        }
+    }
+    wg_barrier();
+    if (s_is_last == 0u) return;
+    memoryBarrierBuffer();
+
+    uint64_t sp_stride_b = uint64_t(a.part_stride) * 4ul;
+    uint64_t h_base = a.partials + uint64_t(h0 * splits) * sp_stride_b;
+    float local_m = VELRI_MATH_NEG_INF_SENTINEL;
+    for (uint sp = tid; sp < splits; sp += kWg) {
+        local_m = max(local_m, PtrF32Coh(h_base + uint64_t(sp) * sp_stride_b).v[0]);
+    }
+    float m_max = wg_reduce_max(local_m, tid, kWg);
+    float local_l = 0.0f;
+    for (uint sp = tid; sp < splits; sp += kWg) {
+        uint64_t slot = h_base + uint64_t(sp) * sp_stride_b;
+        float ms = PtrF32Coh(slot).v[0];
+        float ls = PtrF32Coh(slot).v[1];
+        float w = (ls > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF) ? exp(ms - m_max) : 0.0f;
+        local_l += w * ls;
+        if (sp < kMaxDedupBlks) {
+            s_blks[sp] = floatBitsToUint(w);
+        }
+    }
+    float l_sum = wg_reduce_sum(local_l, tid, kWg);
+    wg_barrier();
+
+    float inv_l_red = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    uint64_t y_row =
+        a.y + (uint64_t(t) * uint64_t(a.out_stride) + uint64_t(h0) * uint64_t(a.d_v)) * 4ul;
+    uint64_t g_red = (a.gate != 0ul)
+                         ? (a.gate + (uint64_t(t) * uint64_t(a.gate_tok_stride) +
+                                      uint64_t(h0) * uint64_t(a.gate_head_stride)) * 4ul)
+                         : 0ul;
+    if (vec4_v) {
+        if (tid < dv4) {
+            vec4 acc = vec4(0.0f);
+            for (uint sp = 0u; sp < splits; ++sp) {
+                uint64_t slot = h_base + uint64_t(sp) * sp_stride_b;
+                float w;
+                if (sp < kMaxDedupBlks) {
+                    w = uintBitsToFloat(s_blks[sp]);
+                } else {
+                    float ms = PtrF32Coh(slot).v[0];
+                    float ls = PtrF32Coh(slot).v[1];
+                    w = (ls > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF) ? exp(ms - m_max) : 0.0f;
+                }
+                if (w != 0.0f) {
+                    acc = fma(vec4(w), PtrF32x4Coh(slot + 16ul).v[tid], acc);
+                }
+            }
+            vec4 outv = acc * inv_l_red;
+            if (g_red != 0ul) {
+                outv = apply_sparse_gate4(outv, g_red, tid << 2u, a.gate_flags);
+            }
+            store_f32x4_maybe_a16(y_row + uint64_t(tid) * 16ul, outv);
+        }
+    } else {
+        uint d0 = tid;
+        uint d1 = tid + kWg;
+        uint d2 = tid + 2u * kWg;
+        uint d3 = tid + 3u * kWg;
+        bool has0 = d0 < a.d_v;
+        bool has1 = d1 < a.d_v;
+        bool has2 = d2 < a.d_v;
+        bool has3 = d3 < a.d_v;
+        vec4 acc = vec4(0.0f);
+        for (uint sp = 0u; sp < splits; ++sp) {
+            uint64_t slot = h_base + uint64_t(sp) * sp_stride_b;
+            float w;
+            if (sp < kMaxDedupBlks) {
+                w = uintBitsToFloat(s_blks[sp]);
+            } else {
+                float ms = PtrF32Coh(slot).v[0];
+                float ls = PtrF32Coh(slot).v[1];
+                w = (ls > 0.0f && m_max > VELRI_MATH_NEG_INF_CUTOFF) ? exp(ms - m_max) : 0.0f;
+            }
+            if (w != 0.0f) {
+                PtrF32Coh pp = PtrF32Coh(slot + 16ul);
+                if (has0) acc.x = fma(w, pp.v[d0], acc.x);
+                if (has1) acc.y = fma(w, pp.v[d1], acc.y);
+                if (has2) acc.z = fma(w, pp.v[d2], acc.z);
+                if (has3) acc.w = fma(w, pp.v[d3], acc.w);
+            }
+        }
+        PtrF32 yp = PtrF32(y_row);
+        if (has0) yp.v[d0] = apply_sparse_gate1(acc.x * inv_l_red, g_red, d0, a.gate_flags);
+        if (has1) yp.v[d1] = apply_sparse_gate1(acc.y * inv_l_red, g_red, d1, a.gate_flags);
+        if (has2) yp.v[d2] = apply_sparse_gate1(acc.z * inv_l_red, g_red, d2, a.gate_flags);
+        if (has3) yp.v[d3] = apply_sparse_gate1(acc.w * inv_l_red, g_red, d3, a.gate_flags);
     }
 }

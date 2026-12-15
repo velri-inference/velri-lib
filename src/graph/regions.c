@@ -1476,11 +1476,21 @@ velri_tensor velri_region_stream_combine(velri_builder *b, velri_tensor res_stre
     velri_tensor scaled2 = velri_b_reshape_3d_to_2d(b, scaled3);
     if (!scaled2.valid) return VELRI_TENSOR_NONE;
 
+    const bool out_of_place =
+        (res_streams.dims[0] == 1U && res_streams.storage_id < b->graph->num_storages &&
+         b->graph->storages[res_streams.storage_id].kind != VELRI_STORAGE_STATE);
+    velri_tensor out_streams = res_streams;
+    if (out_of_place) {
+        out_streams = velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev,
+                                               VELRI_DTYPE_F32, 2U, res_streams.dims);
+        if (!out_streams.valid) return VELRI_TENSOR_NONE;
+    }
+
     velri_op_desc add_op = velri_b_int_init_op_desc(VELRI_OP_VEC_AXPBY, 2U, 1U);
     add_op.dynamic_seq = dyn;
     add_op.inputs[0] = res_streams.view_id;
     add_op.inputs[1] = scaled2.view_id;
-    add_op.outputs[0] = res_streams.view_id;
+    add_op.outputs[0] = out_streams.view_id;
     add_op.attr.axpby.alpha = 1.0f;
     add_op.attr.axpby.beta = 1.0f;
     if (!emit_region_op(b, &add_op, compute_dev, &last_node)) return VELRI_TENSOR_NONE;
@@ -1490,15 +1500,15 @@ velri_tensor velri_region_stream_combine(velri_builder *b, velri_tensor res_stre
     reg.inputs[0] = res_streams.view_id;
     reg.inputs[1] = block_out.view_id;
     reg.inputs[2] = inject.view_id;
-    reg.outputs[0] = res_streams.view_id;
+    reg.outputs[0] = out_streams.view_id;
     reg.attr.stream_combine.num_streams = num_streams;
     velri_status st = velri_graph_add_region(b->graph, &reg);
     if (st != VELRI_OK) {
         velri_b_set_error(b, st);
         return VELRI_TENSOR_NONE;
     }
-    res_streams.is_seq_dynamic = dyn;
-    return res_streams;
+    out_streams.is_seq_dynamic = dyn;
+    return out_streams;
 }
 
 bool velri_region_recurrent_gate(velri_builder *b, velri_tensor x, velri_tensor w_b,

@@ -26,7 +26,9 @@
 enum {
     VK_CMD_RING_SIZE              = 8U,
     VK_SPLITK_POOL_SIZE           = 4U,
-    VK_MAPPED_IO_MAX_BYTES        = 256U * 1024U,       /* Keep BAR allocation small for inputs. */
+    VK_MAPPED_IO_MAX_BYTES        = 256U * 1024U,       /* Keep BAR allocation small on non-ReBAR GPUs. */
+    VK_MAPPED_IO_REBAR_MAX_BYTES  = 16U * 1024U * 1024U,/* Cap ReBAR IO arena at 16 MiB (min with BAR/32). */
+    VK_MAPPED_IO_REBAR_MIN_BAR_BYTES = 256U * 1024U * 1024U, /* BAR heap must exceed 256 MiB for ReBAR. */
     VK_READBACK_MAX_BYTES         = 4U * 1024U * 1024U, /* Covers 262k-vocab F32 logits (~1 MiB). */
     VK_STAGE_MAX_BYTES            = 4U * 1024U * 1024U,
     VK_UPLOAD_RING_SLOTS          = 8U,
@@ -36,7 +38,7 @@ enum {
     VK_UPLOAD_PACK_ALIGN          = 64U,
     VK_PIPE_CACHE_MAX_BYTES       = 64U * 1024U * 1024U,
     VK_MAX_PC_BYTES               = 128U,
-    VK_MAX_DISPATCH_STAGES        = 4U,
+    VK_MAX_DISPATCH_STAGES        = 6U,
     VK_MIN_BUF_ALIGN_BYTES        = 16U,
     VK_ATTN_FAST_HEAD_DIM         = VELRI_MATH_ATTN_FAST_HEAD_DIM,
     VK_DEFAULT_TARGET_WGS         = 140U,
@@ -72,7 +74,7 @@ static inline bool vk_attn_is_wide(uint32_t dk, uint32_t dv) {
 #endif
 static_assert(VK_FLASH_PREFILL_MIN_ROWS >= 2U, "flash prefill threshold must be >= 2");
 
-#define VK_SPLITK_MAX_BYTES (32ULL * 1024ULL * 1024ULL)
+#define VK_SPLITK_MAX_BYTES (48ULL * 1024ULL * 1024ULL)
 
 /* Dynamic step-parameter uniform buffer read by persistent captured T=1 decode graphs. */
 typedef struct {
@@ -132,6 +134,7 @@ enum {
     X(vkCreateFence)                                 \
     X(vkDestroyFence)                                \
     X(vkWaitForFences)                               \
+    X(vkGetFenceStatus)                              \
     X(vkResetFences)                                 \
     X(vkCreateSemaphore)                             \
     X(vkDestroySemaphore)                            \
@@ -191,6 +194,7 @@ typedef struct vk_mem_block {
     uint32_t num_free;
     uint32_t cap_free;
     uint32_t live_allocs;
+    bool low_priority;
     struct vk_mem_block *next;
 } vk_mem_block;
 
@@ -281,6 +285,9 @@ typedef struct {
     bool fused;              /* True if produced by a multi-op fusion in lowering.c. */
     bool fused_sdpa_append;  /* True if this dispatch already appended K/V for the next SDPA item. */
     bool wave_disjoint_sk;   /* True if assigned a disjoint scratch slice in a no_barrier wave. */
+    bool wave_safe_fused;    /* True if 1-stage fused op safe to overlap subsequent wave items. */
+    bool uses_counters;      /* True if this dispatch consumes an atomic_counters_buf slice. */
+    bool force_barrier_before; /* True if wave-hazard guard requires a barrier before this item. */
 } vk_encoded_dispatch;
 
 struct velri_completion {
@@ -293,6 +300,8 @@ struct velri_completion {
     int splitk_pool_idx;     /* -1 if none; 0..VK_SPLITK_POOL_SIZE-1 if holding a pooled buffer. */
     int32_t *pending_argmax_out;
     const vk_buf *argmax_out_buf;
+    uint64_t submit_ns;
+    uint64_t est_wait_ns;
     bool in_use;
     bool is_captured_graph;
     bool waited;
@@ -346,11 +355,15 @@ struct velri_prepared_op {
     size_t splitk_bytes;
     size_t arg_slab_bytes;             /* Worst-case per-op contribution to batch arg slab. */
     size_t paged_arg_bytes;            /* Worst-case single-batch paged metadata bytes (SDPA). */
+    const velri_ext_spirv_provider_v1 *ext_prov;
+    VkPipeline ext_pipes[VELRI_EXT_OP_MAX_SHADERS];
 };
 
 typedef struct {
+    const uint32_t *spirv_words;
     uint64_t code_hash;
     size_t bytes;
+    bool pin_sg32;
     char entry[VELRI_EXT_OP_NAME_MAX];
     VkPipeline pipe;
 } vk_ext_pipe_entry;
@@ -403,8 +416,11 @@ struct velri_backend_device {
     bool has_subgroup_size_control;
     bool force_subgroup_32;
     bool compute_full_subgroups;
+    bool has_memory_priority;
+    bool has_pageable_memory;
     uint32_t target_wgs;
     uint32_t sm_count;
+    size_t mapped_io_max_bytes; /* BAR mapped IO cap (256 KiB default; up to 16 MiB on ReBAR). */
     uint32_t max_wg_count[3];
     uint32_t max_wg_size_x;
     uint32_t max_wg_invocations;
@@ -506,17 +522,22 @@ static inline bool velri_vk_mixed_gemm_fits(const velri_backend_device *dev, uin
            velri_div_ceil_u32(rows, 64U) <= dev->max_wg_count[1];
 }
 
-static inline bool velri_vk_flash_supports_sg(const velri_backend_device *dev, uint32_t sg) {
+static inline bool velri_vk_supports_sg_wg(const velri_backend_device *dev, uint32_t sg,
+                                           uint32_t wg_size) {
     if (!dev || (sg != 16U && sg != 32U && sg != 64U)) {
         return false;
     }
     if (dev->has_subgroup_size_control) {
-        return dev->compute_full_subgroups && sg >= dev->min_subgroup_size &&
-               sg <= dev->max_subgroup_size &&
+        return (dev->compute_full_subgroups || sg == dev->native_subgroup_size) &&
+               sg >= dev->min_subgroup_size && sg <= dev->max_subgroup_size &&
                (dev->max_wg_subgroups == 0U ||
-                (uint64_t)dev->max_wg_subgroups * (uint64_t)sg >= 128ULL);
+                (uint64_t)dev->max_wg_subgroups * (uint64_t)sg >= (uint64_t)wg_size);
     }
     return dev->native_subgroup_size == sg;
+}
+
+static inline bool velri_vk_flash_supports_sg(const velri_backend_device *dev, uint32_t sg) {
+    return velri_vk_supports_sg_wg(dev, sg, 128U);
 }
 
 static inline uint32_t velri_vk_flash_subgroup_size(const velri_backend_device *dev) {
@@ -579,17 +600,23 @@ static inline bool velri_vk_flash_fits(const velri_resolved_region *reg, size_t 
     return true;
 }
 
-/* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */
-static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
-                                     const velri_resolved_region *reg, uint32_t rows) {
+/* Layout eligibility for Q-tiled FlashAttention-2 (dedicated D in {64, 128, 256}) on KHR CoopMat. */
+static inline bool velri_vk_fa2_layout_fits(const velri_backend_device *dev,
+                                            const velri_resolved_region *reg) {
     const velri_tensor_view *q = &reg->inputs[0], *k = &reg->outputs[1], *v = &reg->outputs[2];
     uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
     uint32_t dv = velri_region_sdpa_dv(reg);
     size_t kv_mask = (k->dtype == VELRI_DTYPE_F16) ? 7U : 3U;
-    return rows >= 32U && !reg->raw.attr.sdpa.ring_kv && dev->subgroup_size == 32U &&
+    return !reg->raw.attr.sdpa.ring_kv && dev->subgroup_size == 32U &&
            (dev->caps_mask & VK_CAP_SUBGROUP_VOTE) != 0U && dk == dv &&
            (dk == 64U || dk == 128U || dk == 256U) && (q->strides[0] & 3U) == 0U &&
            ((k->strides[0] | k->strides[1] | v->strides[0] | v->strides[1]) & kv_mask) == 0U;
+}
+
+/* Q-tiled FlashAttention-2 (64 queries/WG, dedicated D in {64, 128, 256}) on KHR CoopMat. */
+static inline bool velri_vk_fa2_fits(const velri_backend_device *dev,
+                                     const velri_resolved_region *reg, uint32_t rows) {
+    return rows >= 32U && velri_vk_fa2_layout_fits(dev, reg);
 }
 
 static inline int velri_vk_fa2_pipe_id(const velri_backend_device *dev, uint32_t dk, bool f16) {
@@ -610,6 +637,40 @@ static inline uint64_t velri_vk_fnv1a64(const void *data, size_t len) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+static inline uint64_t velri_vk_spirv_hash64(const uint32_t *words, size_t nbytes) {
+    const size_t n64 = nbytes >> 3U;
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)nbytes;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0xd6e8feb86659fd93ULL;
+    size_t i = 0U;
+    for (; i + 3U < n64; i += 4U) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, words + 2U * (i + 0U), sizeof(w0));
+        memcpy(&w1, words + 2U * (i + 1U), sizeof(w1));
+        memcpy(&w2, words + 2U * (i + 2U), sizeof(w2));
+        memcpy(&w3, words + 2U * (i + 3U), sizeof(w3));
+        h0 = (h0 ^ w0) * 0x9e3779b97f4a7c15ULL;
+        h1 = (h1 ^ w1) * 0xbf58476d1ce4e5b9ULL;
+        h2 = (h2 ^ w2) * 0x94d049bb133111ebULL;
+        h3 = (h3 ^ w3) * 0xd6e8feb86659fd93ULL;
+    }
+    for (; i < n64; ++i) {
+        uint64_t w;
+        memcpy(&w, words + 2U * i, sizeof(w));
+        h0 = (h0 ^ w) * 0x9e3779b97f4a7c15ULL;
+    }
+    if ((nbytes & 4U) != 0U) {
+        h1 = (h1 ^ (uint64_t)words[(nbytes >> 2U) - 1U]) * 0xbf58476d1ce4e5b9ULL;
+    }
+    uint64_t h = h0 ^ (h1 >> 17U) ^ (h2 << 13U) ^ (h3 >> 29U);
+    h ^= h >> 30U;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27U;
+    h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31U);
 }
 
 static inline void velri_vk_factor_large_p2(uint32_t p2, uint32_t *out_b1, uint32_t *out_b2) {
@@ -892,9 +953,65 @@ velri_status velri_vk_emit_premeta_capture(velri_backend_device *dev,
                                            const vk_premeta_emit_ctx *emit,
                                            vk_encoded_dispatch *out_enc, uint32_t out_cap,
                                            uint32_t *out_num_enc);
+typedef struct {
+    uint64_t x;
+    uint64_t w;
+    uint64_t bias;
+    uint64_t shexp;
+    uint64_t res;
+    uint32_t k_dim;
+    uint32_t x_stride;
+    uint32_t w_fmt;
+    uint32_t act_kind;
+    uint32_t total_consumed; /* 5 (no res add) or 6 (with res add) */
+    float alpha;
+    float beta_scale;
+    bool has_bias;
+    bool s0_streams_disjoint; /* streams_out disjoint from gate_x/gate_w/bias/shexp/res */
+    bool out_inj_disjoint;    /* mix.out[1] disjoint from all Stage-0 reads */
+} vk_stream_mix_gate_info;
+
+typedef struct {
+    uint64_t bda;
+    uint32_t tok_stride;
+    uint32_t head_stride;
+    uint32_t flags;      /* bit 0: apply sigmoid */
+    uint64_t out_bda;    /* final output BDA (equals SDPA out for in-place mul) */
+    uint32_t out_stride; /* final output row stride */
+} vk_sdpa_gate_spec;
+
+typedef struct {
+    uint32_t axis_idx;   /* UINT32_MAX if no AXIS_OP+SIGMOID elided */
+    uint32_t act_idx;    /* UINT32_MAX if no AXIS_OP+SIGMOID elided */
+    uint32_t sdpa_idx;   /* index of VELRI_REGION_SDPA (sparse) */
+    vk_sdpa_gate_spec gate;
+} vk_qsa_gate_plan;
+
+enum { VK_MAX_QSA_GATE_PLANS = 32U };
+
+uint32_t velri_vk_plan_qsa_gate_folds(const velri_submit_item *items, uint32_t count,
+                                      vk_qsa_gate_plan *out_plans, uint32_t max_plans);
+bool velri_vk_sdpa_can_inline_kv_append(const velri_submit_item *item,
+                                        const velri_sdpa_step_args *aa,
+                                        const vk_sdpa_gate_spec *gate, bool skip_kv_append);
+bool velri_vk_can_combine_streams(const velri_submit_item *combine, const velri_submit_item *mix);
 uint32_t velri_vk_try_fuse_items(velri_backend_device *dev, const velri_submit_item *items,
-                                 uint32_t count, uint64_t step_params_bda, vk_arg_writer *args_w,
-                                 vk_encoded_dispatch *out);
+                                 uint32_t count, uint64_t step_params_bda, bool allow_splitk,
+                                 uint64_t splitk_bda, size_t splitk_cap, uint64_t ctr_bda,
+                                 size_t ctr_cap, vk_arg_writer *args_w, vk_encoded_dispatch *out);
+uint32_t velri_vk_try_fuse_items_ex(velri_backend_device *dev, const velri_submit_item *items,
+                                    uint32_t count, uint32_t max_consume, uint64_t step_params_bda,
+                                    bool allow_splitk, uint64_t splitk_bda, size_t splitk_cap,
+                                    uint64_t ctr_bda, size_t ctr_cap, vk_arg_writer *args_w,
+                                    vk_encoded_dispatch *out);
+bool velri_vk_items_disjoint(const velri_submit_item *a, const velri_submit_item *b);
+velri_status velri_vk_encode_stream_mix_gated(velri_backend_device *dev,
+                                              const velri_submit_item *mix_item,
+                                              const velri_submit_item *combine_item,
+                                              const vk_stream_mix_gate_info *gate_info,
+                                              bool allow_splitk, uint64_t splitk_bda,
+                                              size_t splitk_cap, vk_arg_writer *args_w,
+                                              vk_encoded_dispatch *out);
 
 /* pipeline.c */
 static inline VkPipeline velri_vk_load_pipe(const velri_backend_device *dev, int id) {
@@ -909,6 +1026,7 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
 void velri_vk_fill_ext_spirv_caps(const velri_backend_device *dev, velri_ext_spirv_caps *out);
 bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *out_part_stride,
                             size_t *out_bytes);
+uint32_t velri_vk_splitk_target_wgs(const velri_backend_device *dev, int pipe_id);
 uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
                                  uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems);
 uint32_t velri_vk_choose_gemv_split_k(const velri_backend_device *dev, uint32_t rows, uint32_t m,
@@ -918,6 +1036,9 @@ bool velri_vk_select_w8a8_k128(const velri_backend_device *dev, uint32_t rows, u
 int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_mode mode,
                                  uint32_t rows, uint32_t m, uint32_t k, int *out_gemv_id,
                                  int *out_cm64_id, int *out_cm_main_id, int *out_cm_128x64_id);
+int velri_vk_select_stream_mix_down_pipe(const velri_backend_device *dev, velri_linear_mode mode,
+                                         uint32_t rows, uint32_t r_dim, uint32_t gd,
+                                         uint32_t *out_sk);
 bool velri_vk_splitkv_layout(uint32_t n_splits, uint32_t n_heads, uint32_t d_v,
                              uint32_t *out_part_stride, size_t *out_bytes);
 vk_splitkv_cfg velri_vk_splitkv_config(const velri_backend_device *dev,
@@ -926,6 +1047,20 @@ uint32_t velri_vk_splitkv_limit(const velri_backend_device *dev, const velri_res
 void velri_vk_init_splitkv_policy(const velri_backend_device *dev, const velri_resolved_region *reg,
                                   uint64_t bda_or, size_t budget_bytes, bool check_grouped_pipe,
                                   vk_splitkv_policy *out);
+static inline uint32_t velri_vk_sparse_gqa_group(const velri_backend_device *dev, uint32_t nh,
+                                                 uint32_t nkvh, uint32_t dk, uint32_t dv) {
+    if (!dev || dev->subgroup_size != 32U || nkvh == 0U || nh <= nkvh || (nh % nkvh) != 0U ||
+        dk > 256U || dv > 256U || (dk & 3U) != 0U || (dv & 3U) != 0U) {
+        return 1U;
+    }
+    const uint32_t gqa = nh / nkvh;
+    for (uint32_t g = 4U; g >= 2U; --g) {
+        if ((gqa % g) == 0U) return g;
+    }
+    return 1U;
+}
+uint32_t velri_vk_sparse_splits(const velri_backend_device *dev, const velri_resolved_region *reg,
+                                 uint32_t visible, size_t budget, uint32_t *stride, size_t *bytes);
 uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *pol, uint32_t eff_kv);
 velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const velri_resolved_op *op,
                                        struct velri_prepared_op *out_plan);
@@ -962,11 +1097,27 @@ void velri_vk_fill_splitkv_stage(VkPipeline pipe, const velri_resolved_region *r
                                  uint64_t ind_entry, uint32_t part_stride, uint32_t n_splits,
                                  uint32_t group_heads, VkBuffer ind_buf, VkDeviceSize ind_off,
                                  vk_dispatch_stage *out);
+void velri_vk_fill_splitkv_reduce_stage_gated(VkPipeline pipe, uint64_t partials, uint64_t out_bda,
+                                              uint64_t ind_entry, uint32_t n_heads, uint32_t d_v,
+                                              uint32_t part_stride, uint32_t n_splits,
+                                              uint32_t value_slices, const vk_sdpa_gate_spec *gate,
+                                              VkBuffer ind_buf, VkDeviceSize ind_off,
+                                              vk_dispatch_stage *out);
 void velri_vk_fill_splitkv_reduce_stage(VkPipeline pipe, uint64_t partials, uint64_t out_bda,
                                         uint64_t ind_entry, uint32_t n_heads, uint32_t d_v,
                                         uint32_t part_stride, uint32_t n_splits,
                                         uint32_t value_slices, VkBuffer ind_buf,
                                         VkDeviceSize ind_off, vk_dispatch_stage *out);
+bool velri_vk_fill_sparse_sdpa_stage(VkPipeline pipe, const velri_resolved_region *reg,
+                                     const velri_sdpa_step_args *aa,
+                                     const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                     const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                     uint64_t step_params, uint64_t partials, uint32_t part_stride,
+                                     uint64_t k_new, uint64_t v_new, bool same_kv,
+                                     const vk_sdpa_gate_spec *gate, uint64_t counters,
+                                     uint32_t gx, uint32_t gy, uint32_t gz, VkBuffer ind_buf,
+                                     VkDeviceSize ind_off, vk_arg_writer *args_w,
+                                     vk_dispatch_stage *out);
 void velri_vk_fill_sdpa_indirect_setup_stage(VkPipeline pipe_setup, uint64_t step_bda,
                                              uint64_t layer_desc_bda, uint64_t indirect_bda,
                                              uint32_t n_layers, bool indirect_barrier_after,
@@ -975,7 +1126,9 @@ void velri_vk_record_shared_host_barrier(velri_backend_device *dev, VkCommandBuf
                                          const velri_submit_item *items, uint32_t count);
 typedef velri_status (*vk_encode_item_override_fn)(void *ctx, uint32_t item_idx,
                                                    const velri_submit_item *item,
-                                                   bool skip_kv_append, bool *out_handled,
+                                                   bool skip_kv_append, vk_arg_writer *args_w,
+                                                   const vk_sdpa_gate_spec *gate,
+                                                   uint32_t gate_consumed, bool *out_handled,
                                                    vk_encoded_dispatch *out_enc);
 velri_status velri_vk_encode_batch(velri_backend_device *dev, const velri_submit_item *items,
                                    uint32_t count, uint64_t step_params_bda, bool allow_splitk,

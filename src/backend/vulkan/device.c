@@ -149,7 +149,6 @@ typedef struct {
     uint32_t queue_family;
     uint32_t xfer_queue_family;
     bool has_dedicated_xfer_queue;
-    bool is_discrete;
 } vk_eligible_phys;
 
 static bool probe_phys_device(const vk_inst_loader *L, VkPhysicalDevice phys, uint32_t *out_qf,
@@ -264,7 +263,6 @@ static velri_status collect_eligible_devices(const vk_inst_loader *L, vk_eligibl
                     .queue_family = qf,
                     .xfer_queue_family = xqf,
                     .has_dedicated_xfer_queue = has_xfer,
-                    .is_discrete = disc,
                 };
             }
         }
@@ -410,6 +408,31 @@ static void populate_device_caps(velri_backend_device *dev,
         dev->caps.direct_host_budget_bytes =
             (host_budget > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)host_budget;
     }
+
+    /* Probe ReBAR (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT heap > 256 MiB) for IO arena. */
+    const VkMemoryPropertyFlags dev_bar = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coh;
+    uint64_t bar_heap = 0ULL;
+    for (uint32_t i = 0U; i < dev->mem_props.memoryTypeCount; ++i) {
+        if ((dev->mem_props.memoryTypes[i].propertyFlags & dev_bar) != dev_bar) {
+            continue;
+        }
+        uint32_t hidx = dev->mem_props.memoryTypes[i].heapIndex;
+        if (hidx < dev->mem_props.memoryHeapCount) {
+            uint64_t hsz = (uint64_t)dev->mem_props.memoryHeaps[hidx].size;
+            if (hsz > bar_heap) bar_heap = hsz;
+        }
+    }
+    size_t mapped_io_max = (size_t)VK_MAPPED_IO_MAX_BYTES;
+    if (bar_heap > (uint64_t)VK_MAPPED_IO_REBAR_MIN_BAR_BYTES) {
+        uint64_t rebar_cap = bar_heap / 32ULL;
+        if (rebar_cap > (uint64_t)VK_MAPPED_IO_REBAR_MAX_BYTES) {
+            rebar_cap = (uint64_t)VK_MAPPED_IO_REBAR_MAX_BYTES;
+        }
+        if (rebar_cap > (uint64_t)mapped_io_max) {
+            mapped_io_max = (size_t)rebar_cap;
+        }
+    }
+    dev->mapped_io_max_bytes = mapped_io_max;
 }
 
 static velri_status probe_features_and_coopmat(velri_backend_device *dev,
@@ -452,6 +475,22 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 #else
     bool ext_nv_sm = false;
 #endif
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    bool ext_mem_prio = has_ext(exts, nexts, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT f_mem_prio = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+    };
+#else
+    bool ext_mem_prio = false;
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+    bool ext_pageable = has_ext(exts, nexts, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT f_pageable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+    };
+#else
+    bool ext_pageable = false;
+#endif
     free(exts);
 
 #ifdef VK_NV_SHADER_SM_BUILTINS_EXTENSION_NAME
@@ -489,6 +528,9 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
         uint64_t cus = (uint64_t)sc.shaderEngineCount * (uint64_t)sc.shaderArraysPerEngineCount *
                        (uint64_t)sc.computeUnitsPerShaderArray;
         if (cus > 0ULL) {
+            if (dev->sm_count == 0U && cus <= (uint64_t)UINT32_MAX) {
+                dev->sm_count = (uint32_t)cus;
+            }
             uint64_t wgs = cus * 2ULL;
             if (wgs < 32ULL) wgs = 32ULL;
             if (wgs > 512ULL) wgs = 512ULL;
@@ -543,11 +585,28 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
     if (ext_bf16) {
         *tail_pnext = &f_bf16;
+        tail_pnext = &f_bf16.pNext;
     }
 #else
     (void)ext_bf16;
-    (void)tail_pnext;
 #endif
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    if (ext_mem_prio) {
+        *tail_pnext = &f_mem_prio;
+        tail_pnext = &f_mem_prio.pNext;
+    }
+#else
+    (void)ext_mem_prio;
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+    if (ext_pageable) {
+        *tail_pnext = &f_pageable;
+        tail_pnext = &f_pageable.pNext;
+    }
+#else
+    (void)ext_pageable;
+#endif
+    (void)tail_pnext;
     VkPhysicalDeviceFeatures2 f2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &f11,
@@ -561,6 +620,19 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
     out_feats->shader_int8 = f12.shaderInt8;
     out_feats->subgroup_size_control = VK_FALSE;
     out_feats->compute_full_subgroups = VK_FALSE;
+    dev->has_memory_priority = false;
+    dev->has_pageable_memory = false;
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    if (ext_mem_prio && f_mem_prio.memoryPriority == VK_TRUE) {
+        dev->has_memory_priority = true;
+    }
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+    if (dev->has_memory_priority && ext_pageable &&
+        f_pageable.pageableDeviceLocalMemory == VK_TRUE) {
+        dev->has_pageable_memory = true;
+    }
+#endif
 
     dev->native_subgroup_size = dev->subgroup_size;
     dev->min_subgroup_size = dev->subgroup_size;
@@ -583,9 +655,7 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 
     /* Force Wave32 on AMD RDNA (default Wave64) / Intel Xe (default Wave16) via Vulkan 1.3
      * subgroupSizeControl so CoopMat, FA2, and Wave32 decode fusions unlock across vendors. */
-    if (dev->subgroup_size != 32U && dev->has_subgroup_size_control &&
-        dev->min_subgroup_size <= 32U && dev->max_subgroup_size >= 32U &&
-        (dev->max_wg_subgroups == 0U || (uint64_t)dev->max_wg_subgroups * 32ULL >= 256ULL)) {
+    if (dev->subgroup_size != 32U && velri_vk_supports_sg_wg(dev, 32U, 256U)) {
         dev->force_subgroup_32 = true;
         dev->subgroup_size = 32U;
         snprintf(dev->caps.variant_info, sizeof(dev->caps.variant_info),
@@ -669,7 +739,7 @@ static velri_status probe_features_and_coopmat(velri_backend_device *dev,
 static velri_status create_logical_device(velri_backend_device *dev,
                                           const vk_probed_feats *feats) {
     bool enable_cm = (dev->caps_mask & (VK_CAP_CM_F16 | VK_CAP_CM_BF16 | VK_CAP_CM_I8)) != 0U;
-    const char *en_exts[8];
+    const char *en_exts[10];
     uint32_t n_en_exts = 0U;
     if (enable_cm) {
         en_exts[n_en_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
@@ -679,6 +749,31 @@ static velri_status create_logical_device(velri_backend_device *dev,
         en_exts[n_en_exts++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
     }
 #endif
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    if (dev->has_memory_priority) {
+        en_exts[n_en_exts++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
+    }
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT en_prio = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+        .memoryPriority = VK_TRUE,
+    };
+    void *prio_next = dev->has_memory_priority ? (void *)&en_prio : nullptr;
+#else
+    void *prio_next = nullptr;
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+    if (dev->has_pageable_memory) {
+        en_exts[n_en_exts++] = VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME;
+    }
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT en_pageable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+        .pNext = prio_next,
+        .pageableDeviceLocalMemory = VK_TRUE,
+    };
+    if (dev->has_pageable_memory) {
+        prio_next = (void *)&en_pageable;
+    }
+#endif
 #ifdef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
     bool enable_bf16 = (dev->caps_mask & VK_CAP_CM_BF16) != 0U;
     if (enable_bf16) {
@@ -686,12 +781,13 @@ static velri_status create_logical_device(velri_backend_device *dev,
     }
     VkPhysicalDeviceShaderBfloat16FeaturesKHR en_bf16 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+        .pNext = prio_next,
         .shaderBFloat16Type = enable_bf16 ? VK_TRUE : VK_FALSE,
         .shaderBFloat16CooperativeMatrix = enable_bf16 ? VK_TRUE : VK_FALSE,
     };
-    void *bf16_next = enable_bf16 ? (void *)&en_bf16 : nullptr;
+    void *bf16_next = enable_bf16 ? (void *)&en_bf16 : prio_next;
 #else
-    void *bf16_next = nullptr;
+    void *bf16_next = prio_next;
 #endif
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
@@ -1173,11 +1269,11 @@ typedef struct {
 } vk_opt_spec;
 
 static const vk_opt_spec k_vk_opt_specs[] = {
-    {"prefill-chunk-size",      VK_OPT_PREFILL_CHUNK,       VK_OPT_POS_U32,    false, true},
-    {"prefill-attention-bits",  VK_OPT_PREFILL_ATTN_BITS,   VK_OPT_BITS_16_32, false, false},
-    {"prefill-matmul-bits",     VK_OPT_PREFILL_MATMUL_BITS, VK_OPT_BITS_16_32, false, false},
-    {"defer-secondary-devices", VK_OPT_DEFER_SECONDARY,     VK_OPT_BOOL,       true,  false},
-    {"uva",                     VK_OPT_UVA,                 VK_OPT_BOOL,       true,  false},
+    {"prefill-chunk-size",      VK_OPT_PREFILL_CHUNK,         VK_OPT_POS_U32,    false, true},
+    {"prefill-attention-bits",  VK_OPT_PREFILL_ATTN_BITS,     VK_OPT_BITS_16_32, false, false},
+    {"prefill-matmul-bits",     VK_OPT_PREFILL_MATMUL_BITS,   VK_OPT_BITS_16_32, false, false},
+    {"defer-secondary-devices", VK_OPT_DEFER_SECONDARY,       VK_OPT_BOOL,       true,  false},
+    {"uva",                     VK_OPT_UVA,                   VK_OPT_BOOL,       true,  false},
 };
 
 static const vk_opt_spec *find_vk_opt(const char *key) {
@@ -1222,7 +1318,8 @@ static velri_status velri_vk_open_device(uint32_t local_index, const velri_backe
     if (!out_dev) return VELRI_ERR_INVALID;
     *out_dev = nullptr;
 
-    bool defer_secondary = true, allow_f16_matmul = false, allow_f16_attention = false, enable_uva = true;
+    bool defer_secondary = true, allow_f16_matmul = false, allow_f16_attention = false,
+         enable_uva = true;
     uint32_t prefill_chunk = 0U;
     for (uint32_t i = 0U; i < num_opts; ++i) {
         velri_status vst = velri_vk_validate_option(opts[i].key, opts[i].value, nullptr, 0U);

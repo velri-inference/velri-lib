@@ -23,7 +23,6 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Ptr
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer PtrF32v2 { vec2 v[]; };
 
 #define kNegInf uintBitsToFloat(0xFF800000u)
-const float kLowest = -3.40282346e38f;
 const float kLog2E = VELRI_MATH_LOG2E;
 const float kLn2 = 0.6931471805599453f;
 
@@ -31,6 +30,7 @@ const float kLn2 = 0.6931471805599453f;
 
 #ifdef VELRI_F16_KV
 const uint64_t kCacheElemBytes = 2ul;
+const uint64_t kCacheVec2Bytes = 4ul;
 const uint64_t kCacheVec4Bytes = 8ul;
 
 float load_cache1(uint64_t base, uint idx) {
@@ -41,6 +41,10 @@ void store_cache1(uint64_t base, uint idx, float val) {
     PtrF16(base).v[idx] = float16_t(val);
 }
 
+vec2 load_cache2(uint64_t addr) {
+    return unpackHalf2x16(PtrU32RO(addr).v[0]);
+}
+
 vec4 load_cache4(uint64_t addr) {
     return vec4(PtrF16v4RO(addr).v[0]);
 }
@@ -48,8 +52,13 @@ vec4 load_cache4(uint64_t addr) {
 vec4 round_to_cache4(vec4 v) {
     return vec4(f16vec4(v));
 }
+
+float round_to_cache1(float v) {
+    return float(float16_t(v));
+}
 #else
 const uint64_t kCacheElemBytes = 4ul;
+const uint64_t kCacheVec2Bytes = 8ul;
 const uint64_t kCacheVec4Bytes = 16ul;
 
 float load_cache1(uint64_t base, uint idx) {
@@ -60,11 +69,19 @@ void store_cache1(uint64_t base, uint idx, float val) {
     PtrF32(base).v[idx] = val;
 }
 
+vec2 load_cache2(uint64_t addr) {
+    return PtrF32v2RO(addr).v[0];
+}
+
 vec4 load_cache4(uint64_t addr) {
     return load_f32x4_a16(addr);
 }
 
 vec4 round_to_cache4(vec4 v) {
+    return v;
+}
+
+float round_to_cache1(float v) {
     return v;
 }
 #endif
@@ -87,49 +104,41 @@ bool is_finite_vec4(vec4 v) {
     return !any(isnan(v)) && !any(isinf(v));
 }
 
-/* Reconstruct the rounded half's F32 bits explicitly. Native float(float16_t(x)) can
- * contract inside x - float(float16_t(x)) and discard the low part on some drivers. */
-float widen_half(uint bits) {
-    uint h = bits & 65535u;
-    uint fraction = h & 1023u;
-    uint exponent = (h >> 10u) & 31u;
-    uint sign = (h & 32768u) << 16u;
-    if (exponent == 0u) {
-        return uintBitsToFloat(sign | 0x3f800000u) * float(fraction) * 5.960464477539063e-8f;
-    }
-    uint f32_exponent = (exponent == 31u) ? 255u : (exponent + 112u);
-    return uintBitsToFloat(sign | (f32_exponent << 23u) | (fraction << 13u));
-}
-
+/* Branchless explicit bit reconstruction avoids driver contraction in (x - hv) * 2048. */
 uint pack_half2_hi(float x, float y) {
     return packHalf2x16(vec2(x, y));
 }
 
 uint pack_half2_lo(float x, float y, uint hi) {
-    float hx = widen_half(hi);
-    float hy = widen_half(hi >> 16u);
-    float rx = is_finite_f32(hx) ? (x - hx) * 2048.0f : 0.0f;
-    float ry = is_finite_f32(hy) ? (y - hy) * 2048.0f : 0.0f;
+    uvec2 h = uvec2(hi & 0xFFFFu, hi >> 16u);
+    uvec2 ex = (h >> 10u) & 31u;
+    uvec2 sgn = (h & 0x8000u) << 16u;
+    uvec2 norm = sgn | (((h & 0x7FFFu) << 13u) + 0x38000000u);
+    vec2 sub = uintBitsToFloat(sgn | 0x3F800000u) * vec2(h & 1023u) * 5.960464477539063e-8f;
+    vec2 hv = mix(uintBitsToFloat(norm), sub, equal(ex, uvec2(0u)));
+    float rx = (ex.x < 31u) ? (x - hv.x) * 2048.0f : 0.0f;
+    float ry = (ex.y < 31u) ? (y - hv.y) * 2048.0f : 0.0f;
     return packHalf2x16(vec2(rx, ry));
 }
 
-/* Two-pass exact F32 fallback row repair when a masked non-finite V poisoned CoopMat accumulation. */
+/* Two-pass exact F32 fallback row repair when a masked non-finite V poisoned CoopMat accumulation.
+ * Uses runtime `dk_rt` bound so NVVM never unrolls this cold fallback into main()'s register file. */
 #define DEFINE_REPAIR_ROW_TO_OUT(FN_NAME, D_VAL)                                                   \
 void FN_NAME(uint64_t q4, uint64_t y_row, uint64_t k_cache, uint64_t v_cache,                      \
              uint k_row_stride, uint v_row_stride, float scale,                                    \
-             DenseRangeIter range, uint side)                                                      \
+             DenseRangeIter range, uint side, uint64_t gate_row, uint gate_flags, uint dk_rt)      \
 {                                                                                                  \
-    const uint kHalves = (D_VAL) / 32u;                                                            \
     float high = kNegInf, mass = 0.0f;                                                             \
+    float s_log2 = scale * kLog2E;                                                                 \
+    PtrF32RO qp = PtrF32RO(q4);                                                                    \
     for (uint t = 0u; t < range.len; ++t) {                                                        \
         uint pos = range.start + t;                                                                \
         uint64_t kr = k_cache + uint64_t(pos) * uint64_t(k_row_stride) * kCacheElemBytes;          \
         float d = 0.0f;                                                                            \
-        for (uint i = 0u; i < (D_VAL) / 4u; ++i) {                                                 \
-            d += dot(load_f32x4_a16(q4 + uint64_t(i) * 16ul),                                      \
-                     load_cache4(kr + uint64_t(i) * kCacheVec4Bytes));                             \
+        for (uint i = 0u; i < dk_rt; ++i) {                                                        \
+            d = fma(qp.v[i], load_cache1(kr, i), d);                                               \
         }                                                                                          \
-        float s = d * (scale * kLog2E);                                                            \
+        float s = d * s_log2;                                                                      \
         float nh = max(high, s);                                                                   \
         bool neg_inf_max = is_neg_inf(nh);                                                         \
         float carry = (mass == 0.0f) ? 0.0f : (neg_inf_max ? 1.0f : exp2(high - nh));              \
@@ -138,29 +147,28 @@ void FN_NAME(uint64_t q4, uint64_t y_row, uint64_t k_cache, uint64_t v_cache,   
         high = nh;                                                                                 \
     }                                                                                              \
     float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);                                        \
-    for (uint h = 0u; h < kHalves; ++h) {                                                          \
-        vec4 acc[4];                                                                               \
-        acc[0] = vec4(0.0f); acc[1] = vec4(0.0f); acc[2] = vec4(0.0f); acc[3] = vec4(0.0f);        \
-        uint c4 = h * 8u + side * 4u;                                                              \
+    PtrF32 yp = PtrF32(y_row);                                                                     \
+    for (uint c = side; c < dk_rt; c += 2u) {                                                      \
+        float acc = 0.0f;                                                                          \
         for (uint t = 0u; t < range.len; ++t) {                                                    \
             uint pos = range.start + t;                                                            \
             uint64_t kr = k_cache + uint64_t(pos) * uint64_t(k_row_stride) * kCacheElemBytes;      \
             float d = 0.0f;                                                                        \
-            for (uint i = 0u; i < (D_VAL) / 4u; ++i) {                                             \
-                d += dot(load_f32x4_a16(q4 + uint64_t(i) * 16ul),                                  \
-                         load_cache4(kr + uint64_t(i) * kCacheVec4Bytes));                         \
+            for (uint i = 0u; i < dk_rt; ++i) {                                                    \
+                d = fma(qp.v[i], load_cache1(kr, i), d);                                           \
             }                                                                                      \
-            float s = d * (scale * kLog2E);                                                        \
+            float s = d * s_log2;                                                                  \
             float w = !is_neg_inf(high) ? exp2(s - high) : ((s != s) ? s : 0.0f);                  \
             uint64_t vr = v_cache + uint64_t(pos) * uint64_t(v_row_stride) * kCacheElemBytes;      \
-            [[unroll]] for (uint u = 0u; u < 4u; ++u) {                                            \
-                acc[u] = fma(vec4(w), load_cache4(vr + uint64_t(c4 + u) * kCacheVec4Bytes), acc[u]); \
-            }                                                                                      \
+            acc = fma(w, load_cache1(vr, c), acc);                                                 \
         }                                                                                          \
-        uint base_col = h * 32u + side * 16u;                                                      \
-        [[unroll]] for (uint u = 0u; u < 4u; ++u) {                                                \
-            store_f32x4_maybe_a16(y_row + uint64_t(base_col + u * 4u) * 4ul, acc[u] * inv_mass);   \
+        float outv = acc * inv_mass;                                                               \
+        if (gate_row != 0ul) {                                                                     \
+            float gv = PtrF32RO(gate_row).v[c];                                                    \
+            if ((gate_flags & 2u) != 0u) gv = act_sigmoid(gv);                                     \
+            outv *= gv;                                                                            \
         }                                                                                          \
+        yp.v[c] = outv;                                                                            \
     }                                                                                              \
 }
 
@@ -202,18 +210,6 @@ void warp_merge_lse1(uint step, inout float m, inout float l, inout vec4 acc) {
     m = hi;
     l = l * fa + ol * fb;
     acc = acc * fa + subgroupShuffleXor(acc, step) * fb;
-}
-
-void warp_merge_lse2(uint step, inout float m, inout float l, inout vec4 acc0, inout vec4 acc1) {
-    float om = subgroupShuffleXor(m, step);
-    float ol = subgroupShuffleXor(l, step);
-    float hi = max(m, om);
-    float fa = (l > 0.0f) ? exp2(m - hi) : 0.0f;
-    float fb = (ol > 0.0f) ? exp2(om - hi) : 0.0f;
-    m = hi;
-    l = l * fa + ol * fb;
-    acc0 = acc0 * fa + subgroupShuffleXor(acc0, step) * fb;
-    acc1 = acc1 * fa + subgroupShuffleXor(acc1, step) * fb;
 }
 #endif
 

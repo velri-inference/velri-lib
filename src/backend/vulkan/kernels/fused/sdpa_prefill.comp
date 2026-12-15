@@ -25,6 +25,7 @@
 #define VK_NEED_SUBGROUP_SHUFFLE 1
 #define VK_NEED_SUBGROUP_VOTE 1
 #include "sdpa_args.glsl"
+#include "activations.glsl"
 
 #else
 #error "Unknown sdpa_prefill.comp entry macro"
@@ -256,18 +257,21 @@ void main() {
 #define FA2_STRIDE_U  36u
 #define FA2_KV_SMEM_U (32u * 36u)
 #define FA2_CACHE_Q   1
+#define FA2_SPLIT_D   0
 #elif defined(VK_ENTRY_vk_prefill_fa2_d128_f32)
 #define FA2_D         128u
 #define FA2_TILE_K    32u
 #define FA2_STRIDE_U  68u
 #define FA2_KV_SMEM_U (32u * 68u)
 #define FA2_CACHE_Q   0
+#define FA2_SPLIT_D   0
 #elif defined(VK_ENTRY_vk_prefill_fa2_d256_f32)
 #define FA2_D         256u
 #define FA2_TILE_K    16u
 #define FA2_STRIDE_U  132u
 #define FA2_KV_SMEM_U (16u * 132u)
-#define FA2_CACHE_Q   0
+#define FA2_CACHE_Q   1
+#define FA2_SPLIT_D   1
 #endif
 
 #if defined(VELRI_F16_KV) && !defined(VELRI_F16_KV_COMP)
@@ -277,23 +281,53 @@ void main() {
 #endif
 
 const uint kDTiles = FA2_D / 16u;
+const uint kWarpDTiles = (FA2_SPLIT_D == 1) ? (kDTiles / 2u) : kDTiles;
 const uint kHalves = FA2_D / 32u;
+const uint kWarpHalves = (FA2_SPLIT_D == 1) ? (kHalves / 2u) : kHalves;
 const uint kKTiles = FA2_TILE_K / 16u;
 const uint kScoreStride = 36u;
 const uint kProbStrideU = 20u;
 const uint kProbWaveU = 16u * kProbStrideU;
 const uint kWaveScratchU = (FA2_COMPENSATED != 0) ? (2u * kProbWaveU) : (16u * kScoreStride);
 
+#if FA2_SPLIT_D == 1
+/* 2-Way D-Split (32 Q-rows/WG = 2 pairs of 2 warps, each warp owns 128 cols):
+ *   pair[0..511]   : 2 x (16x16) partial QK dots (stride 16)
+ *   pair[512..543] : 2 x 16 carry scalars
+ *   pair[544..735] : 16 x 12 prob_hi (8 uints + 4 pad)
+ *   pair[736..927] : 16 x 12 prob_lo (compensated only)
+ * Total SMEM (D=256): 8448 + 8448 + 7424 = 24,320 B (F32/COMP) / 22,784 B (F16KV). */
+const uint kPairCarryOff = 512u;
+const uint kPairProbStrideU = 12u;
+const uint kPairProbHiOff = 544u;
+const uint kPairProbLoOff = 736u;
+const uint kPairStrideU = (FA2_COMPENSATED != 0) ? 928u : 736u;
+const uint kQ2EpStride = 20u; /* 4 * 16 * 20 = 1280 <= 2 * kPairStrideU (1472/1856) */
+#endif
+
 shared uint s_kv_hi[FA2_KV_SMEM_U];
 shared uint s_kv_aux[FA2_KV_SMEM_U];
+#if FA2_SPLIT_D == 1
+shared uint s_scratch[2u * kPairStrideU];
+#else
 shared uint s_scratch[4u * kWaveScratchU];
+#endif
 
 DEFINE_REPAIR_ROW_TO_OUT(repair_row_to_out_fa2, FA2_D)
 
+vec4 apply_fa2_gate4(vec4 val, uint64_t gate_row, uint col, uint gate_flags) {
+    vec4 gv = load_f32x4_maybe_a16(gate_row + uint64_t(col) * 4ul);
+    if ((gate_flags & 2u) != 0u) {
+        gv = vec4(act_sigmoid(gv.x), act_sigmoid(gv.y), act_sigmoid(gv.z), act_sigmoid(gv.w));
+    }
+    return val * gv;
+}
+
+#if FA2_SPLIT_D != 1
 void stage_q_half_tile(uint64_t q4, uint half_idx, uint side, uint row,
                        float inv_q_scale, uint prob_hi_base, uint prob_lo_base)
 {
-    [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+    [[dont_unroll]] for (uint u = 0u; u < 4u; ++u) {
         vec4 v = load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + u) * 16ul) * inv_q_scale;
         uint slot = row * kProbStrideU + side * 8u + u * 2u;
         uint h0 = pack_half2_hi(v.x, v.y);
@@ -306,6 +340,7 @@ void stage_q_half_tile(uint64_t q4, uint half_idx, uint side, uint row,
 #endif
     }
 }
+#endif
 
 void accum_qk_tile(
     uint i,
@@ -352,25 +387,27 @@ void stage_kv_pair_f16(uint64_t k_src, uint k_row_stride,
     const uint kU4PerThread = (FA2_D / 8u) / kThreadsPerRow;
     uint r = tid / kThreadsPerRow;
     uint c = tid % kThreadsPerRow;
-    uint dst = r * FA2_STRIDE_U + c * (kU4PerThread * 4u);
+    uint row_base = r * FA2_STRIDE_U;
     if (r < count) {
-        uint64_t pk = k_src + uint64_t(base + r) * uint64_t(k_row_stride) * 2ul +
-                      uint64_t(c * kU4PerThread) * 16ul;
-        uint64_t pv = v_src + uint64_t(base + r) * uint64_t(v_row_stride) * 2ul +
-                      uint64_t(c * kU4PerThread) * 16ul;
+        uint64_t pk = k_src + uint64_t(base + r) * uint64_t(k_row_stride) * 2ul;
+        uint64_t pv = v_src + uint64_t(base + r) * uint64_t(v_row_stride) * 2ul;
         [[unroll]] for (uint u = 0u; u < kU4PerThread; ++u) {
-            uvec4 kv = load_u32x4_a16(pk + uint64_t(u) * 16ul);
-            uvec4 vv = load_u32x4_a16(pv + uint64_t(u) * 16ul);
-            uint off = dst + u * 4u;
+            uint col_u4 = c + u * kThreadsPerRow;
+            uvec4 kv = load_u32x4_a16(pk + uint64_t(col_u4) * 16ul);
+            uvec4 vv = load_u32x4_a16(pv + uint64_t(col_u4) * 16ul);
+            uint off = row_base + col_u4 * 4u;
             s_kv_hi[off + 0u]  = kv.x; s_kv_hi[off + 1u]  = kv.y;
             s_kv_hi[off + 2u]  = kv.z; s_kv_hi[off + 3u]  = kv.w;
             s_kv_aux[off + 0u] = vv.x; s_kv_aux[off + 1u] = vv.y;
             s_kv_aux[off + 2u] = vv.z; s_kv_aux[off + 3u] = vv.w;
         }
     } else {
-        [[unroll]] for (uint u = 0u; u < kU4PerThread * 4u; ++u) {
-            s_kv_hi[dst + u] = 0u;
-            s_kv_aux[dst + u] = 0u;
+        [[unroll]] for (uint u = 0u; u < kU4PerThread; ++u) {
+            uint off = row_base + (c + u * kThreadsPerRow) * 4u;
+            s_kv_hi[off + 0u]  = 0u; s_kv_hi[off + 1u]  = 0u;
+            s_kv_hi[off + 2u]  = 0u; s_kv_hi[off + 3u]  = 0u;
+            s_kv_aux[off + 0u] = 0u; s_kv_aux[off + 1u] = 0u;
+            s_kv_aux[off + 2u] = 0u; s_kv_aux[off + 3u] = 0u;
         }
     }
 }
@@ -380,23 +417,24 @@ void stage_kv_tile(uint64_t src, uint row_stride, uint base, uint count, uint ti
     const uint kF4PerThread = (FA2_D / 4u) / kThreadsPerRow;
     uint r = tid / kThreadsPerRow;
     uint c = tid % kThreadsPerRow;
-    uint dst = r * FA2_STRIDE_U + c * (kF4PerThread * 2u);
-    if (r < count) {
-        uint64_t p = src + uint64_t(base + r) * uint64_t(row_stride) * 4ul +
-                     uint64_t(c * kF4PerThread) * 16ul;
-        [[unroll]] for (uint u = 0u; u < kF4PerThread; ++u) {
-            vec4 v = load_f32x4_a16(p + uint64_t(u) * 16ul);
-            uint h0 = pack_half2_hi(v.x, v.y);
-            uint h1 = pack_half2_hi(v.z, v.w);
-            s_kv_hi[dst + u * 2u] = h0;
-            s_kv_hi[dst + u * 2u + 1u] = h1;
-            s_kv_aux[dst + u * 2u] = pack_half2_lo(v.x, v.y, h0);
-            s_kv_aux[dst + u * 2u + 1u] = pack_half2_lo(v.z, v.w, h1);
-        }
-    } else {
-        [[unroll]] for (uint u = 0u; u < kF4PerThread * 2u; ++u) {
-            s_kv_hi[dst + u] = 0u;
-            s_kv_aux[dst + u] = 0u;
+    uint row_base = r * FA2_STRIDE_U;
+    bool valid_r = (r < count);
+    uint64_t p = src + uint64_t(base + min(r, max(count, 1u) - 1u)) * uint64_t(row_stride) * 4ul;
+    [[dont_unroll]] for (uint u0 = 0u; u0 < kF4PerThread; ++u0) {
+        uint off0 = row_base + (c + u0 * kThreadsPerRow) * 2u;
+        if (valid_r) {
+            vec4 v0 = load_f32x4_a16(p + uint64_t(c + u0 * kThreadsPerRow) * 16ul);
+            uint h00 = pack_half2_hi(v0.x, v0.y);
+            uint h01 = pack_half2_hi(v0.z, v0.w);
+            s_kv_hi[off0 + 0u] = h00;
+            s_kv_hi[off0 + 1u] = h01;
+            s_kv_aux[off0 + 0u] = pack_half2_lo(v0.x, v0.y, h00);
+            s_kv_aux[off0 + 1u] = pack_half2_lo(v0.z, v0.w, h01);
+        } else {
+            s_kv_hi[off0 + 0u] = 0u;
+            s_kv_hi[off0 + 1u] = 0u;
+            s_kv_aux[off0 + 0u] = 0u;
+            s_kv_aux[off0 + 1u] = 0u;
         }
     }
 }
@@ -406,14 +444,25 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint wave = gl_SubgroupID;
     uint tid = wave * 32u + lane;
+#if FA2_SPLIT_D == 1
+    uint q_pair = wave >> 1u;  /* 0 -> rows 0..15, 1 -> rows 16..31 */
+    uint d_half = wave & 1u;   /* 0 -> cols 0..127, 1 -> cols 128..255 */
+    uint num_q_blocks = (a.rows + 31u) >> 5u;
+    uint bx = (a.causal != 0u) ? (num_q_blocks - 1u - gl_WorkGroupID.x) : gl_WorkGroupID.x;
+    uint wg_first = bx * 32u;
+    uint warp_first = wg_first + q_pair * 16u;
+    const uint kWgQRows = 32u;
+#else
     uint num_q_blocks = (a.rows + 63u) >> 6u;
     uint bx = (a.causal != 0u) ? (num_q_blocks - 1u - gl_WorkGroupID.x) : gl_WorkGroupID.x;
     uint wg_first = bx * 64u;
+    uint warp_first = wg_first + wave * 16u;
+    const uint kWgQRows = 64u;
+#endif
     uint head = gl_WorkGroupID.y;
     uint kv_head = head / (a.n_heads / a.n_kv_heads);
-    uint warp_first = wg_first + wave * 16u;
     uint row = lane >> 1u;  /* 0..15 within warp's 16 query rows */
-    uint side = lane & 1u;  /* 0 -> cols 0..15, 1 -> cols 16..31 */
+    uint side = lane & 1u;  /* 0 -> first half, 1 -> second half */
     uint q_row = min(warp_first + row, a.rows - 1u);
     uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
 
@@ -422,7 +471,8 @@ void main() {
     DenseRangeIter wg_first_range = make_dense_range_iter(
         pos, min(wg_first, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
     DenseRangeIter wg_last_range = make_dense_range_iter(
-        pos, min(wg_first + 63u, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
+        pos, min(wg_first + (kWgQRows - 1u), a.rows - 1u), a.rows, a.max_ctx, a.sliding_window,
+        a.causal);
     DenseRangeIter w_first_range = make_dense_range_iter(
         pos, min(warp_first, a.rows - 1u), a.rows, a.max_ctx, a.sliding_window, a.causal);
     DenseRangeIter w_last_range = make_dense_range_iter(
@@ -431,6 +481,8 @@ void main() {
     uint wg_end = wg_last_range.start + wg_last_range.len;
     uint w_start = w_first_range.start;
     uint w_end = w_last_range.start + w_last_range.len;
+    uint w_first_end = w_first_range.start + w_first_range.len;
+    uint w_last_start = w_last_range.start;
 
     uint64_t q4 = a.q + (uint64_t(q_row) * uint64_t(a.q_stride) +
                          uint64_t(head) * uint64_t(FA2_D)) * 4ul;
@@ -439,26 +491,86 @@ void main() {
 
     /* Pass 1: find per-row max abs across all D query channels. */
     float q_scale = 0.0f;
-    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+#if FA2_SPLIT_D == 1
+    uint pair_base = q_pair * kPairStrideU;
+    uint half_start = d_half * kWarpHalves;
+    [[dont_unroll]] for (uint h_loc = 0u; h_loc < kWarpHalves; ++h_loc) {
+        uint half_idx = half_start + h_loc;
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             vec4 av = abs(load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + i) * 16ul));
             q_scale = max(q_scale, max(max(av.x, av.y), max(av.z, av.w)));
         }
     }
     q_scale = max(q_scale, subgroupShuffleXor(q_scale, 1u));
+    if (side == 0u) s_scratch[pair_base + d_half * 16u + row] = floatBitsToUint(q_scale);
+    wg_barrier();
+    q_scale = max(uintBitsToFloat(s_scratch[pair_base + row]),
+                  uintBitsToFloat(s_scratch[pair_base + 16u + row]));
+    wg_barrier();
+#else
+    [[dont_unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            vec4 av = abs(load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + i) * 16ul));
+            q_scale = max(q_scale, max(max(av.x, av.y), max(av.z, av.w)));
+        }
+    }
+    q_scale = max(q_scale, subgroupShuffleXor(q_scale, 1u));
+#endif
     if (q_scale == 0.0f) q_scale = 1.0f;
     float inv_q_scale = 1.0f / q_scale;
 
+#if FA2_SPLIT_D == 1
+    /* 2-Way D-Split Q caching: stage each 16x256 Q-pair once through s_kv_hi/s_kv_aux, then
+     * load each warp's 16x128 half (8 CoopMat A tiles) into registers -> 0 global Q reloads! */
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_tile[kWarpDTiles];
+#if FA2_COMPENSATED
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_lo[kWarpDTiles];
+#endif
+    uint c_base = d_half * kWarpDTiles;
+    [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+        if (q_pair == p) {
+            [[dont_unroll]] for (uint h_loc = 0u; h_loc < kWarpHalves; ++h_loc) {
+                uint half_idx = half_start + h_loc;
+                [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                    vec4 v = load_f32x4_a16(q4 + uint64_t(half_idx * 8u + side * 4u + u) * 16ul) *
+                             inv_q_scale;
+                    uint slot = row * FA2_STRIDE_U + half_idx * 16u + side * 8u + u * 2u;
+                    uint h0 = pack_half2_hi(v.x, v.y);
+                    uint h1 = pack_half2_hi(v.z, v.w);
+                    s_kv_hi[slot] = h0;
+                    s_kv_hi[slot + 1u] = h1;
+#if FA2_COMPENSATED
+                    s_kv_aux[slot] = pack_half2_lo(v.x, v.y, h0);
+                    s_kv_aux[slot + 1u] = pack_half2_lo(v.z, v.w, h1);
+#endif
+                }
+            }
+            subgroup_smem_barrier();
+            [[unroll]] for (uint c_loc = 0u; c_loc < kWarpDTiles; ++c_loc) {
+                uint off = (c_base + c_loc) * 8u;
+                coopMatLoad(q_tile[c_loc], s_kv_hi, off, FA2_STRIDE_U,
+                            gl_CooperativeMatrixLayoutRowMajor);
+#if FA2_COMPENSATED
+                coopMatLoad(q_lo[c_loc], s_kv_aux, off, FA2_STRIDE_U,
+                            gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            }
+        }
+        wg_barrier();
+    }
+#else
     uint wave_base = wave * kWaveScratchU;
     uint prob_hi_base = wave_base;
     uint prob_lo_base = wave_base + kProbWaveU;
 
-#if FA2_CACHE_Q
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_tile[kDTiles];
+#if FA2_CACHE_Q > 0
+const uint kCacheHalves = (FA2_CACHE_Q == 1) ? kHalves : 4u;
+const uint kCacheDTiles = 2u * kCacheHalves;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_tile[kCacheDTiles];
 #if FA2_COMPENSATED
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_lo[kDTiles];
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q_lo[kCacheDTiles];
 #endif
-    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+    [[unroll]] for (uint half_idx = 0u; half_idx < kCacheHalves; ++half_idx) {
         stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
         subgroup_smem_barrier();
         coopMatLoad(q_tile[half_idx * 2u + 0u], s_scratch, prob_hi_base + 0u,
@@ -473,16 +585,220 @@ void main() {
 #endif
         subgroup_smem_barrier();
     }
+#else
+const uint kCacheHalves = 0u;
+const uint kCacheDTiles = 0u;
+#endif
 #endif
 
     float score_mul = q_scale * (a.scale * kLog2E);
     float high = kNegInf, mass = 0.0f;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out_acc[kDTiles];
-    [[unroll]] for (uint c = 0u; c < kDTiles; ++c) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> out_acc[kWarpDTiles];
+    [[unroll]] for (uint c = 0u; c < kWarpDTiles; ++c) {
         out_acc[c] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
     }
 
-    for (uint base = wg_start; base < wg_end; base += FA2_TILE_K) {
+#if FA2_SPLIT_D == 1
+    uint wave_carry_off = pair_base + kPairCarryOff + d_half * 16u;
+
+    [[dont_unroll]] for (uint base = wg_start; base < wg_end; base += FA2_TILE_K) {
+        uint count = min(FA2_TILE_K, wg_end - base);
+#ifdef VELRI_F16_KV
+        stage_kv_pair_f16(k_cache, a.k_row_stride, v_cache, a.v_row_stride, base, count, tid);
+#else
+        stage_kv_tile(k_cache, a.k_row_stride, base, count, tid);
+#endif
+        wg_barrier();
+
+        bool pair_active = (base + count > w_start) && (base < w_end);
+        /* QK GEMM: each warp computes its 128-col partial dot from cached Q registers. */
+        if (pair_active) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_hi[1];
+            dot_hi[0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+#if FA2_COMPENSATED
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot_lo[1];
+            dot_lo[0] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+#endif
+            [[unroll]] for (uint c_loc = 0u; c_loc < kWarpDTiles; ++c_loc) {
+#if FA2_COMPENSATED
+                accum_qk_tile(c_base + c_loc, q_tile[c_loc], q_lo[c_loc], dot_hi, dot_lo);
+#else
+                accum_qk_tile(c_base + c_loc, q_tile[c_loc], dot_hi);
+#endif
+            }
+#if FA2_COMPENSATED
+            dot_hi[0] = dot_hi[0] + dot_lo[0] * (1.0f / 2048.0f);
+#endif
+            coopMatStore(dot_hi[0], s_scratch, pair_base + d_half * 256u, 16u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+        wg_barrier();
+#ifndef VELRI_F16_KV
+        /* Overlap V global DRAM staging into s_kv_hi/aux with Softmax in s_scratch! */
+        stage_kv_tile(v_cache, a.v_row_stride, base, count, tid);
+#endif
+        /* Softmax across 2 partial dots in pair_base[0..511] -> prob_hi/lo in [544..927]. */
+        if (pair_active) {
+            bool interior = (count == FA2_TILE_K) && (base >= w_last_start) &&
+                            (base + FA2_TILE_K <= w_first_end);
+            float next_high = high;
+            uint r_lo = range.start, r_hi = range.start + range.len;
+            uint s_off = pair_base + row * 16u + side * 8u;
+            uint j_lim = (a.d_k != 0u) ? 8u : 0u;
+            [[dont_unroll]] for (uint j = 0u; j < j_lim; ++j) {
+                uint key = base + side * 8u + j;
+                if (interior || (key >= r_lo && key < r_hi)) {
+                    float dsum = uintBitsToFloat(s_scratch[s_off + j]) +
+                                 uintBitsToFloat(s_scratch[s_off + 256u + j]);
+                    next_high = max(next_high, dsum * score_mul);
+                }
+            }
+
+            next_high = max(next_high, subgroupShuffleXor(next_high, 1u));
+            bool neg_inf_max = is_neg_inf(next_high);
+            float carry = (mass == 0.0f) ? 1.0f : (neg_inf_max ? 1.0f : exp2(high - next_high));
+
+            if (!subgroupAll(carry == 1.0f)) {
+                if (side == 0u) s_scratch[wave_carry_off + row] = floatBitsToUint(carry);
+                subgroup_smem_barrier();
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> alpha;
+                coopMatLoad(alpha, s_scratch, wave_carry_off, 0u,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint c = 0u; c < kWarpDTiles; ++c) {
+                    out_acc[c] = out_acc[c] * alpha;
+                }
+                subgroup_smem_barrier();
+            }
+
+            float tile_mass = 0.0f;
+            uint p_slot = pair_base + row * kPairProbStrideU + side * 4u;
+            uint p_lim = (a.d_k != 0u) ? 4u : 0u;
+            [[dont_unroll]] for (uint pair = 0u; pair < p_lim; ++pair) {
+                uint j = pair * 2u;
+                uint k0 = base + side * 8u + j;
+                float p0 = 0.0f;
+                if (interior || (k0 >= r_lo && k0 < r_hi)) {
+                    float s0 = (uintBitsToFloat(s_scratch[s_off + j]) +
+                                uintBitsToFloat(s_scratch[s_off + 256u + j])) * score_mul;
+                    p0 = !neg_inf_max ? exp2(s0 - next_high) : ((s0 != s0) ? s0 : 0.0f);
+                }
+                float p1 = 0.0f;
+                if (interior || (k0 + 1u >= r_lo && k0 + 1u < r_hi)) {
+                    float s1 = (uintBitsToFloat(s_scratch[s_off + j + 1u]) +
+                                uintBitsToFloat(s_scratch[s_off + 256u + j + 1u])) * score_mul;
+                    p1 = !neg_inf_max ? exp2(s1 - next_high) : ((s1 != s1) ? s1 : 0.0f);
+                }
+                if (d_half == 0u) {
+                    uint h = pack_half2_hi(p0, p1);
+                    s_scratch[kPairProbHiOff + p_slot + pair] = h;
+#if FA2_COMPENSATED
+                    s_scratch[kPairProbLoOff + p_slot + pair] = pack_half2_lo(p0, p1, h);
+#endif
+                }
+                tile_mass += p0 + p1;
+            }
+            mass = mass * carry + (tile_mass + subgroupShuffleXor(tile_mass, 1u));
+            high = next_high;
+        }
+        wg_barrier();
+
+        /* PV GEMM: each warp updates its 8 output tiles (128 cols) with a single shared corr. */
+        if (pair_active) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ph;
+            coopMatLoad(ph, s_scratch, pair_base + kPairProbHiOff, kPairProbStrideU,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#if FA2_COMPENSATED
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pl;
+            coopMatLoad(pl, s_scratch, pair_base + kPairProbLoOff, kPairProbStrideU,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            [[unroll]] for (uint c_loc = 0u; c_loc < kWarpDTiles; ++c_loc) {
+                uint kv_off = (c_base + c_loc) * 8u;
+#ifdef VELRI_F16_KV
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                coopMatLoad(vh, s_kv_aux, kv_off, FA2_STRIDE_U,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                out_acc[c_loc] = coopMatMulAdd(ph, vh, out_acc[c_loc]);
+#if FA2_COMPENSATED
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> corr =
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+                corr = coopMatMulAdd(pl, vh, corr);
+                out_acc[c_loc] = out_acc[c_loc] + corr * (1.0f / 2048.0f);
+#endif
+#else
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                coopMatLoad(vh, s_kv_hi, kv_off, FA2_STRIDE_U,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                out_acc[c_loc] = coopMatMulAdd(ph, vh, out_acc[c_loc]);
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> corr =
+                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+                corr = coopMatMulAdd(pl, vh, corr);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vl;
+                coopMatLoad(vl, s_kv_aux, kv_off, FA2_STRIDE_U,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                corr = coopMatMulAdd(ph, vl, corr);
+                out_acc[c_loc] = out_acc[c_loc] + corr * (1.0f / 2048.0f);
+#endif
+            }
+        }
+        if (base + FA2_TILE_K < wg_end) wg_barrier();
+    }
+
+    /* Single-pass epilogue with optional QSA gate fusion + cold finite-check repair fallback. */
+    float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);
+    bool valid_row = (warp_first + row < a.rows);
+    uint64_t y_row = a.y + (uint64_t(q_row) * uint64_t(a.o_stride) +
+                            uint64_t(head) * uint64_t(FA2_D)) * 4ul;
+    uint gate_flags = a.value_slices;
+    uint64_t gate_row = 0ul;
+    if ((gate_flags & 1u) != 0u && a.k_new != 0ul) {
+        uint gate_tok_stride = uint(a.v_new >> 32ul);
+        uint gate_head_stride = uint(a.v_new & 0xFFFFFFFFul);
+        gate_row = a.k_new + (uint64_t(q_row) * uint64_t(gate_tok_stride) +
+                              uint64_t(head) * uint64_t(gate_head_stride)) * 4ul;
+    }
+
+    wg_barrier();
+    bool need_repair = !is_finite_f32(inv_mass) || !is_finite_f32(mass);
+    uint ep_base = wave * (16u * kQ2EpStride);
+    [[unroll]] for (uint c_loc = 0u; c_loc < kWarpDTiles; ++c_loc) {
+        coopMatStore(out_acc[c_loc], s_scratch, ep_base, kQ2EpStride,
+                     gl_CooperativeMatrixLayoutRowMajor);
+        subgroup_smem_barrier();
+        uint s_off = ep_base + row * kQ2EpStride + side * 8u;
+        vec4 v0 = read_scratch_f4(s_off, 0u) * inv_mass;
+        vec4 v1 = read_scratch_f4(s_off, 1u) * inv_mass;
+        if (!is_finite_vec4(v0) || !is_finite_vec4(v1)) need_repair = true;
+        if (valid_row) {
+            uint base_col = (c_base + c_loc) * 16u + side * 8u;
+            if (gate_row != 0ul) {
+                v0 = apply_fa2_gate4(v0, gate_row, base_col + 0u, gate_flags);
+                v1 = apply_fa2_gate4(v1, gate_row, base_col + 4u, gate_flags);
+            }
+            store_f32x4_maybe_a16(y_row + uint64_t(base_col + 0u) * 4ul, v0);
+            store_f32x4_maybe_a16(y_row + uint64_t(base_col + 4u) * 4ul, v1);
+        }
+        subgroup_smem_barrier();
+    }
+    bool q_repair = need_repair || subgroupShuffleXor(need_repair, 1u);
+    bool warp_repair = subgroupAny(q_repair);
+    wg_barrier();
+    if (side == 0u) s_scratch[pair_base + d_half * 16u + row] = q_repair ? 1u : 0u;
+    if (lane == 0u) s_scratch[64u + wave] = warp_repair ? 1u : 0u;
+    wg_barrier();
+    uint any_repair = s_scratch[64u] | s_scratch[65u] | s_scratch[66u] | s_scratch[67u];
+    if (any_repair != 0u) {
+        memoryBarrierBuffer();
+        wg_barrier();
+        bool row_repair = (s_scratch[pair_base + row] | s_scratch[pair_base + 16u + row]) != 0u;
+        if (valid_row && row_repair && d_half == 0u) {
+            repair_row_to_out_fa2(q4, y_row, k_cache, v_cache, a.k_row_stride, a.v_row_stride,
+                                  a.scale, range, side, gate_row, gate_flags, a.d_k);
+        }
+    }
+}
+#else
+    [[dont_unroll]] for (uint base = wg_start; base < wg_end; base += FA2_TILE_K) {
         uint count = min(FA2_TILE_K, wg_end - base);
 #ifdef VELRI_F16_KV
         stage_kv_pair_f16(k_cache, a.k_row_stride, v_cache, a.v_row_stride, base, count, tid);
@@ -503,17 +819,18 @@ void main() {
                 dot_lo[t] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
 #endif
             }
-#if FA2_CACHE_Q
-            [[unroll]] for (uint i = 0u; i < kDTiles; ++i) {
+#if FA2_CACHE_Q > 0
+            [[unroll]] for (uint i = 0u; i < kCacheDTiles; ++i) {
 #if FA2_COMPENSATED
                 accum_qk_tile(i, q_tile[i], q_lo[i], dot_hi, dot_lo);
 #else
                 accum_qk_tile(i, q_tile[i], dot_hi);
 #endif
             }
-#else
-            /* Stream 32-column Q pairs (2 LeftTiles) through s_scratch for D=128/256 (<=152 regs). */
-            for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
+#endif
+#if FA2_CACHE_Q != 1
+            /* Stream remaining 32-column Q pairs (2 LeftTiles) through s_scratch. */
+            [[dont_unroll]] for (uint half_idx = kCacheHalves; half_idx < kHalves; ++half_idx) {
                 stage_q_half_tile(q4, half_idx, side, row, inv_q_scale, prob_hi_base, prob_lo_base);
                 subgroup_smem_barrier();
                 [[unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
@@ -541,8 +858,8 @@ void main() {
             }
             subgroup_smem_barrier();
 
-            bool interior = (count == FA2_TILE_K) && (base >= w_last_range.start) &&
-                            (base + FA2_TILE_K <= w_first_range.start + w_first_range.len);
+            bool interior = (count == FA2_TILE_K) && (base >= w_last_start) &&
+                            (base + FA2_TILE_K <= w_first_end);
             bool side_active = (FA2_TILE_K == 32u) || (side == 0u);
             float sc[16];
             float next_high = high;
@@ -604,10 +921,14 @@ void main() {
 #endif
 
         if (warp_active) {
-            [[unroll]] for (uint c = 0u; c < kDTiles; ++c) {
+            const uint kPVChunk = 2u;
+            [[unroll]] for (uint c0 = 0u; c0 < kDTiles; c0 += kPVChunk) {
 #if FA2_COMPENSATED
-                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> corr_c =
-                    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> corr_c[kPVChunk];
+                [[unroll]] for (uint cs = 0u; cs < kPVChunk; ++cs) {
+                    corr_c[cs] =
+                        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0f);
+                }
 #endif
                 [[unroll]] for (uint t = 0u; t < kKTiles; ++t) {
                     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ph;
@@ -618,26 +939,34 @@ void main() {
                     coopMatLoad(pl, s_scratch, prob_lo_base + t * 8u,
                                 kProbStrideU, gl_CooperativeMatrixLayoutRowMajor);
 #endif
-                    uint kv_off = (t * 16u) * FA2_STRIDE_U + c * 8u;
+                    [[unroll]] for (uint cs = 0u; cs < kPVChunk; ++cs) {
+                        uint c = c0 + cs;
+                        uint kv_off = (t * 16u) * FA2_STRIDE_U + c * 8u;
 #ifdef VELRI_F16_KV
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
-                    coopMatLoad(vh, s_kv_aux, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
-                    out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                        coopMatLoad(vh, s_kv_aux, kv_off, FA2_STRIDE_U,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                        out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
 #if FA2_COMPENSATED
-                    corr_c = coopMatMulAdd(pl, vh, corr_c);
+                        corr_c[cs] = coopMatMulAdd(pl, vh, corr_c[cs]);
 #endif
 #else
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
-                    coopMatLoad(vh, s_kv_hi, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
-                    out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vl;
-                    coopMatLoad(vl, s_kv_aux, kv_off, FA2_STRIDE_U, gl_CooperativeMatrixLayoutRowMajor);
-                    corr_c = coopMatMulAdd(ph, vl, corr_c);
-                    corr_c = coopMatMulAdd(pl, vh, corr_c);
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vh;
+                        coopMatLoad(vh, s_kv_hi, kv_off, FA2_STRIDE_U,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                        out_acc[c] = coopMatMulAdd(ph, vh, out_acc[c]);
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vl;
+                        coopMatLoad(vl, s_kv_aux, kv_off, FA2_STRIDE_U,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                        corr_c[cs] = coopMatMulAdd(ph, vl, corr_c[cs]);
+                        corr_c[cs] = coopMatMulAdd(pl, vh, corr_c[cs]);
 #endif
+                    }
                 }
 #if FA2_COMPENSATED
-                out_acc[c] = out_acc[c] + corr_c * (1.0f / 2048.0f);
+                [[unroll]] for (uint cs = 0u; cs < kPVChunk; ++cs) {
+                    out_acc[c0 + cs] = out_acc[c0 + cs] + corr_c[cs] * (1.0f / 2048.0f);
+                }
 #endif
             }
             subgroup_smem_barrier();
@@ -645,12 +974,18 @@ void main() {
         if (base + FA2_TILE_K < wg_end) wg_barrier();
     }
 
-    /* Two-pass zero-register-array epilogue: verify finiteness before touching y_row
-     * (preserves Q when y == q if a masked non-finite V triggered repair). */
     float inv_mass = (mass == 0.0f) ? 0.0f : (1.0f / mass);
     bool valid_row = (warp_first + row < a.rows);
     uint64_t y_row = a.y + (uint64_t(q_row) * uint64_t(a.o_stride) +
                             uint64_t(head) * uint64_t(FA2_D)) * 4ul;
+    uint gate_flags = a.value_slices;
+    uint64_t gate_row = 0ul;
+    if ((gate_flags & 1u) != 0u && a.k_new != 0ul) {
+        uint gate_tok_stride = uint(a.v_new >> 32ul);
+        uint gate_head_stride = uint(a.v_new & 0xFFFFFFFFul);
+        gate_row = a.k_new + (uint64_t(q_row) * uint64_t(gate_tok_stride) +
+                              uint64_t(head) * uint64_t(gate_head_stride)) * 4ul;
+    }
 
     bool need_repair = !is_finite_f32(inv_mass) || !is_finite_f32(mass);
     [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
@@ -660,33 +995,25 @@ void main() {
                      kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
         subgroup_smem_barrier();
         uint s_off = wave_base + row * kScoreStride + side * 16u;
+        uint base_col = half_idx * 32u + side * 16u;
         [[unroll]] for (uint u = 0u; u < 4u; ++u) {
-            if (!is_finite_vec4(read_scratch_f4(s_off, u) * inv_mass)) need_repair = true;
-        }
-        subgroup_smem_barrier();
-    }
-    bool other_repair = subgroupShuffleXor(need_repair, 1u);
-    bool row_repair = need_repair || other_repair;
-    [[unroll]] for (uint half_idx = 0u; half_idx < kHalves; ++half_idx) {
-        coopMatStore(out_acc[half_idx * 2u + 0u], s_scratch, wave_base + 0u,
-                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(out_acc[half_idx * 2u + 1u], s_scratch, wave_base + 16u,
-                     kScoreStride, gl_CooperativeMatrixLayoutRowMajor);
-        subgroup_smem_barrier();
-        if (valid_row && !row_repair) {
-            uint s_off = wave_base + row * kScoreStride + side * 16u;
-            uint base_col = half_idx * 32u + side * 16u;
-            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
-                store_f32x4_maybe_a16(y_row + uint64_t(base_col + u * 4u) * 4ul,
-                                      read_scratch_f4(s_off, u) * inv_mass);
+            vec4 outv = read_scratch_f4(s_off, u) * inv_mass;
+            if (!is_finite_vec4(outv)) need_repair = true;
+            if (valid_row) {
+                if (gate_row != 0ul) {
+                    outv = apply_fa2_gate4(outv, gate_row, base_col + u * 4u, gate_flags);
+                }
+                store_f32x4_maybe_a16(y_row + uint64_t(base_col + u * 4u) * 4ul, outv);
             }
         }
-        if (half_idx + 1u < kHalves) subgroup_smem_barrier();
+        subgroup_smem_barrier();
     }
+    bool row_repair = need_repair || subgroupShuffleXor(need_repair, 1u);
     if (valid_row && row_repair) {
         repair_row_to_out_fa2(q4, y_row, k_cache, v_cache, a.k_row_stride, a.v_row_stride,
-                              a.scale, range, side);
+                              a.scale, range, side, gate_row, gate_flags, a.d_k);
     }
 }
+#endif
 
 #endif

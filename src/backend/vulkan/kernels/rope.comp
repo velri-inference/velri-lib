@@ -1,13 +1,390 @@
 #version 460 core
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 /* Vulkan Rotary Position Embedding (RoPE) kernels (F32 & BF16, HALF & INTERLEAVED). */
 
 #ifdef VK_ENTRY_vk_rope_bf16
 #define VK_NEED_INT16 1
 #endif
+#if defined(VK_ENTRY_vk_fused_qk_norm_rope_f32) || defined(VK_ENTRY_vk_qsa_idx_qk_prep_f32)
+#define VK_NEED_SUBGROUP_ARITH 1
+#ifdef VELRI_F16_KV
+#define VK_NEED_F16 1
+#endif
+#endif
 
 #include "vk_common.glsl"
+
+#if defined(VK_ENTRY_vk_qsa_idx_qk_prep_f32)
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
+VK_BDA_RO_STRUCT(PtrQsaIdxQkPrepSlabRO, 16, VK_FIELDS_qsa_idx_qk_prep_slab);
+
+float load_idx_conv_w16(uint64_t w_row, uint k, uint cw_fmt) {
+    uint64_t addr = w_row + uint64_t(k) * 2ul;
+    uint word = PtrU32RO(addr & ~3ul).v[0];
+    uint h16 = ((addr & 2ul) != 0ul) ? (word >> 16u) : (word & 0xFFFFu);
+    return (cw_fmt == 1u) ? unpackHalf2x16(h16).x : bf16_to_f32(h16);
+}
+
+float eval_idx_conv1d_chan(PtrQsaIdxQkPrepSlabRO slab, uint c) {
+    uint ksize = slab.kernel_size;
+    uint hist = ksize - 1u;
+    uint64_t cw_eb = (slab.cw_fmt == 0u) ? 4ul : 2ul;
+    uint64_t w_row = slab.cw + uint64_t(c) * uint64_t(slab.cw_stride) * cw_eb;
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    if (slab.cw_fmt == 0u) {
+        if (ksize == 4u && is_ptr_aligned16(w_row)) {
+            vec4 wv = PtrF32v4RO(w_row).v[0];
+            w0 = wv.x;
+            w1 = wv.y;
+            w2 = wv.z;
+            w3 = wv.w;
+        } else {
+            PtrF32RO wp = PtrF32RO(w_row);
+            if (ksize > 0u) w0 = wp.v[0];
+            if (ksize > 1u) w1 = wp.v[1];
+            if (ksize > 2u) w2 = wp.v[2];
+            if (ksize > 3u) w3 = wp.v[3];
+        }
+    } else {
+        if (ksize > 0u) w0 = load_idx_conv_w16(w_row, 0u, slab.cw_fmt);
+        if (ksize > 1u) w1 = load_idx_conv_w16(w_row, 1u, slab.cw_fmt);
+        if (ksize > 2u) w2 = load_idx_conv_w16(w_row, 2u, slab.cw_fmt);
+        if (ksize > 3u) w3 = load_idx_conv_w16(w_row, 3u, slab.cw_fmt);
+    }
+
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+    if (hist > 0u && slab.state_in != 0ul) {
+        PtrF32RO sip = PtrF32RO(slab.state_in + uint64_t(c) * uint64_t(slab.si_stride) * 4ul);
+        if (hist >= 1u) h0 = sip.v[0];
+        if (hist >= 2u) h1 = sip.v[1];
+        if (hist >= 3u) h2 = sip.v[2];
+    }
+    float xn = PtrF32RO(slab.k_raw).v[c];
+    float acc;
+    if (ksize == 4u) {
+        acc = fma(w3, xn, fma(w2, h2, fma(w1, h1, w0 * h0)));
+    } else if (ksize == 3u) {
+        acc = fma(w2, xn, fma(w1, h1, w0 * h0));
+    } else if (ksize == 2u) {
+        acc = fma(w1, xn, w0 * h0);
+    } else {
+        acc = w0 * xn;
+    }
+    if (hist > 0u && slab.state_out != 0ul) {
+        PtrF32 sop = PtrF32(slab.state_out + uint64_t(c) * uint64_t(slab.so_stride) * 4ul);
+        if (ksize == 4u) {
+            sop.v[0] = h1;
+            sop.v[1] = h2;
+            sop.v[2] = xn;
+        } else if (ksize == 3u) {
+            sop.v[0] = h1;
+            sop.v[1] = xn;
+        } else {
+            sop.v[0] = xn;
+        }
+    }
+    return acc;
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    PtrQsaIdxQkPrepSlabRO slab = PtrQsaIdxQkPrepSlabRO(push.slab);
+    uint n_qh = slab.n_q_heads;
+    if (wg > n_qh) return;
+
+    bool is_k = (wg == n_qh);
+    uint hd = slab.head_dim;
+    uint half_hd = hd >> 1u;
+    uint rot_dim = is_k ? slab.k_rotary_dim : slab.q_rotary_dim;
+    uint half_rot = rot_dim >> 1u;
+    uint flags = slab.flags;
+    bool inter = is_k ? ((flags & 8u) != 0u) : ((flags & 1u) != 0u);
+    bool has_w = is_k ? ((flags & 16u) != 0u) : ((flags & 2u) != 0u);
+    float uoff = (is_k ? ((flags & 32u) != 0u) : ((flags & 4u) != 0u)) ? 1.0f : 0.0f;
+    float eps = is_k ? slab.eps_k : slab.eps_q;
+
+    uint64_t xh = is_k ? slab.k_raw : (slab.q_in + uint64_t(wg) * uint64_t(slab.q_head_sx) * 4ul);
+    uint64_t wh = has_w
+                      ? (is_k ? slab.k_w : (slab.q_w + uint64_t(wg) * uint64_t(slab.q_w_gs) * 4ul))
+                      : 0ul;
+
+    float r0[4];
+    float r1[4];
+    r0[0] = 0.0f; r0[1] = 0.0f; r0[2] = 0.0f; r0[3] = 0.0f;
+    r1[0] = 0.0f; r1[1] = 0.0f; r1[2] = 0.0f; r1[3] = 0.0f;
+    float ss = 0.0f;
+    PtrF32RO xp = PtrF32RO(xh);
+
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        uint idx = s * 32u + lane;
+        if (idx < half_hd) {
+            uint i0, i1;
+            if (idx < half_rot) {
+                i0 = inter ? (idx << 1u) : idx;
+                i1 = inter ? ((idx << 1u) + 1u) : (idx + half_rot);
+            } else {
+                uint tail = idx - half_rot;
+                i0 = rot_dim + (tail << 1u);
+                i1 = i0 + 1u;
+            }
+            float v0 = is_k ? eval_idx_conv1d_chan(slab, i0) : xp.v[i0];
+            float v1 = is_k ? eval_idx_conv1d_chan(slab, i1) : xp.v[i1];
+            r0[s] = v0;
+            r1[s] = v1;
+            ss = fma(v0, v0, fma(v1, v1, ss));
+        }
+    }
+
+    float inv_rms = inversesqrt(subgroupAdd(ss) / float(hd) + eps);
+
+    uint64_t cos_base = is_k ? slab.k_cos : slab.q_cos;
+    uint64_t sin_base = is_k ? slab.k_sin : slab.q_sin;
+    uint pos_off = is_k ? slab.k_pos_offset : slab.q_pos_offset;
+    uint eff_pos = step_word_or(slab.step_params, 1u, pos_off, cos_base);
+    uint64_t cs_off_bytes = uint64_t(eff_pos) * uint64_t(half_rot) * 4ul;
+    PtrF32RO cp = PtrF32RO(cos_base + cs_off_bytes);
+    PtrF32RO sp = PtrF32RO(sin_base + cs_off_bytes);
+
+    uint64_t y_base = is_k ? slab.k_out : slab.q_out;
+    bool write_y = (y_base != 0ul);
+    uint64_t yh = write_y
+                      ? (is_k ? y_base : (y_base + uint64_t(wg) * uint64_t(slab.q_head_sy) * 4ul))
+                      : 0ul;
+
+    bool write_cache = false;
+    uint64_t ch = 0ul;
+    if (is_k) {
+        uint eff_kv_pos = step_word_or(slab.step_params, 2u, slab.kv_pos, slab.k_raw);
+        uint64_t pos64 = uint64_t(eff_kv_pos);
+        uint sdiv = slab.stride_div;
+        bool pos_ok = true;
+        if (sdiv > 1u) {
+            if ((pos64 % uint64_t(sdiv)) != uint64_t(sdiv - 1u)) {
+                pos_ok = false;
+            } else {
+                pos64 = pos64 / uint64_t(sdiv);
+            }
+        }
+        if (pos_ok) {
+            if ((flags & 64u) != 0u) {
+                if (slab.max_ctx == 0u) pos_ok = false;
+                else pos64 = pos64 % uint64_t(slab.max_ctx);
+            } else if (pos64 >= uint64_t(slab.max_ctx)) {
+                pos_ok = false;
+            }
+        }
+        if (pos_ok) {
+            write_cache = true;
+#ifdef VELRI_F16_KV
+            const uint64_t kCacheElemB = 2ul;
+#else
+            const uint64_t kCacheElemB = 4ul;
+#endif
+            ch = slab.k_pool + pos64 * uint64_t(slab.pool_row_stride) * kCacheElemB;
+        }
+    }
+
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        uint idx = s * 32u + lane;
+        if (idx < half_hd) {
+            uint i0, i1;
+            if (idx < half_rot) {
+                i0 = inter ? (idx << 1u) : idx;
+                i1 = inter ? ((idx << 1u) + 1u) : (idx + half_rot);
+            } else {
+                uint tail = idx - half_rot;
+                i0 = rot_dim + (tail << 1u);
+                i1 = i0 + 1u;
+            }
+            float w0 = has_w ? (PtrF32RO(wh).v[i0] + uoff) : 1.0f;
+            float w1 = has_w ? (PtrF32RO(wh).v[i1] + uoff) : 1.0f;
+            float a0 = r0[s] * inv_rms * w0;
+            float a1 = r1[s] * inv_rms * w1;
+            if (idx < half_rot) {
+                float y0, y1;
+                rope_rotate_pair(a0, a1, cp.v[idx], sp.v[idx], y0, y1);
+                a0 = y0;
+                a1 = y1;
+            }
+            if (write_y) {
+                PtrF32(yh).v[i0] = a0;
+                PtrF32(yh).v[i1] = a1;
+            }
+            if (write_cache) {
+#ifdef VELRI_F16_KV
+                PtrF16(ch).v[i0] = float16_t(a0);
+                PtrF16(ch).v[i1] = float16_t(a1);
+#else
+                PtrF32(ch).v[i0] = a0;
+                PtrF32(ch).v[i1] = a1;
+#endif
+            }
+        }
+    }
+}
+
+#elif defined(VK_ENTRY_vk_fused_qk_norm_rope_f32)
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
+VK_BDA_RO_STRUCT(PtrQkNormRopeSlabRO, 8, VK_FIELDS_fused_qk_norm_rope_slab);
+
+shared float s_vec[512];
+shared float s_red[64];
+
+void main() {
+    uint ghead = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    PtrQkNormRopeSlabRO slab = PtrQkNormRopeSlabRO(push.slab);
+    uint n_qh = slab.n_q_heads;
+    uint n_kh = slab.n_k_heads;
+    if (t >= slab.n_tokens || ghead >= n_qh + n_kh) return;
+
+    bool is_k = (ghead >= n_qh);
+    uint h = is_k ? (ghead - n_qh) : ghead;
+    uint hd = slab.head_dim;
+    uint rot_dim = slab.rotary_dim;
+    uint half_rot = rot_dim >> 1u;
+    uint flags = slab.flags;
+    bool has_w = is_k ? ((flags & 8u) != 0u) : ((flags & 2u) != 0u);
+    float uoff = (is_k ? ((flags & 16u) != 0u) : ((flags & 4u) != 0u)) ? 1.0f : 0.0f;
+    float eps = is_k ? slab.eps_k : slab.eps_q;
+    uint64_t x_base = is_k ? slab.k_in : slab.q_in;
+    uint64_t w_base = is_k ? slab.k_w : slab.q_w;
+    uint64_t y_base = is_k ? slab.k_out : slab.q_out;
+    uint tok_sx = is_k ? slab.k_tok_sx : slab.q_tok_sx;
+    uint head_sx = is_k ? slab.k_head_sx : slab.q_head_sx;
+    uint tok_sy = is_k ? slab.k_tok_sy : slab.q_tok_sy;
+    uint head_sy = is_k ? slab.k_head_sy : slab.q_head_sy;
+    uint w_gs = is_k ? slab.k_w_gs : slab.q_w_gs;
+
+    uint64_t xh = x_base + (uint64_t(t) * uint64_t(tok_sx) + uint64_t(h) * uint64_t(head_sx)) * 4ul;
+    uint64_t wh = has_w ? (w_base + uint64_t(h) * uint64_t(w_gs) * 4ul) : 0ul;
+    PtrF32RO xp = PtrF32RO(xh);
+    float partial = 0.0f;
+    for (uint d = tid; d < hd; d += 64u) {
+        float v = xp.v[d];
+        s_vec[d] = v;
+        partial = fma(v, v, partial);
+    }
+
+    float sum_sq = 0.0f;
+    if (gl_SubgroupSize == 64u) {
+        sum_sq = subgroupAdd(partial);
+    } else if (gl_SubgroupSize == 32u) {
+        float ws = subgroupAdd(partial);
+        if (gl_SubgroupInvocationID == 0u) s_red[tid >> 5u] = ws;
+        barrier();
+        sum_sq = s_red[0] + s_red[1];
+    } else {
+        s_red[tid] = partial;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        sum_sq = s_red[0];
+    }
+
+    float inv_rms = inversesqrt(sum_sq / float(hd) + eps);
+    for (uint d = tid; d < hd; d += 64u) {
+        float wv = has_w ? (PtrF32RO(wh).v[d] + uoff) : 1.0f;
+        s_vec[d] = s_vec[d] * inv_rms * wv;
+    }
+    barrier();
+
+    uint eff_pos = step_word_or(slab.step_params, 1u, slab.pos_offset, slab.cos_tbl);
+    uint64_t tok_pos = uint64_t(eff_pos) + uint64_t(t);
+    uint64_t cs_off_bytes = tok_pos * uint64_t(half_rot) * 4ul;
+    PtrF32RO cp = PtrF32RO(slab.cos_tbl + cs_off_bytes);
+    PtrF32RO sp = PtrF32RO(slab.sin_tbl + cs_off_bytes);
+
+    bool write_y = (y_base != 0ul);
+    uint64_t yh = write_y
+                      ? (y_base + (uint64_t(t) * uint64_t(tok_sy) + uint64_t(h) * uint64_t(head_sy)) * 4ul)
+                      : 0ul;
+
+    bool do_slice = (!is_k && (flags & 32u) != 0u);
+    bool write_cache = false;
+    uint64_t ch = 0ul;
+    if (do_slice) {
+        uint eff_kv_pos = step_word_or(slab.step_params, 2u, slab.kv_pos, slab.q_in);
+        uint64_t pos64 = uint64_t(eff_kv_pos) + uint64_t(t);
+        uint sdiv = slab.stride_div;
+        bool pos_ok = true;
+        if (sdiv > 1u) {
+            if ((pos64 % uint64_t(sdiv)) != uint64_t(sdiv - 1u)) {
+                pos_ok = false;
+            } else {
+                pos64 = pos64 / uint64_t(sdiv);
+            }
+        }
+        if (pos_ok) {
+            if ((flags & 64u) != 0u) {
+                if (slab.max_ctx == 0u) pos_ok = false;
+                else pos64 = pos64 % uint64_t(slab.max_ctx);
+            } else if (pos64 >= uint64_t(slab.max_ctx)) {
+                pos_ok = false;
+            }
+        }
+        if (pos_ok) {
+            write_cache = true;
+#ifdef VELRI_F16_KV
+            const uint64_t kCacheElemB = 2ul;
+#else
+            const uint64_t kCacheElemB = 4ul;
+#endif
+            ch = slab.k_out + (pos64 * uint64_t(slab.k_tok_sy) + uint64_t(h) * uint64_t(slab.k_head_sy)) *
+                                  kCacheElemB;
+        }
+    }
+
+    bool inter = ((flags & 1u) != 0u);
+    for (uint i = tid; i < half_rot; i += 64u) {
+        float c = cp.v[i];
+        float s = sp.v[i];
+        uint i0 = inter ? (i << 1u) : i;
+        uint i1 = inter ? ((i << 1u) + 1u) : (i + half_rot);
+        float y0, y1;
+        rope_rotate_pair(s_vec[i0], s_vec[i1], c, s, y0, y1);
+        if (write_y) {
+            PtrF32(yh).v[i0] = y0;
+            PtrF32(yh).v[i1] = y1;
+        }
+        if (write_cache) {
+#ifdef VELRI_F16_KV
+            PtrF16(ch).v[i0] = float16_t(y0);
+            PtrF16(ch).v[i1] = float16_t(y1);
+#else
+            PtrF32(ch).v[i0] = y0;
+            PtrF32(ch).v[i1] = y1;
+#endif
+        }
+    }
+    for (uint d = rot_dim + tid; d < hd; d += 64u) {
+        float v = s_vec[d];
+        if (write_y) {
+            PtrF32(yh).v[d] = v;
+        }
+        if (write_cache) {
+#ifdef VELRI_F16_KV
+            PtrF16(ch).v[d] = float16_t(v);
+#else
+            PtrF32(ch).v[d] = v;
+#endif
+        }
+    }
+}
+
+#else
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -106,3 +483,5 @@ void main() {
 #endif
     }
 }
+
+#endif

@@ -1,13 +1,15 @@
 #version 460 core
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 
 /* Optional Vulkan batch-lowering fusion shaders:
  * Add+RMSNorm, GatedAct (SiLU/GeGLU), RMS+Quant, Add+RMS+Quant, GatedAct+Quant, Prefill RoPE+KV.
  * Pure MatOp execution does not depend on this file; dispatch falls back cleanly if not fused. */
 
-#if defined(VK_ENTRY_vk_fused_add_rmsnorm_f32) || defined(VK_ENTRY_vk_rms_quant) ||                \
-    defined(VK_ENTRY_vk_add_rms_quant) || defined(VK_ENTRY_vk_gated_silu_quant) ||                 \
-    defined(VK_ENTRY_vk_recurrent_gate_f32) || defined(VK_ENTRY_vk_gated_rmsnorm_f32)
+#if defined(VK_ENTRY_vk_fused_add_rmsnorm_f32) || defined(VK_ENTRY_vk_fused_add_rmsnorm_g2_f32) || \
+    defined(VK_ENTRY_vk_rms_quant) || defined(VK_ENTRY_vk_add_rms_quant) ||                         \
+    defined(VK_ENTRY_vk_gated_silu_quant) || defined(VK_ENTRY_vk_recurrent_gate_f32) ||             \
+    defined(VK_ENTRY_vk_gated_rmsnorm_f32)
 #define VK_NEED_SUBGROUP_ARITH 1
 #endif
 
@@ -27,9 +29,91 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(VK_ENTRY_vk_fused_add_rmsnorm_f32)
+#if defined(VK_ENTRY_vk_fused_add_rmsnorm_g2_f32)
 
 VK_PUSH_CONST(VK_FIELDS_fused_add_rms_norm_args, a);
+
+shared vec2 s_g2_red[8];
+
+void main() {
+    uint pairs = a.num_streams >> 1u;
+    uint wg = gl_WorkGroupID.x;
+    uint tok = wg / pairs;
+    if (tok >= a.rows) return;
+    uint g0 = (wg - tok * pairs) << 1u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint n_vec = a.dim >> 2u;
+
+    vec2 inj = vec2(1.0f);
+    if (a.inject != 0ul) {
+        PtrF32RO ip = PtrF32RO(a.inject + (uint64_t(tok) * uint64_t(a.inj_stride) + uint64_t(g0)) * 4ul);
+        inj = vec2(ip.v[0], ip.v[1]);
+    }
+
+    uint64_t res_out_base = (a.residual_out != 0ul) ? a.residual_out : a.residual_inout;
+    uint64_t r_off = (uint64_t(tok) * uint64_t(a.r_stride) + uint64_t(g0) * uint64_t(a.dim)) * 4ul;
+    uint64_t xr = a.x + uint64_t(tok) * uint64_t(a.x_stride) * 4ul;
+    uint64_t rr = a.residual_inout + r_off;
+    uint64_t rro = res_out_base + r_off;
+    PtrF32v4RO xp = PtrF32v4RO(xr);
+    PtrF32v4RO rp_in = PtrF32v4RO(rr);
+    PtrF32v4 rp_out = PtrF32v4(rro);
+
+    vec2 partial = vec2(0.0f);
+    uint i0 = tid;
+    if (i0 < n_vec) {
+        vec4 xv = xp.v[i0];
+        vec4 a0 = fma(vec4(inj.x), xv, rp_in.v[i0]);
+        vec4 b0 = fma(vec4(inj.y), xv, rp_in.v[i0 + n_vec]);
+        rp_out.v[i0] = a0;
+        rp_out.v[i0 + n_vec] = b0;
+        partial += vec2(dot(a0, a0), dot(b0, b0));
+    }
+    uint i1 = kRowWgSize + tid;
+    if (i1 < n_vec) {
+        vec4 xv = xp.v[i1];
+        vec4 a1 = fma(vec4(inj.x), xv, rp_in.v[i1]);
+        vec4 b1 = fma(vec4(inj.y), xv, rp_in.v[i1 + n_vec]);
+        rp_out.v[i1] = a1;
+        rp_out.v[i1 + n_vec] = b1;
+        partial += vec2(dot(a1, a1), dot(b1, b1));
+    }
+
+    vec2 wsum = subgroupAdd(partial);
+    if (lane == 0u) s_g2_red[warp] = wsum;
+    wg_barrier();
+    vec2 gsum = subgroupAdd((lane < 8u) ? s_g2_red[lane] : vec2(0.0f));
+    vec2 inv_rms = inversesqrt(gsum / float(a.dim) + a.eps);
+
+    uint ys4 = a.y_stride >> 2u;
+    uint64_t wr = a.w + uint64_t(g0) * uint64_t(a.dim) * 4ul;
+    uint64_t yr = a.y + (uint64_t(tok) * uint64_t(a.num_streams) + uint64_t(g0)) * uint64_t(a.y_stride) * 4ul;
+    PtrF32v4RO wp = PtrF32v4RO(wr);
+    PtrF32v4 yp = PtrF32v4(yr);
+    vec4 uoff = vec4((a.unit_offset != 0u) ? 1.0f : 0.0f);
+
+    if (i0 < n_vec) {
+        vec4 wa = (a.has_weight != 0u) ? (wp.v[i0] + uoff) : vec4(1.0f);
+        vec4 wb = (a.has_weight != 0u) ? (wp.v[i0 + n_vec] + uoff) : vec4(1.0f);
+        yp.v[i0] = rp_out.v[i0] * (inv_rms.x * wa);
+        yp.v[i0 + ys4] = rp_out.v[i0 + n_vec] * (inv_rms.y * wb);
+    }
+    if (i1 < n_vec) {
+        vec4 wa = (a.has_weight != 0u) ? (wp.v[i1] + uoff) : vec4(1.0f);
+        vec4 wb = (a.has_weight != 0u) ? (wp.v[i1 + n_vec] + uoff) : vec4(1.0f);
+        yp.v[i1] = rp_out.v[i1] * (inv_rms.x * wa);
+        yp.v[i1 + ys4] = rp_out.v[i1 + n_vec] * (inv_rms.y * wb);
+    }
+}
+
+#elif defined(VK_ENTRY_vk_fused_add_rmsnorm_f32)
+
+VK_PUSH_CONST(VK_FIELDS_fused_add_rms_norm_args, a);
+
+const uint kAddRmsRegMaxDim = 2048u;
 
 void rmsnorm_store_vec4(uint64_t w_addr, uint64_t y_addr, uint idx,
                         vec4 v, float inv_rms, float uoff, uint has_weight)
@@ -44,80 +128,110 @@ void rmsnorm_store_vec4(uint64_t w_addr, uint64_t y_addr, uint idx,
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint step = a.grid_x > 0u ? a.grid_x : a.rows;
+    bool reuse_bar = (a.rows > step);
+    uint64_t res_out_base = (a.residual_out != 0ul) ? a.residual_out : a.residual_inout;
 
-    for (uint row = gl_WorkGroupID.x; row < a.rows; row += step) {
-        uint64_t rr = a.residual_inout + uint64_t(row) * uint64_t(a.r_stride) * 4ul;
-        uint64_t xr = a.x + uint64_t(row) * uint64_t(a.x_stride) * 4ul;
+    [[dont_unroll]] for (uint row = gl_WorkGroupID.x; row < a.rows; row += step) {
+        // One row per (token, stream). Plain ADD_RMSNORM has no injection vector.
+        uint streams = max(1u, a.num_streams);
+        uint token = row / streams;
+        uint group = row - token * streams;
+        uint64_t wr = a.w + uint64_t(group) * uint64_t(a.dim) * 4ul;
+        float scale = (a.inject == 0ul) ? 1.0f :
+            PtrF32RO(a.inject + uint64_t(token) * uint64_t(a.inj_stride) * 4ul).v[group];
+        uint64_t r_off = (uint64_t(token) * uint64_t(a.r_stride) +
+                          uint64_t(group) * uint64_t(a.dim)) * 4ul;
+        uint64_t rr = a.residual_inout + r_off;
+        uint64_t rro = res_out_base + r_off;
+        uint64_t xr = a.x + uint64_t(token) * uint64_t(a.x_stride) * 4ul;
         uint64_t yr = a.y + uint64_t(row) * uint64_t(a.y_stride) * 4ul;
 
         bool aligned_vec = ((a.dim & 3u) == 0u) &&
                            is_ptr_aligned16(xr) && is_ptr_aligned16(yr) &&
-                           ((a.has_weight == 0u) || is_ptr_aligned16(a.w)) &&
-                           is_ptr_aligned16(rr);
+                           ((a.has_weight == 0u) || is_ptr_aligned16(wr)) &&
+                           is_ptr_aligned16(rr) && is_ptr_aligned16(rro);
 
         if (aligned_vec) {
             uint n_vec = a.dim >> 2u;
             float uoff = (a.unit_offset != 0u) ? 1.0f : 0.0f;
 
-            if (a.dim <= kRowRegCacheMaxDim) {
-                vec4 reg[4];
-                reg[0] = vec4(0.0f);
-                reg[1] = vec4(0.0f);
-                reg[2] = vec4(0.0f);
-                reg[3] = vec4(0.0f);
+            if (a.dim <= kAddRmsRegMaxDim) {
+                vec4 r0 = vec4(0.0f), r1 = vec4(0.0f);
+                vec4 sc = vec4(scale);
                 float partial = 0.0f;
-                for (uint s = 0u; s < 4u; ++s) {
-                    uint idx = s * kRowWgSize + tid;
-                    if (idx < n_vec) {
-                        vec4 v = PtrF32v4RO(xr).v[idx] + PtrF32v4RO(rr).v[idx];
-                        PtrF32v4(rr).v[idx] = v;
-                        partial += dot(v, v);
-                        reg[s] = v;
-                    }
+                uint i0 = tid;
+                if (i0 < n_vec) {
+                    r0 = fma(sc, PtrF32v4RO(xr).v[i0], PtrF32v4RO(rr).v[i0]);
+                    PtrF32v4(rro).v[i0] = r0;
+                    partial += dot(r0, r0);
                 }
-                float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
-                for (uint s = 0u; s < 4u; ++s) {
-                    uint idx = s * kRowWgSize + tid;
-                    if (idx < n_vec) {
-                        rmsnorm_store_vec4(a.w, yr, idx, reg[s], inv_rms, uoff, a.has_weight);
-                    }
+                uint i1 = kRowWgSize + tid;
+                if (i1 < n_vec) {
+                    r1 = fma(sc, PtrF32v4RO(xr).v[i1], PtrF32v4RO(rr).v[i1]);
+                    PtrF32v4(rro).v[i1] = r1;
+                    partial += dot(r1, r1);
+                }
+                float inv_rms =
+                    inversesqrt(wg_reduce_sum_impl(partial, tid, kRowWgSize, reuse_bar) / float(a.dim) + a.eps);
+                if (i0 < n_vec) {
+                    rmsnorm_store_vec4(wr, yr, i0, PtrF32v4RO(rro).v[i0], inv_rms, uoff,
+                                       a.has_weight);
+                }
+                if (i1 < n_vec) {
+                    rmsnorm_store_vec4(wr, yr, i1, PtrF32v4RO(rro).v[i1], inv_rms, uoff,
+                                       a.has_weight);
                 }
                 continue;
             }
 
-            /* Vectorized 2-pass 128-bit path for arbitrary dim > 4096. */
+            /* Vectorized 2-pass 128-bit path for arbitrary dim > 2048. */
             float partial = 0.0f;
-            for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
-                vec4 v = PtrF32v4RO(xr).v[idx] + PtrF32v4RO(rr).v[idx];
-                PtrF32v4(rr).v[idx] = v;
-                partial += dot(v, v);
+            [[dont_unroll]] for (uint base = 0u; base < n_vec; base += kRowWgSize) {
+                uint idx = base + tid;
+                if (idx < n_vec) {
+                    vec4 v = fma(vec4(scale), PtrF32v4RO(xr).v[idx], PtrF32v4RO(rr).v[idx]);
+                    PtrF32v4(rro).v[idx] = v;
+                    partial += dot(v, v);
+                }
             }
-            float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
-            for (uint idx = tid; idx < n_vec; idx += kRowWgSize) {
-                vec4 v = PtrF32v4RO(rr).v[idx];
-                rmsnorm_store_vec4(a.w, yr, idx, v, inv_rms, uoff, a.has_weight);
+            float inv_rms =
+                inversesqrt(wg_reduce_sum_impl(partial, tid, kRowWgSize, reuse_bar) / float(a.dim) + a.eps);
+            [[dont_unroll]] for (uint base = 0u; base < n_vec; base += kRowWgSize) {
+                uint idx = base + tid;
+                if (idx < n_vec) {
+                    vec4 v = PtrF32v4RO(rro).v[idx];
+                    rmsnorm_store_vec4(wr, yr, idx, v, inv_rms, uoff, a.has_weight);
+                }
             }
             continue;
         }
 
         PtrF32RO xrp = PtrF32RO(xr);
-        PtrF32 rrp = PtrF32(rr);
+        PtrF32RO rrp_in = PtrF32RO(rr);
+        PtrF32 rrp_out = PtrF32(rro);
         PtrF32 yrp = PtrF32(yr);
         float partial = 0.0f;
-        for (uint d = tid; d < a.dim; d += kRowWgSize) {
-            float v = xrp.v[d] + rrp.v[d];
-            rrp.v[d] = v;
-            partial += v * v;
-        }
-        float inv_rms = inversesqrt(wg_reduce_sum(partial, tid, kRowWgSize) / float(a.dim) + a.eps);
-        for (uint d = tid; d < a.dim; d += kRowWgSize) {
-            float val = rrp.v[d];
-            float wv = 1.0f;
-            if (a.has_weight != 0u) {
-                float w_raw = PtrF32RO(a.w).v[d];
-                wv = (a.unit_offset != 0u) ? (w_raw + 1.0f) : w_raw;
+        [[dont_unroll]] for (uint base = 0u; base < a.dim; base += kRowWgSize) {
+            uint d = base + tid;
+            if (d < a.dim) {
+                float v = fma(scale, xrp.v[d], rrp_in.v[d]);
+                rrp_out.v[d] = v;
+                partial += v * v;
             }
-            yrp.v[d] = val * inv_rms * wv;
+        }
+        float inv_rms =
+            inversesqrt(wg_reduce_sum_impl(partial, tid, kRowWgSize, reuse_bar) / float(a.dim) + a.eps);
+        [[dont_unroll]] for (uint base = 0u; base < a.dim; base += kRowWgSize) {
+            uint d = base + tid;
+            if (d < a.dim) {
+                float val = rrp_out.v[d];
+                float wv = 1.0f;
+                if (a.has_weight != 0u) {
+                    float w_raw = PtrF32RO(wr).v[d];
+                    wv = (a.unit_offset != 0u) ? (w_raw + 1.0f) : w_raw;
+                }
+                yrp.v[d] = val * inv_rms * wv;
+            }
         }
     }
 }
@@ -471,6 +585,7 @@ void main() {
     uint n4 = (a.dim + 3u) >> 2u;
     uint total = a.rows * a.num_streams * n4;
     uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
+    uint64_t res_out_base = (a.res_out != 0ul) ? a.res_out : a.res_in;
 
     for (uint idx = gl_GlobalInvocationID.x; idx < total; idx += stride) {
         uint tg = idx / n4;
@@ -480,20 +595,23 @@ void main() {
         uint col = c4 << 2u;
 
         float w = PtrF32RO(a.inject + (uint64_t(t) * uint64_t(a.inj_stride) + uint64_t(g)) * 4ul).v[0];
-        uint64_t r_ptr =
-            a.res_inout + (uint64_t(t) * uint64_t(a.res_stride) + uint64_t(g) * uint64_t(a.dim)) * 4ul;
+        uint64_t r_off = (uint64_t(t) * uint64_t(a.res_stride) + uint64_t(g) * uint64_t(a.dim)) * 4ul;
+        uint64_t ri_ptr = a.res_in + r_off;
+        uint64_t ro_ptr = res_out_base + r_off;
         uint64_t o_ptr = a.block_out + uint64_t(t) * uint64_t(a.out_stride) * 4ul;
 
-        if (col + 4u <= a.dim && is_ptr_aligned16(r_ptr) && is_ptr_aligned16(o_ptr)) {
-            vec4 r = PtrF32v4RO(r_ptr).v[c4];
+        if (col + 4u <= a.dim && is_ptr_aligned16(ri_ptr) && is_ptr_aligned16(ro_ptr) &&
+            is_ptr_aligned16(o_ptr)) {
+            vec4 r = PtrF32v4RO(ri_ptr).v[c4];
             vec4 o = PtrF32v4RO(o_ptr).v[c4];
-            PtrF32v4(r_ptr).v[c4] = fma(vec4(w), o, r);
+            PtrF32v4(ro_ptr).v[c4] = fma(vec4(w), o, r);
         } else {
             uint end = min(col + 4u, a.dim);
-            PtrF32 rp = PtrF32(r_ptr);
+            PtrF32RO rpi = PtrF32RO(ri_ptr);
+            PtrF32 rpo = PtrF32(ro_ptr);
             PtrF32RO op = PtrF32RO(o_ptr);
             for (uint d = col; d < end; ++d) {
-                rp.v[d] = fma(w, op.v[d], rp.v[d]);
+                rpo.v[d] = fma(w, op.v[d], rpi.v[d]);
             }
         }
     }
@@ -653,6 +771,26 @@ void main() {
         if ((a.group_dim & 3u) == 0u && is_ptr_aligned16(x_ptr) && is_ptr_aligned16(z_ptr) &&
             is_ptr_aligned16(y_ptr) && (!has_w || is_ptr_aligned16(a.w))) {
             uint n4 = a.group_dim >> 2u;
+            if (gl_SubgroupSize == 32u && a.group_dim <= 256u) {
+                if (tid < 32u) {
+                    vec4 x0 = (tid < n4) ? PtrF32v4RO(x_ptr).v[tid] : vec4(0.0f);
+                    vec4 x1 = (tid + 32u < n4) ? PtrF32v4RO(x_ptr).v[tid + 32u] : vec4(0.0f);
+                    float ss = dot(x0, x0) + dot(x1, x1);
+                    float inv_rms = inversesqrt(subgroupAdd(ss) / float(a.group_dim) + a.eps);
+                    if (tid < n4) {
+                        vec4 w0 = has_w ? (PtrF32v4RO(a.w).v[tid] + vec4(uoff)) : vec4(1.0f);
+                        vec4 z0 = act_apply_by_kind4(PtrF32v4RO(z_ptr).v[tid], a.act_kind);
+                        PtrF32v4(y_ptr).v[tid] = (x0 * (inv_rms * w0)) * z0;
+                    }
+                    if (tid + 32u < n4) {
+                        uint idx1 = tid + 32u;
+                        vec4 w1 = has_w ? (PtrF32v4RO(a.w).v[idx1] + vec4(uoff)) : vec4(1.0f);
+                        vec4 z1 = act_apply_by_kind4(PtrF32v4RO(z_ptr).v[idx1], a.act_kind);
+                        PtrF32v4(y_ptr).v[idx1] = (x1 * (inv_rms * w1)) * z1;
+                    }
+                }
+                continue;
+            }
             float partial = 0.0f;
             for (uint idx = tid; idx < n4; idx += kRowWgSize) {
                 vec4 v = PtrF32v4RO(x_ptr).v[idx];

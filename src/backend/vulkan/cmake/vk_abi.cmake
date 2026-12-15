@@ -1,4 +1,4 @@
-# Emit `velri_vk_abi.h` including single-source `vk_abi_types.h` (all 44 C23/GLSL ABI structs)
+# Emit `velri_vk_abi.h` including single-source `vk_abi_types.h` (all 68 C23/GLSL ABI structs)
 # plus exact Workgroup shared-memory byte budgets parsed directly from every compiled `.spv`
 # binary, while verifying that every shader's PushConstant block fits within 128 bytes.
 
@@ -55,7 +55,7 @@ function(_velri_spv_sizeof tid out_sz)
     endif()
 endfunction()
 
-function(velri_spv_inspect spv_path out_smem_bytes out_pc_bytes)
+function(velri_spv_inspect spv_path out_smem_bytes out_pc_bytes out_wg_x out_wg_size)
     set(_spv_cur "${spv_path}")
     file(READ "${spv_path}" _hex LIMIT 16384 HEX)
     set(_read_full FALSE)
@@ -72,6 +72,8 @@ function(velri_spv_inspect spv_path out_smem_bytes out_pc_bytes)
         endif()
         set(_wg_ptrs)
         set(_pc_ptrs)
+        set(_wg_x 1)
+        set(_wg_size 1)
         set(_seen_func FALSE)
         set(_i 5)
         while(_i LESS _nwords)
@@ -89,6 +91,23 @@ function(velri_spv_inspect spv_path out_smem_bytes out_pc_bytes)
             if(_op EQUAL 54) # OpFunction -> end of globals
                 set(_seen_func TRUE)
                 break()
+            elseif(_op EQUAL 16 AND _wc GREATER_EQUAL 6) # OpExecutionMode: entry, mode, x, y, z
+                math(EXPR _p2 "${_i} + 2")
+                list(GET _words ${_p2} _w2)
+                _velri_spv_u32("${_w2}" _mode)
+                if(_mode EQUAL 17) # ExecutionMode LocalSize
+                    math(EXPR _p3 "${_i} + 3")
+                    math(EXPR _p4 "${_i} + 4")
+                    math(EXPR _p5 "${_i} + 5")
+                    list(GET _words ${_p3} _wx)
+                    list(GET _words ${_p4} _wy)
+                    list(GET _words ${_p5} _wz)
+                    _velri_spv_u32("${_wx}" _lx)
+                    _velri_spv_u32("${_wy}" _ly)
+                    _velri_spv_u32("${_wz}" _lz)
+                    set(_wg_x "${_lx}")
+                    math(EXPR _wg_size "${_lx} * ${_ly} * ${_lz}")
+                endif()
             elseif(_op EQUAL 72 AND _wc GREATER_EQUAL 5) # OpMemberDecorate: struct_id, member_idx, dec, val
                 math(EXPR _p1 "${_i} + 1")
                 math(EXPR _p2 "${_i} + 2")
@@ -217,25 +236,29 @@ function(velri_spv_inspect spv_path out_smem_bytes out_pc_bytes)
 
     set(${out_smem_bytes} "${_total_smem}" PARENT_SCOPE)
     set(${out_pc_bytes} "${_max_pc}" PARENT_SCOPE)
+    set(${out_wg_x} "${_wg_x}" PARENT_SCOPE)
+    set(${out_wg_size} "${_wg_size}" PARENT_SCOPE)
 endfunction()
 
 set(header
-"/* Generated Vulkan ABI header: single-source C23/GLSL structs + SPIR-V Workgroup shared-memory sizes. */
+"/* Generated Vulkan ABI header: single-source C23/GLSL structs + SPIR-V Workgroup budgets. */
 #pragma once
 #include \"backend.h\"
 #include \"vk_abi_types.h\"
 
-/* Exact Workgroup shared-memory byte budgets derived directly from compiled SPIR-V binaries. */
+/* Exact Workgroup shared-memory & invocation budgets derived directly from compiled SPIR-V binaries. */
 ")
 
 foreach(spv_path IN LISTS INPUTS)
     get_filename_component(spv_stem "${spv_path}" NAME_WE)
-    velri_spv_inspect("${spv_path}" spv_smem spv_pc)
+    velri_spv_inspect("${spv_path}" spv_smem spv_pc spv_wg_x spv_wg_size)
     if(spv_pc GREATER 128)
         message(FATAL_ERROR
             "SPIR-V PushConstant block in ${spv_path} is ${spv_pc} bytes (exceeds Vulkan 128-byte limit)")
     endif()
     string(APPEND header "#define VK_SPV_SMEM_BYTES_${spv_stem} ${spv_smem}U\n")
+    string(APPEND header "#define VK_SPV_WG_X_${spv_stem} ${spv_wg_x}U\n")
+    string(APPEND header "#define VK_SPV_WG_SIZE_${spv_stem} ${spv_wg_size}U\n")
 endforeach()
 
 file(WRITE "${OUTPUT}" "${header}")

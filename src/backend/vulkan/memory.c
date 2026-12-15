@@ -209,7 +209,8 @@ void velri_vk_free_all_mem_blocks_locked(velri_backend_device *dev) {
 }
 
 static vk_mem_block *alloc_new_mem_block_locked(velri_backend_device *dev, uint32_t mtype,
-                                                bool need_bda, bool is_host, size_t block_size) {
+                                                bool need_bda, bool is_host, bool low_priority,
+                                                size_t block_size) {
     if (dev->max_memory_alloc_count > 0U && dev->live_vk_allocs >= dev->max_memory_alloc_count) {
         return nullptr;
     }
@@ -230,9 +231,21 @@ static vk_mem_block *alloc_new_mem_block_locked(velri_backend_device *dev, uint3
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
     };
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    VkMemoryPriorityAllocateInfoEXT prio_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+        .pNext = need_bda ? (const void *)&flags_info : nullptr,
+        .priority = low_priority ? 0.1f : 1.0f,
+    };
+    const void *ma_pnext = dev->has_memory_priority
+                               ? (const void *)&prio_info
+                               : (need_bda ? (const void *)&flags_info : nullptr);
+#else
+    const void *ma_pnext = need_bda ? (const void *)&flags_info : nullptr;
+#endif
     VkMemoryAllocateInfo ma = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = need_bda ? (const void *)&flags_info : nullptr,
+        .pNext = ma_pnext,
         .allocationSize = (VkDeviceSize)block_size,
         .memoryTypeIndex = mtype,
     };
@@ -254,15 +267,17 @@ static vk_mem_block *alloc_new_mem_block_locked(velri_backend_device *dev, uint3
     blk->mem_type = mtype;
     blk->has_bda = need_bda;
     blk->is_host_visible = is_host;
+    blk->low_priority = low_priority;
     blk->size = block_size;
     blk->next = dev->mem_blocks;
     dev->mem_blocks = blk;
     return blk;
 }
 
-static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, size_t align,
-                                     VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
-                                     size_t budget, vk_buf **out_buf) {
+static velri_status alloc_buf_prio_locked(velri_backend_device *dev, size_t bytes, size_t align,
+                                          VkBufferUsageFlags usage,
+                                          VkMemoryPropertyFlags properties, size_t budget,
+                                          bool low_priority, vk_buf **out_buf) {
     *out_buf = nullptr;
     size_t eff_align = 0U, alloc_bytes = 0U;
     velri_status st =
@@ -300,15 +315,15 @@ static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, si
         size_t sub_off = 0U;
         for (vk_mem_block *blk = dev->mem_blocks; blk != nullptr; blk = blk->next) {
             if (blk->mem_type == mtype && blk->has_bda == need_bda &&
-                blk->is_host_visible == is_host &&
+                blk->is_host_visible == is_host && blk->low_priority == low_priority &&
                 block_reserve_span(blk, (size_t)mr.size, bind_align, &sub_off)) {
                 chosen = blk;
                 break;
             }
         }
         if (!chosen) {
-            vk_mem_block *nb =
-                alloc_new_mem_block_locked(dev, mtype, need_bda, is_host, block_sz);
+            vk_mem_block *nb = alloc_new_mem_block_locked(dev, mtype, need_bda, is_host,
+                                                          low_priority, block_sz);
             if (nb && block_reserve_span(nb, (size_t)mr.size, bind_align, &sub_off)) chosen = nb;
         }
         if (chosen) {
@@ -338,9 +353,21 @@ static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, si
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
     };
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+    VkMemoryPriorityAllocateInfoEXT prio_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+        .pNext = need_bda ? (const void *)&flags_info : nullptr,
+        .priority = low_priority ? 0.1f : 1.0f,
+    };
+    const void *ma_pnext = dev->has_memory_priority
+                               ? (const void *)&prio_info
+                               : (need_bda ? (const void *)&flags_info : nullptr);
+#else
+    const void *ma_pnext = need_bda ? (const void *)&flags_info : nullptr;
+#endif
     VkMemoryAllocateInfo ma = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = need_bda ? (const void *)&flags_info : nullptr,
+        .pNext = ma_pnext,
         .allocationSize = mr.size,
         .memoryTypeIndex = mtype,
     };
@@ -365,6 +392,12 @@ fail:
     }
     free(b);
     return VELRI_ERR_NOMEM;
+}
+
+static velri_status alloc_buf_locked(velri_backend_device *dev, size_t bytes, size_t align,
+                                     VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
+                                     size_t budget, vk_buf **out_buf) {
+    return alloc_buf_prio_locked(dev, bytes, align, usage, properties, budget, false, out_buf);
 }
 
 static velri_status alloc_buf_fallback_locked(velri_backend_device *dev, size_t bytes, size_t align,
@@ -480,11 +513,12 @@ void velri_vk_free_buf_locked(velri_backend_device *dev, vk_buf *b) {
         vk_mem_block *blk = b->sub_block;
         block_release_span(blk, b->sub_offset, b->sub_size);
         if (blk->live_allocs == 0U) {
-            /* Keep at most 1 warm empty block per (mem_type, has_bda, is_host_visible). */
+            /* Keep at most 1 warm empty block per (mem_type, has_bda, is_host_visible, low_priority). */
             uint32_t empty_same = 0U;
             for (vk_mem_block *it = dev->mem_blocks; it != nullptr; it = it->next) {
                 if (it->live_allocs == 0U && it->mem_type == blk->mem_type &&
-                    it->has_bda == blk->has_bda && it->is_host_visible == blk->is_host_visible) {
+                    it->has_bda == blk->has_bda && it->is_host_visible == blk->is_host_visible &&
+                    it->low_priority == blk->low_priority) {
                     empty_same++;
                 }
             }
@@ -1112,14 +1146,34 @@ velri_status velri_vk_alloc(velri_backend_device *dev, size_t bytes, size_t alig
         *out_mem_handle = buf;
         return VELRI_OK;
     }
-    if (arena_kind == VELRI_ARENA_IO && bytes <= VK_MAPPED_IO_MAX_BYTES &&
+    /* Small IO arenas (<= 256 KiB, e.g. decode token_ids / PLE row IDs) stay in WC BAR
+     * (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) for fast CPU->GPU writes and VRAM reads.
+     * Medium IO arenas ((256 KiB, 4 MiB], e.g. logits output) prefer HOST_CACHED sysRAM so
+     * lm_head streams posted PCIe writes directly into cached host RAM without a tail copy. */
+    if (arena_kind == VELRI_ARENA_IO && bytes > VK_MAPPED_IO_MAX_BYTES &&
+        bytes <= VK_READBACK_MAX_BYTES &&
+        alloc_buf_locked(dev, bytes, align, k_vk_compute_buf_usage,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                         SIZE_MAX, &buf) == VELRI_OK) {
+        velri_os_mutex_unlock(dev->mtx);
+        buf->is_shared_host = true;
+        *out_mem_handle = buf;
+        return VELRI_OK;
+    }
+    const size_t io_bar_max =
+        dev->mapped_io_max_bytes ? dev->mapped_io_max_bytes : (size_t)VK_MAPPED_IO_MAX_BYTES;
+    if (arena_kind == VELRI_ARENA_IO && bytes <= io_bar_max &&
         alloc_buf_locked(dev, bytes, align, k_vk_compute_buf_usage, k_uma_props[1], SIZE_MAX,
                          &buf) == VELRI_OK) {
         velri_os_mutex_unlock(dev->mtx);
         *out_mem_handle = buf;
         return VELRI_OK;
     }
-    velri_status st = velri_vk_alloc_buf_locked(dev, bytes, align, &buf);
+    velri_status st = alloc_buf_prio_locked(dev, bytes, align, k_vk_compute_buf_usage,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, SIZE_MAX,
+                                          arena_kind == VELRI_ARENA_WEIGHT, &buf);
     if (st == VELRI_OK &&
         ((arena_kind == VELRI_ARENA_WEIGHT && bytes >= VK_UPLOAD_PREWARM_MIN_BYTES) ||
          arena_kind == VELRI_ARENA_IO)) {

@@ -136,11 +136,14 @@ float load_cache_elem(uint64_t base, uint k) {
 }
 #endif
 
-/* 3D sequence NT matmul: A [T, B*K] x B [G, L, K]^T * scale -> Y [T, B, L]. */
+/* 3D sequence NT matmul: A [T, B*K] x B [G, L, K]^T * scale -> Y [T, B, L].
+ * When `(p.fuse_flags & 1u) != 0u` (requires `n_groups == 1` and `grid.z == 1`):
+ * fuses BMM_SEQ_NT -> ReLU -> MEAN_G*scale, reading each compressed B row ONCE across all heads. */
 void main() {
     uint t = gl_WorkGroupID.y;
     uint h = gl_WorkGroupID.z;
-    if (t >= p.rows || h >= p.n_heads) return;
+    bool fused_relu_mean = (p.fuse_flags & 1u) != 0u;
+    if (t >= p.rows || (!fused_relu_mean && h >= p.n_heads)) return;
 
     uint eff_out_dim = p.out_dim;
     if (p.step_params != 0ul) {
@@ -156,6 +159,51 @@ void main() {
     uint lane = tid & 31u;
     uint l = gl_WorkGroupID.x * 4u + part;
     bool valid = (l < eff_out_dim);
+
+    if (fused_relu_mean) {
+        uint64_t a_tok = p.a + uint64_t(t) * uint64_t(p.a_t_stride) * 4ul;
+        uint64_t b_row = p.b + uint64_t(l) * uint64_t(p.b_r_stride) * kCacheElemBytes;
+        float tot = 0.0f;
+        if (p.inner_dim <= 128u) {
+            float b0 = (valid && lane < p.inner_dim) ? load_cache_elem(b_row, lane) : 0.0f;
+            float b1 = (valid && lane + 32u < p.inner_dim) ? load_cache_elem(b_row, lane + 32u) : 0.0f;
+            float b2 = (valid && lane + 64u < p.inner_dim) ? load_cache_elem(b_row, lane + 64u) : 0.0f;
+            float b3 = (valid && lane + 96u < p.inner_dim) ? load_cache_elem(b_row, lane + 96u) : 0.0f;
+            for (uint hh = 0u; hh < p.n_heads; ++hh) {
+                float acc = 0.0f;
+                if (valid) {
+                    PtrF32RO a_ptr = PtrF32RO(a_tok + uint64_t(hh) * uint64_t(p.a_h_stride) * 4ul);
+                    if (lane < p.inner_dim) acc = fma(a_ptr.v[lane], b0, acc);
+                    if (lane + 32u < p.inner_dim) acc = fma(a_ptr.v[lane + 32u], b1, acc);
+                    if (lane + 64u < p.inner_dim) acc = fma(a_ptr.v[lane + 64u], b2, acc);
+                    if (lane + 96u < p.inner_dim) acc = fma(a_ptr.v[lane + 96u], b3, acc);
+                }
+                float s = part32_reduce_sum(acc, tid, part, lane);
+                if (valid && lane == 0u) {
+                    tot += max(s * p.scale, 0.0f);
+                }
+            }
+        } else {
+            for (uint hh = 0u; hh < p.n_heads; ++hh) {
+                float acc = 0.0f;
+                if (valid) {
+                    PtrF32RO a_ptr = PtrF32RO(a_tok + uint64_t(hh) * uint64_t(p.a_h_stride) * 4ul);
+                    for (uint k = lane; k < p.inner_dim; k += 32u) {
+                        acc = fma(a_ptr.v[k], load_cache_elem(b_row, k), acc);
+                    }
+                }
+                float s = part32_reduce_sum(acc, tid, part, lane);
+                if (valid && lane == 0u) {
+                    tot += max(s * p.scale, 0.0f);
+                }
+            }
+        }
+        if (valid && lane == 0u) {
+            uint64_t y_off = (uint64_t(t) * uint64_t(p.y_t_stride) + uint64_t(l)) * 4ul;
+            PtrF32(p.y + y_off).v[0] = tot * p.out_scale;
+        }
+        return;
+    }
 
     uint g = h / (p.n_heads / p.n_groups);
     float acc = 0.0f;

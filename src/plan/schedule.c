@@ -71,9 +71,190 @@ static void compute_raw_storage_lifetimes(const velri_plan *plan, uint32_t *firs
     }
 }
 
+typedef struct {
+    uint32_t storage_idx;
+    const velri_tensor_view *view;
+} logical_ref;
+
+static bool logical_ref_conflicts(const logical_ref *a, const logical_ref *b) {
+    if (a->storage_idx != b->storage_idx) {
+        return false;
+    }
+    if (a->view && b->view && !velri_tensor_view_overlaps(a->view, b->view)) {
+        return false;
+    }
+    return true;
+}
+
+static bool logical_ref_conflicts_list(const logical_ref *ref, const logical_ref *list,
+                                       uint32_t count) {
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (logical_ref_conflicts(ref, &list[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void extend_wave_scratch_last_use(const velri_plan *plan, uint32_t w_start, uint32_t w_end,
+                                         uint32_t *last_use) {
+    for (uint32_t k = w_start; k <= w_end; ++k) {
+        const velri_launch_step *step = &plan->steps[k];
+        const bool is_reg = step->u.op.is_region;
+        const uint32_t n_in =
+            is_reg ? step->u.op.region.num_inputs : step->u.op.resolved.num_inputs;
+        const uint32_t n_out =
+            is_reg ? step->u.op.region.num_outputs : step->u.op.resolved.num_outputs;
+        const bool *in_p =
+            is_reg ? step->u.op.region.input_present : step->u.op.resolved.input_present;
+        for (uint32_t i = 0U; i < n_in; ++i) {
+            if (!in_p[i]) {
+                continue;
+            }
+            uint32_t sid = step->u.op.in_storage_idx[i];
+            if (sid < plan->num_storages &&
+                plan->storages[sid].kind == VELRI_STORAGE_SCRATCH && w_end > last_use[sid]) {
+                last_use[sid] = w_end;
+            }
+        }
+        for (uint32_t o = 0U; o < n_out; ++o) {
+            uint32_t sid = step->u.op.out_storage_idx[o];
+            if (sid < plan->num_storages &&
+                plan->storages[sid].kind == VELRI_STORAGE_SCRATCH && w_end > last_use[sid]) {
+                last_use[sid] = w_end;
+            }
+        }
+    }
+}
+
+/* Partition batched op runs into logical (storage-ID) barrier-free waves and extend each scratch
+ * storage's `last_use` to the end of every wave that touches it. Because every storage touched in
+ * wave `[w_start..w_end]` then contains `w_end` in `[first_use, last_use]`, arena packing assigns
+ * disjoint offsets within the wave and never injects false physical WAR/WAW barriers. */
+static velri_status extend_logical_wave_lifetimes(const velri_plan *plan, uint32_t *last_use) {
+    logical_ref *reads = nullptr;
+    logical_ref *writes = nullptr;
+    uint32_t r_cnt = 0U, r_cap = 0U;
+    uint32_t w_cnt = 0U, w_cap = 0U;
+    velri_status st = VELRI_OK;
+
+    uint32_t s = 0U;
+    while (s < plan->num_steps) {
+        if (plan->steps[s].kind != VELRI_STEP_OP) {
+            s++;
+            continue;
+        }
+        velri_device_id dev = plan->steps[s].u.op.device_id;
+        uint32_t run_end = s + 1U;
+        while (run_end < plan->num_steps && plan->steps[run_end].kind == VELRI_STEP_OP &&
+               plan->steps[run_end].u.op.device_id == dev) {
+            run_end++;
+        }
+        if (plan->ctx->devices[dev].vt->submit_batch == nullptr || run_end - s <= 1U) {
+            s = run_end;
+            continue;
+        }
+
+        uint32_t w_start = s;
+        r_cnt = 0U;
+        w_cnt = 0U;
+        for (uint32_t idx = s; idx < run_end; ++idx) {
+            const velri_launch_step *step = &plan->steps[idx];
+            const bool is_reg = step->u.op.is_region;
+            const velri_resolved_op *op = is_reg ? nullptr : &step->u.op.resolved;
+            const velri_resolved_region *reg = is_reg ? &step->u.op.region : nullptr;
+            const uint32_t n_in = is_reg ? reg->num_inputs : op->num_inputs;
+            const uint32_t n_out = is_reg ? reg->num_outputs : op->num_outputs;
+            const bool *in_p = is_reg ? reg->input_present : op->input_present;
+            const velri_tensor_view *in_v = is_reg ? reg->inputs : op->inputs;
+            const velri_tensor_view *out_v = is_reg ? reg->outputs : op->outputs;
+
+            logical_ref op_r[VELRI_REGION_MAX_INPUTS];
+            logical_ref op_w[VELRI_REGION_MAX_OUTPUTS];
+            uint32_t op_rc = 0U, op_wc = 0U;
+            for (uint32_t i = 0U; i < n_in; ++i) {
+                if (!in_p[i]) {
+                    continue;
+                }
+                uint32_t sid = step->u.op.in_storage_idx[i];
+                if (sid < plan->num_storages &&
+                    plan->storages[sid].kind != VELRI_STORAGE_WEIGHT &&
+                    plan->storages[sid].byte_size > 0U) {
+                    op_r[op_rc++] = (logical_ref){.storage_idx = sid, .view = &in_v[i]};
+                }
+            }
+            for (uint32_t o = 0U; o < n_out; ++o) {
+                uint32_t sid = step->u.op.out_storage_idx[o];
+                if (sid < plan->num_storages &&
+                    plan->storages[sid].kind != VELRI_STORAGE_WEIGHT &&
+                    plan->storages[sid].byte_size > 0U) {
+                    op_w[op_wc++] = (logical_ref){.storage_idx = sid, .view = &out_v[o]};
+                }
+            }
+
+            if (idx > w_start) {
+                bool hazard = false;
+                for (uint32_t i = 0U; i < op_rc && !hazard; ++i) {
+                    if (logical_ref_conflicts_list(&op_r[i], writes, w_cnt)) {
+                        hazard = true;
+                    }
+                }
+                for (uint32_t o = 0U; o < op_wc && !hazard; ++o) {
+                    if (logical_ref_conflicts_list(&op_w[o], writes, w_cnt) ||
+                        logical_ref_conflicts_list(&op_w[o], reads, r_cnt)) {
+                        hazard = true;
+                    }
+                }
+                if (hazard) {
+                    if (idx - 1U > w_start) {
+                        extend_wave_scratch_last_use(plan, w_start, idx - 1U, last_use);
+                    }
+                    w_start = idx;
+                    r_cnt = 0U;
+                    w_cnt = 0U;
+                }
+            }
+
+            if (op_rc > 0U) {
+                void *nb = nullptr;
+                if (!velri_vec_ensure(reads, &nb, &r_cap, r_cnt, op_rc, sizeof(logical_ref))) {
+                    st = VELRI_ERR_NOMEM;
+                    goto done;
+                }
+                reads = (logical_ref *)nb;
+                memcpy(&reads[r_cnt], op_r, (size_t)op_rc * sizeof(logical_ref));
+                r_cnt += op_rc;
+            }
+            if (op_wc > 0U) {
+                void *nb = nullptr;
+                if (!velri_vec_ensure(writes, &nb, &w_cap, w_cnt, op_wc, sizeof(logical_ref))) {
+                    st = VELRI_ERR_NOMEM;
+                    goto done;
+                }
+                writes = (logical_ref *)nb;
+                memcpy(&writes[w_cnt], op_w, (size_t)op_wc * sizeof(logical_ref));
+                w_cnt += op_wc;
+            }
+        }
+        if (run_end - 1U > w_start) {
+            extend_wave_scratch_last_use(plan, w_start, run_end - 1U, last_use);
+        }
+        s = run_end;
+    }
+
+done:
+    free(reads);
+    free(writes);
+    return st;
+}
+
 static velri_status compute_storage_lifetimes(velri_plan *plan, uint32_t *first_use,
                                               uint32_t *last_use) {
     compute_raw_storage_lifetimes(plan, first_use, last_use);
+    velri_status st = extend_logical_wave_lifetimes(plan, last_use);
+    if (st != VELRI_OK) {
+        return st;
+    }
     for (uint32_t s = 0U; s < plan->num_steps; ++s) {
         velri_launch_step *step = &plan->steps[s];
         if (step->kind != VELRI_STEP_OP) {

@@ -407,6 +407,11 @@ typedef struct {
      * backends supporting device-side argmax may write the winning index (>= 0) directly and
      * skip transferring the full logits buffer to RAM (otherwise left at -1). */
     int32_t *output_argmax_out;
+    /* Optional zero-copy output borrow sink: when non-null and the plan has a single OUTPUT
+     * storage backed by a direct host-mapped captured readback buffer, the executor stores that
+     * read-only pointer here and skips copying into the user-bound host buffer (valid until the
+     * next mutating call or slot destroy). Left nullptr if no direct readback borrow applied. */
+    const void **output_borrow_out;
     /* Optional ragged continuous batch with block-paged KV cache (all zero/null for single-seq):
      *   - `seqs[0..num_seqs-1]` tightly partitions `[0..seq_len_override)`.
      *   - `block_table[0..block_table_len-1]` maps `(seq, logical_block)` -> physical KV block ID

@@ -17,6 +17,8 @@ typedef struct {
     uint32_t req_caps;
     uint32_t req_sg;
     uint32_t smem_bytes;
+    uint32_t wg_x;
+    uint32_t wg_size;
 } vk_pipe_spec;
 
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32 <= 32768U, "gemm_f32 exceeds 32 KiB smem cap");
@@ -27,11 +29,21 @@ static_assert(VK_SPV_SMEM_BYTES_vk_gemm_short_f32 <= 16384U, "gemm_short_f32 exc
 static_assert(VK_SPV_SMEM_BYTES_vk_gemm_coopmat_w8a8_128_k128 <= 40960U, "w8a8_128_k128 exceeds 40 KiB smem cap");
 static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_decode_f32 <= 16384U, "delta_rule_decode_f32 exceeds 16 KiB smem cap");
 static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_prefill_f32 <= 32768U, "delta_rule_prefill_f32 exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_prefill_cm_f32 <= 49152U, "delta_rule_prefill_cm_f32 exceeds 48 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_delta_rule_prefill_cm_f16 <= 32768U, "delta_rule_prefill_cm_f16 exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_f16w_comp <= 16384U, "f32x_f16w_comp exceeds 16 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_f16w_comp_128 <= 24576U, "f32x_f16w_comp_128 exceeds 24 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_f16w_comp_32x128 <= 16384U, "f32x_f16w_comp_32x128 exceeds 16 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_bf16w_comp <= 16384U, "f32x_bf16w_comp exceeds 16 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_gemm_f32x_bf16w_comp_128 <= 24576U, "f32x_bf16w_comp_128 exceeds 24 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_stream_mix_up_prefill_f16w_comp <= 32768U, "stream_mix_up_prefill_f16w_comp exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_stream_mix_up_prefill_bf16w_comp <= 32768U, "stream_mix_up_prefill_bf16w_comp exceeds 32 KiB smem cap");
+static_assert(VK_SPV_SMEM_BYTES_vk_stream_mix_up_prefill_f32_comp <= 32768U, "stream_mix_up_prefill_f32_comp exceeds 32 KiB smem cap");
 
 static const vk_pipe_spec k_pipes[PIPE_COUNT] = {
 #define VK_PIPE_SPEC(NAME, SPV, CAPS, REQ_SG)                                                      \
     [PIPE_##NAME] = {spv_vk_##SPV, spv_vk_##SPV##_bytes, (CAPS), (REQ_SG),                         \
-                     VK_SPV_SMEM_BYTES_vk_##SPV},
+                     VK_SPV_SMEM_BYTES_vk_##SPV, VK_SPV_WG_X_vk_##SPV, VK_SPV_WG_SIZE_vk_##SPV},
     VK_PIPELINES(VK_PIPE_SPEC)
 #undef VK_PIPE_SPEC
 };
@@ -42,7 +54,13 @@ static bool has_pipe_caps(const velri_backend_device *dev, int id) {
         dev->max_shared_mem_bytes < k_pipes[id].smem_bytes) {
         return false;
     }
-    if (k_pipes[id].req_sg != 0U && !velri_vk_flash_supports_sg(dev, k_pipes[id].req_sg)) {
+    if ((dev->max_wg_size_x != 0U && dev->max_wg_size_x < k_pipes[id].wg_x) ||
+        (dev->max_wg_invocations != 0U && dev->max_wg_invocations < k_pipes[id].wg_size)) {
+        return false;
+    }
+    const uint32_t eff_sg =
+        (k_pipes[id].req_sg != 0U) ? k_pipes[id].req_sg : (dev->force_subgroup_32 ? 32U : 0U);
+    if (eff_sg != 0U && !velri_vk_supports_sg_wg(dev, eff_sg, k_pipes[id].wg_size)) {
         return false;
     }
     return true;
@@ -227,12 +245,25 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
     if ((caps.caps_mask & sh->req_caps) != sh->req_caps) {
         return VK_NULL_HANDLE;
     }
-    uint64_t code_hash = velri_vk_fnv1a64(sh->spirv_words, sh->spirv_bytes);
-
+    const bool pin_sg32 =
+        (sh->req_caps & (VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_SUBGROUP_32)) != 0U &&
+        (dev->force_subgroup_32 ||
+         (dev->has_subgroup_size_control && dev->native_subgroup_size != 32U));
     velri_os_mutex_lock(dev->pipe_mtx);
+    for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
+        const vk_ext_pipe_entry *ent = &dev->ext_pipes[i];
+        if (ent->spirv_words == sh->spirv_words && ent->bytes == sh->spirv_bytes &&
+            ent->pin_sg32 == pin_sg32 && strcmp(ent->entry, sh->entry_name) == 0) {
+            VkPipeline cached = ent->pipe;
+            velri_os_mutex_unlock(dev->pipe_mtx);
+            return cached;
+        }
+    }
+    uint64_t code_hash = velri_vk_spirv_hash64(sh->spirv_words, sh->spirv_bytes);
     for (uint32_t i = 0U; i < dev->num_ext_pipes; ++i) {
         if (dev->ext_pipes[i].code_hash == code_hash &&
             dev->ext_pipes[i].bytes == sh->spirv_bytes &&
+            dev->ext_pipes[i].pin_sg32 == pin_sg32 &&
             strcmp(dev->ext_pipes[i].entry, sh->entry_name) == 0) {
             VkPipeline cached = dev->ext_pipes[i].pipe;
             velri_os_mutex_unlock(dev->pipe_mtx);
@@ -267,9 +298,7 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
         .requiredSubgroupSize = 32U,
     };
-    if ((sh->req_caps & (VELRI_EXT_SPIRV_CAP_COOPMAT_F16 | VELRI_EXT_SPIRV_CAP_SUBGROUP_32)) != 0U &&
-        (dev->force_subgroup_32 ||
-         (dev->has_subgroup_size_control && dev->native_subgroup_size != 32U))) {
+    if (pin_sg32) {
         spnext = &sg_ci;
         if (dev->compute_full_subgroups) {
             sflags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
@@ -297,8 +326,10 @@ VkPipeline velri_vk_get_ext_pipe(velri_backend_device *dev, const velri_ext_spir
     }
     vk_ext_pipe_entry *ent = &dev->ext_pipes[dev->num_ext_pipes++];
     memset(ent, 0, sizeof(*ent));
+    ent->spirv_words = sh->spirv_words;
     ent->code_hash = code_hash;
     ent->bytes = sh->spirv_bytes;
+    ent->pin_sg32 = pin_sg32;
     snprintf(ent->entry, sizeof(ent->entry), "%s", sh->entry_name);
     ent->pipe = pipe;
     dev->pipe_cache_dirty = true;
@@ -325,6 +356,22 @@ bool velri_vk_splitk_layout(uint32_t sk, uint32_t rows, uint32_t m, uint32_t *ou
     return true;
 }
 
+uint32_t velri_vk_splitk_target_wgs(const velri_backend_device *dev, int pipe_id) {
+    if (!dev || !dev->sm_count || pipe_id < 0 || pipe_id >= PIPE_COUNT) {
+        return dev ? dev->target_wgs : 0U;
+    }
+    const uint32_t smem = k_pipes[pipe_id].smem_bytes;
+    const uint32_t carveout =
+        (dev->max_shared_mem_bytes > 0U && dev->max_shared_mem_bytes < 49152U)
+            ? dev->max_shared_mem_bytes
+            : 49152U;
+    uint32_t wgs_per_sm = (smem > 0U) ? (carveout / smem) : 4U;
+    if (wgs_per_sm < 1U) wgs_per_sm = 1U;
+    if (wgs_per_sm > 4U) wgs_per_sm = 4U;
+    const uint32_t target = dev->sm_count * wgs_per_sm;
+    return (target < dev->target_wgs) ? target : dev->target_wgs;
+}
+
 uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t tile_m,
                                  uint32_t tile_n, uint32_t target_wgs, uint32_t bk_elems) {
     uint64_t wgs =
@@ -337,7 +384,7 @@ uint32_t velri_vk_choose_split_k(uint32_t rows, uint32_t m, uint32_t k, uint32_t
         return 1U;
     }
     uint32_t sk = (uint32_t)((uint64_t)target_wgs / wgs);
-    if (sk > 8U) sk = 8U;
+    if (sk > 32U) sk = 32U;
     if (sk > k_tiles / 4U) sk = k_tiles / 4U;
     if (sk < 2U) return 1U;
     size_t part_bytes = 0U;
@@ -598,7 +645,7 @@ uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
         target_wgs *= 2U;
     }
     if (lim > 16U && eff_kv < 1024U) {
-        lim = 16U;
+        lim = (p->group_heads >= 4U && eff_kv >= 512U) ? 32U : 16U;
     }
     if (lim == 64U) {
         if (eff_kv >= 4096U) target_wgs *= 2U;
@@ -618,6 +665,36 @@ uint32_t velri_vk_choose_split_kv(const vk_splitkv_policy *p, uint32_t eff_kv) {
         p2 >>= 1U;
     }
     return p2;
+}
+
+/* Bound work by the visible window and the selection budget. Keep at least
+ * one tile of keys per partition, even if more workgroups would fit. */
+uint32_t velri_vk_sparse_splits(const velri_backend_device *dev, const velri_resolved_region *reg,
+                                 uint32_t visible, size_t budget, uint32_t *stride, size_t *bytes) {
+    const uint32_t dk = reg->raw.attr.sdpa.head_dim_k;
+    const uint32_t dv = velri_region_sdpa_dv(reg);
+    const uint32_t nh = reg->raw.attr.sdpa.n_heads;
+    const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
+    if (reg->num_inputs <= 5U || !reg->input_present[5]) return 1U;
+    const size_t blocks = reg->inputs[5].dims[1];
+    if (!blocks) return 1U;
+    const uint64_t limit = (uint64_t)blocks * reg->raw.attr.sdpa.sparse_block_size;
+    if (visible > limit) visible = (uint32_t)limit;
+    const uint32_t window = reg->raw.attr.sdpa.sliding_window;
+    if (window && visible > window) visible = window;
+    const uint32_t g_size = velri_vk_sparse_gqa_group(dev, nh, nkvh, dk, dv);
+    vk_splitkv_policy pol = {
+        .n_heads = nh / g_size, .d_v = dv, .target_wgs = dev->target_wgs,
+        .min_len = VK_SPLITKV_MIN_KV_LEN,
+        .keys_per_split = (g_size > 1U) ? 16U : VELRI_VK_SPARSE_WG_SIZE,
+        .split_limit = VK_SPLITKV_MAX_SPLITS,
+        .group_heads = g_size,
+    };
+    splitkv_cap_for_budget(nh, dv, pol.split_limit, budget, &pol.max_splits_cap,
+                           &pol.part_stride, &pol.max_bytes);
+    const uint32_t splits = velri_vk_choose_split_kv(&pol, visible);
+    if (splits > 1U && velri_vk_splitkv_layout(splits, nh, dv, stride, bytes)) return splits;
+    return 1U;
 }
 
 /* ---- 3. Op & Region Pipe Resolution ---- */
@@ -676,6 +753,30 @@ int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_m
     const bool gemv_ok = has_pipe_caps(dev, sp.gemv_id);
     if (out_gemv_id && gemv_ok) *out_gemv_id = sp.gemv_id;
 
+    if (mode == VELRI_LIN_F32X_F16W && !dev->allow_f16_matmul) {
+        if (has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP_128)) {
+            sp.cm64_id = PIPE_GEMM_F32X_F16W_COMP;
+            sp.cm_main_id = PIPE_GEMM_F32X_F16W_COMP_128;
+            sp.require_allow_f16 = false;
+        } else if (has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP)) {
+            sp.cm64_id = PIPE_GEMM_F32X_F16W_COMP;
+            sp.cm_main_id = PIPE_GEMM_F32X_F16W_COMP;
+            sp.tile_n = 64U;
+            sp.require_allow_f16 = false;
+        }
+    } else if (mode == VELRI_LIN_F32X_BF16W && !dev->allow_f16_matmul) {
+        if (has_pipe_caps(dev, PIPE_GEMM_F32X_BF16W_COMP_128)) {
+            sp.cm64_id = PIPE_GEMM_F32X_BF16W_COMP;
+            sp.cm_main_id = PIPE_GEMM_F32X_BF16W_COMP_128;
+            sp.require_allow_f16 = false;
+        } else if (has_pipe_caps(dev, PIPE_GEMM_F32X_BF16W_COMP)) {
+            sp.cm64_id = PIPE_GEMM_F32X_BF16W_COMP;
+            sp.cm_main_id = PIPE_GEMM_F32X_BF16W_COMP;
+            sp.tile_n = 64U;
+            sp.require_allow_f16 = false;
+        }
+    }
+
     if ((sp.require_allow_f16 && !dev->allow_f16_matmul) || !has_pipe_caps(dev, sp.cm_main_id)) {
         if (sp.strict_f32_id >= 0 && has_pipe_caps(dev, sp.strict_f32_id)) {
             if (out_cm_main_id) *out_cm_main_id = sp.strict_f32_id;
@@ -704,8 +805,52 @@ int velri_vk_select_coopmat_pipe(const velri_backend_device *dev, velri_linear_m
         has_pipe_caps(dev, sp.cm_128x64_id) &&
         (uint64_t)velri_div_ceil_u32(m, 64U) * (uint64_t)velri_div_ceil_u32(rows, 128U) >= 64ULL) {
         chosen = sp.cm_128x64_id;
+    } else if (chosen == sp.cm64_id && mode == VELRI_LIN_F32X_F16W && !dev->allow_f16_matmul &&
+               rows >= 32U && m > 64U && (rows < 64U || m <= 256U) &&
+               has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP_32x128)) {
+        chosen = PIPE_GEMM_F32X_F16W_COMP_32x128;
     }
     return chosen;
+}
+
+static uint32_t choose_down_split_k(const velri_backend_device *dev, int pid, uint32_t rows,
+                                    uint32_t m, uint32_t k) {
+    const uint32_t sk_target = dev->sm_count ? (dev->sm_count * 2U) : dev->target_wgs;
+    if (pid == PIPE_GEMM_F32_128 || pid == PIPE_GEMM_F32X_F16W_F32 ||
+        pid == PIPE_GEMM_F32X_BF16W_F32) {
+        return velri_vk_choose_split_k(rows, m, k, 128U, 128U, sk_target, 16U);
+    }
+    if (pid == PIPE_GEMM_F32) {
+        return velri_vk_choose_split_k(rows, m, k, 64U, 128U, dev->target_wgs, 16U);
+    }
+    const bool is_64 = (pid == PIPE_GEMM_F32X_F16W || pid == PIPE_GEMM_F32X_F16W_COMP ||
+                        pid == PIPE_GEMM_F32X_BF16W || pid == PIPE_GEMM_F32X_BF16W_COMP);
+    const uint32_t tm = (pid == PIPE_GEMM_F32X_F16W_COMP_32x128) ? 32U : 64U;
+    return velri_vk_choose_split_k(rows, m, k, tm, is_64 ? 64U : 128U,
+                                   velri_vk_splitk_target_wgs(dev, pid), 32U);
+}
+
+int velri_vk_select_stream_mix_down_pipe(const velri_backend_device *dev, velri_linear_mode mode,
+                                         uint32_t rows, uint32_t r_dim, uint32_t gd,
+                                         uint32_t *out_sk) {
+    if (out_sk) *out_sk = 1U;
+    if (!dev || rows == 0U || r_dim == 0U || gd == 0U) return -1;
+    int pid = -1;
+    if (mode == VELRI_LIN_F32) {
+        if (rows >= 96U && r_dim >= 128U && has_pipe_caps(dev, PIPE_GEMM_F32_128)) {
+            pid = PIPE_GEMM_F32_128;
+        } else if (has_pipe_caps(dev, PIPE_GEMM_F32)) {
+            pid = PIPE_GEMM_F32;
+        }
+    } else {
+        pid = velri_vk_select_coopmat_pipe(dev, mode, rows, r_dim, gd, nullptr, nullptr, nullptr,
+                                           nullptr);
+        if (pid >= 0 && !has_pipe_caps(dev, pid)) pid = -1;
+    }
+    if (pid >= 0 && out_sk) {
+        *out_sk = choose_down_split_k(dev, pid, rows, r_dim, gd);
+    }
+    return pid;
 }
 
 static void select_coopmat_plan(const velri_backend_device *dev, velri_linear_mode mode,
@@ -821,8 +966,13 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
                        out_plan->pipe_id == PIPE_GEMM_COOPMAT_BF16_64 ||
                        out_plan->pipe_id == PIPE_GEMM_F32X_F16W ||
                        out_plan->pipe_id == PIPE_GEMM_F32X_F16W_128 ||
+                       out_plan->pipe_id == PIPE_GEMM_F32X_F16W_COMP ||
+                       out_plan->pipe_id == PIPE_GEMM_F32X_F16W_COMP_128 ||
+                       out_plan->pipe_id == PIPE_GEMM_F32X_F16W_COMP_32x128 ||
                        out_plan->pipe_id == PIPE_GEMM_F32X_BF16W ||
-                       out_plan->pipe_id == PIPE_GEMM_F32X_BF16W_128) {
+                       out_plan->pipe_id == PIPE_GEMM_F32X_BF16W_128 ||
+                       out_plan->pipe_id == PIPE_GEMM_F32X_BF16W_COMP ||
+                       out_plan->pipe_id == PIPE_GEMM_F32X_BF16W_COMP_128) {
                 const uint32_t cands[4] = {rows, 256U, 128U, 64U};
                 const size_t n_cands = velri_op_is_dynamic_seq(op) ? 4U : 1U;
                 uint32_t max_sk = 1U;
@@ -835,9 +985,12 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
                     const bool is_64 = (cp == PIPE_GEMM_COOPMAT_F16_64 ||
                                         cp == PIPE_GEMM_COOPMAT_BF16_64 ||
                                         cp == PIPE_GEMM_F32X_F16W ||
-                                        cp == PIPE_GEMM_F32X_BF16W);
-                    uint32_t sk = velri_vk_choose_split_k(cr, m, k, 64U, is_64 ? 64U : 128U,
-                                                          dev->target_wgs, 32U);
+                                        cp == PIPE_GEMM_F32X_F16W_COMP ||
+                                        cp == PIPE_GEMM_F32X_BF16W ||
+                                        cp == PIPE_GEMM_F32X_BF16W_COMP);
+                    const uint32_t tm = (cp == PIPE_GEMM_F32X_F16W_COMP_32x128) ? 32U : 64U;
+                    uint32_t sk = velri_vk_choose_split_k(cr, m, k, tm, is_64 ? 64U : 128U,
+                                                          velri_vk_splitk_target_wgs(dev, cp), 32U);
                     size_t sk_bytes = 0U;
                     if (sk > 1U && velri_vk_splitk_layout(sk, cr, m, nullptr, &sk_bytes)) {
                         if (sk > max_sk) max_sk = sk;
@@ -900,8 +1053,12 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
         break;
     }
     case VELRI_OP_RMSNORM:
-        if (op->inputs[0].dtype == VELRI_DTYPE_F32) out_plan->pipe_id = PIPE_RMSNORM_F32;
-        else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) out_plan->pipe_id = PIPE_RMSNORM_BF16;
+        if (op->inputs[0].dtype == VELRI_DTYPE_F32) {
+            out_plan->pipe_id = PIPE_RMSNORM_F32;
+            const size_t qk_sz = sizeof(vk_fused_qk_norm_rope_slab);
+            const size_t idx_sz = sizeof(vk_qsa_idx_qk_prep_slab);
+            out_plan->arg_slab_bytes = velri_align_up((idx_sz > qk_sz) ? idx_sz : qk_sz, 16U);
+        } else if (op->inputs[0].dtype == VELRI_DTYPE_BF16) out_plan->pipe_id = PIPE_RMSNORM_BF16;
         else if (op->inputs[0].dtype == VELRI_DTYPE_F16) out_plan->pipe_id = PIPE_RMSNORM_F16;
         break;
     case VELRI_OP_LAYERNORM:
@@ -1005,6 +1162,7 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
         case VELRI_BMM_SEQ_NT:
             out_plan->pipe_id = (op->inputs[1].dtype == VELRI_DTYPE_F16) ? PIPE_BMM_SEQ_NT_F16KV
                                                                          : PIPE_BMM_SEQ_NT_F32;
+            out_plan->arg_slab_bytes = velri_align_up(sizeof(vk_bmm_topk_slab), 16U);
             break;
         case VELRI_BMM_SEQ_NN:
             out_plan->pipe_id = (op->inputs[1].dtype == VELRI_DTYPE_F16) ? PIPE_BMM_SEQ_NN_F16KV
@@ -1028,9 +1186,16 @@ velri_status velri_vk_resolve_op_pipes(const velri_backend_device *dev, const ve
                     has_pipe_caps(dev, PIPE_DELTA_RULE_DECODE_F32)) {
                     out_plan->alt_pipe_id = PIPE_DELTA_RULE_DECODE_F32;
                 }
-                if (op->inputs[0].dims[0] >= 16U &&
-                    has_pipe_caps(dev, PIPE_DELTA_RULE_PREFILL_F32)) {
-                    out_plan->stage2_prefill_pipe_id = PIPE_DELTA_RULE_PREFILL_F32;
+                if (op->inputs[0].dims[0] >= 16U) {
+                    if (dev->subgroup_size == 32U && dev->allow_f16_matmul &&
+                        has_pipe_caps(dev, PIPE_DELTA_RULE_PREFILL_CM_F16)) {
+                        out_plan->stage2_prefill_pipe_id = PIPE_DELTA_RULE_PREFILL_CM_F16;
+                    } else if (dev->subgroup_size == 32U &&
+                               has_pipe_caps(dev, PIPE_DELTA_RULE_PREFILL_CM_F32)) {
+                        out_plan->stage2_prefill_pipe_id = PIPE_DELTA_RULE_PREFILL_CM_F32;
+                    } else if (has_pipe_caps(dev, PIPE_DELTA_RULE_PREFILL_F32)) {
+                        out_plan->stage2_prefill_pipe_id = PIPE_DELTA_RULE_PREFILL_F32;
+                    }
                 }
             }
         }
@@ -1363,8 +1528,7 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     }
     case VELRI_REGION_STREAM_MIX: {
         const size_t max_t = reg->inputs[0].dims[0];
-        if (dev->subgroup_size != 32U || max_t == 0U || max_t > 8U ||
-            max_t > (size_t)dev->max_wg_count[1]) {
+        if (dev->subgroup_size != 32U || max_t == 0U || max_t > (size_t)dev->max_wg_count[1]) {
             return VELRI_ERR_UNSUPPORTED;
         }
         const velri_dtype w_dt = reg->inputs[2].dtype;
@@ -1377,13 +1541,16 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         const uint32_t inj_g = has_inj ? g : 0U;
         if (gd == 0U || d_dim == 0U || r_dim == 0U || gd > (size_t)UINT32_MAX ||
             d_dim > (size_t)UINT32_MAX || r_dim > (size_t)(UINT32_MAX - inj_g) ||
-            (uint32_t)r_dim + inj_g > dev->max_wg_count[0] ||
-            velri_div_ceil_u32((uint32_t)d_dim, 8U) > dev->max_wg_count[0] ||
             ((gd | r_dim) & align_mask) != 0U ||
             reg->inputs[2].strides[0] != gd || reg->inputs[3].strides[0] != r_dim ||
             ((reg->inputs[2].byte_offset | reg->inputs[3].byte_offset) & 15U) != 0U ||
             (has_inj &&
              (reg->inputs[4].strides[0] != gd || (reg->inputs[4].byte_offset & 15U) != 0U))) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        if ((max_t <= 8U || velri_region_is_dynamic_seq(reg)) &&
+            ((uint32_t)r_dim + inj_g > dev->max_wg_count[0] ||
+             velri_div_ceil_u32((uint32_t)d_dim, 2U) > dev->max_wg_count[0])) {
             return VELRI_ERR_UNSUPPORTED;
         }
         size_t xn_bytes = 0U, lo_bytes = 0U;
@@ -1393,9 +1560,9 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
             velri_mul_overflow_size(lo_bytes, 4U, &lo_bytes)) {
             return VELRI_ERR_UNSUPPORTED;
         }
-        const size_t need_scratch =
+        const size_t base_scratch =
             velri_align_up(xn_bytes, 256U) + velri_align_up(lo_bytes, 256U);
-        if (need_scratch == 0U || need_scratch > (size_t)VK_SPLITK_MAX_BYTES) {
+        if (base_scratch == 0U || base_scratch > (size_t)VK_SPLITK_MAX_BYTES) {
             return VELRI_ERR_UNSUPPORTED;
         }
         if (!has_pipe_caps(dev, PIPE_RMSNORM_F32) ||
@@ -1406,7 +1573,80 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         out_plan->pipe_id = PIPE_RMSNORM_F32;
         out_plan->stage2_decode_pipe_id = PIPE_STREAM_MIX_DOWN_F32;
         out_plan->stage2_prefill_pipe_id = PIPE_STREAM_MIX_UP_MEAN_F32;
-        out_plan->splitk_bytes = need_scratch;
+        size_t decode_extra = 0U;
+        if (dev->subgroup_size == 32U && (max_t == 1U || velri_region_is_dynamic_seq(reg)) &&
+            g <= 4U && d_dim <= 2048U &&
+            base_scratch + velri_align_up(gd * 4U, 256U) + 256U <= (size_t)VK_SPLITK_MAX_BYTES) {
+            decode_extra = velri_align_up(gd * 4U, 256U) + 256U;
+            out_plan->arg_slab_bytes =
+                velri_align_up(sizeof(vk_stream_mix_combine_down_gated_slab), 16U);
+        }
+        out_plan->splitk_bytes = base_scratch + decode_extra;
+        if (max_t > 8U) {
+            const velri_linear_mode lin_mode =
+                (w_dt == VELRI_DTYPE_F32)
+                    ? VELRI_LIN_F32
+                    : ((w_dt == VELRI_DTYPE_F16) ? VELRI_LIN_F32X_F16W : VELRI_LIN_F32X_BF16W);
+            const int up_prefill_pid =
+                (w_dt == VELRI_DTYPE_F32)
+                    ? (dev->allow_f16_matmul ? PIPE_STREAM_MIX_UP_PREFILL_F32
+                                             : PIPE_STREAM_MIX_UP_PREFILL_F32_COMP)
+                    : ((w_dt == VELRI_DTYPE_F16)
+                           ? (dev->allow_f16_matmul ? PIPE_STREAM_MIX_UP_PREFILL_F16W
+                                                    : PIPE_STREAM_MIX_UP_PREFILL_F16W_COMP)
+                           : (dev->allow_f16_matmul ? PIPE_STREAM_MIX_UP_PREFILL_BF16W
+                                                    : PIPE_STREAM_MIX_UP_PREFILL_BF16W_COMP));
+            if (!has_pipe_caps(dev, up_prefill_pid) ||
+                velri_div_ceil_u32((uint32_t)d_dim, 128U) > dev->max_wg_count[0] ||
+                velri_div_ceil_u32((uint32_t)max_t, 32U) > dev->max_wg_count[1]) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
+            if (has_inj && (!has_pipe_caps(dev, PIPE_STREAM_MIX_INJECT_PREFILL_F32) ||
+                            max_t > (size_t)dev->max_wg_count[0])) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
+            uint32_t sk = 1U;
+            const int down_pid = velri_vk_select_stream_mix_down_pipe(
+                dev, lin_mode, (uint32_t)max_t, (uint32_t)r_dim, (uint32_t)gd, &sk);
+            if (down_pid < 0) return VELRI_ERR_UNSUPPORTED;
+
+            uint32_t max_sk = 1U;
+            size_t max_sk_bytes = 0U;
+            if (has_pipe_caps(dev, PIPE_SPLITK_REDUCE)) {
+                const size_t rem_cap = (size_t)VK_SPLITK_MAX_BYTES - base_scratch;
+                const uint32_t cands[4] = {(uint32_t)max_t, 256U, 128U, 64U};
+                const size_t n_cands = velri_region_is_dynamic_seq(reg) ? 4U : 1U;
+                for (size_t ci = 0U; ci < n_cands; ++ci) {
+                    uint32_t cr = cands[ci];
+                    if (cr <= 8U || cr > (uint32_t)max_t || (ci > 0U && cr == (uint32_t)max_t)) {
+                        continue;
+                    }
+                    uint32_t csk = 1U;
+                    (void)velri_vk_select_stream_mix_down_pipe(dev, lin_mode, cr, (uint32_t)r_dim,
+                                                               (uint32_t)gd, &csk);
+                    size_t skb = 0U;
+                    while (csk > 1U &&
+                           (!velri_vk_splitk_layout(csk, cr, (uint32_t)r_dim, nullptr, &skb) ||
+                            skb > rem_cap)) {
+                        csk /= 2U;
+                    }
+                    if (csk > 1U) {
+                        if (csk > max_sk) max_sk = csk;
+                        if (skb > max_sk_bytes) max_sk_bytes = skb;
+                    }
+                }
+            }
+            out_plan->alt_pipe_id = has_inj ? PIPE_STREAM_MIX_INJECT_PREFILL_F32 : -1;
+            out_plan->stage2_splitkv_pipe_id = down_pid;
+            out_plan->stage3_splitkv_reduce_pipe_id = up_prefill_pid;
+            out_plan->reduce_pipe_id =
+                has_pipe_caps(dev, PIPE_SPLITK_REDUCE) ? PIPE_SPLITK_REDUCE : -1;
+            out_plan->linear_mode = lin_mode;
+            out_plan->split_k = max_sk;
+            if (base_scratch + max_sk_bytes > out_plan->splitk_bytes) {
+                out_plan->splitk_bytes = base_scratch + max_sk_bytes;
+            }
+        }
         return VELRI_OK;
     }
     case VELRI_REGION_STREAM_COMBINE: {
@@ -1416,9 +1656,9 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     case VELRI_REGION_RECURRENT_GATE: {
         const size_t max_t = reg->inputs[0].dims[0];
         const size_t n_heads = reg->inputs[1].dims[0];
-        if (max_t == 0U || max_t > 8U || max_t > (size_t)dev->max_wg_count[1] ||
-            n_heads == 0U || n_heads > (size_t)(UINT32_MAX / 2U) ||
-            2U * (uint32_t)n_heads > dev->max_wg_count[0]) {
+        if (max_t == 0U || max_t > 8U || n_heads == 0U ||
+            n_heads > (size_t)(UINT32_MAX / 2U) || 2U * (uint32_t)n_heads > dev->max_wg_count[0] ||
+            max_t > (size_t)dev->max_wg_count[1]) {
             return VELRI_ERR_UNSUPPORTED;
         }
         const velri_dtype w_dt = reg->raw.attr.recurrent_gate.w_dtype;
@@ -1434,14 +1674,22 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
             return VELRI_ERR_UNSUPPORTED;
         }
         out_plan->pipe_id = PIPE_RECURRENT_GATE_F32;
+        if (dev->subgroup_size == 32U && (max_t == 1U || velri_region_is_dynamic_seq(reg))) {
+            out_plan->arg_slab_bytes = velri_align_up(sizeof(vk_gdn_gate_conv1d_slab), 16U);
+        }
         return VELRI_OK;
     }
     case VELRI_REGION_CONV1D_ACT: {
         int cpid = PIPE_CONV1D_F32;
         if (reg->inputs[1].dtype == VELRI_DTYPE_F16) cpid = PIPE_CONV1D_F16W;
         else if (reg->inputs[1].dtype == VELRI_DTYPE_BF16) cpid = PIPE_CONV1D_BF16W;
+        if (!has_pipe_caps(dev, cpid)) return VELRI_ERR_UNSUPPORTED;
         out_plan->pipe_id = cpid;
-        return has_pipe_caps(dev, cpid) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
+        if (dev->subgroup_size == 32U &&
+            (reg->inputs[0].dims[0] == 1U || velri_region_is_dynamic_seq(reg))) {
+            out_plan->arg_slab_bytes = velri_align_up(sizeof(vk_gdn_gate_conv1d_slab), 16U);
+        }
+        return VELRI_OK;
     }
     case VELRI_REGION_GATED_RMSNORM: {
         out_plan->pipe_id = PIPE_GATED_RMSNORM_F32;
@@ -1463,12 +1711,19 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
     const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;
     out_plan->pipe_id = f16 ? PIPE_KV_APPEND_F16KV : PIPE_KV_APPEND_F32;
     if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
-        if (dk > 512U || dv > 512U) {
+        if (dk > VELRI_VK_SPARSE_CHANNELS || dv > VELRI_VK_SPARSE_CHANNELS) {
             return VELRI_ERR_UNSUPPORTED;
         }
         out_plan->stage2_decode_pipe_id =
             f16 ? PIPE_ATTENTION_SPARSE_F16KV : PIPE_ATTENTION_SPARSE_F32;
         out_plan->stage2_prefill_pipe_id = out_plan->stage2_decode_pipe_id;
+        out_plan->arg_slab_bytes = velri_align_up(sizeof(vk_sparse_sdpa_slab), 16U);
+        if ((max_q == 1U || velri_region_is_dynamic_seq(reg)) &&
+            has_pipe_caps(dev, PIPE_ATTENTION_SPLITKV_REDUCE_F32) &&
+            velri_vk_sparse_splits(dev, reg, (uint32_t)max_kv, VK_SPLITK_MAX_BYTES, nullptr,
+                                   &out_plan->splitk_bytes) > 1U) {
+            out_plan->stage3_splitkv_reduce_pipe_id = PIPE_ATTENTION_SPLITKV_REDUCE_F32;
+        }
         return (has_pipe_caps(dev, out_plan->pipe_id) &&
                 has_pipe_caps(dev, out_plan->stage2_decode_pipe_id))
                    ? VELRI_OK
@@ -1585,8 +1840,48 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
     if (op->kind == VELRI_OP_LAYERNORM && may_decode && dev->subgroup_size == 32U) {
         out_ids[n++] = PIPE_LN_GEMV_F32;
     }
+    if (op->kind == VELRI_OP_RMSNORM && op->inputs[0].dtype == VELRI_DTYPE_F32 &&
+        op->outputs[0].dtype == VELRI_DTYPE_F32) {
+        out_ids[n++] = PIPE_FUSED_QK_NORM_ROPE_F32;
+        if ((dev->caps_mask & VK_CAP_F16_KV) != 0U) {
+            out_ids[n++] = PIPE_FUSED_QK_NORM_ROPE_F16KV;
+        }
+        if (may_decode && dev->subgroup_size == 32U) {
+            out_ids[n++] = PIPE_QSA_IDX_QK_PREP_F32;
+            if ((dev->caps_mask & VK_CAP_F16_KV) != 0U) {
+                out_ids[n++] = PIPE_QSA_IDX_QK_PREP_F16KV;
+            }
+        }
+    }
+    if (op->kind == VELRI_OP_LINEAR && op->inputs[1].dims[0] == 1U &&
+        op->inputs[0].dtype == VELRI_DTYPE_F32 && op->outputs[0].dtype == VELRI_DTYPE_F32) {
+        out_ids[n++] = PIPE_FUSED_GATED_RESIDUAL_F32;
+        out_ids[n++] = PIPE_FUSED_GATED_ADD_RMSNORM_F32;
+        if (may_decode && dev->subgroup_size == 32U) {
+            out_ids[n++] = PIPE_STREAM_MIX_COMBINE_DOWN_GATED_F32;
+        }
+    }
+    if (op->kind == VELRI_OP_LINEAR && (rows <= 8U || velri_op_is_dynamic_seq(op)) &&
+        dev->subgroup_size == 32U && op->inputs[1].dims[0] <= 512U &&
+        op->inputs[0].dtype == VELRI_DTYPE_F32 && op->outputs[0].dtype == VELRI_DTYPE_F32) {
+        out_ids[n++] = PIPE_FUSED_LINEAR_TOPK_F32;
+        if (op->inputs[1].dtype == VELRI_DTYPE_F16 && op->inputs[1].dims[0] <= 256U) {
+            out_ids[n++] = PIPE_FUSED_LINEAR_TOPK_F16_256;
+        }
+    }
     if (op->kind == VELRI_OP_DELTA_RULE && plan->stage2_prefill_pipe_id >= 0) {
         out_ids[n++] = plan->stage2_prefill_pipe_id;
+    }
+    if (op->kind == VELRI_OP_DELTA_RULE && may_decode && dev->subgroup_size == 32U &&
+        op->raw.attr.delta_rule.head_dim_k <= 128U &&
+        (op->raw.attr.delta_rule.head_dim_v & 3U) == 0U) {
+        out_ids[n++] = PIPE_DELTA_RULE_DECODE_GATED_F32;
+    }
+    if (op->kind == VELRI_OP_BATCHED_MATMUL &&
+        op->raw.attr.batched_matmul.layout == VELRI_BMM_SEQ_NT &&
+        op->raw.attr.batched_matmul.n_groups == 1U) {
+        out_ids[n++] = (op->inputs[1].dtype == VELRI_DTYPE_F16) ? PIPE_BMM_SEQ_NT_TOPK_F16KV
+                                                                : PIPE_BMM_SEQ_NT_TOPK_F32;
     }
     if (op->kind == VELRI_OP_LINEAR && velri_op_is_dynamic_seq(op) && rows > 2U &&
         plan->alt_pipe_id >= 0) {
@@ -1599,6 +1894,11 @@ static void collect_optional_op_pipes(const velri_backend_device *dev, const vel
         if (cm_main >= 0) out_ids[n++] = cm_main;
         if (cm_128x64 >= 0 && rows >= 128U && op->inputs[0].dims[1] >= 128U) {
             out_ids[n++] = cm_128x64;
+        }
+        if (plan->linear_mode == VELRI_LIN_F32X_F16W && !dev->allow_f16_matmul && rows >= 32U &&
+            op->inputs[1].dims[0] > 64U &&
+            has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP_32x128)) {
+            out_ids[n++] = PIPE_GEMM_F32X_F16W_COMP_32x128;
         }
     }
     if ((plan->pipe_id == PIPE_GEMV_W8A8 || plan->alt_pipe_id == PIPE_GEMV_W8A8) && may_decode &&
@@ -1661,6 +1961,53 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
                                           const velri_prepared_op *plan, int *out_ids,
                                           size_t *out_n) {
     size_t n = *out_n;
+    if (reg->kind == VELRI_REGION_STREAM_MIX) {
+        out_ids[n++] = PIPE_FUSED_ADD_RMSNORM_F32;
+        out_ids[n++] = PIPE_FUSED_GATED_ADD_RMSNORM_F32;
+        if (dev->subgroup_size == 32U) {
+            out_ids[n++] = PIPE_STREAM_MIX_COMBINE_DOWN_F32;
+            out_ids[n++] = PIPE_STREAM_MIX_COMBINE_DOWN_GATED_F32;
+        }
+        if (reg->inputs[0].dims[0] > 8U) {
+            if (dev->subgroup_size == 32U || velri_vk_flash_supports_sg(dev, 32U)) {
+                out_ids[n++] = PIPE_FUSED_ADD_RMSNORM_G2_F32;
+            }
+            if (plan->reduce_pipe_id >= 0) {
+                out_ids[n++] = plan->reduce_pipe_id;
+            }
+            const uint32_t rows = (uint32_t)reg->inputs[0].dims[0];
+            const uint32_t r_dim = (uint32_t)reg->inputs[2].dims[0];
+            const uint32_t gd = (uint32_t)reg->inputs[0].dims[1];
+            if (plan->linear_mode == VELRI_LIN_F32) {
+                if (has_pipe_caps(dev, PIPE_GEMM_F32)) out_ids[n++] = PIPE_GEMM_F32;
+                if (rows >= 96U && has_pipe_caps(dev, PIPE_GEMM_F32_128)) {
+                    out_ids[n++] = PIPE_GEMM_F32_128;
+                }
+            } else {
+                int cm64 = -1, cm_main = -1;
+                (void)velri_vk_select_coopmat_pipe(dev, plan->linear_mode, rows, r_dim, gd,
+                                                   nullptr, &cm64, &cm_main, nullptr);
+                if (cm64 >= 0) out_ids[n++] = cm64;
+                if (cm_main >= 0) out_ids[n++] = cm_main;
+                if (plan->linear_mode == VELRI_LIN_F32X_F16W && !dev->allow_f16_matmul &&
+                    rows >= 32U && r_dim > 64U &&
+                    has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP_32x128)) {
+                    out_ids[n++] = PIPE_GEMM_F32X_F16W_COMP_32x128;
+                }
+            }
+        }
+        *out_n = n;
+        return;
+    }
+    if (reg->kind == VELRI_REGION_RECURRENT_GATE || reg->kind == VELRI_REGION_CONV1D_ACT) {
+        const size_t rows = reg->inputs[0].dims[0];
+        if (dev->subgroup_size == 32U && (rows == 1U || velri_region_is_dynamic_seq(reg)) &&
+            has_pipe_caps(dev, PIPE_GDN_GATE_CONV1D_F32)) {
+            out_ids[n++] = PIPE_GDN_GATE_CONV1D_F32;
+        }
+        *out_n = n;
+        return;
+    }
     if (reg->kind == VELRI_REGION_MULTI_LINEAR) {
         const size_t rows = reg->inputs[0].dims[0];
         const bool may_decode = (rows == 1U || velri_region_is_dynamic_seq(reg));
@@ -1710,6 +2057,11 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
                 if (gemv_id >= 0) out_ids[n++] = gemv_id;
                 if (cm64 >= 0) out_ids[n++] = cm64;
                 if (cm_main >= 0) out_ids[n++] = cm_main;
+                if (plan->linear_mode == VELRI_LIN_F32X_F16W && !dev->allow_f16_matmul &&
+                    rows >= 32U && max_m > 64U &&
+                    has_pipe_caps(dev, PIPE_GEMM_F32X_F16W_COMP_32x128)) {
+                    out_ids[n++] = PIPE_GEMM_F32X_F16W_COMP_32x128;
+                }
             }
             if (dev->subgroup_size == 32U && may_decode) {
                 if (reg->raw.attr.multi_linear.num_projs == 3U) {
@@ -1749,6 +2101,11 @@ static void collect_optional_region_pipes(const velri_backend_device *dev,
         return;
     }
     if (reg->raw.attr.sdpa.sparse_block_size > 0U) {
+        const bool f16 = reg->outputs[1].dtype == VELRI_DTYPE_F16;
+        const uint32_t rows = (uint32_t)reg->inputs[0].dims[0];
+        if (rows >= 16U && velri_vk_fa2_layout_fits(dev, reg)) {
+            out_ids[n++] = velri_vk_fa2_pipe_id(dev, reg->raw.attr.sdpa.head_dim_k, f16);
+        }
         *out_n = n;
         return;
     }
@@ -1879,10 +2236,13 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
         velri_vk_fill_ext_spirv_caps(dev, &caps);
         uint32_t compiled = 0U;
         if (!prov || psize != sizeof(*prov)) return VELRI_ERR_UNSUPPORTED;
+        plan.ext_prov = prov;
         for (uint32_t i = 0U; i < prov->num_shaders; ++i) {
             const velri_ext_spirv_shader *sh = &prov->shaders[i];
             if ((caps.caps_mask & sh->req_caps) != sh->req_caps) continue;
-            if (!velri_vk_get_ext_pipe(dev, sh)) return VELRI_ERR_UNSUPPORTED;
+            VkPipeline pipe = velri_vk_get_ext_pipe(dev, sh);
+            if (!pipe) return VELRI_ERR_UNSUPPORTED;
+            plan.ext_pipes[i] = pipe;
             compiled++;
         }
         if (compiled == 0U ||

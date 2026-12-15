@@ -137,9 +137,14 @@ velri_vk_pipe(RMSNORM_F32               "${_vk_kernels}/norm.comp" rmsnorm_f32  
 velri_vk_pipe(RMSNORM_BF16              "${_vk_kernels}/norm.comp" rmsnorm_bf16              "VK_CAP_INT16")
 velri_vk_pipe(RMSNORM_F16               "${_vk_kernels}/norm.comp" rmsnorm_f16               "VK_CAP_F16_I8")
 velri_vk_pipe(FUSED_ADD_RMSNORM_F32     "${_vk_kernels}/fused/batch_fusion.comp" fused_add_rmsnorm_f32 "VK_CAP_NONE")
+velri_vk_pipe(FUSED_ADD_RMSNORM_G2_F32  "${_vk_kernels}/fused/batch_fusion.comp" fused_add_rmsnorm_g2_f32 "VK_CAP_NONE" REQ_SG 32U)
 velri_vk_pipe(LAYERNORM_F32             "${_vk_kernels}/norm.comp" layernorm_f32             "VK_CAP_NONE")
 velri_vk_pipe(ROPE_F32                  "${_vk_kernels}/rope.comp" rope_f32                  "VK_CAP_NONE")
 velri_vk_pipe(ROPE_BF16                 "${_vk_kernels}/rope.comp" rope_bf16                 "VK_CAP_INT16")
+velri_vk_pipe_f16kv_pair(FUSED_QK_NORM_ROPE "${_vk_kernels}/rope.comp" fused_qk_norm_rope "VK_CAP_NONE" "VK_CAP_F16_KV")
+velri_vk_pipe(QSA_IDX_QK_PREP_F32       "${_vk_kernels}/rope.comp" qsa_idx_qk_prep_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(QSA_IDX_QK_PREP_F16KV     "${_vk_kernels}/rope.comp" qsa_idx_qk_prep_f16kv "VK_CAP_F16_KV"
+    ENTRY vk_qsa_idx_qk_prep_f32 FLAGS "-DVELRI_F16_KV=1" REQ_SG 32U)
 
 # Elementwise, FWHT, Ortho-DCT, Quantization, Argmax, and Batch Fusions
 velri_vk_pipe(ACT_SILU_F32              "${_vk_kernels}/elementwise.comp" activation_silu_f32       "VK_CAP_NONE")
@@ -176,8 +181,29 @@ velri_vk_pipe(GEMV_F32                  "${_vk_kernels}/gemv.comp" gemv_f32     
 velri_vk_pipe_f16kv_pair(RMS_QKV        "${_vk_kernels}/fused/decode_fusion.comp" rms_qkv "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(RMS_GATED_GEMV_F32        "${_vk_kernels}/fused/decode_fusion.comp" rms_gated_gemv_f32 "VK_CAP_NONE")
 velri_vk_pipe(LN_GEMV_F32               "${_vk_kernels}/fused/decode_fusion.comp" ln_gemv_f32 "VK_CAP_NONE")
-velri_vk_pipe(STREAM_MIX_DOWN_F32       "${_vk_kernels}/fused/decode_fusion.comp" stream_mix_down_f32 "VK_CAP_NONE")
+velri_vk_pipe(STREAM_MIX_DOWN_F32       "${_vk_kernels}/fused/decode_fusion.comp" stream_mix_down_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_COMBINE_DOWN_F32 "${_vk_kernels}/fused/decode_fusion.comp" stream_mix_combine_down_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_COMBINE_DOWN_GATED_F32 "${_vk_kernels}/fused/decode_fusion.comp" stream_mix_combine_down_gated_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(FUSED_GATED_ADD_RMSNORM_F32 "${_vk_kernels}/fused/decode_fusion.comp" fused_gated_add_rmsnorm_f32 "VK_CAP_NONE")
 velri_vk_pipe(STREAM_MIX_UP_MEAN_F32    "${_vk_kernels}/fused/decode_fusion.comp" stream_mix_up_mean_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_INJECT_PREFILL_F32    "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_inject_prefill_f32    "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_F16W       "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_f16w       "VK_CAP_CM_F16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_f16w REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_F16W_COMP  "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_f16w_comp  "VK_CAP_CM_F16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_f16w FLAGS "-DUP_COMP_A=1" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_BF16W      "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_bf16w      "VK_CAP_CM_BF16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_bf16w REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_BF16W_COMP "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_bf16w_comp "VK_CAP_CM_BF16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_bf16w FLAGS "-DUP_COMP_A=1" REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_F32        "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_f32        "VK_CAP_CM_F16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_f32 REQ_SG 32U)
+velri_vk_pipe(STREAM_MIX_UP_PREFILL_F32_COMP   "${_vk_kernels}/fused/stream_mix_prefill.comp" stream_mix_up_prefill_f32_comp   "VK_CAP_CM_F16 | VK_CAP_SHARED_32K"
+    ENTRY vk_stream_mix_up_mean_prefill_f32 FLAGS "-DUP_COMP_A=1" REQ_SG 32U)
+velri_vk_pipe(FUSED_GATED_RESIDUAL_F32  "${_vk_kernels}/fused/decode_fusion.comp" fused_gated_residual_f32 "VK_CAP_NONE")
+velri_vk_pipe(FUSED_LINEAR_TOPK_F32     "${_vk_kernels}/fused/decode_fusion.comp" fused_linear_topk_f32 "VK_CAP_NONE" REQ_SG 32U)
+velri_vk_pipe(FUSED_LINEAR_TOPK_F16_256 "${_vk_kernels}/fused/decode_fusion.comp" fused_linear_topk_f16_256 "VK_CAP_NONE"
+    ENTRY vk_fused_linear_topk_f32 FLAGS "-DFLT_F16_256=1" REQ_SG 32U)
+velri_vk_pipe(GDN_GATE_CONV1D_F32       "${_vk_kernels}/fused/decode_fusion.comp" gdn_gate_conv1d_f32 "VK_CAP_NONE" REQ_SG 32U)
 velri_vk_pipe(GEMV_F16                  "${_vk_kernels}/gemv.comp" gemv_f16           "VK_CAP_F16_I8")
 velri_vk_pipe(GEMV_BF16                 "${_vk_kernels}/gemv.comp" gemv_bf16          "VK_CAP_INT16")
 velri_vk_pipe(GEMV_F32X_F16W            "${_vk_kernels}/gemv.comp" gemv_f32x_f16w     "VK_CAP_F16_KV")
@@ -202,8 +228,18 @@ velri_vk_pipe(GEMM_COOPMAT_F16_64             "${_vk_kernels}/gemm_coopmat.comp"
 velri_vk_pipe(GEMM_F32_AS_F16                 "${_vk_kernels}/gemm_coopmat.comp" gemm_f32_as_f16                 "VK_CAP_CM_F16")
 velri_vk_pipe(GEMM_F32X_F16W                  "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_f16w                  "VK_CAP_CM_F16")
 velri_vk_pipe(GEMM_F32X_F16W_128              "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_f16w_128              "VK_CAP_CM_F16")
+velri_vk_pipe(GEMM_F32X_F16W_COMP             "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_f16w_comp             "VK_CAP_CM_F16"
+    ENTRY vk_gemm_f32x_f16w FLAGS "-DCM_COMP_A=1")
+velri_vk_pipe(GEMM_F32X_F16W_COMP_128         "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_f16w_comp_128         "VK_CAP_CM_F16 | VK_CAP_SHARED_32K"
+    ENTRY vk_gemm_f32x_f16w_128 FLAGS "-DCM_COMP_A=1")
+velri_vk_pipe(GEMM_F32X_F16W_COMP_32x128      "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_f16w_comp_32x128      "VK_CAP_CM_F16"
+    ENTRY vk_gemm_f32x_f16w_32x128 FLAGS "-DCM_COMP_A=1")
 velri_vk_pipe(GEMM_F32X_BF16W                 "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_bf16w                 "VK_CAP_CM_BF16")
 velri_vk_pipe(GEMM_F32X_BF16W_128             "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_bf16w_128             "VK_CAP_CM_BF16")
+velri_vk_pipe(GEMM_F32X_BF16W_COMP            "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_bf16w_comp            "VK_CAP_CM_BF16"
+    ENTRY vk_gemm_f32x_bf16w FLAGS "-DCM_COMP_A=1")
+velri_vk_pipe(GEMM_F32X_BF16W_COMP_128        "${_vk_kernels}/gemm_coopmat.comp" gemm_f32x_bf16w_comp_128        "VK_CAP_CM_BF16 | VK_CAP_SHARED_32K"
+    ENTRY vk_gemm_f32x_bf16w_128 FLAGS "-DCM_COMP_A=1")
 velri_vk_pipe(GEMM_COOPMAT_BF16_64            "${_vk_kernels}/gemm_coopmat.comp" gemm_coopmat_bf16_64            "VK_CAP_CM_BF16")
 velri_vk_pipe(GEMM_COOPMAT_W8A8_64            "${_vk_kernels}/gemm_coopmat.comp" gemm_coopmat_w8a8_64            "VK_CAP_CM_I8")
 velri_vk_pipe(GEMM_COOPMAT_W8A8_64_K128       "${_vk_kernels}/gemm_coopmat.comp" gemm_coopmat_w8a8_64_k128       "VK_CAP_CM_I8")
@@ -262,8 +298,13 @@ velri_vk_pipe(CONV1D_F16W                  "${_vk_kernels}/conv1d.comp" conv1d_f
 velri_vk_pipe(CONV1D_BF16W                 "${_vk_kernels}/conv1d.comp" conv1d_bf16w                 "VK_CAP_INT16")
 velri_vk_pipe(DELTA_RULE_F32               "${_vk_kernels}/delta_rule.comp" delta_rule_f32           "VK_CAP_NONE")
 velri_vk_pipe(DELTA_RULE_DECODE_F32        "${_vk_kernels}/delta_rule.comp" delta_rule_decode_f32    "VK_CAP_NONE")
+velri_vk_pipe(DELTA_RULE_DECODE_GATED_F32  "${_vk_kernels}/delta_rule.comp" delta_rule_decode_gated_f32 "VK_CAP_NONE" REQ_SG 32U)
 velri_vk_pipe(DELTA_RULE_PREFILL_F32       "${_vk_kernels}/delta_rule.comp" delta_rule_prefill_f32   "VK_CAP_SHARED_32K")
+velri_vk_pipe(DELTA_RULE_PREFILL_CM_F32    "${_vk_kernels}/delta_rule.comp" delta_rule_prefill_cm_f32 "VK_CAP_CM_F16 | VK_CAP_SHARED_48K" REQ_SG 32U)
+velri_vk_pipe(DELTA_RULE_PREFILL_CM_F16    "${_vk_kernels}/delta_rule.comp" delta_rule_prefill_cm_f16 "VK_CAP_CM_F16 | VK_CAP_SHARED_32K" REQ_SG 32U
+    ENTRY vk_delta_rule_prefill_cm_f32 FLAGS "-DVELRI_DR_CM_F16=1")
 velri_vk_pipe(TOPK_F32                     "${_vk_kernels}/topk.comp" topk_f32                       "VK_CAP_NONE")
+velri_vk_pipe_f16kv_pair(BMM_SEQ_NT_TOPK   "${_vk_kernels}/topk.comp" bmm_seq_nt_topk "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(INDEXED_LINEAR_F32           "${_vk_kernels}/indexed_linear.comp" indexed_linear_f32   "VK_CAP_NONE")
 velri_vk_pipe(INDEXED_LINEAR_F16W          "${_vk_kernels}/indexed_linear.comp" indexed_linear_f16w  "VK_CAP_F16_KV")
 velri_vk_pipe(INDEXED_LINEAR_BF16W         "${_vk_kernels}/indexed_linear.comp" indexed_linear_bf16w "VK_CAP_INT16")

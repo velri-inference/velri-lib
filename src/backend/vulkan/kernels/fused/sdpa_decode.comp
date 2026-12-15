@@ -25,6 +25,9 @@
 #define VK_NEED_SUBGROUP_ARITH 1
 #define VK_NEED_SUBGROUP_SHUFFLE 1
 #include "sdpa_args.glsl"
+#if defined(VK_ENTRY_vk_attention_splitkv_reduce_f32)
+#include "activations.glsl"
+#endif
 
 #elif defined(VK_ENTRY_vk_attention_decode_f32) || defined(VK_ENTRY_vk_attention_prefill_f32) ||   \
       defined(VK_ENTRY_vk_attention_splitkv_f32) || defined(VK_ENTRY_vk_attention_paged_f32)
@@ -493,7 +496,7 @@ void attention_decode_slice(uint d_val, uint head, uint slice, DenseRangeIter ke
 }
 
 void main() {
-    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter iter = make_dense_range_iter(
         eff_kv_pos, 0u, a.rows, a.max_ctx, a.sliding_window, a.causal);
     if (a.value_slices > 1u && iter.len > 0u) {
@@ -507,7 +510,7 @@ void main() {
 #elif defined(VK_ENTRY_vk_attention_prefill_f32)
 
 void main() {
-    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter iter = make_dense_range_iter(
         eff_kv_pos, gl_WorkGroupID.x, a.rows, a.max_ctx, a.sliding_window, a.causal);
     attention_online_impl(gl_WorkGroupID.x, gl_WorkGroupID.y, gl_LocalInvocationID.x, iter);
@@ -519,10 +522,10 @@ void main() {
     uint h = gl_WorkGroupID.x;
     uint sp = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.k_cache);
     if (h >= a.n_heads || sp >= n_splits) return;
 
-    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter full = make_dense_range_iter(
         eff_kv_pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
     uint total_kv = full.len;
@@ -594,7 +597,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 VK_PUSH_CONST(VK_FIELDS_attention_args, a);
 
 void main() {
-    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint eff_kv_pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
     uint q_row = gl_WorkGroupID.x;
     uint h = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
@@ -736,6 +739,28 @@ const uint kMaxKvSplits = 64u;
 shared float s_skv_m[kMaxKvSplits];
 shared float s_skv_l[kMaxKvSplits];
 
+vec4 apply_reduce_gate4(vec4 val, uint head, uint col) {
+    if (a.gate == 0ul) return val;
+    uint64_t g_addr =
+        a.gate + (uint64_t(head) * uint64_t(a.gate_head_stride) + uint64_t(col)) * 4ul;
+    vec4 gv = load_f32x4_maybe_a16(g_addr);
+    if ((a.gate_flags & 1u) != 0u) {
+        gv = vec4(act_sigmoid(gv.x), act_sigmoid(gv.y), act_sigmoid(gv.z), act_sigmoid(gv.w));
+    }
+    return val * gv;
+}
+
+float apply_reduce_gate1(float val, uint head, uint col) {
+    if (a.gate == 0ul) return val;
+    uint64_t g_addr =
+        a.gate + (uint64_t(head) * uint64_t(a.gate_head_stride) + uint64_t(col)) * 4ul;
+    float gv = PtrF32RO(g_addr).v[0];
+    if ((a.gate_flags & 1u) != 0u) {
+        gv = act_sigmoid(gv);
+    }
+    return val * gv;
+}
+
 #define DEFINE_REDUCE_SLICE_WIDE(FN_NAME, CHUNKS)                                                  \
 void FN_NAME(uint head, uint slice) {                                                              \
     uint lane = gl_SubgroupInvocationID;                                                           \
@@ -765,9 +790,10 @@ void FN_NAME(uint head, uint slice) {                                           
     total = subgroupAdd(total);                                                                    \
     value = subgroupAdd(value);                                                                    \
     if (lane == 0u) {                                                                              \
+        vec4 res = (total > 0.0f) ? (value / total) : vec4(0.0f);                                  \
+        if (a.gate != 0ul) res = apply_reduce_gate4(res, head, 4u * slice);                        \
         store_f32x4_maybe_a16(                                                                     \
-            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(4u * slice)) * 4ul,           \
-            (total > 0.0f) ? (value / total) : vec4(0.0f));                                        \
+            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(4u * slice)) * 4ul, res);     \
     }                                                                                              \
 }
 
@@ -803,9 +829,10 @@ void attention_reduce_slice(uint head, uint slice, uint n_splits) {
         mass += subgroupShuffleXor(mass, step);
     }
     if (split == 0u) {
+        vec4 res = (mass > 0.0f) ? (acc / mass) : vec4(0.0f);
+        if (a.gate != 0ul) res = apply_reduce_gate4(res, head, channel);
         store_f32x4_maybe_a16(
-            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(channel)) * 4ul,
-            (mass > 0.0f) ? (acc / mass) : vec4(0.0f));
+            a.out_buf + (uint64_t(head) * uint64_t(a.d_v) + uint64_t(channel)) * 4ul, res);
     }
 }
 
@@ -842,23 +869,23 @@ void main() {
     }
 
     PtrF32 o_ptr = PtrF32(a.out_buf + uint64_t(h) * uint64_t(a.d_v) * 4ul);
-    if (!any_valid) {
-        o_ptr.v[tid] = 0.0f;
-        return;
-    }
-
-    float l_all = 0.0f;
-    float acc = 0.0f;
-    for (uint sp = 0u; sp < eff_splits; ++sp) {
-        float l_sp = s_skv_l[sp];
-        if (l_sp > 0.0f) {
-            float w = exp(s_skv_m[sp] - m_all);
-            l_all += l_sp * w;
-            uint64_t p_addr = a.partials + (head_base + uint64_t(sp) * stride64 + 4ul + uint64_t(tid)) * 4ul;
-            acc = fma(PtrF32RO(p_addr).v[0], w, acc);
+    // A single workgroup may cover multiple strips of a wide value head.
+    for (uint d = tid; d < a.d_v; d += gl_WorkGroupSize.x) {
+        float l_all = 0.0f;
+        float acc = 0.0f;
+        for (uint sp = 0u; sp < eff_splits; ++sp) {
+            float l_sp = s_skv_l[sp];
+            if (l_sp > 0.0f) {
+                float w = exp(s_skv_m[sp] - m_all);
+                l_all += l_sp * w;
+                uint64_t offset = head_base + uint64_t(sp) * stride64 + 4ul + uint64_t(d);
+                acc = fma(PtrF32RO(a.partials + offset * 4ul).v[0], w, acc);
+            }
         }
+        float res = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
+        if (a.gate != 0ul) res = apply_reduce_gate1(res, h, d);
+        o_ptr.v[d] = res;
     }
-    o_ptr.v[tid] = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
 }
 
 /* ============================================================================
@@ -1186,9 +1213,9 @@ DEFINE_GROUPED_PARTITION(h2_d128, 2u, vec2, 128u)
 DEFINE_GROUPED_PARTITION(h2_d256, 2u, vec2, 256u)
 
 void main() {
-    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.q);
+    uint n_splits = step_word_or(a.indirect_entry, VELRI_VK_SDPA_IND_SPLITS_WORD, a.n_splits, a.k_cache);
     if (gl_WorkGroupID.y >= n_splits) return;
-    uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.q);
+    uint pos = sdpa_step_kv_pos(a.step_params, a.kv_pos, a.k_cache);
     DenseRangeIter keys = make_dense_range_iter(
         pos, 0u, 1u, a.max_ctx, a.sliding_window, a.causal);
     if (a.d_k == 64u) {
@@ -1228,7 +1255,14 @@ void main() {
     uint kv_pos = PtrU32RO(a.step_params).v[2];
     uint kv_end = (kv_pos + 1u < d.max_ctx) ? (kv_pos + 1u) : d.max_ctx;
     uint eff_kv = (d.sliding_window > 0u && kv_end > d.sliding_window) ? d.sliding_window : kv_end;
+    uint sparse_budget = d.pad;
+    bool is_sparse = (sparse_budget > 0u);
+    if (is_sparse && eff_kv > sparse_budget) {
+        eff_kv = sparse_budget;
+    }
 
+    uint g = max(d.group_heads, 1u);
+    uint n_q_groups = d.n_heads / g;
     uint sp = 1u;
     if (d.max_splits_cap >= 2u && eff_kv >= d.min_len) {
         uint target_wgs = (eff_kv >= 1024u) ? (d.target_wgs * 2u) : d.target_wgs;
@@ -1237,12 +1271,13 @@ void main() {
                           (d.group_heads >= 4u && eff_kv >= 512u))) {
             target_wgs *= 2u;
         }
-        if (lim > 16u && eff_kv < 1024u) lim = 16u;
+        if (lim > 16u && eff_kv < 1024u) lim = (d.group_heads >= 4u && eff_kv >= 512u) ? 32u : 16u;
         if (lim == 64u) {
             if (eff_kv >= 4096u) target_wgs *= 2u;
             else lim = 32u;
         }
-        uint cand = (target_wgs + d.n_heads - 1u) / d.n_heads;
+        uint cand_div = is_sparse ? n_q_groups : d.n_heads;
+        uint cand = (target_wgs + cand_div - 1u) / cand_div;
         uint by_len = eff_kv / max(d.keys_per_split, 1u);
         if (cand > by_len) cand = by_len;
         if (cand > lim) cand = lim;
@@ -1256,12 +1291,28 @@ void main() {
 
     PtrU32 entries = PtrU32(a.entries);
     uint base = r * VELRI_VK_SDPA_IND_ENTRY_UINTS;
-    if (sp >= 2u) {
-        uint g = max(d.group_heads, 1u);
+    if (is_sparse) {
+        uint vs = (sp >= 2u && d.allow_reduce_slice != 0u && (d.d_v % 8u) == 0u)
+                      ? (d.d_v / ((sp >= 32u) ? 4u : 8u))
+                      : 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = n_q_groups;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = 1u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = sp;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = (sp >= 2u) ? d.n_heads : 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 1u] =
+            (sp >= 2u) ? ((vs > 0u) ? vs : 1u) : 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 2u] = (sp >= 2u) ? 1u : 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 0u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 1u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SINGLE_UINTS + 2u] = 0u;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLITS_WORD] = sp;
+        entries.v[base + VELRI_VK_SDPA_IND_SLICES_WORD] = vs;
+        entries.v[base + VELRI_VK_SDPA_IND_GROUP_WORD] = g;
+    } else if (sp >= 2u) {
         uint vs = (d.allow_reduce_slice != 0u && (d.d_v % 8u) == 0u)
                       ? (d.d_v / ((sp >= 32u) ? 4u : 8u))
                       : 0u;
-        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = d.n_heads / g;
+        entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 0u] = n_q_groups;
         entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 1u] = sp;
         entries.v[base + VELRI_VK_SDPA_IND_SPLIT_UINTS + 2u] = 1u;
         entries.v[base + VELRI_VK_SDPA_IND_REDUCE_UINTS + 0u] = d.n_heads;

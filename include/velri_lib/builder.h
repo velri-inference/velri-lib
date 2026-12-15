@@ -299,9 +299,12 @@ velri_tensor velri_region_stream_mix(velri_builder *b, velri_tensor x, velri_ten
                                      const velri_stream_mix_params *params,
                                      velri_tensor *out_inject_or_null);
 
-/* Emit in-place multi-stream residual combine:
- * `res_streams[t, g*D + d] += inject[t, g] * block_out[t, d]`,
- * wrapped in `VELRI_REGION_STREAM_COMBINE`. Updates `res_streams` in place and returns it. */
+/* Emit multi-stream residual combine:
+ * `out_streams[t, g*D + d] = res_streams[t, g*D + d] + inject[t, g] * block_out[t, d]`,
+ * wrapped in `VELRI_REGION_STREAM_COMBINE`. Updates `res_streams` in place for `T > 1` or
+ * `STATE` storage; allocates a fresh out-of-place scratch tensor for `T == 1` on non-`STATE`
+ * storage so backends can fuse combine + downstream norm/mix without cross-WG races. Always
+ * returns the updated streams tensor. */
 velri_tensor velri_region_stream_combine(velri_builder *b, velri_tensor res_streams,
                                          velri_tensor block_out, velri_tensor inject,
                                          uint32_t num_streams);

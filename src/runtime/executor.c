@@ -833,7 +833,11 @@ static velri_status slot_download_outputs(const velri_slot *slot,
             if (copy_bytes > 0U) {
                 size_t offset = ps->arena_offset - plan->readback.offset;
                 const uint8_t *src = (const uint8_t *)outputs->readback + offset;
-                memcpy(slot->user_bindings[sid].host_ptr, src, copy_bytes);
+                if (eff_params->output_borrow_out && plan->num_output_sids == 1U) {
+                    *eff_params->output_borrow_out = src;
+                } else {
+                    memcpy(slot->user_bindings[sid].host_ptr, src, copy_bytes);
+                }
             }
             continue;
         }
@@ -921,6 +925,9 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
 
     if (eff_params->output_argmax_out) {
         *eff_params->output_argmax_out = -1;
+    }
+    if (eff_params->output_borrow_out) {
+        *eff_params->output_borrow_out = nullptr;
     }
     st = validate_dynamic_params(plan, eff_params);
     if (st != VELRI_OK) {

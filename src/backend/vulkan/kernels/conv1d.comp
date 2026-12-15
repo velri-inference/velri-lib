@@ -41,38 +41,93 @@ const uint64_t kWElemBytes =
 void main() {
     uint stride = (a.grid_x > 0u ? a.grid_x : 1u) * kRowWgSize;
     uint hist = (a.kernel_size - 1u) * a.dilation;
+    uint gy = gl_NumWorkGroups.y;
+    uint t_start = (gy > 1u) ? (gl_WorkGroupID.y * 32u) : 0u;
+    uint t_end = (gy > 1u) ? min(a.active_t, t_start + 32u) : a.active_t;
+    if (t_start >= t_end) return;
 
     for (uint c = gl_GlobalInvocationID.x; c < a.channels; c += stride) {
         uint64_t w_row = a.w + uint64_t(c) * uint64_t(a.w_stride) * kWElemBytes;
-        float wk[16];
-        for (uint k = 0u; k < a.kernel_size; ++k) {
-            wk[k] = load_w(w_row, k);
-        }
-
         uint64_t si_row = (hist > 0u && a.state_in != 0ul)
                               ? (a.state_in + uint64_t(c) * uint64_t(a.si_stride) * 4ul)
                               : 0ul;
-        for (uint t = 0u; t < a.active_t; ++t) {
-            float acc = 0.0f;
-            for (uint k = 0u; k < a.kernel_size; ++k) {
-                uint pos = t + k * a.dilation;
-                float xv;
-                if (pos < hist) {
-                    xv = PtrF32RO(si_row).v[pos];
+
+        if (a.dilation == 1u && a.kernel_size <= 4u) {
+            /* Zero-spill sliding register window: reads each x[t, c] ONCE instead of K times. */
+            float w0 = (a.kernel_size > 0u) ? load_w(w_row, 0u) : 0.0f;
+            float w1 = (a.kernel_size > 1u) ? load_w(w_row, 1u) : 0.0f;
+            float w2 = (a.kernel_size > 2u) ? load_w(w_row, 2u) : 0.0f;
+            float w3 = (a.kernel_size > 3u) ? load_w(w_row, 3u) : 0.0f;
+
+            float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+            if (hist >= 1u) {
+                uint p = t_start;
+                h0 = (p < hist) ? PtrF32RO(si_row).v[p]
+                                : PtrF32RO(a.x + uint64_t(p - hist) * uint64_t(a.x_stride) * 4ul).v[c];
+            }
+            if (hist >= 2u) {
+                uint p = t_start + 1u;
+                h1 = (p < hist) ? PtrF32RO(si_row).v[p]
+                                : PtrF32RO(a.x + uint64_t(p - hist) * uint64_t(a.x_stride) * 4ul).v[c];
+            }
+            if (hist >= 3u) {
+                uint p = t_start + 2u;
+                h2 = (p < hist) ? PtrF32RO(si_row).v[p]
+                                : PtrF32RO(a.x + uint64_t(p - hist) * uint64_t(a.x_stride) * 4ul).v[c];
+            }
+
+            for (uint t = t_start; t < t_end; ++t) {
+                float xn = PtrF32RO(a.x + uint64_t(t) * uint64_t(a.x_stride) * 4ul).v[c];
+                float acc;
+                if (a.kernel_size == 4u) {
+                    acc = fma(w3, xn, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                    h0 = h1;
+                    h1 = h2;
+                    h2 = xn;
+                } else if (a.kernel_size == 3u) {
+                    acc = fma(w2, xn, fma(w1, h1, w0 * h0));
+                    h0 = h1;
+                    h1 = xn;
+                } else if (a.kernel_size == 2u) {
+                    acc = fma(w1, xn, w0 * h0);
+                    h0 = xn;
                 } else {
-                    uint64_t x_row = a.x + uint64_t(pos - hist) * uint64_t(a.x_stride) * 4ul;
-                    xv = PtrF32RO(x_row).v[c];
+                    acc = w0 * xn;
                 }
-                acc = fma(wk[k], xv, acc);
+                if (a.act_kind > 0u) {
+                    acc = act_apply_by_kind(acc, a.act_kind - 1u);
+                }
+                PtrF32(a.y + uint64_t(t) * uint64_t(a.y_stride) * 4ul).v[c] = acc;
             }
-            if (a.act_kind > 0u) {
-                acc = act_apply_by_kind(acc, a.act_kind - 1u);
+        } else {
+            float wk[16];
+            for (uint k = 0u; k < a.kernel_size; ++k) {
+                wk[k] = load_w(w_row, k);
             }
-            uint64_t y_row = a.y + uint64_t(t) * uint64_t(a.y_stride) * 4ul;
-            PtrF32(y_row).v[c] = acc;
+            for (uint t = t_start; t < t_end; ++t) {
+                float acc = 0.0f;
+                for (uint k = 0u; k < a.kernel_size; ++k) {
+                    uint pos = t + k * a.dilation;
+                    float xv;
+                    if (pos < hist) {
+                        xv = PtrF32RO(si_row).v[pos];
+                    } else {
+                        uint64_t x_row = a.x + uint64_t(pos - hist) * uint64_t(a.x_stride) * 4ul;
+                        xv = PtrF32RO(x_row).v[c];
+                    }
+                    acc = fma(wk[k], xv, acc);
+                }
+                if (a.act_kind > 0u) {
+                    acc = act_apply_by_kind(acc, a.act_kind - 1u);
+                }
+                uint64_t y_row = a.y + uint64_t(t) * uint64_t(a.y_stride) * 4ul;
+                PtrF32(y_row).v[c] = acc;
+            }
         }
 
-        if (hist > 0u && a.state_out != 0ul) {
+        /* Only gl_WorkGroupID.y == 0 ever reads state_in (since t_tile=32 >= hist when gy > 1),
+         * so letting y == 0 write state_out after its loop is 100% race-free even in-place! */
+        if (gl_WorkGroupID.y == 0u && hist > 0u && a.state_out != 0ul) {
             uint64_t so_row = a.state_out + uint64_t(c) * uint64_t(a.so_stride) * 4ul;
             PtrF32 sop = PtrF32(so_row);
             for (uint h = 0u; h < hist; ++h) {

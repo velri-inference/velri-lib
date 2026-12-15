@@ -21,7 +21,12 @@
 #define VELRI_VK_SDPA_IND_GROUP_WORD    11U
 #define VELRI_VK_SDPA_IND_ENTRY_UINTS   12U
 
+/* One sparse attention lane stages one key and accumulates up to four values. */
+#define VELRI_VK_SPARSE_WG_SIZE        128U
+#define VELRI_VK_SPARSE_CHANNELS       (4U * VELRI_VK_SPARSE_WG_SIZE)
+
 /* Vulkan-internal LinearArgs.flags bits (disjoint from VELRI_MATH_EP_FLAG_*). */
 #define VELRI_VK_LIN_FLAG_ACT_GELU      (1U << 17U)
+#define VELRI_VK_LIN_FLAG_ACT_SILU_SCALE (1U << 18U)
 
 #endif /* VELRI_VK_CONSTANTS_H */

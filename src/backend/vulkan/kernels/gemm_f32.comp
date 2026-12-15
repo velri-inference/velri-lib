@@ -16,6 +16,7 @@
 #endif
 
 #include "vk_common.glsl"
+#include "activations.glsl"
 #include "epilogue.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -79,17 +80,17 @@ void store_epilogue_bias_f32x4(
 {
     if (y_aligned4 && (col + 4u <= m)) {
         vec4 outv = vec4(
-            ep_apply_bias(v.x, col + 0u, ep),
-            ep_apply_bias(v.y, col + 1u, ep),
-            ep_apply_bias(v.z, col + 2u, ep),
-            ep_apply_bias(v.w, col + 3u, ep));
+            ep_post_f32(ep_apply_bias(v.x, col + 0u, ep), ep),
+            ep_post_f32(ep_apply_bias(v.y, col + 1u, ep), ep),
+            ep_post_f32(ep_apply_bias(v.z, col + 2u, ep), ep),
+            ep_post_f32(ep_apply_bias(v.w, col + 3u, ep), ep));
         store_f32x4_a16(yr + uint64_t(col) * 4ul, outv);
     } else {
         PtrF32 yp = PtrF32(yr);
-        if (col + 0u < m) yp.v[col + 0u] = ep_apply_bias(v.x, col + 0u, ep);
-        if (col + 1u < m) yp.v[col + 1u] = ep_apply_bias(v.y, col + 1u, ep);
-        if (col + 2u < m) yp.v[col + 2u] = ep_apply_bias(v.z, col + 2u, ep);
-        if (col + 3u < m) yp.v[col + 3u] = ep_apply_bias(v.w, col + 3u, ep);
+        if (col + 0u < m) yp.v[col + 0u] = ep_post_f32(ep_apply_bias(v.x, col + 0u, ep), ep);
+        if (col + 1u < m) yp.v[col + 1u] = ep_post_f32(ep_apply_bias(v.y, col + 1u, ep), ep);
+        if (col + 2u < m) yp.v[col + 2u] = ep_post_f32(ep_apply_bias(v.z, col + 2u, ep), ep);
+        if (col + 3u < m) yp.v[col + 3u] = ep_post_f32(ep_apply_bias(v.w, col + 3u, ep), ep);
     }
 }
 
@@ -100,7 +101,7 @@ void f32_gemm_store_epilogue(
     uint c0 = col0 + lane * 4u;
     if (c0 >= a.m) return;
 
-    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, flags_eff);
+    EpilogueParams ep = make_epilogue_params_ex(a.bias, a.x_scale, a.w_scale, flags_eff, a.pad);
     bool y_vec = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
     bool c0_vec = y_vec && (c0 + 4u <= a.m);
     vec4 bias0 = vec4(0.0f);
@@ -114,7 +115,7 @@ void f32_gemm_store_epilogue(
         if (r >= a.rows) break;
         uint64_t yr = y_out + uint64_t(r) * uint64_t(a.y_stride) * 4ul;
         if (c0_vec) {
-            store_f32x4_a16(yr + uint64_t(c0) * 4ul, acc[i] + bias0);
+            store_f32x4_a16(yr + uint64_t(c0) * 4ul, ep_post_vec4(acc[i] + bias0, ep));
         } else {
             store_epilogue_bias_f32x4(yr, c0, a.m, false, acc[i], ep);
         }
@@ -396,13 +397,13 @@ void store_128_vec4_ep(uint64_t yr, uint col, uint m, bool y_vec, vec4 v, vec4 b
                        EpilogueParams ep) {
     if (col >= m) return;
     if (y_vec && (col + 4u <= m)) {
-        store_f32x4_a16(yr + uint64_t(col) * 4ul, v + bias_v);
+        store_f32x4_a16(yr + uint64_t(col) * 4ul, ep_post_vec4(v + bias_v, ep));
     } else {
         PtrF32 yp = PtrF32(yr);
-        if (col + 0u < m) yp.v[col + 0u] = ep_apply_bias(v.x, col + 0u, ep);
-        if (col + 1u < m) yp.v[col + 1u] = ep_apply_bias(v.y, col + 1u, ep);
-        if (col + 2u < m) yp.v[col + 2u] = ep_apply_bias(v.z, col + 2u, ep);
-        if (col + 3u < m) yp.v[col + 3u] = ep_apply_bias(v.w, col + 3u, ep);
+        if (col + 0u < m) yp.v[col + 0u] = ep_post_f32(ep_apply_bias(v.x, col + 0u, ep), ep);
+        if (col + 1u < m) yp.v[col + 1u] = ep_post_f32(ep_apply_bias(v.y, col + 1u, ep), ep);
+        if (col + 2u < m) yp.v[col + 2u] = ep_post_f32(ep_apply_bias(v.z, col + 2u, ep), ep);
+        if (col + 3u < m) yp.v[col + 3u] = ep_post_f32(ep_apply_bias(v.w, col + 3u, ep), ep);
     }
 }
 
@@ -546,7 +547,7 @@ void main() {
     uint col_c0 = col0 + wc * 64u + tn * 4u;
     uint col_c1 = col_c0 + 32u;
 
-    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, flags_eff);
+    EpilogueParams ep = make_epilogue_params_ex(a.bias, a.x_scale, a.w_scale, flags_eff, a.pad);
     bool y_vec = is_ptr_aligned16(y_out) && ((a.y_stride & 3u) == 0u);
     vec4 bias0 = (ep.has_bias != 0u && y_vec && col_c0 + 4u <= a.m)
                      ? load_f32x4_maybe_a16(a.bias + uint64_t(col_c0) * 4ul)
@@ -558,13 +559,13 @@ void main() {
     if (y_vec && (r_base1 + 4u <= a.rows) && (col_c1 + 4u <= a.m)) {
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             uint64_t yr0 = y_out + uint64_t(r_base0 + i) * uint64_t(a.y_stride) * 4ul;
-            store_f32x4_a16(yr0 + uint64_t(col_c0) * 4ul, c0[i] + bias0);
-            store_f32x4_a16(yr0 + uint64_t(col_c1) * 4ul, c1[i] + bias1);
+            store_f32x4_a16(yr0 + uint64_t(col_c0) * 4ul, ep_post_vec4(c0[i] + bias0, ep));
+            store_f32x4_a16(yr0 + uint64_t(col_c1) * 4ul, ep_post_vec4(c1[i] + bias1, ep));
         }
         [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             uint64_t yr1 = y_out + uint64_t(r_base1 + i) * uint64_t(a.y_stride) * 4ul;
-            store_f32x4_a16(yr1 + uint64_t(col_c0) * 4ul, c0[4u + i] + bias0);
-            store_f32x4_a16(yr1 + uint64_t(col_c1) * 4ul, c1[4u + i] + bias1);
+            store_f32x4_a16(yr1 + uint64_t(col_c0) * 4ul, ep_post_vec4(c0[4u + i] + bias0, ep));
+            store_f32x4_a16(yr1 + uint64_t(col_c1) * 4ul, ep_post_vec4(c1[4u + i] + bias1, ep));
         }
         return;
     }
@@ -595,7 +596,7 @@ float splitk_epilogue(float val, uint row, uint col, EpilogueParams ep) {
 #ifdef VK_ENTRY_vk_splitk_reduce_w8a8
     return ep_apply_quant_scale(val, row, col, ep);
 #else
-    return ep_apply_bias(val, col, ep);
+    return ep_post_f32(ep_apply_bias(val, col, ep), ep);
 #endif
 }
 
@@ -621,7 +622,7 @@ void store_epilogue_splitk_f32x4(
 void main() {
     uint64_t slice_u4 = uint64_t(a.rows) * uint64_t(a.part_stride_u4);
     uint64_t stride = uint64_t(a.grid_x > 0u ? a.grid_x : 1u) * uint64_t(kRowWgSize);
-    EpilogueParams ep = make_epilogue_params(a.bias, a.x_scale, a.w_scale, a.flags);
+    EpilogueParams ep = make_epilogue_params_ex(a.bias, a.x_scale, a.w_scale, a.flags, a.pad);
     bool y_vec = is_ptr_aligned16(a.y) && ((a.y_stride & 3u) == 0u);
 
     for (uint64_t idx = uint64_t(gl_WorkGroupID.x) * uint64_t(kRowWgSize) +
