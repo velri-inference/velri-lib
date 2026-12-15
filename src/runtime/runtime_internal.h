@@ -64,6 +64,7 @@ struct velri_slot {
     uint64_t last_run_allocs;
     uint64_t last_run_graph_replays;
     uint64_t last_run_transfer_bytes;
+    uint64_t last_run_wait_ns;
 };
 
 /* `src/runtime/executor.c` */

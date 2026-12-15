@@ -170,5 +170,7 @@ uint64_t velri_slot_last_run_graph_replays(const velri_slot *slot);
 
 /* Total host <-> device transfer bytes moved during the last `velri_slot_run` (0 on UVA hit). */
 uint64_t velri_slot_last_run_transfer_bytes(const velri_slot *slot);
+/* Host wall time inside completion waits. Includes device work, not just idle time. */
+uint64_t velri_slot_last_run_wait_ns(const velri_slot *slot);
 
 #endif /* VELRI_LIB_GRAPH_H */

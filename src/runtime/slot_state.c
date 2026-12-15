@@ -1011,6 +1011,10 @@ uint64_t velri_slot_last_run_graph_replays(const velri_slot *slot) {
     return slot ? slot->last_run_graph_replays : 0U;
 }
 
+uint64_t velri_slot_last_run_wait_ns(const velri_slot *slot) {
+    return slot ? slot->last_run_wait_ns : 0U;
+}
+
 uint64_t velri_slot_last_run_transfer_bytes(const velri_slot *slot) {
     return slot ? slot->last_run_transfer_bytes : 0U;
 }

@@ -1,5 +1,6 @@
 #include "runtime_internal.h"
 #include <string.h>
+#include <velri_lib/platform.h>
 
 /*
  * Runtime Launch-Graph Executor, O(1) Hot-Path Validation & Binding Resolution,
@@ -680,14 +681,17 @@ static velri_status run_ram_transfer(velri_slot *slot, const velri_launch_step *
     }
 }
 
-static velri_status finish_device_submission(velri_device_entry *de, velri_status submit_st,
+static velri_status finish_device_submission(velri_slot *slot, velri_device_entry *de,
+                                             velri_status submit_st,
                                              velri_completion *comp, bool *out_accepted) {
     if (de->vt->wait) {
         if (!comp) {
             return submit_st;
         }
         *out_accepted = true;
+        const uint64_t start = velri_os_monotonic_ns();
         velri_status wait_st = de->vt->wait(de->dev, comp);
+        slot->last_run_wait_ns += velri_os_monotonic_ns() - start;
         de->vt->destroy_completion(de->dev, comp);
         return (submit_st != VELRI_OK) ? submit_st : wait_st;
     }
@@ -861,7 +865,7 @@ static velri_status drain_inflight_one(velri_slot *slot, pending_batch_submit *r
     *head = (*head + 1U) % VELRI_MAX_INFLIGHT_BATCHES;
     (*count)--;
     bool accepted = false;
-    velri_status st = finish_device_submission(p.de, p.submit_st, p.comp, &accepted);
+    velri_status st = finish_device_submission(slot, p.de, p.submit_st, p.comp, &accepted);
     if (accepted) {
         *any_work_accepted = true;
         *mark_needs_reset = true;
@@ -907,6 +911,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     slot->last_run_allocs = 0U;
     slot->last_run_graph_replays = 0U;
     slot->last_run_transfer_bytes = 0U;
+    slot->last_run_wait_ns = 0U;
 
     bool any_work_accepted = false;
     bool state_mutated = false;
@@ -999,7 +1004,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
 
         if (psub.comp == nullptr) {
             bool accepted = false;
-            st = finish_device_submission(psub.de, psub.submit_st, psub.comp, &accepted);
+            st = finish_device_submission(slot, psub.de, psub.submit_st, psub.comp, &accepted);
             if (accepted) {
                 any_work_accepted = true;
                 mark_needs_reset = true;
