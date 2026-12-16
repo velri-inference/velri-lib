@@ -385,15 +385,23 @@ static inline velri_status velri_op_resolve_rope_step(const velri_resolved_op *o
             return VELRI_ERR_OVERFLOW;
         }
     }
-    size_t need = 0U;
-    if (velri_mul_overflow_size(end_pos, op->raw.attr.rope.rotary_dim / 2U, &need)) {
-        return VELRI_ERR_OVERFLOW;
-    }
     size_t ct_n = 0U, st_n = 0U;
     if (velri_tensor_view_num_elements(&op->inputs[1], &ct_n) != VELRI_OK ||
-        velri_tensor_view_num_elements(&op->inputs[2], &st_n) != VELRI_OK ||
-        ct_n < need || st_n < need) {
+        velri_tensor_view_num_elements(&op->inputs[2], &st_n) != VELRI_OK) {
         return VELRI_ERR_INVALID;
+    }
+    if (op->raw.attr.rope.freq_mode) {
+        if (ct_n < op->raw.attr.rope.rotary_dim || st_n < 2U) {
+            return VELRI_ERR_INVALID;
+        }
+    } else {
+        size_t need = 0U;
+        if (velri_mul_overflow_size(end_pos, op->raw.attr.rope.rotary_dim / 2U, &need)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        if (ct_n < need || st_n < need) {
+            return VELRI_ERR_INVALID;
+        }
     }
     if (out_rows) {
         *out_rows = active_t;
@@ -802,6 +810,7 @@ static inline bool velri_region_input_is_seq_dynamic(const velri_resolved_region
     case VELRI_REGION_STREAM_MIX:
     case VELRI_REGION_RECURRENT_GATE:
     case VELRI_REGION_CONV1D_ACT:
+    case VELRI_REGION_SPARSE_INDEX_TOPK:
         return i == 0U;
     case VELRI_REGION_STREAM_COMBINE:
         return i <= 2U;

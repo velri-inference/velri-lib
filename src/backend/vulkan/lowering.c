@@ -43,6 +43,7 @@ typedef struct { vk_rms_info norm; uint64_t delta, x_i8, scale_out; } vk_add_rms
 typedef struct {
     uint64_t q_in, k_in, cos_tbl, sin_tbl, q_out, k_out;
     uint32_t nt, pos, nh, nkvh, hd, q_stride, k_stride;
+    bool freq_mode;
     vk_device_span sp_cos, sp_sin, sp_qout, sp_kout;
 } vk_rope_qk_info;
 
@@ -335,12 +336,19 @@ static inline bool item_out_bda(const velri_submit_item *it, uint32_t i, uint64_
 }
 
 static inline bool rope_bounds_ok(const velri_tensor_view *cos_v, const velri_tensor_view *sin_v,
-                                  uint32_t half_dim, uint32_t pos, uint32_t nt) {
-    size_t end_pos = 0U, need = 0U, ct_n = 0U, st_n = 0U;
+                                  uint32_t half_dim, uint32_t pos, uint32_t nt, bool freq_mode) {
+    size_t ct_n = 0U, st_n = 0U;
+    if (velri_tensor_view_num_elements(cos_v, &ct_n) != VELRI_OK ||
+        velri_tensor_view_num_elements(sin_v, &st_n) != VELRI_OK) {
+        return false;
+    }
+    if (freq_mode) {
+        return ct_n >= (size_t)half_dim * 2U && st_n >= 2U;
+    }
+    size_t end_pos = 0U, need = 0U;
     return !velri_add_overflow_size((size_t)pos, (size_t)nt, &end_pos) &&
            !velri_mul_overflow_size(end_pos, (size_t)half_dim, &need) &&
-           velri_tensor_view_num_elements(cos_v, &ct_n) == VELRI_OK &&
-           velri_tensor_view_num_elements(sin_v, &st_n) == VELRI_OK && ct_n >= need && st_n >= need;
+           ct_n >= need && st_n >= need;
 }
 
 static inline bool dense_linear_w_fmt(const velri_linear_desc *desc, uint32_t *out_w_fmt,
@@ -554,7 +562,8 @@ static bool parse_rope_qk_half(const velri_submit_item *it, uint32_t min_rows, u
         rr->raw.attr.rope_qk.rotary_dim != hd || rr->inputs[0].strides[1] != hd ||
         rr->outputs[0].strides[1] != hd || rr->inputs[1].strides[1] != hd ||
         rr->outputs[1].strides[1] != hd ||
-        (check_bounds && !rope_bounds_ok(&rr->inputs[2], &rr->inputs[3], hd >> 1U, pos, nt)) ||
+        (check_bounds && !rope_bounds_ok(&rr->inputs[2], &rr->inputs[3], hd >> 1U, pos, nt,
+                                         rr->raw.attr.rope_qk.freq_mode)) ||
         !item_in_bda(it, 0U, &qi) || !item_in_bda(it, 1U, &ki) || !item_in_bda(it, 2U, &cb) ||
         !item_in_bda(it, 3U, &sb) || !item_out_bda(it, 0U, &qo) || !item_out_bda(it, 1U, &ko)) {
         return false;
@@ -564,6 +573,7 @@ static bool parse_rope_qk_half(const velri_submit_item *it, uint32_t min_rows, u
         .nt = nt, .pos = pos, .nh = nh, .nkvh = nkvh, .hd = hd,
         .q_stride = (uint32_t)rr->inputs[0].strides[0],
         .k_stride = (uint32_t)rr->inputs[1].strides[0],
+        .freq_mode = rr->raw.attr.rope_qk.freq_mode,
         .sp_cos = input_span(it, 2U), .sp_sin = input_span(it, 3U),
         .sp_qout = output_span(it, 0U), .sp_kout = output_span(it, 1U),
     };
@@ -626,7 +636,8 @@ static bool try_fuse_prefill_rope_qk_sdpa(velri_backend_device *dev,
     vk_rope_qk_info ri;
     vk_sdpa_info si;
     if (step_params_bda != 0ULL || count < 2U || !velri_submit_item_header_valid(&items[1]) ||
-        !parse_rope_qk_half(&items[0], 2U, UINT32_MAX, true, &ri) || (ri.hd & 7U) != 0U ||
+        !parse_rope_qk_half(&items[0], 2U, UINT32_MAX, true, &ri) || ri.freq_mode ||
+        (ri.hd & 7U) != 0U ||
         ri.q_in != ri.q_out || ri.k_in != ri.k_out ||
         items[0].region->outputs[0].strides[0] != ri.q_stride ||
         items[0].region->outputs[1].strides[0] != ri.k_stride ||
@@ -703,6 +714,7 @@ static bool try_fuse_qkv_dense(velri_backend_device *dev, const velri_submit_ite
     }
     const velri_submit_item *qkv_it = &items[base_idx];
     uint32_t body_consumed = 0U, w_fmt = 0U, qh = 0U, kvh = 0U, hd = 0U, pos = 0U;
+    bool freq_mode = false;
     uint64_t q_out = 0ULL, k_out = 0ULL, v_out = 0ULL, cb = 0ULL, sb = 0ULL;
     vk_device_span sp_cos = {0}, sp_sin = {0}, sp_qout = {0}, sp_kout = {0}, sp_vout = {0};
 
@@ -711,13 +723,14 @@ static bool try_fuse_qkv_dense(velri_backend_device *dev, const velri_submit_ite
         uint32_t rows = 0U;
         qh = reg->raw.attr.qkv_proj.n_heads; kvh = reg->raw.attr.qkv_proj.n_kv_heads;
         hd = reg->raw.attr.qkv_proj.head_dim;
+        freq_mode = reg->raw.attr.qkv_proj.freq_mode;
         if (!reg->raw.attr.qkv_proj.has_rope || reg->raw.attr.qkv_proj.rope_mode != VELRI_ROPE_HALF ||
             !dense_linear_w_fmt(&reg->raw.attr.qkv_proj.desc, &w_fmt, nullptr) ||
             velri_region_active_rows(reg, qkv_it->params, &rows) != VELRI_OK || rows != 1U ||
             velri_op_resolve_pos_offset(reg->raw.attr.qkv_proj.pos_offset, qkv_it->params, &pos) !=
                 VELRI_OK ||
             hd == 0U || (hd & 1U) != 0U || reg->raw.attr.qkv_proj.rotary_dim != hd ||
-            !rope_bounds_ok(&reg->inputs[11], &reg->inputs[12], hd >> 1U, pos, 1U) ||
+            !rope_bounds_ok(&reg->inputs[11], &reg->inputs[12], hd >> 1U, pos, 1U, freq_mode) ||
             !item_in_bda(qkv_it, 11U, &cb) || !item_in_bda(qkv_it, 12U, &sb) ||
             !item_out_bda(qkv_it, 0U, &q_out) || !item_out_bda(qkv_it, 1U, &k_out) ||
             !item_out_bda(qkv_it, 2U, &v_out)) {
@@ -746,7 +759,7 @@ static bool try_fuse_qkv_dense(velri_backend_device *dev, const velri_submit_ite
             (ri.k_out != py1 && !output_is_dead_from(qkv_it, 1U, items, count, base_idx + 2U))) {
             return false;
         }
-        qh = ri.nh; kvh = ri.nkvh; hd = ri.hd; pos = ri.pos;
+        qh = ri.nh; kvh = ri.nkvh; hd = ri.hd; pos = ri.pos; freq_mode = ri.freq_mode;
         cb = ri.cos_tbl; sb = ri.sin_tbl; q_out = ri.q_out; k_out = ri.k_out;
         sp_cos = ri.sp_cos; sp_sin = ri.sp_sin; sp_qout = ri.sp_qout; sp_kout = ri.sp_kout;
         sp_vout = output_span(qkv_it, 2U); body_consumed = 2U;
@@ -801,7 +814,7 @@ static bool try_fuse_qkv_dense(velri_backend_device *dev, const velri_submit_ite
         .norm_y = norm ? norm->y : 0ULL, .k4 = k / 4U, .q_heads = qh, .kv_heads = kvh,
         .head_dim = hd, .max_ctx = has_sdpa ? si.aa.max_ctx : 0U, .pos = pos,
         .kv_pos = has_sdpa ? si.aa.kv_pos : 0U, .w_fmt = w_fmt,
-        .flags = (has_sdpa && si.ring_kv ? 2U : 0U) |
+        .flags = (has_sdpa && si.ring_kv ? 2U : 0U) | (freq_mode ? 16U : 0U) |
                  (norm ? (8U | (norm->unit_offset ? 1U : 0U) | (norm->has_weight ? 4U : 0U)) : 0U),
         .eps = norm ? norm->eps : 0.0f,
     };
@@ -1901,7 +1914,8 @@ static bool try_fuse_qsa_idx_qk_prep(velri_backend_device *dev, const velri_subm
         q_nt != 1U || q_rdim == 0U || (q_rdim & 1U) != 0U || q_rdim > rq.hd ||
         q_rope->inputs[0].dims[1] != rq.nh || q_rope->inputs[0].dims[2] != rq.hd ||
         (step_params_bda == 0ULL &&
-         !rope_bounds_ok(&q_rope->inputs[1], &q_rope->inputs[2], q_rdim >> 1U, q_pos, 1U)) ||
+         !rope_bounds_ok(&q_rope->inputs[1], &q_rope->inputs[2], q_rdim >> 1U, q_pos, 1U,
+                         q_rope->raw.attr.rope.freq_mode)) ||
         !item_in_bda(&items[1], 0U, &q_ri) || !item_in_bda(&items[1], 1U, &q_cb) ||
         !item_in_bda(&items[1], 2U, &q_sb) || !item_out_bda(&items[1], 0U, &q_ro) ||
         q_ri != rq.y || (rq.nh > 1U && q_rope->inputs[0].strides[1] != rq.head_sy)) {
@@ -1965,7 +1979,8 @@ static bool try_fuse_qsa_idx_qk_prep(velri_backend_device *dev, const velri_subm
         k_nt != 1U || k_rdim == 0U || (k_rdim & 1U) != 0U || k_rdim > rq.hd ||
         k_rope->inputs[0].dims[1] != 1U || k_rope->inputs[0].dims[2] != rq.hd ||
         (step_params_bda == 0ULL &&
-         !rope_bounds_ok(&k_rope->inputs[1], &k_rope->inputs[2], k_rdim >> 1U, k_pos, 1U)) ||
+         !rope_bounds_ok(&k_rope->inputs[1], &k_rope->inputs[2], k_rdim >> 1U, k_pos, 1U,
+                         k_rope->raw.attr.rope.freq_mode)) ||
         !item_in_bda(&items[4], 0U, &k_ri) || !item_in_bda(&items[4], 1U, &k_cb) ||
         !item_in_bda(&items[4], 2U, &k_sb) || !item_out_bda(&items[4], 0U, &k_ro) ||
         k_ri != rk.y) {
@@ -2108,7 +2123,9 @@ static bool try_fuse_qsa_idx_qk_prep(velri_backend_device *dev, const velri_subm
                  (rq.has_w ? 2U : 0U) | (rq.uoff ? 4U : 0U) |
                  ((k_rope->raw.attr.rope.mode == VELRI_ROPE_INTERLEAVED) ? 8U : 0U) |
                  (rk.has_w ? 16U : 0U) | (rk.uoff ? 32U : 0U) |
-                 (sw->raw.attr.slice_write.ring_wrap ? 64U : 0U),
+                 (sw->raw.attr.slice_write.ring_wrap ? 64U : 0U) |
+                 (q_rope->raw.attr.rope.freq_mode ? 128U : 0U) |
+                 (k_rope->raw.attr.rope.freq_mode ? 256U : 0U),
         .eps_q = rq.eps,
         .eps_k = rk.eps,
         .pad = 0U,
@@ -2152,7 +2169,8 @@ static bool try_fuse_qk_norm_rope(velri_backend_device *dev, const velri_submit_
             rr->inputs[0].dims[1] == rq.nh && rr->inputs[0].dims[2] == rq.hd &&
             rr->inputs[1].dims[1] == rk.nh && rr->inputs[1].dims[2] == rk.hd &&
             (step_params_bda != 0ULL ||
-             rope_bounds_ok(&rr->inputs[2], &rr->inputs[3], rdim >> 1U, pos, nt)) &&
+             rope_bounds_ok(&rr->inputs[2], &rr->inputs[3], rdim >> 1U, pos, nt,
+                            rr->raw.attr.rope_qk.freq_mode)) &&
             item_in_bda(&items[2], 0U, &qi) && item_in_bda(&items[2], 1U, &ki) &&
             item_in_bda(&items[2], 2U, &cb) && item_in_bda(&items[2], 3U, &sb) &&
             item_out_bda(&items[2], 0U, &qo) && item_out_bda(&items[2], 1U, &ko) &&
@@ -2204,7 +2222,8 @@ static bool try_fuse_qk_norm_rope(velri_backend_device *dev, const velri_submit_
                     .k_tok_sy = k_tsy, .k_head_sy = k_hsy, .k_w_gs = rk.w_gs,
                     .flags = ((rr->raw.attr.rope_qk.mode == VELRI_ROPE_INTERLEAVED) ? 1U : 0U) |
                              (rq.has_w ? 2U : 0U) | (rq.uoff ? 4U : 0U) |
-                             (rk.has_w ? 8U : 0U) | (rk.uoff ? 16U : 0U),
+                             (rk.has_w ? 8U : 0U) | (rk.uoff ? 16U : 0U) |
+                             (rr->raw.attr.rope_qk.freq_mode ? 128U : 0U),
                     .stride_div = 1U, .eps_q = rq.eps, .eps_k = rk.eps,
                 };
                 vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
@@ -2230,7 +2249,8 @@ static bool try_fuse_qk_norm_rope(velri_backend_device *dev, const velri_submit_
         rdim == 0U || (rdim & 1U) != 0U || rdim > rq.hd ||
         rope->inputs[0].dims[1] != rq.nh || rope->inputs[0].dims[2] != rq.hd ||
         (step_params_bda == 0ULL &&
-         !rope_bounds_ok(&rope->inputs[1], &rope->inputs[2], rdim >> 1U, pos, nt)) ||
+         !rope_bounds_ok(&rope->inputs[1], &rope->inputs[2], rdim >> 1U, pos, nt,
+                         rope->raw.attr.rope.freq_mode)) ||
         !item_in_bda(&items[1], 0U, &ri) || !item_in_bda(&items[1], 1U, &cb) ||
         !item_in_bda(&items[1], 2U, &sb) || !item_out_bda(&items[1], 0U, &ro) ||
         ri != rq.y || (nt > 1U && rope->inputs[0].strides[0] != rq.tok_sy) ||
@@ -2327,7 +2347,8 @@ static bool try_fuse_qk_norm_rope(velri_backend_device *dev, const velri_submit_
         .k_tok_sy = c_rs, .k_head_sy = c_hs, .k_w_gs = 0U,
         .flags = ((rope->raw.attr.rope.mode == VELRI_ROPE_INTERLEAVED) ? 1U : 0U) |
                  (rq.has_w ? 2U : 0U) | (rq.uoff ? 4U : 0U) |
-                 (has_sw ? 32U : 0U) | (ring_wrap ? 64U : 0U),
+                 (has_sw ? 32U : 0U) | (ring_wrap ? 64U : 0U) |
+                 (rope->raw.attr.rope.freq_mode ? 128U : 0U),
         .stride_div = sdiv, .eps_q = rq.eps, .eps_k = 0.0f,
     };
     vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = rq.nh, .pad = 0U};
@@ -3281,7 +3302,8 @@ static bool probe_premeta_qkv(const velri_backend_device *dev, const velri_submi
         !parse_w8_multi_linear_projs(&items[pos], 3U, pm->dim, pm->xi8, pm->xs, pw, pws, pb, py,
                                      pm_m) ||
         pm_m[1] != pm_m[2] || (pm_m[0] & 15U) != 0U ||
-        !parse_rope_qk_half(&items[pos + 1U], 1U, 1U, false, &ri) || (ri.nh % ri.nkvh) != 0U ||
+        !parse_rope_qk_half(&items[pos + 1U], 1U, 1U, false, &ri) || ri.freq_mode ||
+        (ri.nh % ri.nkvh) != 0U ||
         (ri.hd != 32U && ri.hd != 64U && ri.hd != 128U && ri.hd != 256U) ||
         (uint64_t)ri.nh * ri.hd != pm_m[0] || (uint64_t)ri.nkvh * ri.hd != pm_m[1] ||
         ri.q_in != py[0] || ri.k_in != py[1] ||

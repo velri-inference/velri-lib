@@ -601,6 +601,19 @@ static velri_graph *build_canonical_region_graph(velri_device_id dev, velri_regi
         (void)velri_region_gated_rmsnorm(b, x, z, w, &gp);
         break;
     }
+    case VELRI_REGION_SPARSE_INDEX_TOPK: {
+        const size_t dq[2] = {1U, 64U}, dk[3] = {16U, 1U, 16U};
+        velri_tensor q = velri_b_input(b, VELRI_DTYPE_F32, 2U, dq);
+        velri_tensor kp = velri_b_state_ex(b, 1U, VELRI_DTYPE_F32, 3U, dk, 0U);
+        const velri_sparse_index_topk_params sp = {
+            .n_heads = 4U, .head_dim = 16U, .k = 4U, .kv_block_div = 4U,
+            .max_ctx = 64U, .scale = 0.25f, .out_scale = 1.0f, .kv_causal = true,
+        };
+        velri_tensor out_i = VELRI_TENSOR_NONE, out_v = VELRI_TENSOR_NONE;
+        CONF_CHECK(velri_region_sparse_index_topk(b, q, kp, &sp, &out_i, &out_v),
+                   "canon SPARSE_INDEX_TOPK");
+        break;
+    }
     default:
         CONF_CHECK(false, "unknown canonical region kind");
         break;
@@ -634,7 +647,7 @@ static bool check_tier_caps(velri_context *ctx, velri_device_id dev, const velri
     /* Probe query_region (VELRI_PLAN_DRY_RUN) AND prepare_region for a canonical eligible instance
      * of EVERY region kind (0..VELRI_REGION_KIND_COUNT-1) and verify exact agreement with
      * `supported_regions_mask`. */
-    static_assert(VELRI_REGION_KIND_COUNT == 14, "Update canonical region list for new region kinds");
+    static_assert(VELRI_REGION_KIND_COUNT == 15, "Update canonical region list for new region kinds");
     const velri_region_kind kinds[VELRI_REGION_KIND_COUNT] = {
         VELRI_REGION_SDPA,
         VELRI_REGION_ADD_RMSNORM,
@@ -650,6 +663,7 @@ static bool check_tier_caps(velri_context *ctx, velri_device_id dev, const velri
         VELRI_REGION_RECURRENT_GATE,
         VELRI_REGION_CONV1D_ACT,
         VELRI_REGION_GATED_RMSNORM,
+        VELRI_REGION_SPARSE_INDEX_TOPK,
     };
     for (size_t i = 0U; i < VELRI_REGION_KIND_COUNT; ++i) {
         velri_graph *g = build_canonical_region_graph(dev, kinds[i]);
@@ -1274,6 +1288,78 @@ static void test_matop_norms_rope(velri_context *ctx, velri_device_id dev, velri
         }
         check_f32_close(y_dev, y_ref, T * NH * HD, 1e-4f, 1e-4f,
                         m == 0 ? "rope_half" : "rope_interleaved");
+    }
+
+    /* ROPE freq_mode (on-the-fly Cody-Waite FMA at 1M position, pos_shift + attn_factor) */
+    for (int m = 0; m < 2; ++m) {
+        enum { T = 3, NH = 4, HD = 16, RD = 12, HR = RD / 2 };
+        const size_t base_pos = 1048500U;
+        const double pos_shift = 3.0;
+        const double attn_factor = 1.07;
+        const double two_pi = 6.283185307179586476925286766559;
+        float hx[T * NH * HD], hfreqs[2 * HR], hmeta[2] = {(float)attn_factor, (float)pos_shift};
+        float y_dev[T * NH * HD] = {0}, y_ref[T * NH * HD] = {0};
+        fill_f32(hx, T * NH * HD, &rng, 1.0f);
+        for (size_t j = 0U; j < HR; ++j) {
+            const double inv_freq = 1.0 / pow(1000000.0, (double)(2U * j) / (double)RD);
+            const double turns = inv_freq / two_pi;
+            const float tf = (float)turns;
+            uint32_t bits = 0U;
+            memcpy(&bits, &tf, sizeof(bits));
+            bits &= 0xFFFFF000U;
+            float hi = 0.0f;
+            memcpy(&hi, &bits, sizeof(hi));
+            const float lo = (float)(turns - (double)hi);
+            hfreqs[j] = hi;
+            hfreqs[HR + j] = lo;
+        }
+        /* Direct FP64 reference at pos = max(0, 1,048,500 + t - pos_shift) */
+        for (size_t t = 0U; t < T; ++t) {
+            const double p = (double)(base_pos + t) - pos_shift;
+            for (size_t h = 0U; h < NH; ++h) {
+                const float *xi = hx + (t * NH + h) * HD;
+                float *yi = y_ref + (t * NH + h) * HD;
+                for (size_t d = 0U; d < HD; ++d) yi[d] = xi[d];
+                for (size_t j = 0U; j < HR; ++j) {
+                    const double inv_freq = 1.0 / pow(1000000.0, (double)(2U * j) / (double)RD);
+                    const double ang = p * inv_freq;
+                    const double c = cos(ang) * attn_factor;
+                    const double s = sin(ang) * attn_factor;
+                    const size_t i0 = (m == 0) ? j : (2U * j);
+                    const size_t i1 = (m == 0) ? (j + HR) : (2U * j + 1U);
+                    yi[i0] = (float)((double)xi[i0] * c - (double)xi[i1] * s);
+                    yi[i1] = (float)((double)xi[i0] * s + (double)xi[i1] * c);
+                }
+            }
+        }
+        velri_graph *g = nullptr;
+        CONF_OK(velri_graph_create(&g), "rope freq g");
+        velri_storage_id sx = add_storage(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, T * NH * HD, dev);
+        velri_storage_id sf = add_storage(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 2U * HR, dev);
+        velri_storage_id sm = add_storage(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 2U, dev);
+        velri_storage_id sy = add_storage(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, T * NH * HD, dev);
+        const size_t dx[3] = {T, NH, HD}, df[2] = {2U, HR}, dm[2] = {1U, 2U};
+        velri_op_desc op = {
+            .kind = VELRI_OP_ROPE, .num_inputs = 3U, .num_outputs = 1U,
+            .inputs = {add_view(g, sx, VELRI_DTYPE_F32, 3U, dx),
+                       add_view(g, sf, VELRI_DTYPE_F32, 2U, df),
+                       add_view(g, sm, VELRI_DTYPE_F32, 2U, dm)},
+            .outputs = {add_view(g, sy, VELRI_DTYPE_F32, 3U, dx)},
+            .attr.rope = {.rotary_dim = RD, .pos_offset = 0U,
+                          .mode = (m == 0) ? VELRI_ROPE_HALF : VELRI_ROPE_INTERLEAVED,
+                          .freq_mode = true},
+        };
+        CONF_OK(velri_graph_add_op(g, &op, dev, nullptr), "add rope freq");
+        conf_bind_list bl = {0};
+        bind_add_io(&bl, sx, hx, sizeof(hx));
+        bind_add_weight(&bl, sf, hfreqs, sizeof(hfreqs));
+        bind_add_weight(&bl, sm, hmeta, sizeof(hmeta));
+        bind_add_io(&bl, sy, y_dev, sizeof(y_dev));
+        velri_step_params sp = {.has_pos_offset = true, .pos_offset_override = base_pos};
+        CONF_OK(run_graph_once(ctx, g, &bl, &sp, nullptr, 0U), "run rope freq");
+        velri_graph_destroy(g);
+        check_f32_close(y_dev, y_ref, T * NH * HD, 1e-4f, 1e-4f,
+                        m == 0 ? "rope_freq_1m_half" : "rope_freq_1m_interleaved");
     }
 }
 
@@ -5387,6 +5473,194 @@ static void test_new_canonical_regions_conformance(velri_context *ctx, velri_dev
             }
             check_f32_close(yo_dev, yo_ref, at * gd, 2e-4f, 2e-4f, "region_gated_rmsnorm");
             free(hx); free(hz); free(hw); free(yo_dev); free(yo_ref);
+        }
+    }
+
+    /* 5b. VELRI_REGION_SPARSE_INDEX_TOPK (F32 & F16 k_pool, active_v <= k & > k, Split-K T=1 &
+     * splits=1 prefill T=40, non-pow2 k=3 & Qwen4 k=512, optional values output). */
+    {
+        uint64_t rng = 0x9551ULL;
+        const bool has_bit =
+            (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_SPARSE_INDEX_TOPK)) != 0U;
+        const struct {
+            size_t mt, at, nh, hd, max_blocks, k, kv_div, kv_pos;
+            bool f16, causal, want_vals;
+        } cases[] = {
+            /* Decode T=1 Split-K, active_v=2048 > k=512 (Qwen4 shape), F32 & F16. */
+            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, false, true,  true},
+            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, true,  true,  false},
+            /* Prefill T=40 splits=1, active_v=700 > k=64, causal, F16. */
+            {40U, 40U, 4U, 128U, 1024U, 64U,  4U, 2760U, true,  true,  true},
+            /* Fast path active_v=30 <= k=64 (skip_val=false & skip_val=true). */
+            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  false, true,  true},
+            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  true,  true,  false},
+            /* Edge cases: k=1 and non-power-of-2 k=3, non-causal. */
+            {2U,  2U,  4U, 128U, 300U,  1U,   4U, 1192U, false, false, true},
+            {2U,  2U,  4U, 128U, 300U,  3U,   4U, 1192U, false, true,  true},
+        };
+        for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const size_t mt = cases[ci].mt, at = cases[ci].at;
+            const size_t nh = cases[ci].nh, hd = cases[ci].hd;
+            const size_t mb = cases[ci].max_blocks, k = cases[ci].k;
+            const size_t q_cols = nh * hd;
+            const size_t mask_cols = mb * cases[ci].kv_div;
+            float *hq = (float *)calloc(mt * q_cols, sizeof(float));
+            float *hk_f32 = (float *)calloc(mb * hd, sizeof(float));
+            uint16_t *hk_f16 = (uint16_t *)calloc(mb * hd, sizeof(uint16_t));
+            float *hm_in = (float *)calloc(mt * mask_cols, sizeof(float));
+            float *hm_dev = (float *)calloc(mt * mask_cols, sizeof(float));
+            float *hm_ref = (float *)calloc(mt * mask_cols, sizeof(float));
+            float *val_dev = (float *)calloc(mt * k, sizeof(float));
+            float *val_ref = (float *)calloc(mt * k, sizeof(float));
+            fill_f32(hq, mt * q_cols, &rng, 1.0f);
+            fill_f32(hk_f32, mb * hd, &rng, 1.0f);
+            for (size_t j = 0U; j < mt * mask_cols; ++j) hm_in[j] = 1.0f;
+            for (size_t j = 0U; j < mb * hd; ++j) {
+                hk_f16[j] = velri_f32_to_f16_scalar(hk_f32[j]);
+                if (cases[ci].f16) hk_f32[j] = velri_f16_to_f32_scalar(hk_f16[j]);
+            }
+            const velri_dtype kp_dt = cases[ci].f16 ? VELRI_DTYPE_F16 : VELRI_DTYPE_F32;
+            const void *kp_ptr = cases[ci].f16 ? (const void *)hk_f16 : (const void *)hk_f32;
+            const size_t kp_bytes = mb * hd * (cases[ci].f16 ? sizeof(uint16_t) : sizeof(float));
+
+            /* Run device with VELRI_REGION_SPARSE_INDEX_TOPK, and ref CPU with bare 4 MatOps. */
+            velri_graph *gr_dev = nullptr;
+            CONF_OK(velri_graph_create(&gr_dev), "sit dev g");
+            velri_builder *bd = nullptr;
+            CONF_OK(velri_b_create(gr_dev, dev, dev, &bd), "sit dev b");
+            const size_t dq[2] = {mt, q_cols}, dk[3] = {mb, 1U, hd}, dm[3] = {mt, 1U, mask_cols};
+            velri_tensor tq = velri_b_input(bd, VELRI_DTYPE_F32, 2U, dq);
+            velri_tensor tmi = velri_b_input(bd, VELRI_DTYPE_F32, 3U, dm);
+            tq.is_seq_dynamic = true;
+            tmi.is_seq_dynamic = true;
+            velri_tensor tkp = velri_b_state_ex(bd, 1U, kp_dt, 3U, dk, 0U);
+            const velri_sparse_index_topk_params sp = {
+                .n_heads = (uint32_t)nh,
+                .head_dim = (uint32_t)hd,
+                .k = (uint32_t)k,
+                .kv_block_div = (uint32_t)cases[ci].kv_div,
+                .max_ctx = (uint32_t)mask_cols,
+                .scale = 1.0f / sqrtf((float)hd),
+                .out_scale = 1.0f,
+                .kv_causal = cases[ci].causal,
+            };
+            velri_tensor ti = VELRI_TENSOR_NONE, tv = VELRI_TENSOR_NONE;
+            CONF_CHECK(velri_region_sparse_index_topk(bd, tq, tkp, &sp, &ti,
+                                                      cases[ci].want_vals ? &tv : nullptr),
+                       "emit SPARSE_INDEX_TOPK");
+            velri_tensor tmo = velri_b_output(bd, VELRI_DTYPE_F32, 3U, dm);
+            velri_op_desc mop = {
+                .kind = VELRI_OP_MASK,
+                .num_inputs = 2U,
+                .num_outputs = 1U,
+                .inputs = {tmi.view_id, ti.view_id},
+                .outputs = {tmo.view_id},
+                .dynamic_seq = true,
+                .attr.mask = {.causal = true,
+                              .sparse_block_size = (uint32_t)cases[ci].kv_div,
+                              .sparse_keep_tail = false},
+            };
+            CONF_OK(velri_graph_add_op(gr_dev, &mop, dev, nullptr), "sit dev mask");
+            velri_tensor ev =
+                cases[ci].want_vals ? conf_export_f32(bd, gr_dev, dev, tv) : VELRI_TENSOR_NONE;
+            CONF_OK(velri_b_status(bd), "sit dev b st");
+            velri_b_destroy(bd);
+
+            conf_bind_list bld = {0};
+            bind_add_io(&bld, tq.storage_id, hq, mt * q_cols * sizeof(float));
+            bind_add_io(&bld, tmi.storage_id, hm_in, mt * mask_cols * sizeof(float));
+            bind_add_state(&bld, tkp.storage_id, (void *)(uintptr_t)kp_ptr, kp_bytes);
+            bind_add_io(&bld, tmo.storage_id, hm_dev, mt * mask_cols * sizeof(float));
+            if (cases[ci].want_vals) {
+                bind_add_io(&bld, ev.storage_id, val_dev, mt * k * sizeof(float));
+            }
+            velri_step_params stp = {
+                .has_seq_len = true,
+                .seq_len_override = at,
+                .has_kv_len = true,
+                .kv_len_override = cases[ci].kv_pos,
+            };
+            uint32_t reg_steps = 0U;
+            velri_status rst = run_graph_once_ex(ctx, gr_dev, &bld, &stp, nullptr, dev, &reg_steps);
+            velri_graph_destroy(gr_dev);
+            if (rst == VELRI_ERR_UNSUPPORTED && cases[ci].f16) {
+                /* Device without F16 KV support skips F16 case cleanly. */
+            } else {
+                CONF_OK(rst, "run SPARSE_INDEX_TOPK dev");
+                CONF_CHECK(reg_steps == (has_bit ? 1U : 0U),
+                           "SPARSE_INDEX_TOPK lowering matches mask");
+
+                /* Reference: bare 4 MatOps on ref CPU (no region). */
+                velri_graph *gr_ref = nullptr;
+                CONF_OK(velri_graph_create(&gr_ref), "sit ref g");
+                velri_builder *br = nullptr;
+                CONF_OK(velri_b_create(gr_ref, devs[1], devs[1], &br), "sit ref b");
+                velri_tensor rq = velri_b_input(br, VELRI_DTYPE_F32, 2U, dq);
+                velri_tensor rmi = velri_b_input(br, VELRI_DTYPE_F32, 3U, dm);
+                rq.is_seq_dynamic = true;
+                rmi.is_seq_dynamic = true;
+                velri_tensor rkp = velri_b_state_ex(br, 1U, VELRI_DTYPE_F32, 3U, dk, 0U);
+                velri_tensor rsc = velri_b_bmm_seq_nt_kv(br, rq, rkp, (uint32_t)nh, 1U,
+                                                         sp.scale, sp.kv_block_div, sp.max_ctx);
+                rsc = velri_b_activation_inplace(br, rsc, VELRI_ACT_RELU);
+                velri_tensor rm3 = velri_b_axis_op(br, rsc, VELRI_TENSOR_NONE, VELRI_AXIS_MEAN_G,
+                                                   0U, (float)nh);
+                velri_tensor rm2 = velri_b_reshape_3d_to_2d(br, rm3);
+                velri_tensor ri = VELRI_TENSOR_NONE, rv = VELRI_TENSOR_NONE;
+                CONF_CHECK(velri_b_topk(br, rm2, (uint32_t)k, VELRI_TOPK_ACT_NONE, false, true,
+                                        sp.kv_block_div, sp.kv_causal, &ri, &rv),
+                           "ref bare topk");
+                velri_tensor rmo = velri_b_output(br, VELRI_DTYPE_F32, 3U, dm);
+                velri_op_desc rmop = {
+                    .kind = VELRI_OP_MASK,
+                    .num_inputs = 2U,
+                    .num_outputs = 1U,
+                    .inputs = {rmi.view_id, ri.view_id},
+                    .outputs = {rmo.view_id},
+                    .dynamic_seq = true,
+                    .attr.mask = {.causal = true,
+                                  .sparse_block_size = (uint32_t)cases[ci].kv_div,
+                                  .sparse_keep_tail = false},
+                };
+                CONF_OK(velri_graph_add_op(gr_ref, &rmop, devs[1], nullptr), "sit ref mask");
+                velri_tensor erv = conf_export_f32(br, gr_ref, devs[1], rv);
+                CONF_OK(velri_b_status(br), "sit ref b st");
+                velri_b_destroy(br);
+
+                conf_bind_list blr = {0};
+                bind_add_io(&blr, rq.storage_id, hq, mt * q_cols * sizeof(float));
+                bind_add_io(&blr, rmi.storage_id, hm_in, mt * mask_cols * sizeof(float));
+                bind_add_state(&blr, rkp.storage_id, hk_f32, mb * hd * sizeof(float));
+                bind_add_io(&blr, rmo.storage_id, hm_ref, mt * mask_cols * sizeof(float));
+                bind_add_io(&blr, erv.storage_id, val_ref, mt * k * sizeof(float));
+                CONF_OK(run_graph_once_ex(ctx, gr_ref, &blr, &stp, nullptr, devs[1], nullptr),
+                        "run SPARSE_INDEX_TOPK ref");
+                velri_graph_destroy(gr_ref);
+
+                /* Verify selected block set matches across active range [0, (kv_pos+at)/kv_div)
+                 * (at most rare boundary tie swap within FMA tol). */
+                const size_t check_blocks =
+                    ((cases[ci].kv_pos + at) / cases[ci].kv_div < mb)
+                        ? ((cases[ci].kv_pos + at) / cases[ci].kv_div)
+                        : mb;
+                for (size_t t = 0U; t < at; ++t) {
+                    size_t n_diff = 0U;
+                    for (size_t b = 0U; b < check_blocks; ++b) {
+                        size_t j = b * cases[ci].kv_div;
+                        bool gd = (hm_dev[t * mask_cols + j] > 0.0f);
+                        bool gr_b = (hm_ref[t * mask_cols + j] > 0.0f);
+                        if (gd != gr_b) n_diff++;
+                    }
+                    CONF_CHECK(n_diff <= 2U, "SPARSE_INDEX_TOPK selected block set mismatch");
+                }
+                if (cases[ci].want_vals) {
+                    check_f32_close(val_dev, val_ref, at * k, 5e-4f, 5e-4f,
+                                    "region_sparse_index_topk_vals");
+                }
+            }
+            free(hq); free(hk_f32); free(hk_f16);
+            free(hm_in); free(hm_dev); free(hm_ref);
+            free(val_dev); free(val_ref);
         }
     }
 

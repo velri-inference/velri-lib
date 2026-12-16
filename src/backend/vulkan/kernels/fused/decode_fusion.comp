@@ -249,12 +249,11 @@ void op_write(QkvCtx ctx, uint job, vec2 projected) {
     }
     if (!value) {
         uint pos = step_word_or(ctx.a.step, 1u, ctx.a.pos, ctx.a.c);
-        uint64_t index = uint64_t(pos) * uint64_t(ctx.half_dim) + uint64_t(dim);
+        float rc, rs;
+        vk_rope_eval_cs(ctx.a.c, ctx.a.s, uint64_t(pos), ctx.half_dim, dim,
+                        (ctx.a.flags & 16u) != 0u, rc, rs);
         float lo, hi;
-        rope_rotate_pair(projected.x, projected.y,
-                         PtrF32RO(ctx.a.c + index * 4ul).v[0],
-                         PtrF32RO(ctx.a.s + index * 4ul).v[0],
-                         lo, hi);
+        rope_rotate_pair(projected.x, projected.y, rc, rs, lo, hi);
         projected = vec2(lo, hi);
     }
     uint64_t dst = value ? ctx.a.v : (cache ? ctx.a.k : ctx.a.q);

@@ -342,12 +342,46 @@ static velri_status mm_submit(velri_backend_device *dev, const velri_submit_item
 
     case VELRI_OP_ROPE: {
         size_t pos = (p && p->has_pos_offset) ? p->pos_offset_override : op->raw.attr.rope.pos_offset;
-        ref_rope(op->inputs[0].dtype, active_rows_for(op, p), op->inputs[0].dims[1], op->inputs[0].dims[2],
+        size_t nt = active_rows_for(op, p);
+        const float *ct = (const float *)velri_binding_cptr(&item->inputs[1]);
+        const float *st = (const float *)velri_binding_cptr(&item->inputs[2]);
+        if (op->raw.attr.rope.freq_mode) {
+            size_t rd = op->raw.attr.rope.rotary_dim;
+            size_t half = rd / 2U;
+            double af = (double)st[0];
+            size_t shift = (st[1] > 0.0f) ? (size_t)st[1] : 0U;
+            const double two_pi = 6.283185307179586476925286766559;
+            float *tc = (float *)malloc(nt * half * sizeof(float));
+            float *ts = (float *)malloc(nt * half * sizeof(float));
+            if (!tc || !ts) {
+                free(tc);
+                free(ts);
+                return VELRI_ERR_NOMEM;
+            }
+            for (size_t t = 0U; t < nt; ++t) {
+                size_t raw_p = pos + t;
+                double dp = (double)((raw_p >= shift) ? (raw_p - shift) : 0U);
+                for (size_t i = 0U; i < half; ++i) {
+                    double turns = dp * ((double)ct[i] + (double)ct[half + i]);
+                    double frac = turns - floor(turns + 0.5);
+                    double ang = frac * two_pi;
+                    tc[t * half + i] = (float)(cos(ang) * af);
+                    ts[t * half + i] = (float)(sin(ang) * af);
+                }
+            }
+            ref_rope(op->inputs[0].dtype, nt, op->inputs[0].dims[1], op->inputs[0].dims[2], rd, 0U,
+                     velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0],
+                     op->inputs[0].strides[1], tc, ts, velri_binding_ptr(&item->outputs[0]),
+                     op->outputs[0].strides[0], op->outputs[0].strides[1], op->raw.attr.rope.mode);
+            free(tc);
+            free(ts);
+            return VELRI_OK;
+        }
+        ref_rope(op->inputs[0].dtype, nt, op->inputs[0].dims[1], op->inputs[0].dims[2],
                  op->raw.attr.rope.rotary_dim, pos,
                  velri_binding_cptr(&item->inputs[0]), op->inputs[0].strides[0], op->inputs[0].strides[1],
-                 (const float *)velri_binding_cptr(&item->inputs[1]), (const float *)velri_binding_cptr(&item->inputs[2]),
-                 velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0], op->outputs[0].strides[1],
-                 op->raw.attr.rope.mode);
+                 ct, st, velri_binding_ptr(&item->outputs[0]), op->outputs[0].strides[0],
+                 op->outputs[0].strides[1], op->raw.attr.rope.mode);
         return VELRI_OK;
     }
 

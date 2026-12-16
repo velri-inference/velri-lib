@@ -131,6 +131,9 @@ velri_tensor velri_b_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl
 velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                                   velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
                                   velri_rope_mode mode);
+velri_tensor velri_b_rope_freq_inplace(velri_builder *b, velri_tensor x, velri_tensor freq_tbl,
+                                       velri_tensor meta_tbl, size_t rotary_dim, size_t pos_offset,
+                                       velri_rope_mode mode);
 velri_tensor velri_b_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_activation_inplace(velri_builder *b, velri_tensor x, velri_act_kind act_kind);
 velri_tensor velri_b_add(velri_builder *b, velri_tensor a, velri_tensor b_in);
@@ -230,7 +233,8 @@ typedef struct {
     size_t rotary_dim;
     size_t pos_offset;
     velri_rope_mode mode;
-    bool inplace; /* Reuse `q`/`k` storages when on compute_dev */
+    bool inplace;   /* Reuse `q`/`k` storages when on compute_dev */
+    bool freq_mode; /* True => on-the-fly frequency mode ([2, half] + [1, 2]) */
 } velri_rope_qk_params;
 
 /* Emit RoPE(Q) + RoPE(K) sharing `cos_tbl`/`sin_tbl`, wrapped in `VELRI_REGION_ROPE_QK`.
@@ -248,6 +252,7 @@ typedef struct {
     size_t rotary_dim;
     size_t pos_offset;
     velri_rope_mode rope_mode;
+    bool freq_mode; /* True => on-the-fly frequency mode ([2, half] + [1, 2]) */
 } velri_qkv_proj_params;
 
 /* Emit Q/K/V projections (+ optional in-place RoPE on Q and K when `params->has_rope`),
@@ -336,5 +341,23 @@ typedef struct {
 velri_tensor velri_region_gated_rmsnorm(velri_builder *b, velri_tensor x, velri_tensor z,
                                         velri_tensor weight_or_none,
                                         const velri_gated_rmsnorm_params *params);
+
+typedef struct {
+    uint32_t n_heads;      /* Indexer query heads (>= 1) */
+    uint32_t head_dim;     /* Indexer head dim (>= 1) */
+    uint32_t k;            /* Top-K blocks to select (>= 1) */
+    uint32_t kv_block_div; /* Compression ratio (>= 1) */
+    uint32_t max_ctx;      /* Logical max_ctx (0 => k_pool.dims[0] * kv_block_div) */
+    float scale;           /* Dot-product scale (0.0f => 1.0f / sqrtf(head_dim)) */
+    float out_scale;       /* Mean scale (0.0f => 1.0f / n_heads) */
+    bool kv_causal;        /* Per-token causal active block limit */
+} velri_sparse_index_topk_params;
+
+/* Emit streaming sparse indexer scoring (`BMM_SEQ_NT + ReLU + AXIS_MEAN_G + TOPK`) over
+ * `q [T, n_heads * head_dim]` F32 and `k_pool [max_blocks, 1, head_dim]` F32/F16, wrapped in
+ * `VELRI_REGION_SPARSE_INDEX_TOPK`. Outputs `[T, k]` I32 indices and `[T, k]` F32 values. */
+bool velri_region_sparse_index_topk(velri_builder *b, velri_tensor q, velri_tensor k_pool,
+                                    const velri_sparse_index_topk_params *params,
+                                    velri_tensor *out_indices, velri_tensor *out_values);
 
 #endif /* VELRI_LIB_BUILDER_H */

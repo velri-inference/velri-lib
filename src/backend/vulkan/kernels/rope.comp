@@ -147,9 +147,7 @@ void main() {
     uint64_t sin_base = is_k ? slab.k_sin : slab.q_sin;
     uint pos_off = is_k ? slab.k_pos_offset : slab.q_pos_offset;
     uint eff_pos = step_word_or(slab.step_params, 1u, pos_off, cos_base);
-    uint64_t cs_off_bytes = uint64_t(eff_pos) * uint64_t(half_rot) * 4ul;
-    PtrF32RO cp = PtrF32RO(cos_base + cs_off_bytes);
-    PtrF32RO sp = PtrF32RO(sin_base + cs_off_bytes);
+    bool freq_mode = is_k ? ((flags & 256u) != 0u) : ((flags & 128u) != 0u);
 
     uint64_t y_base = is_k ? slab.k_out : slab.q_out;
     bool write_y = (y_base != 0ul);
@@ -207,8 +205,10 @@ void main() {
             float a0 = r0[s] * inv_rms * w0;
             float a1 = r1[s] * inv_rms * w1;
             if (idx < half_rot) {
-                float y0, y1;
-                rope_rotate_pair(a0, a1, cp.v[idx], sp.v[idx], y0, y1);
+                float rc, rs, y0, y1;
+                vk_rope_eval_cs(cos_base, sin_base, uint64_t(eff_pos), half_rot, idx, freq_mode,
+                                rc, rs);
+                rope_rotate_pair(a0, a1, rc, rs, y0, y1);
                 a0 = y0;
                 a1 = y1;
             }
@@ -303,9 +303,7 @@ void main() {
 
     uint eff_pos = step_word_or(slab.step_params, 1u, slab.pos_offset, slab.cos_tbl);
     uint64_t tok_pos = uint64_t(eff_pos) + uint64_t(t);
-    uint64_t cs_off_bytes = tok_pos * uint64_t(half_rot) * 4ul;
-    PtrF32RO cp = PtrF32RO(slab.cos_tbl + cs_off_bytes);
-    PtrF32RO sp = PtrF32RO(slab.sin_tbl + cs_off_bytes);
+    bool freq_mode = ((flags & 128u) != 0u);
 
     bool write_y = (y_base != 0ul);
     uint64_t yh = write_y
@@ -349,8 +347,8 @@ void main() {
 
     bool inter = ((flags & 1u) != 0u);
     for (uint i = tid; i < half_rot; i += 64u) {
-        float c = cp.v[i];
-        float s = sp.v[i];
+        float c, s;
+        vk_rope_eval_cs(slab.cos_tbl, slab.sin_tbl, tok_pos, half_rot, i, freq_mode, c, s);
         uint i0 = inter ? (i << 1u) : i;
         uint i1 = inter ? ((i << 1u) + 1u) : (i + half_rot);
         float y0, y1;
@@ -452,15 +450,13 @@ void main() {
     if (t >= a.n_tokens || h >= a.n_heads) return;
     uint64_t tok_pos =
         per_tok_pos ? uint64_t(PtrU32RO(a.step_params).v[t]) : (uint64_t(eff_pos) + uint64_t(t));
-    uint64_t cs_off_bytes = tok_pos * uint64_t(half_rot) * 4ul;
-    uint64_t cos_addr = a.cos_tbl + cs_off_bytes;
-    uint64_t sin_addr = a.sin_tbl + cs_off_bytes;
+    bool freq_mode = (a.mode & 8u) != 0u;
     uint64_t xh = a.x + (uint64_t(t) * uint64_t(a.tok_sx) + uint64_t(h) * uint64_t(a.head_sx)) * kElemBytes;
     uint64_t yh = a.y + (uint64_t(t) * uint64_t(a.tok_sy) + uint64_t(h) * uint64_t(a.head_sy)) * kElemBytes;
 
     for (uint i = lane; i < half_rot; i += 32u) {
-        float c = PtrF32RO(cos_addr).v[i];
-        float s = PtrF32RO(sin_addr).v[i];
+        float c, s;
+        vk_rope_eval_cs(a.cos_tbl, a.sin_tbl, tok_pos, half_rot, i, freq_mode, c, s);
         uint i0 = ((a.mode & 1u) == 0u) ? i : (i << 1u);
         uint i1 = ((a.mode & 1u) == 0u) ? (i + half_rot) : ((i << 1u) + 1u);
         float y0, y1;

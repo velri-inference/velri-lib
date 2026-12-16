@@ -1,0 +1,390 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+/*
+ * Vulkan Streaming `VELRI_REGION_SPARSE_INDEX_TOPK` (`BMM_SEQ_NT + ReLU + MEAN + TOPK`).
+ *
+ * Eliminates the O(T * max_blocks) score scratch completely:
+ *  - `active_v <= k`: identity [0..active_v-1] + -1 pad (0 BMM when `values` dead).
+ *  - `active_v > k`: each WG streams its contiguous tile of `k_pool` in chunks of
+ *    `P = next_pow2(k) <= 512`, maintaining an exact running Top-P in shared memory via
+ *    Batcher bitonic sort + pairwise max + bitonic merge.
+ *  - Adaptive Split-K: `splits = 1` when `T >= 32` (0 B global scratch, 0 atomics);
+ *    `splits <= 64 / T` for small `T` (fills all SMs during T=1 decode, <= 256 KiB merge buf),
+ *    with the last-arriving WG per row merging the `splits` sorted Top-P arrays in SMEM.
+ *
+ * Supports both F32 and F16 `k_pool` (`-DVELRI_F16_KV=1`) and any subgroup size (8/16/32/64).
+ */
+
+#define VK_NEED_SUBGROUP_ARITH 1
+#ifdef VELRI_F16_KV
+#define VK_NEED_F16 1
+#endif
+
+#include "vk_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer PtrU32Coh { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer PtrI32Coh { int v[]; };
+
+VK_PUSH_CONST(VK_FIELDS_slab_dispatch_args, push);
+VK_BDA_RO_STRUCT(PtrSparseIndexTopkSlabRO, 16, VK_FIELDS_sparse_index_topk_slab);
+
+const uint kWgSize = 256u;
+const uint kMaxK = 512u;
+const uint kMaxCachedQ = 512u; /* 4 heads * 128 dim = 512 floats (2 KiB SMEM) */
+
+shared uint s_top_key[kMaxK];
+shared int  s_top_idx[kMaxK];
+shared uint s_cand_key[kMaxK];
+shared int  s_cand_idx[kMaxK];
+shared float s_q[kMaxCachedQ];
+shared float s_red[kWgSize];
+shared uint s_is_last;
+
+#ifdef VELRI_F16_KV
+const uint64_t kPoolElemBytes = 2ul;
+float load_k_elem(uint64_t base, uint idx) {
+    return float(PtrF16RO(base).v[idx]);
+}
+#else
+const uint64_t kPoolElemBytes = 4ul;
+float load_k_elem(uint64_t base, uint idx) {
+    return PtrF32RO(base).v[idx];
+}
+#endif
+
+/* Order-preserving IEEE-754 F32 -> u32 key:
+ * NaN -> 0u; -0.0f and +0.0f both map to 0x80000000u. */
+uint float_to_ord_key(float v) {
+    if (isnan(v)) return 0u;
+    if (v == 0.0f) return 0x80000000u;
+    uint u = floatBitsToUint(v);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);
+}
+
+float ord_key_to_float(uint k) {
+    if (k == 0x80000000u) return 0.0f;
+    return ((k & 0x80000000u) != 0u) ? uintBitsToFloat(k ^ 0x80000000u) : uintBitsToFloat(~k);
+}
+
+bool key_idx_better(uint ka, int ia, uint kb, int ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    if (ka != kb) return ka > kb;
+    return ia < ib;
+}
+
+uint next_pow2_k(uint n) {
+    uint p = 1u;
+    while (p < n && p < kMaxK) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+float part32_sum(float val, uint tid, uint part, uint lane) {
+    if (gl_SubgroupSize == 32u) {
+        return subgroupAdd(val);
+    }
+    s_red[tid] = val;
+    wg_barrier();
+    if (lane < 16u) s_red[tid] += s_red[tid + 16u];
+    wg_barrier();
+    if (lane < 8u)  s_red[tid] += s_red[tid + 8u];
+    wg_barrier();
+    if (lane < 4u)  s_red[tid] += s_red[tid + 4u];
+    wg_barrier();
+    if (lane < 2u)  s_red[tid] += s_red[tid + 2u];
+    wg_barrier();
+    if (lane == 0u) s_red[tid] += s_red[tid + 1u];
+    wg_barrier();
+    float res = s_red[part << 5u];
+    wg_barrier();
+    return res;
+}
+
+float eval_col_score(PtrSparseIndexTopkSlabRO s, uint64_t q_tok, bool use_sq, uint col, bool valid,
+                     uint tid, uint part, uint lane) {
+    uint64_t k_row = valid ? (s.k_pool + uint64_t(col) * uint64_t(s.k_r_stride) * kPoolElemBytes)
+                           : 0ul;
+    uint hd = s.head_dim;
+    uint nh = s.n_heads;
+    float tot = 0.0f;
+    if (hd <= 128u) {
+        float b0 = (valid && lane < hd) ? load_k_elem(k_row, lane) : 0.0f;
+        float b1 = (valid && lane + 32u < hd) ? load_k_elem(k_row, lane + 32u) : 0.0f;
+        float b2 = (valid && lane + 64u < hd) ? load_k_elem(k_row, lane + 64u) : 0.0f;
+        float b3 = (valid && lane + 96u < hd) ? load_k_elem(k_row, lane + 96u) : 0.0f;
+        for (uint hh = 0u; hh < nh; ++hh) {
+            float acc = 0.0f;
+            if (valid) {
+                if (use_sq) {
+                    uint qoff = hh * hd;
+                    if (lane < hd) acc = fma(s_q[qoff + lane], b0, acc);
+                    if (lane + 32u < hd) acc = fma(s_q[qoff + lane + 32u], b1, acc);
+                    if (lane + 64u < hd) acc = fma(s_q[qoff + lane + 64u], b2, acc);
+                    if (lane + 96u < hd) acc = fma(s_q[qoff + lane + 96u], b3, acc);
+                } else {
+                    PtrF32RO qp = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul);
+                    if (lane < hd) acc = fma(qp.v[lane], b0, acc);
+                    if (lane + 32u < hd) acc = fma(qp.v[lane + 32u], b1, acc);
+                    if (lane + 64u < hd) acc = fma(qp.v[lane + 64u], b2, acc);
+                    if (lane + 96u < hd) acc = fma(qp.v[lane + 96u], b3, acc);
+                }
+            }
+            float sum = part32_sum(acc, tid, part, lane);
+            if (valid && lane == 0u) {
+                tot += max(sum * s.scale, 0.0f);
+            }
+        }
+    } else {
+        for (uint hh = 0u; hh < nh; ++hh) {
+            float acc = 0.0f;
+            if (valid) {
+                PtrF32RO qp = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul);
+                for (uint d = lane; d < hd; d += 32u) {
+                    acc = fma(qp.v[d], load_k_elem(k_row, d), acc);
+                }
+            }
+            float sum = part32_sum(acc, tid, part, lane);
+            if (valid && lane == 0u) {
+                tot += max(sum * s.scale, 0.0f);
+            }
+        }
+    }
+    return tot * s.out_scale;
+}
+
+void bitonic_sort_cand(uint p_len, bool ascending, uint tid) {
+    for (uint size = 2u; size <= p_len; size <<= 1u) {
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            for (uint j = tid; j < p_len; j += kWgSize) {
+                uint ixj = j ^ stride;
+                if (ixj > j) {
+                    bool block_desc = (((j & size) == 0u) != ascending);
+                    uint kj = s_cand_key[j];
+                    int  ij = s_cand_idx[j];
+                    uint kx = s_cand_key[ixj];
+                    int  ix = s_cand_idx[ixj];
+                    bool better = key_idx_better(kj, ij, kx, ix);
+                    if (block_desc ? !better : better) {
+                        s_cand_key[j] = kx;
+                        s_cand_idx[j] = ix;
+                        s_cand_key[ixj] = kj;
+                        s_cand_idx[ixj] = ij;
+                    }
+                }
+            }
+            wg_barrier();
+        }
+    }
+}
+
+void bitonic_merge_top_desc(uint p_len, uint tid) {
+    for (uint stride = p_len >> 1u; stride > 0u; stride >>= 1u) {
+        for (uint j = tid; j < p_len; j += kWgSize) {
+            uint ixj = j ^ stride;
+            if (ixj > j) {
+                uint kj = s_top_key[j];
+                int  ij = s_top_idx[j];
+                uint kx = s_top_key[ixj];
+                int  ix = s_top_idx[ixj];
+                if (!key_idx_better(kj, ij, kx, ix)) {
+                    s_top_key[j] = kx;
+                    s_top_idx[j] = ix;
+                    s_top_key[ixj] = kj;
+                    s_top_idx[ixj] = ij;
+                }
+            }
+        }
+        wg_barrier();
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint s_id = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+
+    PtrSparseIndexTopkSlabRO s = PtrSparseIndexTopkSlabRO(push.slab);
+    if (t >= s.rows) return;
+
+    bool kv_causal = (s.flags & 1u) != 0u;
+    bool skip_val  = (s.flags & 2u) != 0u;
+    uint k_want    = s.k;
+    uint kv_pos    = step_word_or(s.step_params, 2u, s.kv_pos, s.q);
+    uint64_t tok_lim = kv_causal ? (uint64_t(kv_pos) + uint64_t(t) + 1ul)
+                                 : (uint64_t(kv_pos) + uint64_t(s.rows));
+    uint64_t av = (s.kv_div > 0u) ? (tok_lim / uint64_t(s.kv_div)) : uint64_t(s.max_blocks);
+    uint active_v = (av < uint64_t(s.max_blocks)) ? uint(av) : s.max_blocks;
+
+    uint64_t ir_addr = s.indices + uint64_t(t) * uint64_t(s.idx_stride) * 4ul;
+    uint64_t vr_addr = s.values + uint64_t(t) * uint64_t(s.val_stride) * 4ul;
+    uint64_t q_tok   = s.q + uint64_t(t) * uint64_t(s.q_t_stride) * 4ul;
+
+    uint part = tid >> 5u;
+    uint lane = tid & 31u;
+
+    /* Fast path: dynamic KV with active_v <= k emits unsorted identity [0..active_v-1] + -1 pad
+     * (matching VELRI_OP_TOPK reference semantics). Zero BMM when `values` output is dead! */
+    if (active_v <= k_want) {
+        if (s_id > 0u) return;
+        PtrI32 ir = PtrI32(ir_addr);
+        if (skip_val || active_v == 0u) {
+            for (uint j = tid; j < k_want; j += kWgSize) {
+                ir.v[j] = (j < active_v) ? int(j) : -1;
+            }
+            if (!skip_val) {
+                PtrF32 vr = PtrF32(vr_addr);
+                for (uint j = tid; j < k_want; j += kWgSize) {
+                    vr.v[j] = 0.0f;
+                }
+            }
+            return;
+        }
+        bool use_sq = (s.n_heads * s.head_dim <= kMaxCachedQ);
+        if (use_sq) {
+            uint total_q = s.n_heads * s.head_dim;
+            for (uint i = tid; i < total_q; i += kWgSize) {
+                uint hh = i / s.head_dim;
+                uint dd = i - hh * s.head_dim;
+                s_q[i] = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul).v[dd];
+            }
+            wg_barrier();
+        }
+        PtrF32 vr = PtrF32(vr_addr);
+        for (uint base = 0u; base < active_v; base += 8u) {
+            uint col = base + part;
+            bool valid = (col < active_v);
+            float sc = eval_col_score(s, q_tok, use_sq, col, valid, tid, part, lane);
+            if (valid && lane == 0u) {
+                ir.v[col] = int(col);
+                vr.v[col] = sc;
+            }
+        }
+        for (uint j = active_v + tid; j < k_want; j += kWgSize) {
+            ir.v[j] = -1;
+            vr.v[j] = 0.0f;
+        }
+        return;
+    }
+
+    uint p_len = next_pow2_k(k_want);
+    uint max_chunks = (active_v + p_len - 1u) / p_len;
+    uint eff_splits = (s.splits > 1u && max_chunks > 1u) ? min(s.splits, max_chunks) : 1u;
+    if (s_id >= eff_splits) return;
+
+    /* Cache Q[t, 0..n_heads-1, 0..head_dim-1] in SMEM once per WG (2 KiB for 4x128). */
+    bool use_sq = (s.n_heads * s.head_dim <= kMaxCachedQ);
+    if (use_sq) {
+        uint total_q = s.n_heads * s.head_dim;
+        for (uint i = tid; i < total_q; i += kWgSize) {
+            uint hh = i / s.head_dim;
+            uint dd = i - hh * s.head_dim;
+            s_q[i] = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul).v[dd];
+        }
+        wg_barrier();
+    }
+
+    uint col_beg = uint((uint64_t(s_id) * uint64_t(active_v)) / uint64_t(eff_splits));
+    uint col_end = uint((uint64_t(s_id + 1u) * uint64_t(active_v)) / uint64_t(eff_splits));
+
+    bool first_batch = true;
+    for (uint base = col_beg; base < col_end; base += p_len) {
+        uint chunk_end = min(base + p_len, col_end);
+        for (uint c_off = 0u; c_off < p_len; c_off += 8u) {
+            uint c = c_off + part;
+            uint col = base + c;
+            bool valid = (c < p_len) && (col < chunk_end);
+            float sc = eval_col_score(s, q_tok, use_sq, col, valid, tid, part, lane);
+            if (c < p_len && lane == 0u) {
+                s_cand_key[c] = valid ? float_to_ord_key(sc) : 0u;
+                s_cand_idx[c] = valid ? int(col) : -1;
+            }
+        }
+        wg_barrier();
+
+        if (first_batch) {
+            bitonic_sort_cand(p_len, false, tid);
+            for (uint j = tid; j < p_len; j += kWgSize) {
+                s_top_key[j] = s_cand_key[j];
+                s_top_idx[j] = s_cand_idx[j];
+            }
+            wg_barrier();
+            first_batch = false;
+        } else {
+            bitonic_sort_cand(p_len, true, tid);
+            for (uint j = tid; j < p_len; j += kWgSize) {
+                uint ck = s_cand_key[j];
+                int  ci = s_cand_idx[j];
+                if (key_idx_better(ck, ci, s_top_key[j], s_top_idx[j])) {
+                    s_top_key[j] = ck;
+                    s_top_idx[j] = ci;
+                }
+            }
+            wg_barrier();
+            bitonic_merge_top_desc(p_len, tid);
+        }
+    }
+
+    if (eff_splits > 1u) {
+        /* Layout in merge_buf: per-slot `[p_len]` keys (u32) + `[p_len]` indices (i32). */
+        uint64_t slot_stride_bytes = uint64_t(p_len) * 8ul;
+        uint64_t row_base = s.merge_buf + uint64_t(t) * uint64_t(s.splits) * slot_stride_bytes;
+        uint64_t my_slot = row_base + uint64_t(s_id) * slot_stride_bytes;
+        PtrU32Coh mk = PtrU32Coh(my_slot);
+        PtrI32Coh mi = PtrI32Coh(my_slot + uint64_t(p_len) * 4ul);
+        for (uint j = tid; j < p_len; j += kWgSize) {
+            mk.v[j] = s_top_key[j];
+            mi.v[j] = s_top_idx[j];
+        }
+        memoryBarrierBuffer();
+        wg_barrier();
+        if (tid == 0u) {
+            uint done = atomicAdd(PtrU32Coh(s.counters).v[t], 1u) + 1u;
+            if (done == eff_splits) {
+                PtrU32Coh(s.counters).v[t] = 0u;
+                s_is_last = 1u;
+            } else {
+                s_is_last = 0u;
+            }
+        }
+        wg_barrier();
+        if (s_is_last == 0u) return;
+        memoryBarrierBuffer();
+
+        /* Last WG already holds its own sorted Top-P in s_top; merge all other tiles by reading
+         * each descending tile in reverse order (already ascending -> 1 bitonic merge per tile). */
+        for (uint o = 0u; o < eff_splits; ++o) {
+            if (o == s_id) continue;
+            uint64_t o_slot = row_base + uint64_t(o) * slot_stride_bytes;
+            PtrU32Coh ok = PtrU32Coh(o_slot);
+            PtrI32Coh oi = PtrI32Coh(o_slot + uint64_t(p_len) * 4ul);
+            for (uint j = tid; j < p_len; j += kWgSize) {
+                uint rev = (p_len - 1u) - j;
+                uint ck = ok.v[rev];
+                int  ci = oi.v[rev];
+                if (key_idx_better(ck, ci, s_top_key[j], s_top_idx[j])) {
+                    s_top_key[j] = ck;
+                    s_top_idx[j] = ci;
+                }
+            }
+            wg_barrier();
+            bitonic_merge_top_desc(p_len, tid);
+        }
+    }
+
+    PtrI32 ir = PtrI32(ir_addr);
+    for (uint j = tid; j < k_want; j += kWgSize) {
+        ir.v[j] = s_top_idx[j];
+    }
+    if (!skip_val) {
+        PtrF32 vr = PtrF32(vr_addr);
+        for (uint j = tid; j < k_want; j += kWgSize) {
+            vr.v[j] = (s_top_idx[j] >= 0) ? ord_key_to_float(s_top_key[j]) : 0.0f;
+        }
+    }
+}

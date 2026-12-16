@@ -981,7 +981,7 @@ static velri_status encode_linear_op(velri_backend_device *dev, const velri_subm
 
 static velri_status validate_rope_table_bounds(const velri_tensor_view *cos_v,
                                                const velri_tensor_view *sin_v, size_t rotary_dim,
-                                               size_t static_pos, uint32_t active_t,
+                                               size_t static_pos, uint32_t active_t, bool freq_mode,
                                                const velri_step_params *params, uint32_t *out_pos) {
     uint32_t pos = 0U;
     size_t end_pos = 0U;
@@ -996,14 +996,19 @@ static velri_status validate_rope_table_bounds(const velri_tensor_view *cos_v,
             return VELRI_ERR_OVERFLOW;
         }
     }
-    size_t need = 0U;
-    if (velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
-        return VELRI_ERR_OVERFLOW;
-    }
     size_t ct_n = 0U, st_n = 0U;
     if (velri_tensor_view_num_elements(cos_v, &ct_n) != VELRI_OK ||
-        velri_tensor_view_num_elements(sin_v, &st_n) != VELRI_OK || ct_n < need || st_n < need) {
+        velri_tensor_view_num_elements(sin_v, &st_n) != VELRI_OK) {
         return VELRI_ERR_INVALID;
+    }
+    if (freq_mode) {
+        if (ct_n < rotary_dim || st_n < 2U) return VELRI_ERR_INVALID;
+    } else {
+        size_t need = 0U;
+        if (velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
+            return VELRI_ERR_OVERFLOW;
+        }
+        if (ct_n < need || st_n < need) return VELRI_ERR_INVALID;
     }
     if (out_pos) *out_pos = pos;
     return VELRI_OK;
@@ -1013,8 +1018,9 @@ static void encode_rope_stage(const velri_backend_device *dev, VkPipeline pipe,
                               const velri_tensor_view *xv, const velri_tensor_view *yv,
                               uint64_t x_bda, uint64_t cos_bda, uint64_t sin_bda, uint64_t y_bda,
                               uint32_t nt, uint32_t pos, uint32_t rd, velri_rope_mode mode,
-                              uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
-                              bool no_barrier_before, vk_dispatch_stage *out_stage) {
+                              bool freq_mode, uint64_t step_params_bda,
+                              const vk_paged_batch_bdas *paged, bool no_barrier_before,
+                              vk_dispatch_stage *out_stage) {
     uint32_t nh = (uint32_t)xv->dims[1];
     uint32_t hd = (uint32_t)xv->dims[2];
     uint32_t tsx = (uint32_t)xv->strides[0];
@@ -1024,7 +1030,7 @@ static void encode_rope_stage(const velri_backend_device *dev, VkPipeline pipe,
     uint32_t v_elems = (xv->dtype == VELRI_DTYPE_F32) ? 4U : 8U;
     uint32_t half_rot = rd >> 1U;
     bool flat_fast =
-        (mode == VELRI_ROPE_HALF) && (rd == hd) && (half_rot > 0U) &&
+        !freq_mode && (mode == VELRI_ROPE_HALF) && (rd == hd) && (half_rot > 0U) &&
         ((half_rot & (v_elems - 1U)) == 0U) && ((tsx & (v_elems - 1U)) == 0U) &&
         ((hsx & (v_elems - 1U)) == 0U) && ((tsy & (v_elems - 1U)) == 0U) &&
         ((hsy & (v_elems - 1U)) == 0U) && ((half_rot & 3U) == 0U) &&
@@ -1054,7 +1060,8 @@ static void encode_rope_stage(const velri_backend_device *dev, VkPipeline pipe,
         .head_sx = hsx,
         .tok_sy = tsy,
         .head_sy = hsy,
-        .mode = (uint32_t)mode | (flat_fast ? 2U : 0U) | (use_paged_pos ? 4U : 0U),
+        .mode = (uint32_t)mode | (flat_fast ? 2U : 0U) | (use_paged_pos ? 4U : 0U) |
+                (freq_mode ? 8U : 0U),
     };
     uint32_t gx = flat_fast ? (uint32_t)flat_gx : velri_div_ceil_u32(nh, 8U);
     uint32_t gy = flat_fast ? 1U : nt;
@@ -1160,7 +1167,8 @@ static velri_status encode_norm_rope_op(const velri_backend_device *dev,
         if (st != VELRI_OK) return st;
         encode_rope_stage(dev, pipe0, &op->inputs[0], &op->outputs[0], ib[0], ib[1], ib[2], ob[0],
                           nt, pos, (uint32_t)op->raw.attr.rope.rotary_dim, op->raw.attr.rope.mode,
-                          step_params_bda, paged, false, &out->stages[0]);
+                          op->raw.attr.rope.freq_mode, step_params_bda, paged, false,
+                          &out->stages[0]);
         break;
     }
     default:
@@ -2299,15 +2307,17 @@ static velri_status encode_rope_qk_region(velri_backend_device *dev, const velri
     if (st == VELRI_OK) {
         st = validate_rope_table_bounds(&reg->inputs[2], &reg->inputs[3],
                                         reg->raw.attr.rope_qk.rotary_dim,
-                                        reg->raw.attr.rope_qk.pos_offset, nt, item->params, &pos);
+                                        reg->raw.attr.rope_qk.pos_offset, nt,
+                                        reg->raw.attr.rope_qk.freq_mode, item->params, &pos);
     }
     if (st != VELRI_OK) return st;
     const uint32_t rd = (uint32_t)reg->raw.attr.rope_qk.rotary_dim;
     const velri_rope_mode mode = reg->raw.attr.rope_qk.mode;
+    const bool fm = reg->raw.attr.rope_qk.freq_mode;
     encode_rope_stage(dev, pipe, &reg->inputs[0], &reg->outputs[0], ib[0], ib[2], ib[3], ob[0], nt,
-                      pos, rd, mode, step_params_bda, paged, false, &out->stages[0]);
+                      pos, rd, mode, fm, step_params_bda, paged, false, &out->stages[0]);
     encode_rope_stage(dev, pipe, &reg->inputs[1], &reg->outputs[1], ib[1], ib[2], ib[3], ob[1], nt,
-                      pos, rd, mode, step_params_bda, paged, true, &out->stages[1]);
+                      pos, rd, mode, fm, step_params_bda, paged, true, &out->stages[1]);
     out->num_stages = 2U;
     return VELRI_OK;
 }
@@ -2338,7 +2348,8 @@ static velri_status encode_qkv_proj_region(velri_backend_device *dev, const velr
     if (((ib[0] | ib[2] | ib[5] | ib[8]) & 15ULL) != 0ULL) return VELRI_ERR_INVALID;
     st = validate_rope_table_bounds(&reg->inputs[11], &reg->inputs[12],
                                     reg->raw.attr.qkv_proj.rotary_dim,
-                                    reg->raw.attr.qkv_proj.pos_offset, rows, item->params, &pos);
+                                    reg->raw.attr.qkv_proj.pos_offset, rows,
+                                    reg->raw.attr.qkv_proj.freq_mode, item->params, &pos);
     if (st != VELRI_OK) return st;
 
     const velri_linear_mode lm = velri_linear_classify(&reg->raw.attr.qkv_proj.desc);
@@ -2368,7 +2379,7 @@ static velri_status encode_qkv_proj_region(velri_backend_device *dev, const velr
         .norm_weight = 0ULL, .norm_y = 0ULL,
         .k4 = k / 4U, .q_heads = qh, .kv_heads = kvh, .head_dim = hd,
         .max_ctx = 0U, .pos = pos, .kv_pos = 0U,
-        .w_fmt = w_fmt, .flags = 0U, .eps = 0.0f,
+        .w_fmt = w_fmt, .flags = reg->raw.attr.qkv_proj.freq_mode ? 16U : 0U, .eps = 0.0f,
     };
     vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = gx, .pad = 0U};
     set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), gx, 1U, 1U);
@@ -3266,6 +3277,118 @@ static velri_status encode_gated_rmsnorm_region(velri_backend_device *dev,
     return VELRI_OK;
 }
 
+static velri_status encode_sparse_index_topk_region(velri_backend_device *dev,
+                                                    const velri_submit_item *item,
+                                                    const uint64_t ib[VELRI_REGION_MAX_INPUTS],
+                                                    const uint64_t ob[VELRI_REGION_MAX_OUTPUTS],
+                                                    uint64_t step_params_bda, bool allow_splitk,
+                                                    uint64_t splitk_bda, size_t splitk_cap,
+                                                    uint64_t atomic_ctr_bda, size_t atomic_ctr_cap,
+                                                    vk_arg_writer *args_w,
+                                                    vk_encoded_dispatch *out) {
+    const velri_resolved_region *reg = item->region;
+    uint32_t active_t = 0U;
+    velri_status st = velri_region_active_rows(reg, item->params, &active_t);
+    if (st != VELRI_OK) return st;
+    if (active_t == 0U || active_t > dev->max_wg_count[1]) return VELRI_ERR_INVALID;
+
+    uint32_t kv_pos = 0U;
+    st = velri_op_resolve_kv_pos(item->params, &kv_pos);
+    if (st != VELRI_OK) return st;
+
+    const uint32_t nh = reg->raw.attr.sparse_index_topk.n_heads;
+    const uint32_t hd = reg->raw.attr.sparse_index_topk.head_dim;
+    const uint32_t k = reg->raw.attr.sparse_index_topk.k;
+    const uint32_t kv_div = reg->raw.attr.sparse_index_topk.kv_block_div;
+    const uint32_t max_blocks = (uint32_t)reg->inputs[1].dims[0];
+    const bool kv_causal = reg->raw.attr.sparse_index_topk.kv_causal;
+    const bool skip_val = (reg->num_outputs < 2U);
+    if (k == 0U || k > 512U) return VELRI_ERR_UNSUPPORTED;
+
+    const int pid = (reg->inputs[1].dtype == VELRI_DTYPE_F16) ? PIPE_SPARSE_INDEX_TOPK_F16KV
+                                                              : PIPE_SPARSE_INDEX_TOPK_F32;
+    VkPipeline pipe = velri_vk_get_pipe(dev, pid);
+    if (!pipe) return VELRI_ERR_UNSUPPORTED;
+
+    uint32_t p_len = 1U;
+    while (p_len < k && p_len < 512U) {
+        p_len <<= 1U;
+    }
+
+    /* Adaptive Split-K: `rows * splits <= 64` -> `splits = 1` for prefill (`active_t >= 32`),
+     * `splits = 64` for `T = 1` decode (fills all SMs using at most 256 KiB of `splitk_pool`). */
+    uint32_t splits = 1U;
+    size_t merge_bytes = 0U;
+    const bool dyn_captured = (step_params_bda != 0ULL);
+    if (allow_splitk && active_t < 32U && splitk_bda != 0ULL && atomic_ctr_bda != 0ULL &&
+        (size_t)active_t * sizeof(uint32_t) <= atomic_ctr_cap) {
+        uint32_t target = 64U / active_t;
+        if (target > dev->max_wg_count[0]) target = dev->max_wg_count[0];
+        if (!dyn_captured) {
+            uint64_t tok_lim = (uint64_t)kv_pos + (uint64_t)active_t;
+            uint64_t av = (kv_div > 0U) ? (tok_lim / (uint64_t)kv_div) : (uint64_t)max_blocks;
+            if (av > (uint64_t)max_blocks) av = (uint64_t)max_blocks;
+            if (av <= (uint64_t)k) {
+                target = 1U;
+            } else {
+                uint64_t chunks = (av + (uint64_t)p_len - 1ULL) / (uint64_t)p_len;
+                if (chunks < (uint64_t)target) target = (uint32_t)chunks;
+            }
+        }
+        const size_t per_row_slot = (size_t)p_len * 8U;
+        while (target > 1U) {
+            size_t need = (size_t)active_t * (size_t)target * per_row_slot;
+            if (need <= splitk_cap) {
+                splits = target;
+                merge_bytes = need;
+                break;
+            }
+            target >>= 1U;
+        }
+    }
+
+    uint64_t slab_bda = 0ULL;
+    vk_sparse_index_topk_slab *sl =
+        (vk_sparse_index_topk_slab *)velri_vk_arg_writer_alloc(args_w, sizeof(*sl), &slab_bda);
+    if (!sl) return VELRI_ERR_NOMEM;
+
+    const uint32_t flags = (kv_causal ? 1U : 0U) | (skip_val ? 2U : 0U);
+    *sl = (vk_sparse_index_topk_slab){
+        .q = ib[0],
+        .k_pool = ib[1],
+        .merge_buf = (splits > 1U) ? splitk_bda : 0ULL,
+        .indices = ob[0],
+        .values = skip_val ? 0ULL : ob[1],
+        .step_params = step_params_bda,
+        .counters = (splits > 1U) ? atomic_ctr_bda : 0ULL,
+        .rows = active_t,
+        .n_heads = nh,
+        .head_dim = hd,
+        .max_blocks = max_blocks,
+        .k = k,
+        .q_t_stride = (uint32_t)reg->inputs[0].strides[0],
+        .q_h_stride = hd,
+        .k_r_stride = (uint32_t)reg->inputs[1].strides[0],
+        .idx_stride = (uint32_t)reg->outputs[0].strides[0],
+        .val_stride = skip_val ? 0U : (uint32_t)reg->outputs[1].strides[0],
+        .kv_pos = dyn_captured ? 0U : kv_pos,
+        .kv_div = kv_div,
+        .splits = splits,
+        .flags = flags,
+        .scale = reg->raw.attr.sparse_index_topk.scale,
+        .out_scale = reg->raw.attr.sparse_index_topk.out_scale,
+        .pad0 = 0U,
+        .pad1 = 0U,
+    };
+
+    vk_slab_dispatch_args push = {.slab = slab_bda, .grid_x = splits, .pad = 0U};
+    set_dispatch_stage(&out->stages[0], pipe, &push, sizeof(push), splits, active_t, 1U);
+    out->num_stages = 1U;
+    out->splitk_bytes = merge_bytes;
+    out->uses_counters = (splits > 1U);
+    return VELRI_OK;
+}
+
 static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit_item *item,
                                    uint64_t step_params_bda, const vk_paged_batch_bdas *paged,
                                    bool allow_splitk, bool reject_wanted_splitk,
@@ -3340,6 +3463,11 @@ static velri_status encode_item_ex(velri_backend_device *dev, const velri_submit
             break;
         case VELRI_REGION_GATED_RMSNORM:
             st = encode_gated_rmsnorm_region(dev, item, ib, ob, out);
+            break;
+        case VELRI_REGION_SPARSE_INDEX_TOPK:
+            st = encode_sparse_index_topk_region(dev, item, ib, ob, step_params_bda, allow_splitk,
+                                                 splitk_bda, splitk_cap, atomic_ctr_bda,
+                                                 atomic_ctr_cap, args_w, out);
             break;
         default:
             st = VELRI_ERR_UNSUPPORTED;
@@ -4114,6 +4242,7 @@ static size_t estimate_batch_arg_bytes(const velri_submit_item *items, uint32_t 
     const size_t gdn_gate_slab = velri_align_up(sizeof(vk_gdn_gate_conv1d_slab), 16U);
     const size_t qsa_idx_slab = velri_align_up(sizeof(vk_qsa_idx_qk_prep_slab), 16U);
     const size_t bmm_topk_slab = velri_align_up(sizeof(vk_bmm_topk_slab), 16U);
+    const size_t sparse_idx_slab = velri_align_up(sizeof(vk_sparse_index_topk_slab), 16U);
     const size_t smix_cd_slab = velri_align_up(sizeof(vk_stream_mix_combine_down_gated_slab), 16U);
     size_t need = 0U;
     for (uint32_t i = 0U; i < count; ++i) {
@@ -4147,6 +4276,9 @@ static size_t estimate_batch_arg_bytes(const velri_submit_item *items, uint32_t 
             if (items[i].region->raw.attr.sdpa.sparse_block_size > 0U) {
                 need += sparse_sdpa_slab;
             }
+            break;
+        case VELRI_REGION_SPARSE_INDEX_TOPK:
+            need += sparse_idx_slab;
             break;
         default:
             break;

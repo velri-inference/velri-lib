@@ -159,6 +159,7 @@ typedef struct {
             size_t rotary_dim;
             size_t pos_offset;
             velri_rope_mode mode;
+            bool freq_mode; /* True => inputs[1]=[2, half] (turns hi/lo), inputs[2]=[1, 2] (attn_factor, pos_shift) */
         } rope;
         struct {
             velri_act_kind kind;
@@ -268,7 +269,8 @@ typedef enum {
     VELRI_REGION_RECURRENT_GATE = 11,
     VELRI_REGION_CONV1D_ACT = 12,
     VELRI_REGION_GATED_RMSNORM = 13,
-    VELRI_REGION_KIND_COUNT = 14
+    VELRI_REGION_SPARSE_INDEX_TOPK = 14,
+    VELRI_REGION_KIND_COUNT = 15
 } velri_region_kind;
 
 typedef struct {
@@ -319,6 +321,7 @@ typedef struct {
             size_t rotary_dim;       /* Shared rotary dim across Q and K */
             size_t pos_offset;       /* Shared static position offset */
             velri_rope_mode mode;    /* VELRI_ROPE_HALF or VELRI_ROPE_INTERLEAVED */
+            bool freq_mode;          /* True => on-the-fly frequency mode */
         } rope_qk;
         struct {
             velri_linear_desc desc;  /* Shared linear dtype & scale config across Q, K, V */
@@ -329,6 +332,7 @@ typedef struct {
             size_t pos_offset;       /* Static RoPE position offset */
             velri_rope_mode rope_mode;
             bool has_rope;           /* True => includes in-place RoPE on Q and K */
+            bool freq_mode;          /* True => on-the-fly frequency mode */
         } qkv_proj;
         struct {
             velri_linear_desc desc;  /* Shared linear dtype & scale config across Gate and Up */
@@ -365,6 +369,16 @@ typedef struct {
             bool unit_offset;        /* RMSNorm weight unit_offset */
             velri_act_kind act_kind; /* Gate activation applied to z */
         } gated_rmsnorm;
+        struct {
+            uint32_t n_heads;      /* Indexer query heads (>= 1) */
+            uint32_t head_dim;     /* Indexer head dim (>= 1) */
+            uint32_t k;            /* Number of top blocks to select (>= 1) */
+            uint32_t kv_block_div; /* Compression ratio (>= 1) */
+            uint32_t max_ctx;      /* Logical max_ctx (0 => k_pool.dims[0] * kv_block_div) */
+            float scale;           /* Dot-product scale (> 0) */
+            float out_scale;       /* Head-mean reduction scale (e.g. 1.0f / n_heads) */
+            bool kv_causal;        /* Per-token causal active block limit */
+        } sparse_index_topk;
     } attr;
 } velri_graph_region;
 

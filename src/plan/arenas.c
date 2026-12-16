@@ -913,20 +913,25 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
             }
             if (reg->kind == VELRI_REGION_ROPE_QK ||
                 (reg->kind == VELRI_REGION_QKV_PROJ && reg->raw.attr.qkv_proj.has_rope)) {
-                const uint32_t ci = (reg->kind == VELRI_REGION_ROPE_QK) ? 2U : 11U;
-                const uint32_t si = (reg->kind == VELRI_REGION_ROPE_QK) ? 3U : 12U;
-                const size_t rdim = (reg->kind == VELRI_REGION_ROPE_QK)
-                                        ? reg->raw.attr.rope_qk.rotary_dim
-                                        : reg->raw.attr.qkv_proj.rotary_dim;
-                const size_t poff = (reg->kind == VELRI_REGION_ROPE_QK)
-                                        ? reg->raw.attr.rope_qk.pos_offset
-                                        : reg->raw.attr.qkv_proj.pos_offset;
-                size_t ct_n = 0U, st_n = 0U;
-                (void)velri_tensor_view_num_elements(&reg->inputs[ci], &ct_n);
-                (void)velri_tensor_view_num_elements(&reg->inputs[si], &st_n);
-                size_t half = rdim / 2U;
-                size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
-                record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows, poff);
+                const bool fm = (reg->kind == VELRI_REGION_ROPE_QK)
+                                    ? reg->raw.attr.rope_qk.freq_mode
+                                    : reg->raw.attr.qkv_proj.freq_mode;
+                if (!fm) {
+                    const uint32_t ci = (reg->kind == VELRI_REGION_ROPE_QK) ? 2U : 11U;
+                    const uint32_t si = (reg->kind == VELRI_REGION_ROPE_QK) ? 3U : 12U;
+                    const size_t rdim = (reg->kind == VELRI_REGION_ROPE_QK)
+                                            ? reg->raw.attr.rope_qk.rotary_dim
+                                            : reg->raw.attr.qkv_proj.rotary_dim;
+                    const size_t poff = (reg->kind == VELRI_REGION_ROPE_QK)
+                                            ? reg->raw.attr.rope_qk.pos_offset
+                                            : reg->raw.attr.qkv_proj.pos_offset;
+                    size_t ct_n = 0U, st_n = 0U;
+                    (void)velri_tensor_view_num_elements(&reg->inputs[ci], &ct_n);
+                    (void)velri_tensor_view_num_elements(&reg->inputs[si], &st_n);
+                    size_t half = rdim / 2U;
+                    size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
+                    record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows, poff);
+                }
             }
             continue;
         }
@@ -939,13 +944,15 @@ velri_status velri_plan_build_hot_tables(velri_plan *plan) {
         }
         switch (op->kind) {
         case VELRI_OP_ROPE: {
-            size_t ct_n = 0U, st_n = 0U;
-            (void)velri_tensor_view_num_elements(&op->inputs[1], &ct_n);
-            (void)velri_tensor_view_num_elements(&op->inputs[2], &st_n);
-            size_t half = op->raw.attr.rope.rotary_dim / 2U;
-            size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
-            record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows,
-                                 op->raw.attr.rope.pos_offset);
+            if (!op->raw.attr.rope.freq_mode) {
+                size_t ct_n = 0U, st_n = 0U;
+                (void)velri_tensor_view_num_elements(&op->inputs[1], &ct_n);
+                (void)velri_tensor_view_num_elements(&op->inputs[2], &st_n);
+                size_t half = op->raw.attr.rope.rotary_dim / 2U;
+                size_t tbl_rows = half ? ((ct_n < st_n ? ct_n : st_n) / half) : 0U;
+                record_pos_tbl_bound(&db->pos_tbl, is_dyn, tbl_rows, srows,
+                                     op->raw.attr.rope.pos_offset);
+            }
             break;
         }
         case VELRI_OP_GATHER:

@@ -862,6 +862,7 @@ static bool emit_rope_qk_internal(velri_builder *b, velri_tensor q, velri_tensor
     rq.attr.rope.rotary_dim = params->rotary_dim;
     rq.attr.rope.pos_offset = params->pos_offset;
     rq.attr.rope.mode = params->mode;
+    rq.attr.rope.freq_mode = params->freq_mode;
     if (!emit_region_op(b, &rq, compute_dev, &first_node)) {
         return false;
     }
@@ -884,6 +885,7 @@ static bool emit_rope_qk_internal(velri_builder *b, velri_tensor q, velri_tensor
     reg.attr.rope_qk.rotary_dim = params->rotary_dim;
     reg.attr.rope_qk.pos_offset = params->pos_offset;
     reg.attr.rope_qk.mode = params->mode;
+    reg.attr.rope_qk.freq_mode = params->freq_mode;
     velri_status st = velri_graph_add_region(b->graph, &reg);
     if (st != VELRI_OK) {
         velri_b_set_error(b, st);
@@ -961,6 +963,7 @@ bool velri_region_qkv_proj(velri_builder *b, velri_tensor x, velri_tensor x_scal
             .pos_offset = params->pos_offset,
             .mode = params->rope_mode,
             .inplace = true,
+            .freq_mode = params->freq_mode,
         };
         velri_tensor q3_out = VELRI_TENSOR_NONE;
         velri_tensor k3_out = VELRI_TENSOR_NONE;
@@ -1011,6 +1014,7 @@ bool velri_region_qkv_proj(velri_builder *b, velri_tensor x, velri_tensor x_scal
         params->has_rope ? (params->rotary_dim ? params->rotary_dim : params->head_dim) : 0U;
     reg.attr.qkv_proj.pos_offset = params->pos_offset;
     reg.attr.qkv_proj.rope_mode = params->rope_mode;
+    reg.attr.qkv_proj.freq_mode = params->freq_mode;
     velri_status st = velri_graph_add_region(b->graph, &reg);
     if (st != VELRI_OK) {
         velri_b_set_error(b, st);
@@ -1803,4 +1807,146 @@ velri_tensor velri_region_gated_rmsnorm(velri_builder *b, velri_tensor x, velri_
         return VELRI_TENSOR_NONE;
     }
     return out;
+}
+
+bool velri_region_sparse_index_topk(velri_builder *b, velri_tensor q, velri_tensor k_pool,
+                                    const velri_sparse_index_topk_params *params,
+                                    velri_tensor *out_indices, velri_tensor *out_values) {
+    if (out_indices) *out_indices = VELRI_TENSOR_NONE;
+    if (out_values) *out_values = VELRI_TENSOR_NONE;
+    if (!b || b->err != VELRI_OK) {
+        return false;
+    }
+    if (!params || !out_indices || !q.valid || q.rank != 2U ||
+        q.dtype != VELRI_DTYPE_F32 || !k_pool.valid || k_pool.rank != 3U ||
+        (k_pool.dtype != VELRI_DTYPE_F32 && k_pool.dtype != VELRI_DTYPE_F16) ||
+        params->n_heads == 0U || params->head_dim == 0U || params->k == 0U ||
+        params->kv_block_div == 0U || k_pool.dims[0] == 0U || k_pool.dims[1] != 1U ||
+        k_pool.dims[2] != (size_t)params->head_dim || k_pool.dims[0] > (size_t)UINT32_MAX) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return false;
+    }
+    size_t q_cols = 0U;
+    if (velri_mul_overflow_size((size_t)params->n_heads, (size_t)params->head_dim, &q_cols) ||
+        q.dims[1] != q_cols) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return false;
+    }
+    const float eff_scale =
+        (params->scale > 0.0f) ? params->scale : (1.0f / sqrtf((float)params->head_dim));
+    const float eff_out_scale = (params->out_scale > 0.0f) ? params->out_scale : 1.0f;
+    if (!isfinite(eff_scale) || eff_scale <= 0.0f || !isfinite(eff_out_scale) ||
+        eff_out_scale <= 0.0f) {
+        velri_b_set_error(b, VELRI_ERR_INVALID);
+        return false;
+    }
+
+    const velri_device_id compute_dev = b->compute_dev;
+    const size_t max_t = q.dims[0];
+    const size_t max_blocks = k_pool.dims[0];
+
+    /* Reference subgraph: BMM_SEQ_NT -> ReLU (in-place) -> AXIS_MEAN_G -> TOPK.
+     * When a backend claims VELRI_REGION_SPARSE_INDEX_TOPK, `raw_sc` and `sum3` are elided
+     * completely before scratch arena packing. */
+    const size_t raw_dims[3] = {max_t, (size_t)params->n_heads, max_blocks};
+    velri_tensor raw_sc =
+        velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, VELRI_DTYPE_F32, 3U,
+                                 raw_dims);
+    if (!raw_sc.valid) return false;
+    raw_sc.is_seq_dynamic = true;
+
+    const size_t sum_dims[3] = {max_t, 1U, max_blocks};
+    velri_tensor sum3 =
+        velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, VELRI_DTYPE_F32, 3U,
+                                 sum_dims);
+    if (!sum3.valid) return false;
+    sum3.is_seq_dynamic = true;
+    velri_tensor sum2 = velri_b_reshape_3d_to_2d(b, sum3);
+    if (!sum2.valid) return false;
+
+    const size_t out_dims[2] = {max_t, (size_t)params->k};
+    velri_tensor idx =
+        velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, VELRI_DTYPE_I32, 2U,
+                                 out_dims);
+    velri_tensor val =
+        velri_b_int_alloc_tensor(b, VELRI_STORAGE_SCRATCH, compute_dev, VELRI_DTYPE_F32, 2U,
+                                 out_dims);
+    if (!idx.valid || !val.valid) return false;
+    idx.is_seq_dynamic = true;
+    val.is_seq_dynamic = true;
+
+    velri_node_id first_node = VELRI_INVALID_ID;
+    velri_node_id last_node = VELRI_INVALID_ID;
+
+    velri_op_desc bmm_op = velri_b_int_init_op_desc(VELRI_OP_BATCHED_MATMUL, 2U, 1U);
+    bmm_op.dynamic_seq = true;
+    bmm_op.inputs[0] = q.view_id;
+    bmm_op.inputs[1] = k_pool.view_id;
+    bmm_op.outputs[0] = raw_sc.view_id;
+    bmm_op.attr.batched_matmul.layout = VELRI_BMM_SEQ_NT;
+    bmm_op.attr.batched_matmul.n_heads = params->n_heads;
+    bmm_op.attr.batched_matmul.n_groups = 1U;
+    bmm_op.attr.batched_matmul.in_dim = params->head_dim;
+    bmm_op.attr.batched_matmul.out_dim = (uint32_t)max_blocks;
+    bmm_op.attr.batched_matmul.scale = eff_scale;
+    bmm_op.attr.batched_matmul.dynamic_kv = true;
+    bmm_op.attr.batched_matmul.kv_div = params->kv_block_div;
+    bmm_op.attr.batched_matmul.max_ctx = params->max_ctx;
+    if (!emit_region_op(b, &bmm_op, compute_dev, &first_node)) return false;
+
+    velri_op_desc relu_op = velri_b_int_init_op_desc(VELRI_OP_ACTIVATION, 1U, 1U);
+    relu_op.dynamic_seq = true;
+    relu_op.inputs[0] = raw_sc.view_id;
+    relu_op.outputs[0] = raw_sc.view_id;
+    relu_op.attr.activation.kind = VELRI_ACT_RELU;
+    if (!emit_region_op(b, &relu_op, compute_dev, nullptr)) return false;
+
+    velri_op_desc mean_op = velri_b_int_init_op_desc(VELRI_OP_AXIS_OP, 1U, 1U);
+    mean_op.dynamic_seq = true;
+    mean_op.inputs[0] = raw_sc.view_id;
+    mean_op.outputs[0] = sum3.view_id;
+    mean_op.attr.axis_op.op = VELRI_AXIS_MEAN_G;
+    mean_op.attr.axis_op.scale = eff_out_scale * (float)params->n_heads;
+    if (!emit_region_op(b, &mean_op, compute_dev, nullptr)) return false;
+
+    velri_op_desc topk_op = velri_b_int_init_op_desc(VELRI_OP_TOPK, 1U, 2U);
+    topk_op.dynamic_seq = true;
+    topk_op.inputs[0] = sum2.view_id;
+    topk_op.outputs[0] = idx.view_id;
+    topk_op.outputs[1] = val.view_id;
+    topk_op.attr.topk.k = params->k;
+    topk_op.attr.topk.pre_act = VELRI_TOPK_ACT_NONE;
+    topk_op.attr.topk.renormalize = false;
+    topk_op.attr.topk.dynamic_kv = true;
+    topk_op.attr.topk.kv_block_div = params->kv_block_div;
+    topk_op.attr.topk.kv_causal = params->kv_causal;
+    if (!emit_region_op(b, &topk_op, compute_dev, &last_node)) return false;
+
+    velri_graph_region reg = velri_b_int_init_region_desc(
+        VELRI_REGION_SPARSE_INDEX_TOPK, first_node, last_node, 2U, out_values ? 2U : 1U, true);
+    reg.inputs[0] = q.view_id;
+    reg.inputs[1] = k_pool.view_id;
+    reg.outputs[0] = idx.view_id;
+    if (out_values) {
+        reg.outputs[1] = val.view_id;
+    }
+    reg.attr.sparse_index_topk.n_heads = params->n_heads;
+    reg.attr.sparse_index_topk.head_dim = params->head_dim;
+    reg.attr.sparse_index_topk.k = params->k;
+    reg.attr.sparse_index_topk.kv_block_div = params->kv_block_div;
+    reg.attr.sparse_index_topk.max_ctx = params->max_ctx;
+    reg.attr.sparse_index_topk.scale = eff_scale;
+    reg.attr.sparse_index_topk.out_scale = eff_out_scale;
+    reg.attr.sparse_index_topk.kv_causal = params->kv_causal;
+
+    velri_status st = velri_graph_add_region(b->graph, &reg);
+    if (st != VELRI_OK) {
+        velri_b_set_error(b, st);
+        return false;
+    }
+    *out_indices = idx;
+    if (out_values) {
+        *out_values = val;
+    }
+    return true;
 }

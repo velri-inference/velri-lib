@@ -305,6 +305,7 @@ velri_vk_pipe(DELTA_RULE_PREFILL_CM_F16    "${_vk_kernels}/delta_rule.comp" delt
     ENTRY vk_delta_rule_prefill_cm_f32 FLAGS "-DVELRI_DR_CM_F16=1")
 velri_vk_pipe(TOPK_F32                     "${_vk_kernels}/topk.comp" topk_f32                       "VK_CAP_NONE")
 velri_vk_pipe_f16kv_pair(BMM_SEQ_NT_TOPK   "${_vk_kernels}/topk.comp" bmm_seq_nt_topk "VK_CAP_NONE" "VK_CAP_F16_KV")
+velri_vk_pipe_f16kv_pair(SPARSE_INDEX_TOPK "${_vk_kernels}/sparse_index_topk.comp" sparse_index_topk "VK_CAP_NONE" "VK_CAP_F16_KV")
 velri_vk_pipe(INDEXED_LINEAR_F32           "${_vk_kernels}/indexed_linear.comp" indexed_linear_f32   "VK_CAP_NONE")
 velri_vk_pipe(INDEXED_LINEAR_F16W          "${_vk_kernels}/indexed_linear.comp" indexed_linear_f16w  "VK_CAP_F16_KV")
 velri_vk_pipe(INDEXED_LINEAR_BF16W         "${_vk_kernels}/indexed_linear.comp" indexed_linear_bf16w "VK_CAP_INT16")

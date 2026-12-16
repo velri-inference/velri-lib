@@ -46,6 +46,12 @@ velri_status velri_cpu_query_region(const velri_backend_device *dev,
     case VELRI_REGION_ADD_RMSNORM:
     case VELRI_REGION_NORM_QUANT:
         return VELRI_OK;
+    case VELRI_REGION_SPARSE_INDEX_TOPK:
+        return (region->raw.attr.sparse_index_topk.k <= 512U &&
+                (region->inputs[1].dtype == VELRI_DTYPE_F32 ||
+                 region->inputs[1].dtype == VELRI_DTYPE_F16))
+                   ? VELRI_OK
+                   : VELRI_ERR_UNSUPPORTED;
     case VELRI_REGION_GATED_ACT: {
         velri_act_kind ak = region->raw.attr.gated_act.act_kind;
         return (ak == VELRI_ACT_SILU || ak == VELRI_ACT_GELU_TANH) ? VELRI_OK

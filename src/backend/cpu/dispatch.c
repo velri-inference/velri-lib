@@ -3,6 +3,7 @@
 #include "math_constants.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -886,7 +887,42 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
         uint32_t tsy = (uint32_t)op->outputs[0].strides[0], hsy = (uint32_t)op->outputs[0].strides[1];
         uint32_t nh = (uint32_t)op->inputs[0].dims[1], hd = (uint32_t)op->inputs[0].dims[2];
         uint32_t rd = (uint32_t)op->raw.attr.rope.rotary_dim, mode = (uint32_t)op->raw.attr.rope.mode;
-        if (velri_step_is_paged_batch(c->params)) {
+        const bool freq_mode = op->raw.attr.rope.freq_mode;
+        if (freq_mode) {
+            const uint32_t half = rd >> 1U;
+            const size_t eb = velri_dtype_bytes(dt);
+            const double af = (double)st[0];
+            const uint32_t pos_shift = (st[1] > 0.0f) ? (uint32_t)st[1] : 0U;
+            const double two_pi = 6.283185307179586476925286766559;
+            float stack_c[256], stack_s[256];
+            float *rc = (half <= 256U) ? stack_c : (float *)malloc((size_t)half * sizeof(float));
+            float *rs = (half <= 256U) ? stack_s : (float *)malloc((size_t)half * sizeof(float));
+            if (rc && rs) {
+                const bool is_paged = velri_step_is_paged_batch(c->params);
+                for (uint32_t r = r0; r < r1; ++r) {
+                    uint32_t raw_pos = c->pos_offset + r;
+                    if (is_paged) {
+                        uint32_t lt = 0U;
+                        const velri_batch_seq_desc *sd = cpu_find_paged_seq(c->params, r, &lt);
+                        raw_pos = sd->pos_offset + lt;
+                    }
+                    uint32_t eff_p = (raw_pos >= pos_shift) ? (raw_pos - pos_shift) : 0U;
+                    double dp = (double)eff_p;
+                    for (uint32_t i = 0U; i < half; ++i) {
+                        double turns = dp * ((double)ct[i] + (double)ct[half + i]);
+                        double frac = turns - floor(turns + 0.5);
+                        double angle = frac * two_pi;
+                        rc[i] = (float)(cos(angle) * af);
+                        rs[i] = (float)(sin(angle) * af);
+                    }
+                    call_rope(vt, dt, (const uint8_t *)x + (size_t)r * tsx * eb, tsx, hsx, rc, rs,
+                              (uint8_t *)y + (size_t)r * tsy * eb, tsy, hsy, 0U, 1U, nh, hd, rd,
+                              0U, mode);
+                }
+            }
+            if (rc != stack_c) free(rc);
+            if (rs != stack_s) free(rs);
+        } else if (velri_step_is_paged_batch(c->params)) {
             size_t eb = velri_dtype_bytes(dt);
             for (uint32_t r = r0; r < r1; ++r) {
                 uint32_t lt = 0U;
@@ -1247,6 +1283,257 @@ static void worker_fused_region(const cpu_dispatch_ctx *c, size_t wid, size_t nw
         }
         break;
     }
+    case VELRI_REGION_SPARSE_INDEX_TOPK: {
+        uint32_t r0 = 0U, r1 = 0U;
+        cpu_split_1d(c->active_rows, wid, nw, &r0, &r1);
+        if (r0 >= r1) return;
+        const float *q = (const float *)velri_binding_cptr(&c->in_b[0]);
+        const void *kp = velri_binding_cptr(&c->in_b[1]);
+        const bool f16_kp = (reg->inputs[1].dtype == VELRI_DTYPE_F16);
+        int32_t *idx_out = (int32_t *)velri_binding_ptr(&c->out_b[0]);
+        float *val_out =
+            (reg->num_outputs >= 2U) ? (float *)velri_binding_ptr(&c->out_b[1]) : nullptr;
+
+        const uint32_t nh = reg->raw.attr.sparse_index_topk.n_heads;
+        const uint32_t hd = reg->raw.attr.sparse_index_topk.head_dim;
+        const uint32_t k_want = reg->raw.attr.sparse_index_topk.k;
+        const uint32_t kv_div = reg->raw.attr.sparse_index_topk.kv_block_div;
+        const uint32_t max_blocks = (uint32_t)reg->inputs[1].dims[0];
+        const bool kv_causal = reg->raw.attr.sparse_index_topk.kv_causal;
+        const float scale = reg->raw.attr.sparse_index_topk.scale;
+        const float out_scale = reg->raw.attr.sparse_index_topk.out_scale;
+        const size_t q_stride = reg->inputs[0].strides[0];
+        const size_t kp_stride = reg->inputs[1].strides[0];
+        const size_t idx_stride = reg->outputs[0].strides[0];
+        const size_t val_stride = (val_out != nullptr) ? reg->outputs[1].strides[0] : 0U;
+
+        float heap_v[512];
+        int32_t heap_i[512];
+
+        for (uint32_t t = r0; t < r1; ++t) {
+            uint64_t tok_lim = kv_causal ? ((uint64_t)c->kv_pos + (uint64_t)t + 1ULL)
+                                         : ((uint64_t)c->kv_pos + (uint64_t)c->active_rows);
+            uint64_t av = (kv_div > 0U) ? (tok_lim / (uint64_t)kv_div) : (uint64_t)max_blocks;
+            uint32_t active_v = (av < (uint64_t)max_blocks) ? (uint32_t)av : max_blocks;
+
+            int32_t *ir = idx_out + (size_t)t * idx_stride;
+            float *vr = val_out ? (val_out + (size_t)t * val_stride) : nullptr;
+            const float *qt = q + (size_t)t * q_stride;
+
+            if (active_v <= k_want) {
+                for (uint32_t col = 0U; col < active_v; ++col) {
+                    ir[col] = (int32_t)col;
+                    if (vr) {
+                        float tot = 0.0f;
+                        if (f16_kp) {
+                            const uint16_t *kr = (const uint16_t *)kp + (size_t)col * kp_stride;
+                            for (uint32_t hh = 0U; hh < nh; ++hh) {
+                                const float *qh = qt + (size_t)hh * (size_t)hd;
+                                float acc = 0.0f;
+                                for (uint32_t d = 0U; d < hd; ++d) {
+                                    uint32_t h = kr[d];
+                                    uint32_t sign = (h & 0x8000U) << 16U;
+                                    uint32_t exp = (h >> 10U) & 0x1FU;
+                                    uint32_t mant = h & 0x3FFU;
+                                    uint32_t f32_u = 0U;
+                                    if (exp == 0U) {
+                                        if (mant != 0U) {
+                                            exp = 1U;
+                                            while ((mant & 0x400U) == 0U) {
+                                                mant <<= 1U;
+                                                exp--;
+                                            }
+                                            mant &= 0x3FFU;
+                                            f32_u = sign | ((exp + 112U) << 23U) | (mant << 13U);
+                                        } else {
+                                            f32_u = sign;
+                                        }
+                                    } else if (exp == 31U) {
+                                        f32_u = sign | 0x7F800000U | (mant << 13U);
+                                    } else {
+                                        f32_u = sign | ((exp + 112U) << 23U) | (mant << 13U);
+                                    }
+                                    float kf = 0.0f;
+                                    memcpy(&kf, &f32_u, sizeof(kf));
+                                    acc += qh[d] * kf;
+                                }
+                                float s = acc * scale;
+                                if (s > 0.0f) tot += s;
+                            }
+                        } else {
+                            const float *kr = (const float *)kp + (size_t)col * kp_stride;
+                            for (uint32_t hh = 0U; hh < nh; ++hh) {
+                                const float *qh = qt + (size_t)hh * (size_t)hd;
+                                float acc = 0.0f;
+                                for (uint32_t d = 0U; d < hd; ++d) acc += qh[d] * kr[d];
+                                float s = acc * scale;
+                                if (s > 0.0f) tot += s;
+                            }
+                        }
+                        vr[col] = tot * out_scale;
+                    }
+                }
+                for (uint32_t j = active_v; j < k_want; ++j) {
+                    ir[j] = -1;
+                    if (vr) vr[j] = 0.0f;
+                }
+                continue;
+            }
+
+            /* Streaming min-heap of size k_want (root = worst of top-k): O(active_v log K), 0 alloc. */
+            uint32_t hsz = 0U;
+            for (uint32_t col = 0U; col < active_v; ++col) {
+                float tot = 0.0f;
+                if (f16_kp) {
+                    const uint16_t *kr = (const uint16_t *)kp + (size_t)col * kp_stride;
+                    for (uint32_t hh = 0U; hh < nh; ++hh) {
+                        const float *qh = qt + (size_t)hh * (size_t)hd;
+                        float acc = 0.0f;
+                        for (uint32_t d = 0U; d < hd; ++d) {
+                            uint32_t h = kr[d];
+                            uint32_t sign = (h & 0x8000U) << 16U;
+                            uint32_t exp = (h >> 10U) & 0x1FU;
+                            uint32_t mant = h & 0x3FFU;
+                            uint32_t f32_u = 0U;
+                            if (exp == 0U) {
+                                if (mant != 0U) {
+                                    exp = 1U;
+                                    while ((mant & 0x400U) == 0U) {
+                                        mant <<= 1U;
+                                        exp--;
+                                    }
+                                    mant &= 0x3FFU;
+                                    f32_u = sign | ((exp + 112U) << 23U) | (mant << 13U);
+                                } else {
+                                    f32_u = sign;
+                                }
+                            } else if (exp == 31U) {
+                                f32_u = sign | 0x7F800000U | (mant << 13U);
+                            } else {
+                                f32_u = sign | ((exp + 112U) << 23U) | (mant << 13U);
+                            }
+                            float kf = 0.0f;
+                            memcpy(&kf, &f32_u, sizeof(kf));
+                            acc += qh[d] * kf;
+                        }
+                        float s = acc * scale;
+                        if (s > 0.0f) tot += s;
+                    }
+                } else {
+                    const float *kr = (const float *)kp + (size_t)col * kp_stride;
+                    for (uint32_t hh = 0U; hh < nh; ++hh) {
+                        const float *qh = qt + (size_t)hh * (size_t)hd;
+                        float acc = 0.0f;
+                        for (uint32_t d = 0U; d < hd; ++d) acc += qh[d] * kr[d];
+                        float s = acc * scale;
+                        if (s > 0.0f) tot += s;
+                    }
+                }
+                float sc = tot * out_scale;
+                int32_t ci = (int32_t)col;
+                if (hsz < k_want) {
+                    uint32_t pos = hsz++;
+                    heap_v[pos] = sc;
+                    heap_i[pos] = ci;
+                    /* Sift up: worst element at root (smaller val, or equal val & larger idx). */
+                    while (pos > 0U) {
+                        uint32_t par = (pos - 1U) >> 1U;
+                        bool pos_worse =
+                            (isnan(heap_v[pos]) && !isnan(heap_v[par])) ||
+                            (isnan(heap_v[pos]) && isnan(heap_v[par]) && heap_i[pos] > heap_i[par]) ||
+                            (!isnan(heap_v[pos]) && !isnan(heap_v[par]) &&
+                             (heap_v[pos] < heap_v[par] ||
+                              (heap_v[pos] == heap_v[par] && heap_i[pos] > heap_i[par])));
+                        if (!pos_worse) break;
+                        float tv = heap_v[par]; heap_v[par] = heap_v[pos]; heap_v[pos] = tv;
+                        int32_t ti = heap_i[par]; heap_i[par] = heap_i[pos]; heap_i[pos] = ti;
+                        pos = par;
+                    }
+                } else {
+                    /* Replace root iff (sc, ci) is strictly better than (heap_v[0], heap_i[0]). */
+                    bool better =
+                        (!isnan(sc) && isnan(heap_v[0])) ||
+                        (isnan(sc) && isnan(heap_v[0]) && ci < heap_i[0]) ||
+                        (!isnan(sc) && !isnan(heap_v[0]) &&
+                         (sc > heap_v[0] || (sc == heap_v[0] && ci < heap_i[0])));
+                    if (better) {
+                        heap_v[0] = sc;
+                        heap_i[0] = ci;
+                        uint32_t pos = 0U;
+                        for (;;) {
+                            uint32_t l = (pos << 1U) + 1U;
+                            uint32_t r = l + 1U;
+                            uint32_t worst = pos;
+                            if (l < k_want) {
+                                bool l_worse =
+                                    (isnan(heap_v[l]) && !isnan(heap_v[worst])) ||
+                                    (isnan(heap_v[l]) && isnan(heap_v[worst]) &&
+                                     heap_i[l] > heap_i[worst]) ||
+                                    (!isnan(heap_v[l]) && !isnan(heap_v[worst]) &&
+                                     (heap_v[l] < heap_v[worst] ||
+                                      (heap_v[l] == heap_v[worst] && heap_i[l] > heap_i[worst])));
+                                if (l_worse) worst = l;
+                            }
+                            if (r < k_want) {
+                                bool r_worse =
+                                    (isnan(heap_v[r]) && !isnan(heap_v[worst])) ||
+                                    (isnan(heap_v[r]) && isnan(heap_v[worst]) &&
+                                     heap_i[r] > heap_i[worst]) ||
+                                    (!isnan(heap_v[r]) && !isnan(heap_v[worst]) &&
+                                     (heap_v[r] < heap_v[worst] ||
+                                      (heap_v[r] == heap_v[worst] && heap_i[r] > heap_i[worst])));
+                                if (r_worse) worst = r;
+                            }
+                            if (worst == pos) break;
+                            float tv = heap_v[pos]; heap_v[pos] = heap_v[worst]; heap_v[worst] = tv;
+                            int32_t ti = heap_i[pos]; heap_i[pos] = heap_i[worst]; heap_i[worst] = ti;
+                            pos = worst;
+                        }
+                    }
+                }
+            }
+
+            /* Pop min-heap in reverse order -> sorted descending by (val desc, idx asc). */
+            for (uint32_t rem = k_want; rem > 0U; --rem) {
+                ir[rem - 1U] = heap_i[0];
+                if (vr) vr[rem - 1U] = heap_v[0];
+                uint32_t last = rem - 1U;
+                heap_v[0] = heap_v[last];
+                heap_i[0] = heap_i[last];
+                uint32_t pos = 0U;
+                for (;;) {
+                    uint32_t l = (pos << 1U) + 1U;
+                    uint32_t r = l + 1U;
+                    uint32_t worst = pos;
+                    if (l < last) {
+                        bool l_worse =
+                            (isnan(heap_v[l]) && !isnan(heap_v[worst])) ||
+                            (isnan(heap_v[l]) && isnan(heap_v[worst]) &&
+                             heap_i[l] > heap_i[worst]) ||
+                            (!isnan(heap_v[l]) && !isnan(heap_v[worst]) &&
+                             (heap_v[l] < heap_v[worst] ||
+                              (heap_v[l] == heap_v[worst] && heap_i[l] > heap_i[worst])));
+                        if (l_worse) worst = l;
+                    }
+                    if (r < last) {
+                        bool r_worse =
+                            (isnan(heap_v[r]) && !isnan(heap_v[worst])) ||
+                            (isnan(heap_v[r]) && isnan(heap_v[worst]) &&
+                             heap_i[r] > heap_i[worst]) ||
+                            (!isnan(heap_v[r]) && !isnan(heap_v[worst]) &&
+                             (heap_v[r] < heap_v[worst] ||
+                              (heap_v[r] == heap_v[worst] && heap_i[r] > heap_i[worst])));
+                        if (r_worse) worst = r;
+                    }
+                    if (worst == pos) break;
+                    float tv = heap_v[pos]; heap_v[pos] = heap_v[worst]; heap_v[worst] = tv;
+                    int32_t ti = heap_i[pos]; heap_i[pos] = heap_i[worst]; heap_i[worst] = ti;
+                    pos = worst;
+                }
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -1597,6 +1884,23 @@ static velri_status validate_submit_item_step(const velri_backend_device *dev,
             if (st != VELRI_OK) return st;
             if (out) {
                 out->active_rows = rows;
+            }
+            return VELRI_OK;
+        }
+        case VELRI_REGION_SPARSE_INDEX_TOPK: {
+            if (reg->raw.attr.sparse_index_topk.k > 512U ||
+                (reg->inputs[1].dtype != VELRI_DTYPE_F32 &&
+                 reg->inputs[1].dtype != VELRI_DTYPE_F16)) {
+                return VELRI_ERR_UNSUPPORTED;
+            }
+            uint32_t rows = 0U, kv_pos = 0U;
+            velri_status st = velri_region_active_rows(reg, item->params, &rows);
+            if (st != VELRI_OK) return st;
+            st = velri_op_resolve_kv_pos(item->params, &kv_pos);
+            if (st != VELRI_OK) return st;
+            if (out) {
+                out->active_rows = rows;
+                out->kv_pos = kv_pos;
             }
             return VELRI_OK;
         }

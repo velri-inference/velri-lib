@@ -338,6 +338,41 @@ void rope_rotate_pair4(vec4 x0, vec4 x1, vec4 c, vec4 s, out vec4 y0, out vec4 y
     y1 = x1 * c + x0 * s;
 }
 
+/* Evaluate RoPE (cos, sin) either from precomputed [max_ctx, half_rot] tables (`!freq_mode`)
+ * or on the fly (`freq_mode`) from split turns [2, half_rot] (12-bit exact hi + 24-bit lo)
+ * + meta [1, 2] ({af, shift}). Splitting integer `p_u` into two 12-bit integers makes
+ * `p_hi * hi` and `p_lo * hi` exact 24-bit F32 products even without hardware FMA (e.g.
+ * llvmpipe / mobile GPUs), keeping abs error < 3e-5 at 1M+ tokens in pure F32. */
+void vk_rope_eval_cs(uint64_t cos_base, uint64_t sin_base, uint64_t tok_pos, uint half_rot,
+                     uint pair, bool freq_mode, out float c, out float s) {
+    if (!freq_mode) {
+        uint64_t off = tok_pos * uint64_t(half_rot) * 4ul;
+        c = PtrF32RO(cos_base + off).v[pair];
+        s = PtrF32RO(sin_base + off).v[pair];
+    } else {
+        PtrF32RO meta = PtrF32RO(sin_base);
+        float af = meta.v[0];
+        uint64_t shift = uint64_t(max(meta.v[1], 0.0f));
+        uint p_u = uint((tok_pos >= shift) ? (tok_pos - shift) : 0ul);
+        PtrF32RO fp = PtrF32RO(cos_base);
+        float hi = fp.v[pair];
+        float lo = fp.v[half_rot + pair];
+        float p_lo = float(p_u & 4095u);
+        float p_hi = float(p_u & ~4095u);
+        float t1 = p_hi * hi;
+        t1 -= round(t1);
+        float t2 = p_lo * hi;
+        t2 -= round(t2);
+        float t3 = float(p_u) * lo;
+        t3 -= round(t3);
+        float frac = t1 + t2 + t3;
+        frac -= round(frac);
+        float angle = frac * 6.283185307179586f;
+        c = cos(angle) * af;
+        s = sin(angle) * af;
+    }
+}
+
 uvec2 swizzle_tile_rows(uvec3 gid, uint grid_x, uint grid_y, uint swiz) {
     uint linear = gid.y * grid_x + gid.x;
     uint tiles_per_grp = swiz * grid_x;

@@ -62,6 +62,7 @@ bool velri_region_output_is_rmw(velri_region_kind kind, uint32_t out_idx) {
     case VELRI_REGION_STREAM_COMBINE:
     case VELRI_REGION_RECURRENT_GATE:
     case VELRI_REGION_GATED_RMSNORM:
+    case VELRI_REGION_SPARSE_INDEX_TOPK:
     default:
         return false;
     }
@@ -1339,7 +1340,7 @@ static bool check_region_1d_param_typed(const velri_resolved_region *reg, uint32
 
 static bool check_region_rope_tables(const velri_tensor_view *ct, const velri_tensor_view *st,
                                      size_t rotary_dim, size_t pos_offset, size_t rows,
-                                     size_t head_dim, velri_rope_mode mode,
+                                     size_t head_dim, velri_rope_mode mode, bool freq_mode,
                                      const velri_resolved_region *reg, velri_status *out_err) {
     if (mode != VELRI_ROPE_HALF && mode != VELRI_ROPE_INTERLEAVED) {
         *out_err = VELRI_ERR_UNSUPPORTED;
@@ -1358,15 +1359,26 @@ static bool check_region_rope_tables(const velri_tensor_view *ct, const velri_te
         *out_err = VELRI_ERR_OVERFLOW;
         return false;
     }
-    size_t end_pos = 0U, need = 0U;
-    if (!fits_u32(pos_offset) || velri_add_overflow_size(pos_offset, rows, &end_pos) ||
-        velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
+    if (!fits_u32(pos_offset)) {
         *out_err = VELRI_ERR_OVERFLOW;
         return false;
     }
-    if (need > ct_n || need > st_n) {
-        *out_err = VELRI_ERR_INVALID;
-        return false;
+    if (freq_mode) {
+        if (ct_n < rotary_dim || st_n < 2U) {
+            *out_err = VELRI_ERR_INVALID;
+            return false;
+        }
+    } else {
+        size_t end_pos = 0U, need = 0U;
+        if (velri_add_overflow_size(pos_offset, rows, &end_pos) ||
+            velri_mul_overflow_size(end_pos, rotary_dim / 2U, &need)) {
+            *out_err = VELRI_ERR_OVERFLOW;
+            return false;
+        }
+        if (need > ct_n || need > st_n) {
+            *out_err = VELRI_ERR_INVALID;
+            return false;
+        }
     }
     for (uint32_t o = 0U; o < reg->num_outputs; ++o) {
         if (velri_tensor_view_overlaps(ct, &reg->outputs[o]) ||
@@ -1469,7 +1481,8 @@ static velri_status validate_region_rope_qk(const velri_resolved_region *reg) {
     velri_status err = VELRI_OK;
     if (!check_region_rope_tables(ct, st, reg->raw.attr.rope_qk.rotary_dim,
                                   reg->raw.attr.rope_qk.pos_offset, q->dims[0], q->dims[2],
-                                  reg->raw.attr.rope_qk.mode, reg, &err)) {
+                                  reg->raw.attr.rope_qk.mode, reg->raw.attr.rope_qk.freq_mode,
+                                  reg, &err)) {
         return err;
     }
     return VELRI_OK;
@@ -1508,7 +1521,8 @@ static velri_status validate_region_qkv_proj(const velri_resolved_region *reg) {
         if (!check_region_rope_tables(&reg->inputs[11], &reg->inputs[12],
                                       reg->raw.attr.qkv_proj.rotary_dim,
                                       reg->raw.attr.qkv_proj.pos_offset, reg->inputs[0].dims[0],
-                                      hd, reg->raw.attr.qkv_proj.rope_mode, reg, &err)) {
+                                      hd, reg->raw.attr.qkv_proj.rope_mode,
+                                      reg->raw.attr.qkv_proj.freq_mode, reg, &err)) {
             return err;
         }
     }
@@ -1814,6 +1828,55 @@ static velri_status validate_region_gated_rmsnorm(const velri_resolved_region *r
     return VELRI_OK;
 }
 
+static velri_status validate_region_sparse_index_topk(const velri_resolved_region *reg) {
+    if (reg->num_inputs != 2U || !reg->input_present[0] || !reg->input_present[1] ||
+        (reg->num_outputs != 1U && reg->num_outputs != 2U)) {
+        return VELRI_ERR_INVALID;
+    }
+    const velri_tensor_view *q = &reg->inputs[0];
+    const velri_tensor_view *kp = &reg->inputs[1];
+    const velri_tensor_view *idx = &reg->outputs[0];
+    const velri_tensor_view *val = (reg->num_outputs == 2U) ? &reg->outputs[1] : nullptr;
+    const uint32_t nh = reg->raw.attr.sparse_index_topk.n_heads;
+    const uint32_t hd = reg->raw.attr.sparse_index_topk.head_dim;
+    const uint32_t k = reg->raw.attr.sparse_index_topk.k;
+    const uint32_t div = reg->raw.attr.sparse_index_topk.kv_block_div;
+    const float sc = reg->raw.attr.sparse_index_topk.scale;
+    const float osc = reg->raw.attr.sparse_index_topk.out_scale;
+    if (nh == 0U || hd == 0U || k == 0U || div == 0U ||
+        !isfinite(sc) || sc <= 0.0f || !isfinite(osc) || osc <= 0.0f) {
+        return VELRI_ERR_INVALID;
+    }
+    size_t q_cols = 0U;
+    if (velri_mul_overflow_size((size_t)nh, (size_t)hd, &q_cols)) {
+        return VELRI_ERR_OVERFLOW;
+    }
+    if (!is_unit_inner_2d(q) || q->dtype != VELRI_DTYPE_F32 || q->dims[1] != q_cols) {
+        return VELRI_ERR_INVALID;
+    }
+    if (kp->rank != 3U || kp->dims[0] == 0U || kp->dims[1] != 1U || kp->dims[2] != (size_t)hd ||
+        kp->strides[2] != 1U || kp->dims[0] > (size_t)UINT32_MAX ||
+        (kp->dtype != VELRI_DTYPE_F32 && kp->dtype != VELRI_DTYPE_F16)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (!is_unit_inner_2d(idx) || idx->dtype != VELRI_DTYPE_I32 ||
+        idx->dims[0] != q->dims[0] || idx->dims[1] != (size_t)k) {
+        return VELRI_ERR_INVALID;
+    }
+    if (velri_tensor_view_overlaps(q, idx) || velri_tensor_view_overlaps(kp, idx)) {
+        return VELRI_ERR_INVALID;
+    }
+    if (val) {
+        if (!is_unit_inner_2d(val) || val->dtype != VELRI_DTYPE_F32 ||
+            val->dims[0] != q->dims[0] || val->dims[1] != (size_t)k ||
+            velri_tensor_view_overlaps(q, val) || velri_tensor_view_overlaps(kp, val) ||
+            velri_tensor_view_overlaps(idx, val)) {
+            return VELRI_ERR_INVALID;
+        }
+    }
+    return VELRI_OK;
+}
+
 velri_status velri_region_validate(const velri_resolved_region *reg) {
     if (!reg || reg->num_inputs > VELRI_REGION_MAX_INPUTS || reg->num_outputs == 0U ||
         reg->num_outputs > VELRI_REGION_MAX_OUTPUTS) {
@@ -1848,6 +1911,8 @@ velri_status velri_region_validate(const velri_resolved_region *reg) {
         return validate_region_conv1d_act(reg);
     case VELRI_REGION_GATED_RMSNORM:
         return validate_region_gated_rmsnorm(reg);
+    case VELRI_REGION_SPARSE_INDEX_TOPK:
+        return validate_region_sparse_index_topk(reg);
     default:
         return VELRI_ERR_UNSUPPORTED;
     }

@@ -564,7 +564,7 @@ static void precompile_capture_pipes_unlocked(velri_backend_device *dev,
 
 static void update_capture_rope_pos_bounds(velri_captured_graph *cg, bool *seen_pos_op,
                                            size_t def_pos, uint32_t nt, size_t rotary_dim,
-                                           const velri_tensor_view *cos_v,
+                                           bool freq_mode, const velri_tensor_view *cos_v,
                                            const velri_tensor_view *sin_v) {
     if (def_pos > (size_t)UINT32_MAX) {
         cg->require_explicit_pos_offset = true;
@@ -573,6 +573,9 @@ static void update_capture_rope_pos_bounds(velri_captured_graph *cg, bool *seen_
         *seen_pos_op = true;
     } else if (cg->default_pos_offset != (uint32_t)def_pos) {
         cg->require_explicit_pos_offset = true;
+    }
+    if (freq_mode) {
+        return;
     }
     const size_t half = rotary_dim / 2U;
     size_t ct_n = 0U, st_n = 0U;
@@ -728,7 +731,8 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 uint32_t nt = 1U;
                 (void)velri_op_active_rows(op, items[i].params, &nt);
                 update_capture_rope_pos_bounds(cg, &seen_pos_op, op->raw.attr.rope.pos_offset, nt,
-                                               op->raw.attr.rope.rotary_dim, &op->inputs[1],
+                                               op->raw.attr.rope.rotary_dim,
+                                               op->raw.attr.rope.freq_mode, &op->inputs[1],
                                                &op->inputs[2]);
             } else if (op->kind == VELRI_OP_GATHER && !velri_op_gather_has_indices(op)) {
                 const size_t def_pos = op->raw.attr.gather.pos_offset;
@@ -784,17 +788,20 @@ velri_status velri_vk_capture_graph(velri_backend_device *dev, const velri_submi
                 (void)velri_region_active_rows(reg, items[i].params, &nt);
                 update_capture_rope_pos_bounds(cg, &seen_pos_op, reg->raw.attr.rope_qk.pos_offset,
                                                nt, reg->raw.attr.rope_qk.rotary_dim,
-                                               &reg->inputs[2], &reg->inputs[3]);
+                                               reg->raw.attr.rope_qk.freq_mode, &reg->inputs[2],
+                                               &reg->inputs[3]);
             } else if (reg->kind == VELRI_REGION_QKV_PROJ && reg->raw.attr.qkv_proj.has_rope) {
                 uint32_t nt = 1U;
                 (void)velri_region_active_rows(reg, items[i].params, &nt);
                 update_capture_rope_pos_bounds(cg, &seen_pos_op, reg->raw.attr.qkv_proj.pos_offset,
                                                nt, reg->raw.attr.qkv_proj.rotary_dim,
-                                               &reg->inputs[11], &reg->inputs[12]);
+                                               reg->raw.attr.qkv_proj.freq_mode, &reg->inputs[11],
+                                               &reg->inputs[12]);
             }
             /* Sparse decode replays a fixed grid. Reserve its planned partials
              * once, just like the temporary buffers for stream mixing. */
             if (reg->kind == VELRI_REGION_STREAM_MIX ||
+                reg->kind == VELRI_REGION_SPARSE_INDEX_TOPK ||
                 (reg->kind == VELRI_REGION_SDPA && reg->raw.attr.sdpa.sparse_block_size > 0U)) {
                 size_t region_bytes = 0U;
                 if (items[i].prepared) {

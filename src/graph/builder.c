@@ -951,7 +951,7 @@ velri_tensor velri_b_axis_op(velri_builder *b, velri_tensor a, velri_tensor b_or
 
 static velri_tensor emit_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                               velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
-                              velri_rope_mode mode, bool inplace) {
+                              velri_rope_mode mode, bool inplace, bool freq_mode) {
     if (!b || b->err != VELRI_OK) {
         return VELRI_TENSOR_NONE;
     }
@@ -966,19 +966,26 @@ static velri_tensor emit_rope(velri_builder *b, velri_tensor x, velri_tensor cos
     op.attr.rope.rotary_dim = (rotary_dim > 0U) ? rotary_dim : x.dims[2];
     op.attr.rope.pos_offset = pos_offset;
     op.attr.rope.mode = mode;
+    op.attr.rope.freq_mode = freq_mode;
     return emit_same_shape_op(b, x, inplace, x.is_seq_dynamic, &op);
 }
 
 velri_tensor velri_b_rope(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                           velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
                           velri_rope_mode mode) {
-    return emit_rope(b, x, cos_tbl, sin_tbl, rotary_dim, pos_offset, mode, false);
+    return emit_rope(b, x, cos_tbl, sin_tbl, rotary_dim, pos_offset, mode, false, false);
 }
 
 velri_tensor velri_b_rope_inplace(velri_builder *b, velri_tensor x, velri_tensor cos_tbl,
                                   velri_tensor sin_tbl, size_t rotary_dim, size_t pos_offset,
                                   velri_rope_mode mode) {
-    return emit_rope(b, x, cos_tbl, sin_tbl, rotary_dim, pos_offset, mode, true);
+    return emit_rope(b, x, cos_tbl, sin_tbl, rotary_dim, pos_offset, mode, true, false);
+}
+
+velri_tensor velri_b_rope_freq_inplace(velri_builder *b, velri_tensor x, velri_tensor freq_tbl,
+                                       velri_tensor meta_tbl, size_t rotary_dim, size_t pos_offset,
+                                       velri_rope_mode mode) {
+    return emit_rope(b, x, freq_tbl, meta_tbl, rotary_dim, pos_offset, mode, true, true);
 }
 
 static velri_tensor emit_activation(velri_builder *b, velri_tensor x, velri_act_kind act_kind,

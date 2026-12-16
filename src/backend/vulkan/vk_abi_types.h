@@ -681,6 +681,33 @@
     VK_F_F32(out_scale)                                                                            \
     VK_F_U32(pad0)
 
+#define VK_FIELDS_sparse_index_topk_slab                                                           \
+    VK_F_U64(q)                                                                                    \
+    VK_F_U64(k_pool)                                                                               \
+    VK_F_U64(merge_buf)                                                                            \
+    VK_F_U64(indices)                                                                              \
+    VK_F_U64(values)                                                                               \
+    VK_F_U64(step_params)                                                                          \
+    VK_F_U64(counters)                                                                             \
+    VK_F_U32(rows)                                                                                 \
+    VK_F_U32(n_heads)                                                                              \
+    VK_F_U32(head_dim)                                                                             \
+    VK_F_U32(max_blocks)                                                                           \
+    VK_F_U32(k)                                                                                    \
+    VK_F_U32(q_t_stride)                                                                           \
+    VK_F_U32(q_h_stride)                                                                           \
+    VK_F_U32(k_r_stride)                                                                           \
+    VK_F_U32(idx_stride)                                                                           \
+    VK_F_U32(val_stride)                                                                           \
+    VK_F_U32(kv_pos)                                                                               \
+    VK_F_U32(kv_div)                                                                               \
+    VK_F_U32(splits)                                                                               \
+    VK_F_U32(flags)                                                                                \
+    VK_F_F32(scale)                                                                                \
+    VK_F_F32(out_scale)                                                                            \
+    VK_F_U32(pad0)                                                                                 \
+    VK_F_U32(pad1)
+
 #define VK_FIELDS_fast_embed_args                                                                  \
     VK_F_U64(token_ids)                                                                            \
     VK_F_U64(embed_w)                                                                              \
@@ -2106,6 +2133,13 @@ static_assert(offsetof(vk_bmm_topk_slab, counters) == 48);
 static_assert(offsetof(vk_bmm_topk_slab, rows) == 56);
 static_assert(offsetof(vk_bmm_topk_slab, flags) == 108);
 static_assert(offsetof(vk_bmm_topk_slab, pad0) == 124);
+
+VK_ABI_BDA_STRUCT(vk_sparse_index_topk_slab, VK_FIELDS_sparse_index_topk_slab);
+static_assert(sizeof(vk_sparse_index_topk_slab) == 128);
+static_assert(offsetof(vk_sparse_index_topk_slab, counters) == 48);
+static_assert(offsetof(vk_sparse_index_topk_slab, rows) == 56);
+static_assert(offsetof(vk_sparse_index_topk_slab, flags) == 108);
+static_assert(offsetof(vk_sparse_index_topk_slab, pad1) == 124);
 
 VK_ABI_PC_STRUCT(vk_indexed_linear_args, VK_FIELDS_indexed_linear_args);
 static_assert(sizeof(vk_indexed_linear_args) == 104);

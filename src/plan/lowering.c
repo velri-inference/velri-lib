@@ -519,6 +519,23 @@ static velri_status analyze_storage_accesses(velri_plan *plan, const velri_graph
                                          (uint32_t)static_rows, true);
                     record_acc_use(plan, meta, rr->outputs[o].storage_id, u->dev, false, false);
                 }
+            } else if (rr->kind == VELRI_REGION_SPARSE_INDEX_TOPK) {
+                size_t static_rows = rr->inputs[0].dims[0];
+                uint32_t lmax = rr->raw.attr.sparse_index_topk.max_ctx;
+                if (lmax == 0U) {
+                    size_t prod = rr->inputs[1].dims[0] *
+                                  (size_t)rr->raw.attr.sparse_index_topk.kv_block_div;
+                    lmax = (prod <= (size_t)UINT32_MAX) ? (uint32_t)prod : UINT32_MAX;
+                }
+                record_dyn_row_view(plan, meta, &rr->inputs[0], true, static_rows);
+                record_acc_use(plan, meta, rr->inputs[0].storage_id, u->dev, false, false);
+                record_kv_state_view(plan, meta, &rr->inputs[1], true, false, lmax, false,
+                                     (uint32_t)static_rows, true);
+                record_acc_use(plan, meta, rr->inputs[1].storage_id, u->dev, false, false);
+                for (uint32_t o = 0U; o < rr->num_outputs; ++o) {
+                    record_dyn_row_view(plan, meta, &rr->outputs[o], true, static_rows);
+                    record_acc_use(plan, meta, rr->outputs[o].storage_id, u->dev, false, false);
+                }
             } else {
                 bool is_dyn = velri_region_is_dynamic_seq(rr);
                 size_t static_rows =

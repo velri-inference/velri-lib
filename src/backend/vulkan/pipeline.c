@@ -1695,6 +1695,28 @@ velri_status velri_vk_resolve_region_pipes(const velri_backend_device *dev,
         out_plan->pipe_id = PIPE_GATED_RMSNORM_F32;
         return has_pipe_caps(dev, out_plan->pipe_id) ? VELRI_OK : VELRI_ERR_UNSUPPORTED;
     }
+    case VELRI_REGION_SPARSE_INDEX_TOPK: {
+        const uint32_t k = reg->raw.attr.sparse_index_topk.k;
+        if (k == 0U || k > 512U) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        const bool f16 = (reg->inputs[1].dtype == VELRI_DTYPE_F16);
+        out_plan->pipe_id = f16 ? PIPE_SPARSE_INDEX_TOPK_F16KV : PIPE_SPARSE_INDEX_TOPK_F32;
+        if (!has_pipe_caps(dev, out_plan->pipe_id)) {
+            return VELRI_ERR_UNSUPPORTED;
+        }
+        out_plan->arg_slab_bytes = velri_align_up(sizeof(vk_sparse_index_topk_slab), 16U);
+        /* Adaptive Split-K: `rows * splits <= 64`, each slot stores `p_len` (u32 key + i32 idx). */
+        uint32_t p_len = 1U;
+        while (p_len < k && p_len < 512U) {
+            p_len <<= 1U;
+        }
+        const uint32_t max_rows = (uint32_t)reg->inputs[0].dims[0];
+        if (max_rows < 32U || velri_region_is_dynamic_seq(reg)) {
+            out_plan->splitk_bytes = (size_t)64U * (size_t)p_len * 8U;
+        }
+        return VELRI_OK;
+    }
     case VELRI_REGION_SDPA:
         break;
     default:
@@ -1824,6 +1846,9 @@ uint32_t velri_vk_supported_regions_mask(const velri_backend_device *dev) {
     }
     if (has_pipe_caps(dev, PIPE_GATED_RMSNORM_F32)) {
         mask |= velri_region_bit(VELRI_REGION_GATED_RMSNORM);
+    }
+    if (has_pipe_caps(dev, PIPE_SPARSE_INDEX_TOPK_F32)) {
+        mask |= velri_region_bit(VELRI_REGION_SPARSE_INDEX_TOPK);
     }
     return mask;
 }
