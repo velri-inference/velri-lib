@@ -683,9 +683,10 @@ uint32_t velri_vk_sparse_splits(const velri_backend_device *dev, const velri_res
     const uint32_t window = reg->raw.attr.sdpa.sliding_window;
     if (window && visible > window) visible = window;
     const uint32_t g_size = velri_vk_sparse_gqa_group(dev, nh, nkvh, dk, dv);
+    const uint32_t n_q_groups = nh / g_size;
     vk_splitkv_policy pol = {
-        .n_heads = nh / g_size, .d_v = dv, .target_wgs = dev->target_wgs,
-        .min_len = VK_SPLITKV_MIN_KV_LEN,
+        .n_heads = n_q_groups, .d_v = dv, .target_wgs = dev->target_wgs,
+        .min_len = (n_q_groups <= 4U) ? 64U : VK_SPLITKV_MIN_KV_LEN,
         .keys_per_split = (g_size > 1U) ? 16U : VELRI_VK_SPARSE_WG_SIZE,
         .split_limit = VK_SPLITKV_MAX_SPLITS,
         .group_heads = g_size,

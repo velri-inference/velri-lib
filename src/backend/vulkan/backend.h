@@ -1054,7 +1054,7 @@ static inline uint32_t velri_vk_sparse_gqa_group(const velri_backend_device *dev
         return 1U;
     }
     const uint32_t gqa = nh / nkvh;
-    for (uint32_t g = 4U; g >= 2U; --g) {
+    for (uint32_t g = 8U; g >= 2U; --g) {
         if ((gqa % g) == 0U) return g;
     }
     return 1U;

@@ -96,6 +96,7 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
         const uint32_t nh = reg->raw.attr.sdpa.n_heads;
         const uint32_t nkvh = reg->raw.attr.sdpa.n_kv_heads;
         const uint32_t g_size = velri_vk_sparse_gqa_group(dev, nh, nkvh, aa.d_k, aa.d_v);
+        const uint32_t n_q_groups = nh / g_size;
         *out = (vk_capture_sdpa_layer){
             .item_idx = item_idx,
             .desc = {
@@ -105,7 +106,7 @@ static bool collect_indirect_sdpa_layer(velri_backend_device *dev, const velri_s
                 .d_v = aa.d_v,
                 .max_ctx = aa.max_ctx,
                 .sliding_window = reg->raw.attr.sdpa.sliding_window,
-                .min_len = VK_SPLITKV_MIN_KV_LEN,
+                .min_len = (n_q_groups <= 4U) ? 64U : VK_SPLITKV_MIN_KV_LEN,
                 .split_limit = VK_SPLITKV_MAX_SPLITS,
                 .group_heads = g_size,
                 .target_wgs = dev->target_wgs,

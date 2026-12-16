@@ -45,14 +45,23 @@ shared float s_red[kWgSize];
 shared uint s_is_last;
 
 #ifdef VELRI_F16_KV
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer PtrF16x4RO { f16vec4 v[]; };
 const uint64_t kPoolElemBytes = 2ul;
+const uint64_t kPoolVec4Bytes = 8ul;
 float load_k_elem(uint64_t base, uint idx) {
     return float(PtrF16RO(base).v[idx]);
 }
+vec4 load_k_vec4(uint64_t base, uint idx4) {
+    return vec4(PtrF16x4RO(base).v[idx4]);
+}
 #else
 const uint64_t kPoolElemBytes = 4ul;
+const uint64_t kPoolVec4Bytes = 16ul;
 float load_k_elem(uint64_t base, uint idx) {
     return PtrF32RO(base).v[idx];
+}
+vec4 load_k_vec4(uint64_t base, uint idx4) {
+    return PtrF32v4RO(base).v[idx4];
 }
 #endif
 
@@ -106,14 +115,36 @@ float part32_sum(float val, uint tid, uint part, uint lane) {
     return res;
 }
 
-float eval_col_score(PtrSparseIndexTopkSlabRO s, uint64_t q_tok, bool use_sq, uint col, bool valid,
-                     uint tid, uint part, uint lane) {
+float eval_col_score(PtrSparseIndexTopkSlabRO s, uint64_t q_tok, bool use_sq, bool vec4_k,
+                     uint col, bool valid, uint tid, uint part, uint lane) {
     uint64_t k_row = valid ? (s.k_pool + uint64_t(col) * uint64_t(s.k_r_stride) * kPoolElemBytes)
                            : 0ul;
     uint hd = s.head_dim;
     uint nh = s.n_heads;
     float tot = 0.0f;
-    if (hd <= 128u) {
+    if (hd <= 128u && vec4_k) {
+        uint hd4 = hd >> 2u;
+        vec4 kv = (valid && lane < hd4) ? load_k_vec4(k_row, lane) : vec4(0.0f);
+        uint d0 = lane << 2u;
+        for (uint hh = 0u; hh < nh; ++hh) {
+            float acc = 0.0f;
+            if (valid && lane < hd4) {
+                if (use_sq) {
+                    uint qoff = hh * hd + d0;
+                    vec4 qv = vec4(s_q[qoff], s_q[qoff + 1u], s_q[qoff + 2u], s_q[qoff + 3u]);
+                    acc = dot(qv, kv);
+                } else {
+                    PtrF32RO qp = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul);
+                    vec4 qv = vec4(qp.v[d0], qp.v[d0 + 1u], qp.v[d0 + 2u], qp.v[d0 + 3u]);
+                    acc = dot(qv, kv);
+                }
+            }
+            float sum = part32_sum(acc, tid, part, lane);
+            if (valid && lane == 0u) {
+                tot += max(sum * s.scale, 0.0f);
+            }
+        }
+    } else if (hd <= 128u) {
         float b0 = (valid && lane < hd) ? load_k_elem(k_row, lane) : 0.0f;
         float b1 = (valid && lane + 32u < hd) ? load_k_elem(k_row, lane + 32u) : 0.0f;
         float b2 = (valid && lane + 64u < hd) ? load_k_elem(k_row, lane + 64u) : 0.0f;
@@ -227,6 +258,8 @@ void main() {
 
     uint part = tid >> 5u;
     uint lane = tid & 31u;
+    bool vec4_k = ((s.head_dim & 3u) == 0u) && ((s.k_r_stride & 3u) == 0u) &&
+                  ((s.k_pool & (kPoolVec4Bytes - 1ul)) == 0ul);
 
     /* Fast path: dynamic KV with active_v <= k emits unsorted identity [0..active_v-1] + -1 pad
      * (matching VELRI_OP_TOPK reference semantics). Zero BMM when `values` output is dead! */
@@ -259,7 +292,7 @@ void main() {
         for (uint base = 0u; base < active_v; base += 8u) {
             uint col = base + part;
             bool valid = (col < active_v);
-            float sc = eval_col_score(s, q_tok, use_sq, col, valid, tid, part, lane);
+            float sc = eval_col_score(s, q_tok, use_sq, vec4_k, col, valid, tid, part, lane);
             if (valid && lane == 0u) {
                 ir.v[col] = int(col);
                 vr.v[col] = sc;
@@ -273,6 +306,103 @@ void main() {
     }
 
     uint p_len = next_pow2_k(k_want);
+
+    /* Medium-context Split-K scatter path: when chunk-streaming would launch fewer than 8 WGs
+     * (`active_v <= min(s.splits, 8) * p_len`), fan out `k_pool` reads across up to
+     * `min(s.splits, ceil(active_v / 64))` WGs to saturate PCIe/RAM bandwidth with ZERO per-WG
+     * sorting, then stream-sort & merge once in the last-arriving WG. */
+    uint scatter_max_v = min(s.splits, 8u) * p_len;
+    if (s.splits >= 2u && active_v <= scatter_max_v) {
+        uint eff_splits = min(s.splits, max(2u, (active_v + 63u) >> 6u));
+        if (s_id >= eff_splits) return;
+
+        bool use_sq = (s.n_heads * s.head_dim <= kMaxCachedQ);
+        if (use_sq) {
+            uint total_q = s.n_heads * s.head_dim;
+            for (uint i = tid; i < total_q; i += kWgSize) {
+                uint hh = i / s.head_dim;
+                uint dd = i - hh * s.head_dim;
+                s_q[i] = PtrF32RO(q_tok + uint64_t(hh) * uint64_t(s.q_h_stride) * 4ul).v[dd];
+            }
+            wg_barrier();
+        }
+
+        uint64_t slot_stride_bytes = uint64_t(p_len) * 8ul;
+        uint64_t row_base = s.merge_buf + uint64_t(t) * uint64_t(s.splits) * slot_stride_bytes;
+        PtrU32Coh mk = PtrU32Coh(row_base);
+        PtrI32Coh mi = PtrI32Coh(row_base + uint64_t(active_v) * 4ul);
+
+        uint col_beg = uint((uint64_t(s_id) * uint64_t(active_v)) / uint64_t(eff_splits));
+        uint col_end = uint((uint64_t(s_id + 1u) * uint64_t(active_v)) / uint64_t(eff_splits));
+        for (uint base = col_beg; base < col_end; base += 8u) {
+            uint col = base + part;
+            bool valid = (col < col_end);
+            float sc = eval_col_score(s, q_tok, use_sq, vec4_k, col, valid, tid, part, lane);
+            if (valid && lane == 0u) {
+                mk.v[col] = float_to_ord_key(sc);
+                mi.v[col] = int(col);
+            }
+        }
+        memoryBarrierBuffer();
+        wg_barrier();
+        if (tid == 0u) {
+            uint done = atomicAdd(PtrU32Coh(s.counters).v[t], 1u) + 1u;
+            if (done == eff_splits) {
+                PtrU32Coh(s.counters).v[t] = 0u;
+                s_is_last = 1u;
+            } else {
+                s_is_last = 0u;
+            }
+        }
+        wg_barrier();
+        if (s_is_last == 0u) return;
+        memoryBarrierBuffer();
+
+        bool first_batch = true;
+        for (uint base = 0u; base < active_v; base += p_len) {
+            for (uint j = tid; j < p_len; j += kWgSize) {
+                uint idx = base + j;
+                bool valid = (idx < active_v);
+                s_cand_key[j] = valid ? mk.v[idx] : 0u;
+                s_cand_idx[j] = valid ? mi.v[idx] : -1;
+            }
+            wg_barrier();
+            if (first_batch) {
+                bitonic_sort_cand(p_len, false, tid);
+                for (uint j = tid; j < p_len; j += kWgSize) {
+                    s_top_key[j] = s_cand_key[j];
+                    s_top_idx[j] = s_cand_idx[j];
+                }
+                wg_barrier();
+                first_batch = false;
+            } else {
+                bitonic_sort_cand(p_len, true, tid);
+                for (uint j = tid; j < p_len; j += kWgSize) {
+                    uint ck = s_cand_key[j];
+                    int  ci = s_cand_idx[j];
+                    if (key_idx_better(ck, ci, s_top_key[j], s_top_idx[j])) {
+                        s_top_key[j] = ck;
+                        s_top_idx[j] = ci;
+                    }
+                }
+                wg_barrier();
+                bitonic_merge_top_desc(p_len, tid);
+            }
+        }
+
+        PtrI32 ir = PtrI32(ir_addr);
+        for (uint j = tid; j < k_want; j += kWgSize) {
+            ir.v[j] = s_top_idx[j];
+        }
+        if (!skip_val) {
+            PtrF32 vr = PtrF32(vr_addr);
+            for (uint j = tid; j < k_want; j += kWgSize) {
+                vr.v[j] = (s_top_idx[j] >= 0) ? ord_key_to_float(s_top_key[j]) : 0.0f;
+            }
+        }
+        return;
+    }
+
     uint max_chunks = (active_v + p_len - 1u) / p_len;
     uint eff_splits = (s.splits > 1u && max_chunks > 1u) ? min(s.splits, max_chunks) : 1u;
     if (s_id >= eff_splits) return;
@@ -295,15 +425,20 @@ void main() {
     bool first_batch = true;
     for (uint base = col_beg; base < col_end; base += p_len) {
         uint chunk_end = min(base + p_len, col_end);
-        for (uint c_off = 0u; c_off < p_len; c_off += 8u) {
+        uint n_valid = chunk_end - base;
+        for (uint c_off = 0u; c_off < n_valid; c_off += 8u) {
             uint c = c_off + part;
             uint col = base + c;
-            bool valid = (c < p_len) && (col < chunk_end);
-            float sc = eval_col_score(s, q_tok, use_sq, col, valid, tid, part, lane);
-            if (c < p_len && lane == 0u) {
-                s_cand_key[c] = valid ? float_to_ord_key(sc) : 0u;
-                s_cand_idx[c] = valid ? int(col) : -1;
+            bool valid = (c < n_valid);
+            float sc = eval_col_score(s, q_tok, use_sq, vec4_k, col, valid, tid, part, lane);
+            if (valid && lane == 0u) {
+                s_cand_key[c] = float_to_ord_key(sc);
+                s_cand_idx[c] = int(col);
             }
+        }
+        for (uint j = n_valid + tid; j < p_len; j += kWgSize) {
+            s_cand_key[j] = 0u;
+            s_cand_idx[j] = -1;
         }
         wg_barrier();
 
