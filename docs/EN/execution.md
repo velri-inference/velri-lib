@@ -2,80 +2,52 @@
 
 [Русский](../RU/execution.md)
 
-This document defines the execution model of `Velri-lib`: what runs during preparation, how CPU and Vulkan cooperate, how memory visibility is synchronized, and how errors and cancellation behave. For overall library boundaries see [architecture.md](architecture.md); for kernels see [kernels.md](kernels.md).
-
-**Status:** the core execution model (`velri_plan_prepare`, scratch arena packing, post-packing DAG barrier elision, RAM transfer bus, cross-plan shared WEIGHT slabs via `share_weights_from`, cross-slot shared STATE arenas via `velri_slot_create_shared_state`, persistent Vulkan decode command capture/replay with bucketed FlashDecoding Split-KV, completion draining, and cancellation) is implemented and verified across CPU, `mock_async`, and optional Vulkan ([architecture.md](architecture.md)); timeline semaphores, `synchronization2`, and disk staging (PLE) follow in later stages.
+This document defines the execution model of `Velri-lib`: what runs during `prepare`, how CPU and Vulkan cooperate, how UVA/ReBAR direct host-memory reads and command-buffer capture work, and how errors and cancellation behave.
 
 ---
 
 ## 1. Preparation (`prepare`) vs. Execution Step
 
-Everything invariant stays out of the token-generation loop:
-
 | Done once in `prepare` | Done on every step |
 | :--- | :--- |
-| Validate graph, shapes, dtypes, strides, and state accesses | Check dynamic bounds (token count, positions, MoE routes) |
-| Query allowed devices (`query_operation`) | Populate compact dynamic parameters in an execution slot |
-| Choose placement, AOT kernels, layouts, and explicit transfers/conversions | Submit prepared work to backends (`submit`) |
-| Compute full memory budget and reserve buffers/slots | Wait for completion (`wait`) and return outputs |
-| Pack immutable weights once and build GPU pipelines / descriptors | `0 B` heap allocations, no JSON parsing or string lookup |
+| Validate graph, shapes, dtypes, strides, and state accesses | Validate dynamic bounds (`active_t`, positions, KV lengths, MoE routes) |
+| Query allowed devices (`query_operation` / `query_region`) | Populate compact dynamic parameters in an execution slot |
+| Lower semantic regions, elide DAG barriers, insert transfers | Replay persistent captured Vulkan graphs or submit prepared batches |
+| Compute full liveness memory plan & reserve arenas/slots | Wait for completion (`wait`) and return outputs |
+| Pack immutable weights once and build `VkPipeline`s | `0 B` heap or device allocations, zero JSON or string lookup |
 
-The plan records the length of each same-device submission and its capture index. A transfer ends the batch. Slot creation and execution use the recorded boundaries, including single-operation submissions for backends without batch support.
-
-If raw weights are no longer needed after packing, their buffer is released explicitly. Whenever both representations are alive simultaneously, both count toward the memory budget.
-
-### Memory budgets and UMA
-Budgets account for all concurrently live allocations: raw and packed weights, session state, `scratch`, staging buffers, alignment padding, and real allocator overhead (e.g., VMA). Driver-internal memory without a reliable query is reported as **unknown**.
-
-On Unified Memory Architecture (**UMA**) systems (integrated GPUs, Android), CPU and GPU share physical RAM: host-visible and device-local pools must never be summed as two independent memory capacities.
+- **Split Decode / Prefill Plans with Zero Duplication:** `velri_plan_prepare` supports `share_weights_from` (immutable `WEIGHT` slabs shared across plans) and `velri_slot_create_shared_state` (`STATE` arenas shared between decode `max_t=1` and prefill `max_t=chunk` slots).
+- **Memory Budgets & UMA:** reports account for every live allocation (`weights`, `state`, `io`, packed `scratch`, `ram_staging`, and allocator overhead). On UMA devices (iGPUs, Android), CPU and GPU share physical RAM and are never double-counted.
 
 ---
 
-## 2. Hybrid CPU + Vulkan Execution
+## 2. Hybrid CPU + Vulkan, Direct UVA/ReBAR, and Disk Streaming
 
-The baseline transfer path between any two backends routes through host RAM:
+### RAM Transfer Bus
+Cross-device transfers route through host RAM (`Device A → RAM staging → Device B`) with residence deduplication so a shared tensor is never staged twice. Staging slots track concrete accepted work IDs before reuse.
 
-```text
-Device A resource  ──►  agreed RAM staging buffer  ──►  Device B resource
-```
+### Direct-Shader UVA / ReBAR Access (`analyze_storage_accesses`)
+For host-stored `STATE` buffers (such as `kv-cache` and QSA `idx_k_pool` placed in `ram:0`) and sparse/small tensors (`GATHER`, `ROPE`, norms), Vulkan maps host-pinned memory directly as shader-readable/writable BDA addresses via UVA/ReBAR:
+- Zero staging copies or `ram_transfers` on decode/prefill when KV cache and `idx_k_pool` live in `ram:0` while compute runs on `vulkan:0`.
+- Enables **`1M+` context** (`20+ GiB` KV + `idx_k_pool` in host RAM) on a 16 GB discrete GPU with zero VRAM overflow.
 
-- Copying bytes does not convert internal layouts: when a layout is opaque to the consumer backend, `prepare` inserts an explicit supported conversion or rejects the placement.
-- Staging slots cannot be reused until every consumer finishes reading them; slot reuse tracks concrete accepted work IDs rather than model layer numbers.
-
-### Typical hybrid path (e.g., MoE experts on CPU, attention on Vulkan)
-1. The Vulkan backend computes router selections and activations, copies them into a host-visible staging slot, and signals completion.
-2. The CPU backend waits for completion and memory visibility, then runs selected experts across `velri_pool` using precomputed slices.
-3. The CPU completes writes (issuing a `flush` for non-coherent memory when needed), transfers results back to GPU, and the dependent GPU `dispatch` waits on that transfer.
-4. The staging slot returns to the pool only after its last consumer completes.
-
-### Disk as a data source
-Large disk-backed tables (e.g., n-gram PLE tables) use bounded staging buffers with an explicit dependency between row loading/decoding and the first compute consumer. File I/O lives in the platform layer; disk benchmarks explicitly account for OS page cache effects.
+### Zero-Copy Disk Streaming (`store: "disk"`)
+Massive read-only lookup tables (`input-layer`, `ple.table`) stream rows on demand via 64-bit `pread` (`0 B` RAM/VRAM table allocation) into tiny bounded slot I/O buffers before GPU upload, keeping multi-gigabyte tables completely out of RAM and VRAM.
 
 ---
 
-## 3. Vulkan Synchronization and Memory
+## 3. Vulkan Synchronization, Staging & Persistent Capture
 
-- **Baseline is Vulkan 1.1:** `VkFence` for host waits, binary `VkSemaphore` for cross-queue dependencies, and precise memory/execution barriers within a queue.
-- **Opt-in extensions:** `timeline semaphores` (Vulkan 1.2 / `VK_KHR_timeline_semaphore`) and `synchronization2` are enabled only when confirmed supported.
-- **No anti-patterns:** `vkQueueWaitIdle` per operation is forbidden as a general execution model; a single completion object tracks a batch of commands rather than each individual `dispatch`.
-- **Mapped memory (`HOST_VISIBLE`):** `HOST_VISIBLE` alone guarantees neither fast CPU nor fast GPU access. Non-coherent memory requires proper `flush`/`invalidate` ranges aligned to `nonCoherentAtomSize`. Even on UMA or coherent memory, C atomics and `volatile` **do not replace** Vulkan synchronization and memory visibility rules.
-- **Direct access and zero-copy:** skipping copies on UMA or direct discrete-GPU reads from `HOST_VISIBLE` memory are opt-in paths selected only from memory properties and measurements.
-- Each active Vulkan device uses a transfer buffer of up to 4 MiB. Larger copies are submitted in chunks. The built-in backend lists secondary devices at context creation and opens their compute queues and transfer resources on first preparation or allocation.
-- For slot I/O arenas up to 256 KiB, Vulkan tries to map coherent, device-local memory. The CPU can then write input tokens directly before submitting compute. Larger arenas and devices where mapping fails use staged uploads. Readbacks always use a coherent staging buffer, preferably one cached by the CPU.
-- When the last Vulkan batch replays a captured graph, it can copy its outputs into a private CPU-cached buffer before signaling the same fence. The planner budgets the aligned span containing those outputs, up to 256 KiB per slot. Larger spans and devices without a suitable allocation use the regular staged copy.
-- **Command buffer reuse:** command buffers are reused only with compatible resource bindings and safe slot lifetimes (Vulkan command reuse does not promise CUDA Graphs update semantics).
+- **Baseline is Vulkan 1.3** (dynamic loader in `src/platform/`): pre-allocated 8-slot async `VkFence` ring, precise per-batch barriers with post-packing DAG barrier elision, and zero per-op `vkQueueWaitIdle`.
+- **Upload & Staging:** `4×16 MiB` write-combined async upload ring for weights; `<= 4 MiB` chunked transfer buffer for runtime copies; ReBAR coherent device-local mapping for small slot I/O arenas (`<= 256 KiB`–`4 MiB`).
+- **Persistent Captured Decode Graphs (`capture.c`):** Vulkan records stable `max_t=1` decode subgraphs once into reusable command buffers parameterized by a GPU `step_params` BDA buffer (`active_t`, `pos_offset`, `kv_pos`, paged-batch descriptors), replaying the entire decode graph with minimal CPU submission overhead and optional inline copy of outputs into a CPU-cached readback buffer before signaling the same fence.
 
 ---
 
 ## 4. Completion, Errors, and Cancellation
 
-The initial public engine step is **synchronous** to the caller, while backends inside the step may execute batches asynchronously through completion objects (`poll` / `wait`). Before returning, all accepted work and output transfers must finish.
-
-### Resource safety rules
-1. **Rejection before acceptance (`submit` fails without accepting work):** the device launched nothing and retains no caller buffers.
-2. **Failure after partial acceptance:** the backend still returns a completion object for all launched memory accesses; the runtime waits until they finish before freeing or reusing buffers.
-3. **In-flight cancellation:** the runtime stops submitting new work and waits for accepted work to complete. Forcibly aborting an in-flight kernel is not required from backends.
-   - Cancellation before the first work of a step is accepted leaves prior session state intact.
-   - Cancellation after work is accepted (or an error that may have touched state) marks the session as requiring an explicit `reset` before continuing; automatic partial-step rollback is not promised in v1.
-   - Cancellation arriving after a step commits its successful result does not revoke the finished output.
-4. **Device loss (`VK_ERROR_DEVICE_LOST`):** the backend runs its shutdown/cleanup path; affected resources are not reused until safe release is confirmed, and associated sessions transition to an error state.
+`velri_slot_run` is synchronous to the caller while backends submit batched work asynchronously internally:
+1. **Rejection before acceptance:** if `submit` fails before launching device work, nothing runs and no caller buffers are retained.
+2. **Failure after partial acceptance:** the backend returns a completion handle covering all accepted work; the runtime waits until all launched GPU/CPU memory accesses finish before freeing or reusing buffers.
+3. **In-flight cancellation:** stops submitting new batches and drains already-accepted work cleanly. Cancellation before first accepted work preserves prior session state; cancellation after state mutation requires an explicit session `reset`.
+4. **Device loss (`VK_ERROR_DEVICE_LOST`):** runs cleanup safely without reusing affected resources until confirmed released.

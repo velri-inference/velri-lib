@@ -1,8 +1,8 @@
 # Velri-lib — C23 Tensor, Graph & Compute Library (CPU + Vulkan)
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[CPU & Vulkan Kernels](docs/EN/kernels.md)** · **[Velri Engine](https://github.com/velri-inference/velri)** · **[VTQ Quantization](https://github.com/velri-inference/vtq-research)** · **[llms.txt](llms.txt)** · **License: [MIT](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[CPU & Vulkan Kernels](docs/EN/kernels.md)** · **[Velri Engine](../README.md)** · **License: [MIT](LICENSE)**
 
-**Velri-lib** (`VelriLib::velri`, v0.7.0) is the standalone C23 neural-network computation library powering the [Velri](https://github.com/velri-inference/velri) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, region emitters (`velri_region_sdpa`), and modular compute backends — multi-ISA **C23 CPU** (x86-64 AVX2 / AVX-512 VNNI, ARM64, RISC-V 64) and AOT **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** — behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or shader-compiler runtime dependencies**.
+**Velri-lib** (`VelriLib::velri`, `v0.7.0`) is the standalone C23 neural-network computation library powering the [Velri](../README.md) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, **20 pure MatOps** + `VELRI_OP_CUSTOM`, **15 semantic region emitters**, and modular compute backends — multi-ISA **C23 CPU** (x86-64 AVX2 / AVX-512 VNNI / BF16, ARM64, RISC-V 64) and AOT **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** — behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or shader-compiler runtime dependencies**.
 
 ---
 
@@ -36,13 +36,14 @@ Measured against live physical ceilings (`814.2 GB/s` Read BW, `47.00 TFLOPS` FP
 
 ## What Works Today
 
-- **`VelriLib::velri`** (umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, and the graph builder + region emitters (`builder.h`):
-  - **Core runtime:** `Storage` / `TensorView` (zero-copy subviews), central operation validator, device-agnostic graph builder, liveness scratch arena packer, UMA-aware memory report, plan-level shared `WEIGHT` bindings (`velri_plan_bind_weight_host`), device-resident `STATE` with explicit host sync (`velri_slot_sync_state_{from,to}_host`), refcounted `ctx`/`plan` lifetimes, automatic `Device A -> RAM staging -> Device B` transfers with residence deduplication, and concurrent isolated `velri_slot` execution (`0 B` hot-path allocations).
-  - **Built-in CPU backend (`cpu` in `VELRI_BACKENDS`):** 59 portable multi-ISA C23 kernels (`src/backend/cpu/kernels/*.c` compiled into `base`, `avx2`, `avx512` `OBJECT` libraries with zero `<immintrin.h>`, plus single-TU AVX-512 BF16 `vdpbf16ps` folded into `kernels/linear.c` and canonical `w8a8.c` for VNNI, 2D `(panel, row)` work balancing, and universal `VELRI_REGION_MULTI_LINEAR`) dispatched over persistent 1-to-1 core-pinned `velri_pool` with CCD home-task locality.
-  - **Built-in Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** 117 modular GLSL 460 → `spirv-val`-verified SPIR-V 1.6 compute pipelines (`src/backend/vulkan/kernels/*.comp`, 45 single-source C23/GLSL `vk_abi_types.h` structs) with `VK_KHR_cooperative_matrix` + Split-K, XOR-swizzled F32 & strict-F32 F16W/BF16W tiled GEMMs, tiled FlashAttention-2, Split-KV decode, fused LayerNorm+Linear(+GELU), QKV+RoPE, and gate/up+SiLU, DAG barrier elision, precompiled prepared pipelines, bounded chunked staging, and pre-allocated 8-slot async `VkFence` rings.
-  - **Operations & data types:** `Linear` (`F32`, `F64`, `F16`, `BF16`, `F32×BF16`, `W8A8` raw/packed), `RMSNorm`, `LayerNorm`, `RoPE`, `Attention` (causal / sliding-window / GQA / FlashAttention / Split-KV), `Embedding`, `GatedMLP` (`SiLU`, `GELU`, `ReLU2`), `Elementwise`, `Softmax`, `FWHT`, `QuantRow`, and `Copy`.
-  - **Verification:** `test_kernels` (unified CPU ISAs + Vulkan correctness across all 12 ops + edge cases against independent C23 references) and `test_core_contract`.
-- The earlier handwritten C23/SIMD CPU backend and deprecated `VelriLib::cpu_linear` target are archived on branch `archive/c23-cpu-legacy` in [velri](https://github.com/velri-inference/velri). Public C headers are experimental and do not promise a stable binary ABI yet.
+- **`VelriLib::velri`** (umbrella header `<velri_lib/velri_lib.h>`): single consolidated static library with public C23 headers for types, backends, graphs, custom ops (`ext_op.h`), and the graph builder + region emitters (`builder.h`):
+  - **Core runtime:** `Storage` / `TensorView` (zero-copy subviews), central operation validator, device-agnostic graph builder, liveness scratch arena packer, UMA-aware memory report, plan-level shared `WEIGHT` bindings (`velri_plan_bind_weight_host`, `velri_plan_bind_weight_stream`), `velri_ext_op_desc` custom-op plugin ABI, device-resident `STATE` with explicit host sync (`velri_slot_sync_state_{from,to}_host`) and direct UVA/ReBAR host-KV access, refcounted `ctx`/`plan` lifetimes, automatic `Device A → RAM staging → Device B` transfers with residence deduplication, and concurrent isolated `velri_slot` execution (`0 B` hot-path allocations).
+  - **Built-in CPU backend (`cpu` in `VELRI_BACKENDS`):** 9 portable multi-ISA C23 kernel translation units (`src/backend/cpu/kernels/*.c` compiled into `base`, `avx2`, `avx512` `OBJECT` libraries with zero `<immintrin.h>`, plus single-TU AVX-512 BF16 `vdpbf16ps` in `linear.c` and canonical `w8a8.c` for VNNI, 2D `(panel, row)` work balancing, streaming `SPARSE_INDEX_TOPK`, on-the-fly `freq_mode` RoPE, and universal `VELRI_REGION_MULTI_LINEAR`) dispatched over persistent 1-to-1 core-pinned `velri_pool` with CCD home-task locality.
+  - **Built-in Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** **172** modular GLSL 460 → `spirv-val`-verified SPIR-V 1.6 compute pipelines (`src/backend/vulkan/kernels/*.comp`, **69** single-source C23/GLSL `vk_abi_types.h` structs) with `VK_KHR_cooperative_matrix` + Split-K, XOR-swizzled F32 & strict-F32 F16W/BF16W tiled GEMMs, tiled FlashAttention-2, Split-KV decode, streaming `O(1)` `sparse_index_topk.comp` (adaptive Split-K, F32 & F16 keys), FMA-free 12-bit exact on-the-fly `freq_mode` RoPE (`1M+` ctx), GDN `DELTA_RULE` decode & chunkwise WY prefill, persistent captured decode command buffers, DAG barrier elision, and pre-allocated 8-slot async `VkFence` rings.
+  - **20 pure MatOps + `VELRI_OP_CUSTOM`:** `LINEAR`, `BATCHED_MATMUL`, `RMSNORM`, `LAYERNORM`, `ROPE` (table & `freq_mode`), `ACTIVATION`, `SOFTMAX`, `MASK`, `VEC_AXPBY`, `VEC_MUL`, `FWHT`, `QUANTIZE_ROW`, `GATHER`, `SLICE_READ`, `SLICE_WRITE`, `CONV1D`, `DELTA_RULE`, `TOPK`, `INDEXED_LINEAR`, `AXIS_OP`, plus sanctioned `VELRI_OP_CUSTOM`.
+  - **15 semantic regions:** `SDPA`, `ADD_RMSNORM`, `NORM_QUANT`, `GATED_ACT`, `MULTI_LINEAR`, `ROPE_QK`, `QKV_PROJ`, `GATED_MLP`, `LINEAR_RESIDUAL`, `STREAM_MIX`, `STREAM_COMBINE`, `RECURRENT_GATE`, `CONV1D_ACT`, `GATED_RMSNORM`, `SPARSE_INDEX_TOPK`.
+  - **Verification:** `test_conformance` (all 20 MatOps + all 15 regions across CPU, Vulkan GPU, `llvmpipe`, and `minimal_matops`), `test_kernels`, `test_core_contract`, `test_cpu_pool`, `test_vulkan_splitkv`, and `test_vulkan_flash_threshold`.
+- Public C headers are experimental and do not promise a stable binary ABI yet.
 
 ---
 
@@ -56,7 +57,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Standalone builds enable tests (`test_kernels` and `test_core_contract`) by default; as a subproject, tests are opt-in via `VELRI_LIB_BUILD_TESTS`. Key CMake options:
+Standalone builds enable tests by default; as a subproject, tests are opt-in via `VELRI_LIB_BUILD_TESTS`. Key CMake options:
 
 - `VELRI_BACKENDS` (`"cpu"` or `"cpu;vulkan"`): semicolon-separated list of backend bricks to compile (`""`, `"cpu"`, `"vulkan"`, `"cpu;vulkan"`).
 - `VELRI_CPU_MULTIVERSION` (`ON`): build x86-64 AVX2 and AVX-512 C23 kernel variants alongside `base`.
@@ -74,7 +75,7 @@ build/bench_cpu --decode --workers 16 --isa avx512
 build/bench_vulkan --decode
 ```
 
-Omit `--isa` for automatic CPU dispatch or use `--isa base` for the portable path. Each CSV row measures one public graph projection. The 1-row and 64-row cases cycle through distinct `14336 × 4096` weight buffers; the smaller 64-row case reuses a `2048 × 2048` weight matrix. Multiply-accumulate counts as two operations; `ops_per_byte` counts one logical read of each input, weight, and scale and one write of each result.
+Omit `--isa` for automatic CPU dispatch or use `--isa base` for the portable path.
 
 ### Cross-Compilation (Linux, Windows, Android, macOS, ARM64, RISC-V 64)
 
@@ -126,14 +127,6 @@ target_link_libraries(my_application PRIVATE VelriLib::velri)
 ```
 
 Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri`. `glslc`/`glslangValidator` is required only at build time when Vulkan is enabled; shipped binaries have zero runtime compiler or LLVM dependencies, and CPU-only builds require no Vulkan SDK, shader compiler, or network downloads.
-
----
-
-## Velri Ecosystem
-
-- **[velri-inference/velri](https://github.com/velri-inference/velri)** — Native C23 LLM inference engine built on `Velri-lib`
-- **[velri-inference/vtq-research](https://github.com/velri-inference/vtq-research)** — **VTQ** (*Velri Trellis Quant*, `.vtq` v2) trellis weight quantization format (`1.5–6.0 bpw`)
-- **[velri-inference.github.io](https://velri-inference.github.io/)** — Unified documentation hub, architecture summary, and [`llms-full.txt`](https://velri-inference.github.io/llms-full.txt)
 
 ---
 
