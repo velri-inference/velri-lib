@@ -624,95 +624,43 @@ void velri_vk_free_all_step_slabs_locked(velri_backend_device *dev) {
     }
 }
 
-velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t target_bytes,
-                                            size_t fallback_bytes, bool required) {
-    if (target_bytes == 0U) {
-        return VELRI_OK;
+velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t target_bytes) {
+    if (!target_bytes) return VELRI_OK;
+    /* Keep at least one usable entry. Never wait here: the caller may own a completion. */
+    const uint32_t warm = target_bytes <= 8U * 1024U * 1024U ? VK_SPLITK_POOL_SIZE : 2U;
+    uint32_t ready = 0;
+    for (uint32_t i = 0; i < VK_SPLITK_POOL_SIZE; ++i) {
+        const vk_buf *buf = dev->splitk_pool[i].buf;
+        if (buf && buf->size >= target_bytes) ++ready;
     }
-    if (target_bytes > dev->splitk_high_water) {
-        dev->splitk_high_water = target_bytes;
+    for (uint32_t i = 0; i < VK_SPLITK_POOL_SIZE && ready < warm; ++i) {
+        vk_splitk_pool_entry *entry = &dev->splitk_pool[i];
+        if (entry->in_use || (entry->buf && entry->buf->size >= target_bytes)) continue;
+        vk_buf *buf = nullptr;
+        velri_status st = velri_vk_alloc_buf_locked(dev, target_bytes, 256U, &buf);
+        if (st != VELRI_OK) return ready ? VELRI_OK : st;
+        velri_vk_free_buf_locked(dev, entry->buf);
+        entry->buf = buf;
+        ++ready;
     }
-    /* Pre-warm pooled Split-K slots during prepare so pipelined hot-path runs do 0 allocs. */
-    uint32_t n_warm = (target_bytes <= 8U * 1024U * 1024U) ? VK_SPLITK_POOL_SIZE : 2U;
-    for (uint32_t i = 0U; i < n_warm; ++i) {
-        vk_splitk_pool_entry *ei = &dev->splitk_pool[i];
-        if (ei->buf && ei->buf->size >= target_bytes) {
-            continue;
-        }
-        if (i == 0U) {
-            while (ei->in_use) {
-                velri_os_cond_wait(dev->slot_cv, dev->mtx);
-            }
-            if (ei->buf && ei->buf->size >= target_bytes) {
-                continue;
-            }
-        } else if (ei->in_use) {
-            continue;
-        }
-        vk_buf *nb = nullptr;
-        velri_status st = velri_vk_alloc_buf_locked(dev, target_bytes, 256U, &nb);
-        if (st != VELRI_OK && fallback_bytes > 0U && target_bytes > fallback_bytes &&
-            (!ei->buf || ei->buf->size < fallback_bytes)) {
-            st = velri_vk_alloc_buf_locked(dev, fallback_bytes, 256U, &nb);
-        }
-        if (!nb) {
-            if (i == 0U && required) {
-                return st;
-            }
-            break;
-        }
-        velri_vk_free_buf_locked(dev, ei->buf);
-        ei->buf = nb;
-    }
-    return VELRI_OK;
+    return ready ? VELRI_OK : VELRI_ERR_BUSY;
 }
 
 velri_status velri_vk_splitk_acquire_locked(velri_backend_device *dev, size_t min_bytes,
                                             int *out_idx, vk_buf **out_buf) {
     *out_idx = -1;
     *out_buf = nullptr;
-    if (min_bytes == 0U) {
-        return VELRI_OK;
-    }
-    for (;;) {
-        /* 1. Prefer an idle pool buffer that is already large enough (0 allocs). */
-        for (uint32_t i = 0U; i < VK_SPLITK_POOL_SIZE; ++i) {
-            if (!dev->splitk_pool[i].in_use && dev->splitk_pool[i].buf &&
-                dev->splitk_pool[i].buf->size >= min_bytes) {
-                dev->splitk_pool[i].in_use = true;
-                *out_idx = (int)i;
-                *out_buf = dev->splitk_pool[i].buf;
-                return VELRI_OK;
-            }
-        }
-        /* 2. Otherwise claim any idle pool slot and allocate/grow it. */
-        int free_idx = -1;
-        for (uint32_t i = 0U; i < VK_SPLITK_POOL_SIZE; ++i) {
-            if (!dev->splitk_pool[i].in_use) {
-                free_idx = (int)i;
-                break;
-            }
-        }
-        if (free_idx >= 0) {
-            size_t want = (min_bytes > dev->splitk_high_water) ? min_bytes : dev->splitk_high_water;
-            vk_buf *nb = nullptr;
-            velri_status st = velri_vk_alloc_buf_locked(dev, want, 256U, &nb);
-            if (st != VELRI_OK && want > min_bytes) {
-                st = velri_vk_alloc_buf_locked(dev, min_bytes, 256U, &nb);
-            }
-            if (st != VELRI_OK) {
-                return st;
-            }
-            velri_vk_free_buf_locked(dev, dev->splitk_pool[free_idx].buf);
-            dev->splitk_pool[free_idx].buf = nb;
-            dev->splitk_pool[free_idx].in_use = true;
-            *out_idx = free_idx;
-            *out_buf = nb;
+    if (!min_bytes) return VELRI_OK;
+    for (uint32_t i = 0; i < VK_SPLITK_POOL_SIZE; ++i) {
+        vk_splitk_pool_entry *entry = &dev->splitk_pool[i];
+        if (!entry->in_use && entry->buf && entry->buf->size >= min_bytes) {
+            entry->in_use = true;
+            *out_idx = (int)i;
+            *out_buf = entry->buf;
             return VELRI_OK;
         }
-        /* 3. All 4 concurrent Split-K slots are active; wait for one to finish. */
-        velri_os_cond_wait(dev->slot_cv, dev->mtx);
     }
+    return VELRI_ERR_BUSY;
 }
 
 void velri_vk_free_splitk_pool_locked(velri_backend_device *dev) {
@@ -722,7 +670,6 @@ void velri_vk_free_splitk_pool_locked(velri_backend_device *dev) {
         dev->splitk_pool[i].buf = nullptr;
         dev->splitk_pool[i].in_use = false;
     }
-    dev->splitk_high_water = 0U;
 }
 
 /* ---- 3. Staging Buffer & Async Upload Ring ---- */

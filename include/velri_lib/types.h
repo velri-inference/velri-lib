@@ -23,7 +23,8 @@ typedef enum {
     VELRI_ERR_CANCELLED = 5,
     VELRI_ERR_EXEC = 6,
     VELRI_ERR_BUSY = 7,
-    VELRI_ERR_NOT_FOUND = 8
+    VELRI_ERR_NOT_FOUND = 8,
+    VELRI_ERR_IO = 9
 } velri_status;
 
 typedef enum {

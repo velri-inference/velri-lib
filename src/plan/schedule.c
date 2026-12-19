@@ -524,6 +524,29 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
         compute_raw_storage_lifetimes(plan, first_use, last_use);
     }
 
+    /* One reader job per run. Fence its late inputs at the earliest use,
+     * before capture and dead-output analysis. A transfer may be hoisted
+     * into the preceding submit, so transfer-first inputs stay eager. */
+    plan->transfer_staging_bytes = plan->ram_staging_bytes;
+    plan->stream_wait_step = UINT32_MAX;
+    for (uint32_t i = 0; i < plan->num_user_storages; ++i) {
+        velri_plan_storage *ps = &plan->storages[i];
+        if (!(ps->flags & VELRI_STORAGE_FLAG_STREAM_INPUT)) continue;
+        /* Streamed input destinations stay live during DMA staging. */
+        if (velri_align_up_overflow(plan->ram_staging_bytes, 64U, &ps->stream_offset) ||
+            velri_add_overflow_size(ps->stream_offset, ps->byte_size, &plan->ram_staging_bytes)) {
+            free(first_use);
+            free(last_use);
+            return VELRI_ERR_OVERFLOW;
+        }
+        ++plan->stream_count;
+        uint32_t at = first_use[i];
+        if (at && at < plan->num_steps && plan->steps[at].kind == VELRI_STEP_OP) {
+            ps->deferred_input = true;
+            if (at < plan->stream_wait_step) plan->stream_wait_step = at;
+        }
+    }
+
     phys_span *reads = nullptr;
     phys_span *writes = nullptr;
     uint32_t r_cnt = 0U, r_cap = 0U;
@@ -538,7 +561,8 @@ velri_status velri_plan_analyze_dag(velri_plan *plan) {
         }
         velri_device_id dev = plan->steps[s].u.op.device_id;
         uint32_t run_end = s + 1U;
-        while (run_end < plan->num_steps && plan->steps[run_end].kind == VELRI_STEP_OP &&
+        while (run_end < plan->num_steps && run_end != plan->stream_wait_step &&
+               plan->steps[run_end].kind == VELRI_STEP_OP &&
                plan->steps[run_end].u.op.device_id == dev) {
             run_end++;
         }

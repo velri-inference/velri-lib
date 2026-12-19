@@ -758,6 +758,15 @@ static velri_status slot_create_internal(velri_plan *plan, velri_slot *state_own
         }
     }
 
+    if (plan->stream_count) {
+        slot->streams = calloc(plan->stream_count, sizeof(*slot->streams));
+        slot->reads = calloc(plan->stream_count, sizeof(*slot->reads));
+        if (!slot->streams || !slot->reads) {
+            velri_slot_destroy(slot);
+            return VELRI_ERR_NOMEM;
+        }
+    }
+
     uint32_t bcap = (plan->max_batch_len > 0U) ? plan->max_batch_len : 1U;
     slot->batch_items = (velri_submit_item *)calloc(bcap, sizeof(*slot->batch_items));
     slot->batch_in = calloc(bcap, sizeof(*slot->batch_in));
@@ -791,7 +800,7 @@ static velri_status slot_create_internal(velri_plan *plan, velri_slot *state_own
             velri_slot_destroy(slot);
             return VELRI_ERR_NOMEM;
         }
-        slot->ram_staging_cap = plan->ram_staging_bytes;
+        slot->ram_staging_cap = plan->transfer_staging_bytes;
         memset(slot->ram_staging, 0, plan->ram_staging_bytes);
     }
 
@@ -860,6 +869,8 @@ void velri_slot_destroy(velri_slot *slot) {
     free(slot->batch_in);
     free(slot->batch_out);
     velri_os_aligned_free(slot->ram_staging);
+    free(slot->streams);
+    free(slot->reads);
     free(slot->user_bindings);
     free(slot->state_ordinal);
     free(slot);
@@ -889,6 +900,39 @@ velri_status velri_slot_bind_host(velri_slot *slot, velri_storage_id storage_id,
     sb->host_ptr = host_ptr;
     sb->bound_bytes = byte_size;
     sb->is_bound = true;
+    return VELRI_OK;
+}
+
+velri_status velri_slot_bind_rows(velri_slot *slot, velri_storage_id id,
+                                  velri_sys_row_table *table, const int32_t *ids,
+                                  size_t rows_per_item) {
+    if (!slot || !table || !ids || !rows_per_item || !slot->plan->stream_count ||
+        id >= slot->plan->num_user_storages)
+        return VELRI_ERR_INVALID;
+    const velri_plan_storage *ps = &slot->plan->storages[id];
+    size_t stride = velri_rows_stride(table);
+    if (!(ps->flags & VELRI_STORAGE_FLAG_STREAM_INPUT) ||
+        rows_per_item > ps->byte_size / stride || ps->byte_size % (stride * rows_per_item) ||
+        (ps->dyn_row_bytes && ps->dyn_row_bytes != stride * rows_per_item)) return VELRI_ERR_INVALID;
+
+    void *dst = (unsigned char *)slot->ram_staging + ps->stream_offset;
+    velri_status st = velri_slot_bind_host(slot, id, dst, ps->byte_size);
+    if (st != VELRI_OK) return st;
+    uint32_t i = 0;
+    while (i < slot->num_streams && slot->streams[i].sid != id) ++i;
+    if (i == slot->num_streams) {
+        /* Keep the urgent prefix contiguous regardless of binding order. */
+        if (!ps->deferred_input) {
+            while (i && slot->plan->storages[slot->streams[i - 1].sid].deferred_input) {
+                slot->streams[i] = slot->streams[i - 1];
+                slot->reads[i] = slot->reads[i - 1];
+                --i;
+            }
+        }
+        ++slot->num_streams;
+    }
+    slot->streams[i] = (velri_slot_stream){id, rows_per_item};
+    slot->reads[i] = (velri_sys_row_request){.table = table, .ids = ids, .stride = stride};
     return VELRI_OK;
 }
 

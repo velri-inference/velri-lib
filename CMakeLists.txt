@@ -119,14 +119,16 @@ const velri_backend_getter k_velri_builtin_backends[] = {
 ]=] @ONLY)
 
 if(WIN32)
-    set(VELRI_PLATFORM_OS_SRC src/platform/os_win32.c)
+    set(VELRI_PLATFORM_OS_SRC src/platform/os_win32.c src/platform/io_win32.c)
 else()
     find_package(Threads REQUIRED)
-    set(VELRI_PLATFORM_OS_SRC src/platform/os_posix.c)
+    set(VELRI_PLATFORM_OS_SRC src/platform/os_posix.c src/platform/io_posix.c)
 endif()
 
 set(VELRI_SOURCES
     ${VELRI_PLATFORM_OS_SRC}
+    src/platform/rows.c
+    src/platform/prefetch.c
     src/core/tensor.c
     src/core/runtime_ctx.c
     src/ops/registry.c
@@ -228,6 +230,13 @@ if(VELRI_LIB_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     target_compile_options(test_conformance PRIVATE ${VELRI_BASE_FLAGS})
+    # Observe direct allocator calls from the statically linked library, including pool workers.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND "cpu" IN_LIST VELRI_ENABLED_BACKENDS)
+        target_compile_definitions(test_conformance PRIVATE VELRI_TEST_WRAP_ALLOC=1)
+        foreach(fn malloc calloc realloc aligned_alloc posix_memalign)
+            target_link_options(test_conformance PRIVATE "LINKER:--wrap=${fn}")
+        endforeach()
+    endif()
     velri_strict_target(test_conformance)
     target_link_libraries(test_conformance PRIVATE velri velri_typed_reference)
     add_test(NAME backend_conformance COMMAND test_conformance)
@@ -269,6 +278,7 @@ include(CMakePackageConfigHelpers)
 install(TARGETS velri EXPORT VelriLibTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/VelriLib)
 install(EXPORT VelriLibTargets NAMESPACE VelriLib::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)
 configure_package_config_file(cmake/VelriLibConfig.cmake.in

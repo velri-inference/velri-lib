@@ -62,6 +62,15 @@ static void make_view_2d(velri_tensor_view *v, uint32_t sid, velri_dtype dt, siz
     v->strides[1] = 1U;
 }
 
+#if defined(VELRI_TEST_FAIL_RESERVE)
+static bool fail_reserve;
+velri_status __real_velri_vk_ensure_arg_buf_locked(velri_backend_device *, vk_buf **, size_t);
+velri_status __wrap_velri_vk_ensure_arg_buf_locked(velri_backend_device *dev, vk_buf **buf, size_t n) {
+    if (fail_reserve) return VELRI_ERR_NOMEM;
+    return __real_velri_vk_ensure_arg_buf_locked(dev, buf, n);
+}
+#endif
+
 static void make_view_3d(velri_tensor_view *v, uint32_t sid, velri_dtype dt, size_t d0, size_t d1,
                          size_t d2) {
     memset(v, 0, sizeof(*v));
@@ -160,7 +169,35 @@ static void verify_encode_and_run(velri_backend_device *dev, vk_buf *arg_buf, ui
 
     velri_completion *comp = nullptr;
     CHECK_OK(velri_vk_submit_batch(dev, &item, 1U, &comp), label);
+    /* A completion stays live until destroyed, even on a fast device. */
+    velri_prepared_op *second = nullptr;
+    const uint32_t live = dev->live_prepared_ops;
+    const size_t slab = dev->prepared_arg_slab_bytes;
+    const size_t paged = dev->prepared_paged_arg_bytes;
+    CHECK(comp->in_use, "first slot is busy");
+    const uint32_t saved_cap = comp->enc_scratch_cap;
+    comp->enc_scratch_cap = 1U;
+    CHECK(velri_vk_prepare_region(dev, &reg, &second) == VELRI_ERR_BUSY && !second,
+          "cannot grow a busy slot");
+    comp->enc_scratch_cap = saved_cap;
+#if defined(VELRI_TEST_FAIL_RESERVE)
+    fail_reserve = true;
+    CHECK(velri_vk_prepare_region(dev, &reg, &second) == VELRI_ERR_NOMEM && !second,
+          "propagate failed reserve");
+    fail_reserve = false;
+#endif
+    CHECK(dev->live_prepared_ops == live && dev->prepared_arg_slab_bytes == slab &&
+          dev->prepared_paged_arg_bytes == paged, "failed plan published no reservation");
+    CHECK_OK(velri_vk_prepare_region(dev, &reg, &second), "retry while first slot is busy");
+    item.prepared = second;
+    velri_completion *other = nullptr;
+    const uint64_t before = velri_vk_query_alloc_count(dev);
     CHECK_OK(velri_vk_wait(dev, comp), label);
+    CHECK_OK(velri_vk_submit_batch(dev, &item, 1U, &other), "first run of second plan");
+    CHECK_OK(velri_vk_wait(dev, other), label);
+    CHECK(before == velri_vk_query_alloc_count(dev), "second plan grew buffers during submission");
+    velri_vk_destroy_completion(dev, other);
+    velri_vk_destroy_prepared_op(dev, second);
     velri_vk_destroy_completion(dev, comp);
 
     velri_vk_destroy_prepared_op(dev, prep);

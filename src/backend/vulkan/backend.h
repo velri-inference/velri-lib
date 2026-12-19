@@ -60,7 +60,6 @@ enum {
     VK_ARG_BUF_INIT_BYTES         = 64U * 1024U,
     VK_STEP_SLAB_SLOTS            = 1024U, /* 64 KiB shared host-BDA slab = 1024 captured batches */
     VK_ENC_SCRATCH_INIT_CAP       = 1024U,
-    VK_ENC_SCRATCH_MAX_PREPARE_CAP = 32768U,
     VK_SUBALLOC_DEV_BLOCK_BYTES   = 32U * 1024U * 1024U,
     VK_SUBALLOC_HOST_BLOCK_BYTES  = 8U * 1024U * 1024U,
     VK_SUBALLOC_BAR_BLOCK_BYTES   = 4U * 1024U * 1024U
@@ -480,7 +479,6 @@ struct velri_backend_device {
 
     /* Pooled Split-K / Split-KV partial buffers (eliminates global splitk_busy stall). */
     vk_splitk_pool_entry splitk_pool[VK_SPLITK_POOL_SIZE];
-    size_t splitk_high_water;
 
     /* Persistent scratch buffers for standalone `velri_vk_argmax_f32` (0-alloc hot path). */
     vk_buf *argmax_part_buf;
@@ -769,8 +767,7 @@ velri_status velri_vk_alloc_step_slot_locked(velri_backend_device *dev, vk_step_
                                              vk_gpu_step_params **out_map);
 void velri_vk_free_step_slot_locked(vk_step_slab *slab, uint32_t slot);
 void velri_vk_free_all_step_slabs_locked(velri_backend_device *dev);
-velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t target_bytes,
-                                            size_t fallback_bytes, bool required);
+velri_status velri_vk_splitk_reserve_locked(velri_backend_device *dev, size_t target_bytes);
 velri_status velri_vk_splitk_acquire_locked(velri_backend_device *dev, size_t min_bytes,
                                             int *out_idx, vk_buf **out_buf);
 void velri_vk_free_splitk_pool_locked(velri_backend_device *dev);

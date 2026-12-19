@@ -49,6 +49,7 @@ typedef enum {
 } velri_arena_kind;
 
 enum {
+    VELRI_STORAGE_FLAG_STREAM_INPUT = 1U << 1, /* Allow a batch boundary at first use. */
     VELRI_STORAGE_FLAG_NO_ZERO_INIT = 1U << 0 /* Skip eager zeroing on slot create/reset (e.g. KV cache) */
 };
 

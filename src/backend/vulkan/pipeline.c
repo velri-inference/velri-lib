@@ -2208,30 +2208,40 @@ static velri_status vk_activate_and_compile_pipes(velri_backend_device *dev, con
 
 static velri_status vk_commit_prepared_plan(velri_backend_device *dev,
                                             const struct velri_prepared_op *plan,
-                                            bool splitk_required,
                                             velri_prepared_op **out_prepared) {
     velri_prepared_op *res = (velri_prepared_op *)calloc(1U, sizeof(*res));
     if (!res) return VELRI_ERR_NOMEM;
     velri_os_mutex_lock(dev->mtx);
-    velri_status st = velri_vk_splitk_reserve_locked(
-        dev, plan->splitk_bytes, splitk_required ? 0U : plan->splitk_bytes, splitk_required);
-    if (st == VELRI_OK && dev->live_prepared_ops < UINT32_MAX) {
-        dev->live_prepared_ops++;
+    const size_t paged = plan->paged_arg_bytes > dev->prepared_paged_arg_bytes
+                             ? plan->paged_arg_bytes : dev->prepared_paged_arg_bytes;
+    velri_status st = VELRI_OK;
+    if (dev->live_prepared_ops == UINT32_MAX || plan->arg_slab_bytes > SIZE_MAX - paged ||
+        dev->prepared_arg_slab_bytes > SIZE_MAX - paged - plan->arg_slab_bytes) {
+        st = VELRI_ERR_OVERFLOW;
+    }
+    if (st == VELRI_OK) {
+        const uint32_t target = dev->live_prepared_ops + 1U;
+        const size_t bytes = dev->prepared_arg_slab_bytes + plan->arg_slab_bytes + paged;
+        for (uint32_t i = 0; i < VK_CMD_RING_SIZE; ++i) {
+            velri_completion *slot = &dev->ring[i];
+            if (slot->in_use) {
+                if (slot->enc_scratch_cap >= target && slot->arg_buf && slot->arg_buf->size >= bytes)
+                    continue;
+                st = VELRI_ERR_BUSY;
+                break;
+            }
+            st = velri_vk_ensure_enc_scratch(&slot->enc_scratch, &slot->enc_scratch_cap, target);
+            if (st != VELRI_OK) break;
+            st = velri_vk_ensure_arg_buf_locked(dev, &slot->arg_buf, bytes);
+            if (st != VELRI_OK) break;
+        }
+    }
+    if (st == VELRI_OK) st = velri_vk_splitk_reserve_locked(dev, plan->splitk_bytes);
+    /* Cached capacity may grow on failure, but only complete plans own reservations. */
+    if (st == VELRI_OK) {
+        ++dev->live_prepared_ops;
         dev->prepared_arg_slab_bytes += plan->arg_slab_bytes;
-        if (plan->paged_arg_bytes > dev->prepared_paged_arg_bytes) {
-            dev->prepared_paged_arg_bytes = plan->paged_arg_bytes;
-        }
-        uint32_t target = dev->live_prepared_ops;
-        if (target > VK_ENC_SCRATCH_MAX_PREPARE_CAP) target = VK_ENC_SCRATCH_MAX_PREPARE_CAP;
-        size_t arg_target = dev->prepared_arg_slab_bytes + dev->prepared_paged_arg_bytes;
-        if (arg_target < VK_ARG_BUF_INIT_BYTES) arg_target = VK_ARG_BUF_INIT_BYTES;
-        /* Pre-grow every idle ring slot at prepare time so first run on slots 0..7 is 0-alloc. */
-        for (uint32_t i = 0U; i < VK_CMD_RING_SIZE; ++i) {
-            if (dev->ring[i].in_use) continue;
-            (void)velri_vk_ensure_enc_scratch(&dev->ring[i].enc_scratch,
-                                              &dev->ring[i].enc_scratch_cap, target);
-            (void)velri_vk_ensure_arg_buf_locked(dev, &dev->ring[i].arg_buf, arg_target);
-        }
+        dev->prepared_paged_arg_bytes = paged;
     }
     velri_os_mutex_unlock(dev->mtx);
     if (st != VELRI_OK) {
@@ -2290,7 +2300,7 @@ velri_status velri_vk_prepare_op(velri_backend_device *dev, const velri_resolved
             plan.short_w8a8 = (velri_vk_get_pipe(dev, PIPE_GEMM_SHORT_W8A8) != VK_NULL_HANDLE);
         }
     }
-    return vk_commit_prepared_plan(dev, &plan, true, out_prepared);
+    return vk_commit_prepared_plan(dev, &plan, out_prepared);
 }
 
 velri_status velri_vk_query_region(const velri_backend_device *dev,
@@ -2328,7 +2338,7 @@ velri_status velri_vk_prepare_region(velri_backend_device *dev, const velri_reso
     collect_optional_region_pipes(dev, reg, &plan, batch_ids, &n_batch);
     st = vk_activate_and_compile_pipes(dev, req, 7U, batch_ids, n_batch);
     if (st != VELRI_OK) return st;
-    return vk_commit_prepared_plan(dev, &plan, reg->kind == VELRI_REGION_STREAM_MIX, out_prepared);
+    return vk_commit_prepared_plan(dev, &plan, out_prepared);
 }
 
 void velri_vk_destroy_prepared_op(velri_backend_device *dev, velri_prepared_op *prepared) {

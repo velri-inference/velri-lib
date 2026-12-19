@@ -43,6 +43,7 @@ shared int  s_cand_idx[kMaxK];
 shared float s_q[kMaxCachedQ];
 shared float s_red[kWgSize];
 shared uint s_is_last;
+shared uvec3 s_bucket; // digit, remaining rank, population
 
 #ifdef VELRI_F16_KV
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer PtrF16x4RO { f16vec4 v[]; };
@@ -235,6 +236,64 @@ void bitonic_merge_top_desc(uint p_len, uint tid) {
     }
 }
 
+/* Radix selection adapted from GGML's topk_radix_select.comp (llama.cpp
+ * c3df4b7e2, MIT, Copyright (c) 2023-2026 The ggml authors; see LICENSE).
+ * Scatter stores scores in column order. Append the inverted column to break
+ * ties before compaction, so atomic append order cannot change the winners. */
+uint64_t ranked_key(uint score, uint col, uint index_bits) {
+    return (uint64_t(score) << index_bits) | uint64_t((1u << index_bits) - 1u - col);
+}
+
+void select_scattered(PtrU32Coh keys, uint count, uint k, uint p_len, uint tid) {
+    // Round the column width to a whole digit (count <= 8 * kMaxK).
+    uint index_bits = (uint(findMSB(count - 1u)) + 4u) & ~3u;
+    uint64_t threshold = 0ul;
+    uint rank = k;
+    // Reuse the idle merge array for the histogram and the append cursor.
+    for (int shift = int(index_bits) + 28; shift >= 0; shift -= 4) {
+        if (tid < 16u) s_top_key[tid] = 0u;
+        wg_barrier();
+        for (uint i = tid; i < count; i += kWgSize) {
+            uint64_t key = ranked_key(keys.v[i], i, index_bits);
+            if ((key >> (shift + 4)) == (threshold >> (shift + 4))) {
+                atomicAdd(s_top_key[uint(key >> shift) & 15u], 1u);
+            }
+        }
+        wg_barrier();
+        if (tid == 0u) {
+            for (int b = 15; b >= 0; --b) {
+                uint n = s_top_key[b];
+                if (rank <= n) {
+                    s_bucket = uvec3(b, rank, n);
+                    break;
+                }
+                rank -= n;
+            }
+        }
+        wg_barrier();
+        threshold |= uint64_t(s_bucket.x) << shift;
+        rank = s_bucket.y;
+        // No more refinement when the entire boundary bucket fits.
+        if (rank == s_bucket.z) break;
+    }
+    if (tid == 0u) s_top_key[0] = 0u;
+    for (uint j = k + tid; j < p_len; j += kWgSize) {
+        s_cand_key[j] = 0u;
+        s_cand_idx[j] = -1;
+    }
+    wg_barrier();
+    for (uint i = tid; i < count; i += kWgSize) {
+        uint key = keys.v[i];
+        if (ranked_key(key, i, index_bits) >= threshold) {
+            uint j = atomicAdd(s_top_key[0], 1u);
+            s_cand_key[j] = key;
+            s_cand_idx[j] = int(i);
+        }
+    }
+    wg_barrier();
+    bitonic_sort_cand(p_len, false, tid);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint s_id = gl_WorkGroupID.x;
@@ -310,7 +369,7 @@ void main() {
     /* Medium-context Split-K scatter path: when chunk-streaming would launch fewer than 8 WGs
      * (`active_v <= min(s.splits, 8) * p_len`), fan out `k_pool` reads across up to
      * `min(s.splits, ceil(active_v / 64))` WGs to saturate PCIe/RAM bandwidth with ZERO per-WG
-     * sorting, then stream-sort & merge once in the last-arriving WG. */
+     * sorting, then select and sort only the winners in the last-arriving WG. */
     uint scatter_max_v = min(s.splits, 8u) * p_len;
     if (s.splits >= 2u && active_v <= scatter_max_v) {
         uint eff_splits = min(s.splits, max(2u, (active_v + 63u) >> 6u));
@@ -330,7 +389,6 @@ void main() {
         uint64_t slot_stride_bytes = uint64_t(p_len) * 8ul;
         uint64_t row_base = s.merge_buf + uint64_t(t) * uint64_t(s.splits) * slot_stride_bytes;
         PtrU32Coh mk = PtrU32Coh(row_base);
-        PtrI32Coh mi = PtrI32Coh(row_base + uint64_t(active_v) * 4ul);
 
         uint col_beg = uint((uint64_t(s_id) * uint64_t(active_v)) / uint64_t(eff_splits));
         uint col_end = uint((uint64_t(s_id + 1u) * uint64_t(active_v)) / uint64_t(eff_splits));
@@ -340,7 +398,6 @@ void main() {
             float sc = eval_col_score(s, q_tok, use_sq, vec4_k, col, valid, tid, part, lane);
             if (valid && lane == 0u) {
                 mk.v[col] = float_to_ord_key(sc);
-                mi.v[col] = int(col);
             }
         }
         memoryBarrierBuffer();
@@ -358,46 +415,15 @@ void main() {
         if (s_is_last == 0u) return;
         memoryBarrierBuffer();
 
-        bool first_batch = true;
-        for (uint base = 0u; base < active_v; base += p_len) {
-            for (uint j = tid; j < p_len; j += kWgSize) {
-                uint idx = base + j;
-                bool valid = (idx < active_v);
-                s_cand_key[j] = valid ? mk.v[idx] : 0u;
-                s_cand_idx[j] = valid ? mi.v[idx] : -1;
-            }
-            wg_barrier();
-            if (first_batch) {
-                bitonic_sort_cand(p_len, false, tid);
-                for (uint j = tid; j < p_len; j += kWgSize) {
-                    s_top_key[j] = s_cand_key[j];
-                    s_top_idx[j] = s_cand_idx[j];
-                }
-                wg_barrier();
-                first_batch = false;
-            } else {
-                bitonic_sort_cand(p_len, true, tid);
-                for (uint j = tid; j < p_len; j += kWgSize) {
-                    uint ck = s_cand_key[j];
-                    int  ci = s_cand_idx[j];
-                    if (key_idx_better(ck, ci, s_top_key[j], s_top_idx[j])) {
-                        s_top_key[j] = ck;
-                        s_top_idx[j] = ci;
-                    }
-                }
-                wg_barrier();
-                bitonic_merge_top_desc(p_len, tid);
-            }
-        }
-
+        select_scattered(mk, active_v, k_want, p_len, tid);
         PtrI32 ir = PtrI32(ir_addr);
         for (uint j = tid; j < k_want; j += kWgSize) {
-            ir.v[j] = s_top_idx[j];
+            ir.v[j] = s_cand_idx[j];
         }
         if (!skip_val) {
             PtrF32 vr = PtrF32(vr_addr);
             for (uint j = tid; j < k_want; j += kWgSize) {
-                vr.v[j] = (s_top_idx[j] >= 0) ? ord_key_to_float(s_top_key[j]) : 0.0f;
+                vr.v[j] = (s_cand_idx[j] >= 0) ? ord_key_to_float(s_cand_key[j]) : 0.0f;
             }
         }
         return;

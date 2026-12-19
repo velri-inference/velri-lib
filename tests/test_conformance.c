@@ -4,6 +4,7 @@
 #include "velri_lib/velri_lib.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -216,6 +217,26 @@ static void check_i8_exact_const(const int8_t *buf, size_t start, size_t end, in
     }
 }
 
+#if defined(VELRI_TEST_WRAP_ALLOC)
+/* Independent of the backend's device allocation counter. Tests run serially,
+ * but velri_slot_run may dispatch work to any number of pool threads. */
+static atomic_bool watch_allocs;
+static atomic_uint alloc_calls;
+
+#define WATCH_ALLOC(ret, name, params, args)                                                      \
+    ret __real_##name params;                                                                     \
+    ret __wrap_##name params {                                                                    \
+        if (atomic_load(&watch_allocs)) atomic_fetch_add(&alloc_calls, 1U);                        \
+        return __real_##name args;                                                                \
+    }
+WATCH_ALLOC(void *, malloc, (size_t n), (n))
+WATCH_ALLOC(void *, calloc, (size_t n, size_t size), (n, size))
+WATCH_ALLOC(void *, realloc, (void *p, size_t n), (p, n))
+WATCH_ALLOC(void *, aligned_alloc, (size_t align, size_t n), (align, n))
+WATCH_ALLOC(int, posix_memalign, (void **p, size_t align, size_t n), (p, align, n))
+#undef WATCH_ALLOC
+#endif
+
 /* ---- Generic Graph Runner Helper ---- */
 
 typedef struct {
@@ -232,6 +253,7 @@ enum { CONF_MAX_BINDINGS = 24 };
 typedef struct {
     conf_binding items[CONF_MAX_BINDINGS];
     uint32_t count;
+    bool check_no_allocs;
 } conf_bind_list;
 
 static void bind_add_weight(conf_bind_list *bl, velri_storage_id sid, const void *ptr,
@@ -310,7 +332,18 @@ static velri_status run_graph_once_flags(velri_context *ctx, velri_graph *g,
             }
         }
     }
+#if defined(VELRI_TEST_WRAP_ALLOC)
+    atomic_store(&alloc_calls, 0U);
+    atomic_store(&watch_allocs, bl->check_no_allocs);
+#endif
     st = velri_slot_run(slot, sp, nullptr);
+#if defined(VELRI_TEST_WRAP_ALLOC)
+    atomic_store(&watch_allocs, false);
+    CONF_CHECK(atomic_load(&alloc_calls) == 0U, "unexpected heap allocation during slot_run");
+#endif
+    if (bl->check_no_allocs) {
+        CONF_CHECK(velri_slot_last_run_allocs(slot) == 0U, "unexpected device allocation");
+    }
     if (st == VELRI_OK) {
         for (uint32_t i = 0U; i < bl->count; ++i) {
             if (bl->items[i].is_state) {
@@ -1289,17 +1322,32 @@ static void test_matop_norms_rope(velri_context *ctx, velri_device_id dev, velri
         check_f32_close(y_dev, y_ref, T * NH * HD, 1e-4f, 1e-4f,
                         m == 0 ? "rope_half" : "rope_interleaved");
     }
+}
 
-    /* ROPE freq_mode (on-the-fly Cody-Waite FMA at 1M position, pos_shift + attn_factor) */
+/* On-the-fly frequencies at a 1M position, with a shift and attention factor. */
+static void test_rope_freq(velri_context *ctx, velri_device_id dev, velri_dtype dt,
+                           uint32_t rd, bool check_no_allocs) {
+    enum { T = 3, NH = 4, MAX_HD = 772 };
+    CONF_CHECK(rd <= MAX_HD - 4U, "rope test buffer size");
+    const uint32_t RD = rd, HR = RD / 2U, HD = RD + 4U;
+    const size_t n = T * NH * HD, bytes = n * velri_dtype_bytes(dt);
+    const bool bf16 = dt == VELRI_DTYPE_BF16;
+    uint64_t rng = 0x3002ULL;
     for (int m = 0; m < 2; ++m) {
-        enum { T = 3, NH = 4, HD = 16, RD = 12, HR = RD / 2 };
         const size_t base_pos = 1048500U;
         const double pos_shift = 3.0;
         const double attn_factor = 1.07;
         const double two_pi = 6.283185307179586476925286766559;
-        float hx[T * NH * HD], hfreqs[2 * HR], hmeta[2] = {(float)attn_factor, (float)pos_shift};
-        float y_dev[T * NH * HD] = {0}, y_ref[T * NH * HD] = {0};
-        fill_f32(hx, T * NH * HD, &rng, 1.0f);
+        float hx[T * NH * MAX_HD], hfreqs[MAX_HD], hmeta[2] = {(float)attn_factor, (float)pos_shift};
+        float y_dev[T * NH * MAX_HD] = {0}, y_ref[T * NH * MAX_HD];
+        velri_bf16 bx[T * NH * MAX_HD], by[T * NH * MAX_HD] = {0};
+        fill_f32(hx, n, &rng, 1.0f);
+        if (bf16) {
+            for (size_t i = 0; i < n; ++i) {
+                bx[i] = velri_f32_to_bf16_scalar(hx[i]);
+                hx[i] = velri_bf16_to_f32_scalar(bx[i]);
+            }
+        }
         for (size_t j = 0U; j < HR; ++j) {
             const double inv_freq = 1.0 / pow(1000000.0, (double)(2U * j) / (double)RD);
             const double turns = inv_freq / two_pi;
@@ -1334,31 +1382,34 @@ static void test_matop_norms_rope(velri_context *ctx, velri_device_id dev, velri
         }
         velri_graph *g = nullptr;
         CONF_OK(velri_graph_create(&g), "rope freq g");
-        velri_storage_id sx = add_storage(g, VELRI_STORAGE_INPUT, VELRI_DTYPE_F32, T * NH * HD, dev);
+        velri_storage_id sx = add_storage(g, VELRI_STORAGE_INPUT, dt, n, dev);
         velri_storage_id sf = add_storage(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 2U * HR, dev);
         velri_storage_id sm = add_storage(g, VELRI_STORAGE_WEIGHT, VELRI_DTYPE_F32, 2U, dev);
-        velri_storage_id sy = add_storage(g, VELRI_STORAGE_OUTPUT, VELRI_DTYPE_F32, T * NH * HD, dev);
+        velri_storage_id sy = add_storage(g, VELRI_STORAGE_OUTPUT, dt, n, dev);
         const size_t dx[3] = {T, NH, HD}, df[2] = {2U, HR}, dm[2] = {1U, 2U};
         velri_op_desc op = {
             .kind = VELRI_OP_ROPE, .num_inputs = 3U, .num_outputs = 1U,
-            .inputs = {add_view(g, sx, VELRI_DTYPE_F32, 3U, dx),
+            .inputs = {add_view(g, sx, dt, 3U, dx),
                        add_view(g, sf, VELRI_DTYPE_F32, 2U, df),
                        add_view(g, sm, VELRI_DTYPE_F32, 2U, dm)},
-            .outputs = {add_view(g, sy, VELRI_DTYPE_F32, 3U, dx)},
+            .outputs = {add_view(g, sy, dt, 3U, dx)},
             .attr.rope = {.rotary_dim = RD, .pos_offset = 0U,
                           .mode = (m == 0) ? VELRI_ROPE_HALF : VELRI_ROPE_INTERLEAVED,
                           .freq_mode = true},
         };
         CONF_OK(velri_graph_add_op(g, &op, dev, nullptr), "add rope freq");
-        conf_bind_list bl = {0};
-        bind_add_io(&bl, sx, hx, sizeof(hx));
-        bind_add_weight(&bl, sf, hfreqs, sizeof(hfreqs));
+        conf_bind_list bl = {.check_no_allocs = check_no_allocs};
+        bind_add_io(&bl, sx, bf16 ? (void *)bx : (void *)hx, bytes);
+        bind_add_weight(&bl, sf, hfreqs, RD * sizeof(float));
         bind_add_weight(&bl, sm, hmeta, sizeof(hmeta));
-        bind_add_io(&bl, sy, y_dev, sizeof(y_dev));
+        bind_add_io(&bl, sy, bf16 ? (void *)by : (void *)y_dev, bytes);
         velri_step_params sp = {.has_pos_offset = true, .pos_offset_override = base_pos};
         CONF_OK(run_graph_once(ctx, g, &bl, &sp, nullptr, 0U), "run rope freq");
         velri_graph_destroy(g);
-        check_f32_close(y_dev, y_ref, T * NH * HD, 1e-4f, 1e-4f,
+        if (bf16) {
+            for (size_t i = 0; i < n; ++i) y_dev[i] = velri_bf16_to_f32_scalar(by[i]);
+        }
+        check_f32_close(y_dev, y_ref, n, 1e-4f, bf16 ? 4e-3f : 1e-4f,
                         m == 0 ? "rope_freq_1m_half" : "rope_freq_1m_interleaved");
     }
 }
@@ -5484,19 +5535,31 @@ static void test_new_canonical_regions_conformance(velri_context *ctx, velri_dev
             (caps->supported_regions_mask & velri_region_bit(VELRI_REGION_SPARSE_INDEX_TOPK)) != 0U;
         const struct {
             size_t mt, at, nh, hd, max_blocks, k, kv_div, kv_pos;
-            bool f16, causal, want_vals;
+            bool f16, causal, want_vals, exact_ties;
         } cases[] = {
             /* Decode T=1 Split-K, active_v=2048 > k=512 (Qwen4 shape), F32 & F16. */
-            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, false, true,  true},
-            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, true,  true,  false},
+            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, false, true,  true, false},
+            {1U,  1U,  4U, 128U, 2048U, 512U, 4U, 8191U, true,  true,  false, false},
             /* Prefill T=40 splits=1, active_v=700 > k=64, causal, F16. */
-            {40U, 40U, 4U, 128U, 1024U, 64U,  4U, 2760U, true,  true,  true},
+            {40U, 40U, 4U, 128U, 1024U, 64U,  4U, 2760U, true,  true,  true, false},
             /* Fast path active_v=30 <= k=64 (skip_val=false & skip_val=true). */
-            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  false, true,  true},
-            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  true,  true,  false},
+            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  false, true,  true, false},
+            {4U,  4U,  4U, 64U,  128U,  64U,  4U, 116U,  true,  true,  false, false},
             /* Edge cases: k=1 and non-power-of-2 k=3, non-causal. */
-            {2U,  2U,  4U, 128U, 300U,  1U,   4U, 1192U, false, false, true},
-            {2U,  2U,  4U, 128U, 300U,  3U,   4U, 1192U, false, true,  true},
+            {2U,  2U,  4U, 128U, 300U,  1U,   4U, 1192U, false, false, true, false},
+            {2U,  2U,  4U, 128U, 300U,  3U,   4U, 1192U, false, true,  true, false},
+            /* Identity -> selection, then scatter -> streaming merge at 8*K.
+             * Keep the capacity constant; only the active block count changes. */
+            {1U, 1U, 4U, 128U, 4097U, 512U, 4U,  2047U, false, true, false, true},
+            {1U, 1U, 4U, 128U, 4097U, 512U, 4U,  2051U, false, true, false, true},
+            {1U, 1U, 4U, 128U, 4097U, 512U, 4U, 16383U, false, true, false, true},
+            {1U, 1U, 4U, 128U, 4097U, 512U, 4U, 16387U, false, true, false, true},
+            /* Scatter: padded sort, live values, incomplete KV block and
+             * ties spanning several index digits. 513 blocks select 257. */
+            {1U, 1U, 4U, 128U, 1024U, 257U, 4U, 2053U, true, true, true, true},
+            {1U, 1U, 4U, 128U, 1024U,  64U, 4U, 2047U, true, true, true, true},
+            {1U, 1U, 4U, 128U,   16U,   3U, 4U,   63U, false, true, true, true},
+            {1U, 1U, 4U, 128U,    8U,   1U, 4U,   31U, false, true, true, true},
         };
         for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
             const size_t mt = cases[ci].mt, at = cases[ci].at;
@@ -5512,8 +5575,16 @@ static void test_new_canonical_regions_conformance(velri_context *ctx, velri_dev
             float *hm_ref = (float *)calloc(mt * mask_cols, sizeof(float));
             float *val_dev = (float *)calloc(mt * k, sizeof(float));
             float *val_ref = (float *)calloc(mt * k, sizeof(float));
-            fill_f32(hq, mt * q_cols, &rng, 1.0f);
-            fill_f32(hk_f32, mb * hd, &rng, 1.0f);
+            if (cases[ci].exact_ties) {
+                /* All scores tie at zero except the last active block. This
+                 * probes both threshold ties and candidates in the final chunk. */
+                size_t active = (cases[ci].kv_pos + 1U) / cases[ci].kv_div;
+                hq[0] = 1.0f;
+                hk_f32[(active - 1U) * hd] = 1.0f;
+            } else {
+                fill_f32(hq, mt * q_cols, &rng, 1.0f);
+                fill_f32(hk_f32, mb * hd, &rng, 1.0f);
+            }
             for (size_t j = 0U; j < mt * mask_cols; ++j) hm_in[j] = 1.0f;
             for (size_t j = 0U; j < mb * hd; ++j) {
                 hk_f16[j] = velri_f32_to_f16_scalar(hk_f32[j]);
@@ -5649,6 +5720,10 @@ static void test_new_canonical_regions_conformance(velri_context *ctx, velri_dev
                         size_t j = b * cases[ci].kv_div;
                         bool gd = (hm_dev[t * mask_cols + j] > 0.0f);
                         bool gr_b = (hm_ref[t * mask_cols + j] > 0.0f);
+                        if (cases[ci].exact_ties) {
+                            CONF_CHECK(gd == (b < k - 1U || b == check_blocks - 1U),
+                                       "SPARSE_INDEX_TOPK must prefer lower indices on ties");
+                        }
                         if (gd != gr_b) n_diff++;
                     }
                     CONF_CHECK(n_diff <= 2U, "SPARSE_INDEX_TOPK selected block set mismatch");
@@ -7978,6 +8053,12 @@ static void run_conformance_for_device(velri_context *ctx, velri_device_id dev,
     test_matop_linear(ctx, dev, ref_dev);
     test_matop_bmm(ctx, dev, ref_dev);
     test_matop_norms_rope(ctx, dev, ref_dev);
+    const bool host = dev != ref_dev && caps.is_host_memory;
+    const uint32_t rotary_dims[] = {12U, 512U, 514U, 768U};
+    for (size_t i = 0; i < sizeof(rotary_dims) / sizeof(rotary_dims[0]); ++i) {
+        test_rope_freq(ctx, dev, VELRI_DTYPE_F32, rotary_dims[i], host);
+        if (host) test_rope_freq(ctx, dev, VELRI_DTYPE_BF16, rotary_dims[i], true);
+    }
     test_matop_elem_softmax_mask_fwht_quant(ctx, dev, ref_dev);
     test_matop_gather_slice(ctx, dev, ref_dev);
     test_matop_conv1d_conformance(ctx, dev, ref_dev);

@@ -145,6 +145,8 @@ typedef struct {
     uint32_t dma_uva_peer_mask;   /* Host WEIGHT bitmask of zero-copy UVA async-DMA consumers */
     size_t dyn_row_bytes;         /* >0 => axis-0 row byte stride for dynamic IO/transfer slicing */
     size_t dyn_max_rows;          /* Static max axis-0 rows for `dyn_row_bytes` */
+    size_t stream_offset;
+    bool deferred_input;
 } velri_plan_storage;
 
 typedef struct {
@@ -267,13 +269,14 @@ struct velri_plan {
 
     size_t slot_arena_bytes[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
     size_t slot_arena_align[VELRI_SLOT_ARENA_COUNT][VELRI_MAX_DEVICES];
-    size_t ram_staging_bytes;
+    size_t transfer_staging_bytes, ram_staging_bytes;
     velri_io_range readback;
     uint32_t readback_argmax_count; /* >0 => single F32 output eligible for device-side argmax */
 
     /* Precomputed O(1) hot-path tables (built once at velri_plan_prepare_ex). */
     uint32_t *input_sids;
     uint32_t num_input_sids;
+    uint32_t stream_count, stream_wait_step;
     uint32_t *output_sids;
     uint32_t num_output_sids;
     uint32_t *state_sids;

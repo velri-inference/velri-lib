@@ -773,15 +773,41 @@ static size_t effective_io_copy_bytes(const velri_plan_storage *ps,
     return bytes;
 }
 
+static velri_status start_streams(velri_slot *slot, const velri_step_params *params,
+                                  velri_sys_row_reader **pending) {
+    size_t urgent = 0;
+    for (uint32_t i = 0; i < slot->num_streams; ++i) {
+        velri_sys_row_request *q = &slot->reads[i];
+        uint32_t sid = slot->streams[i].sid;
+        const velri_plan_storage *ps = &slot->plan->storages[sid];
+        q->dst = slot->user_bindings[sid].host_ptr;
+        size_t rows = ps->byte_size / q->stride;
+        if (params->has_seq_len) {
+            if (params->seq_len_override > rows / slot->streams[i].rows_per_item)
+                return VELRI_ERR_INVALID;
+            rows = params->seq_len_override * slot->streams[i].rows_per_item;
+        }
+        q->count = rows;
+        if (!ps->deferred_input) {
+            if (urgent > SIZE_MAX - rows) return VELRI_ERR_OVERFLOW;
+            urgent += rows;
+        }
+    }
+    velri_sys_io_status io = velri_rows_begin(slot->reads, slot->num_streams, urgent, pending);
+    if (io == VELRI_SYS_IO_ERR_INVALID) return VELRI_ERR_INVALID;
+    return io == VELRI_SYS_IO_OK ? VELRI_OK : VELRI_ERR_IO;
+}
+
 static velri_status slot_upload_inputs(velri_slot *slot, const velri_step_params *eff_params,
-                                       velri_cancel_token *cancel, bool *out_state_mutated) {
+                                       velri_cancel_token *cancel, bool *out_state_mutated,
+                                       bool late) {
     const velri_plan *plan = slot->plan;
     velri_state_group *sg = slot->state_group;
 
     for (uint32_t k = 0U; k < plan->num_input_sids; ++k) {
         uint32_t sid = plan->input_sids[k];
         const velri_plan_storage *ps = &plan->storages[sid];
-        if (plan->ctx->devices[ps->device_id].caps.is_host_memory) {
+        if (ps->deferred_input != late || plan->ctx->devices[ps->device_id].caps.is_host_memory) {
             continue;
         }
         if (velri_cancel_is_requested(cancel)) {
@@ -795,7 +821,7 @@ static velri_status slot_upload_inputs(velri_slot *slot, const velri_step_params
         }
     }
 
-    if (sg) {
+    if (sg && !late) {
         for (uint32_t k = 0U; k < plan->num_state_sids; ++k) {
             uint32_t sid = plan->state_sids[k];
             if (!slot->user_bindings[sid].is_bound) {
@@ -913,6 +939,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     slot->last_run_transfer_bytes = 0U;
     slot->last_run_wait_ns = 0U;
 
+    velri_sys_row_reader *pending = nullptr;
     bool any_work_accepted = false;
     bool state_mutated = false;
     bool mark_needs_reset = false;
@@ -923,6 +950,7 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     velri_step_params default_params = {0};
     const velri_step_params *eff_params = params ? params : &default_params;
 
+    if (slot->num_streams) velri_stream_enter();
     velri_status st = slot_check_bindings(slot);
     if (st != VELRI_OK) {
         goto finish;
@@ -944,7 +972,11 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
         goto finish;
     }
 
-    st = slot_upload_inputs(slot, eff_params, cancel, &state_mutated);
+    if (slot->num_streams) {
+        st = start_streams(slot, eff_params, &pending);
+        if (st != VELRI_OK) goto finish;
+    }
+    st = slot_upload_inputs(slot, eff_params, cancel, &state_mutated, false);
     if (st != VELRI_OK) {
         goto finish;
     }
@@ -976,6 +1008,18 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
             continue;
         }
 
+        if (s == plan->stream_wait_step) {
+            if (pending) {
+                velri_sys_io_status io = velri_rows_join(pending);
+                pending = nullptr;
+                if (io != VELRI_SYS_IO_OK) {
+                    st = VELRI_ERR_IO;
+                    goto finish;
+                }
+            }
+            st = slot_upload_inputs(slot, eff_params, cancel, &state_mutated, true);
+            if (st != VELRI_OK) goto finish;
+        }
         uint32_t batch_count = step->u.op.batch.count;
         if (s + batch_count > step_limit) {
             batch_count = step_limit - s;
@@ -1101,6 +1145,9 @@ velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,
     }
 
 finish:
+    /* Cancellation, a failed submit or a skipped tail must not leave the
+     * worker pool writing to buffers after the caller regains ownership. */
+    if (pending && velri_rows_join(pending) != VELRI_SYS_IO_OK && st == VELRI_OK) st = VELRI_ERR_IO;
     if (inflight_count > 0U) {
         velri_status drain_st = drain_inflight_all(slot, inflight, &inflight_head, &inflight_count,
                                                    eff_params, &any_work_accepted,
@@ -1122,6 +1169,7 @@ finish:
             slot->state_group->state_clean = false;
         }
     }
+    if (slot->num_streams) velri_stream_leave();
     slot->last_run_allocs = velri_context_sum_backend_allocs(plan->ctx) - dev_allocs_before;
     return st;
 }

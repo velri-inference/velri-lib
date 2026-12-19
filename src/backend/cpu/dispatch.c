@@ -3,7 +3,6 @@
 #include "math_constants.h"
 
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -805,13 +804,14 @@ static inline void call_rmsnorm(const cpu_kernel_vtable *vt, velri_dtype dt, con
 static inline void call_rope(const cpu_kernel_vtable *vt, velri_dtype dt, const void *x,
                              uint32_t tsx, uint32_t hsx, const float *ct, const float *st, void *y,
                              uint32_t tsy, uint32_t hsy, uint32_t t0, uint32_t t1, uint32_t nh,
-                             uint32_t hd, uint32_t rd, uint32_t pos, uint32_t mode) {
+                             uint32_t hd, uint32_t rd, uint32_t pos, uint32_t mode,
+                             uint32_t pairs) {
     if (dt == VELRI_DTYPE_F32) {
         vt->rope_f32((const float *)x, tsx, hsx, ct, st, (float *)y, tsy, hsy, t0, t1, nh, hd, rd,
-                     pos, mode);
+                     pos, mode, pairs);
     } else {
         vt->rope_bf16((const uint16_t *)x, tsx, hsx, ct, st, (uint16_t *)y, tsy, hsy, t0, t1, nh, hd,
-                      rd, pos, mode);
+                      rd, pos, mode, pairs);
     }
 }
 
@@ -894,34 +894,35 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
             const double af = (double)st[0];
             const uint32_t pos_shift = (st[1] > 0.0f) ? (uint32_t)st[1] : 0U;
             const double two_pi = 6.283185307179586476925286766559;
-            float stack_c[256], stack_s[256];
-            float *rc = (half <= 256U) ? stack_c : (float *)malloc((size_t)half * sizeof(float));
-            float *rs = (half <= 256U) ? stack_s : (float *)malloc((size_t)half * sizeof(float));
-            if (rc && rs) {
-                const bool is_paged = velri_step_is_paged_batch(c->params);
-                for (uint32_t r = r0; r < r1; ++r) {
-                    uint32_t raw_pos = c->pos_offset + r;
-                    if (is_paged) {
-                        uint32_t lt = 0U;
-                        const velri_batch_seq_desc *sd = cpu_find_paged_seq(c->params, r, &lt);
-                        raw_pos = sd->pos_offset + lt;
-                    }
-                    uint32_t eff_p = (raw_pos >= pos_shift) ? (raw_pos - pos_shift) : 0U;
-                    double dp = (double)eff_p;
-                    for (uint32_t i = 0U; i < half; ++i) {
-                        double turns = dp * ((double)ct[i] + (double)ct[half + i]);
+            enum { PAIRS_PER_TILE = 256 };
+            float rc[PAIRS_PER_TILE], rs[PAIRS_PER_TILE];
+            const bool is_paged = velri_step_is_paged_batch(c->params);
+            for (uint32_t r = r0; r < r1; ++r) {
+                uint32_t raw_pos = c->pos_offset + r;
+                if (is_paged) {
+                    uint32_t lt = 0U;
+                    const velri_batch_seq_desc *sd = cpu_find_paged_seq(c->params, r, &lt);
+                    raw_pos = sd->pos_offset + lt;
+                }
+                const double dp = (raw_pos >= pos_shift) ? (double)(raw_pos - pos_shift) : 0.0;
+                for (uint32_t base = 0U; base < half; base += PAIRS_PER_TILE) {
+                    const uint32_t pairs = half - base < PAIRS_PER_TILE ? half - base : PAIRS_PER_TILE;
+                    for (uint32_t i = 0U; i < pairs; ++i) {
+                        const uint32_t j = base + i;
+                        double turns = dp * ((double)ct[j] + (double)ct[half + j]);
                         double frac = turns - floor(turns + 0.5);
                         double angle = frac * two_pi;
                         rc[i] = (float)(cos(angle) * af);
                         rs[i] = (float)(sin(angle) * af);
                     }
-                    call_rope(vt, dt, (const uint8_t *)x + (size_t)r * tsx * eb, tsx, hsx, rc, rs,
-                              (uint8_t *)y + (size_t)r * tsy * eb, tsy, hsy, 0U, 1U, nh, hd, rd,
-                              0U, mode);
+                    /* HALF pairs stay rd/2 apart. Copy the unrotated tail only on the
+                     * first tile, where x and y still point to the start of the head. */
+                    const uint32_t off = mode == VELRI_ROPE_HALF ? base : 2U * base;
+                    call_rope(vt, dt, (const uint8_t *)x + ((size_t)r * tsx + off) * eb,
+                              tsx, hsx, rc, rs, (uint8_t *)y + ((size_t)r * tsy + off) * eb,
+                              tsy, hsy, 0U, 1U, nh, base == 0U ? hd : rd, rd, 0U, mode, pairs);
                 }
             }
-            if (rc != stack_c) free(rc);
-            if (rs != stack_s) free(rs);
         } else if (velri_step_is_paged_batch(c->params)) {
             size_t eb = velri_dtype_bytes(dt);
             for (uint32_t r = r0; r < r1; ++r) {
@@ -929,11 +930,11 @@ static void worker_norm_rope(const cpu_dispatch_ctx *c, size_t wid, size_t nw) {
                 const velri_batch_seq_desc *sd = cpu_find_paged_seq(c->params, r, &lt);
                 call_rope(vt, dt, (const uint8_t *)x + (size_t)r * tsx * eb, tsx, hsx, ct, st,
                           (uint8_t *)y + (size_t)r * tsy * eb, tsy, hsy, 0U, 1U, nh, hd, rd,
-                          sd->pos_offset + lt, mode);
+                          sd->pos_offset + lt, mode, rd / 2U);
             }
         } else {
             call_rope(vt, dt, x, tsx, hsx, ct, st, y, tsy, hsy, r0, r1, nh, hd, rd, c->pos_offset,
-                      mode);
+                      mode, rd / 2U);
         }
         break;
     }

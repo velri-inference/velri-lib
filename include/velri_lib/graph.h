@@ -32,6 +32,8 @@ void velri_graph_destroy(velri_graph *graph);
 
 velri_status velri_graph_add_storage(velri_graph *graph, const velri_storage_desc *desc,
                                      velri_storage_id *out_id);
+/* Mark a late-bound INPUT before preparation. Ordinary inputs never split batches. */
+velri_status velri_graph_stream_input(velri_graph *graph, velri_storage_id id);
 velri_status velri_graph_add_view(velri_graph *graph, const velri_tensor_view *view,
                                   velri_view_id *out_id);
 velri_status velri_graph_add_op(velri_graph *graph, const velri_op_desc *op,
@@ -154,6 +156,16 @@ velri_status velri_slot_sync_state_range_from_host(velri_slot *slot, velri_stora
                                                    size_t byte_offset, size_t byte_size);
 velri_status velri_slot_sync_state_range_to_host(velri_slot *slot, velri_storage_id storage_id,
                                                  size_t byte_offset, size_t byte_size);
+
+struct velri_sys_row_table;
+/* Bind a stream INPUT to slot-owned host staging filled before its first use.
+ * The table and IDs are borrowed; provide rows_per_item IDs per active item
+ * (full input if seq_len is absent). All tables on a slot share a reader.
+ * Do not reenter the reader in callbacks or rebind these inputs via bind_host.
+ * Binding persists across runs. Rebind the same input to change its table/IDs. */
+velri_status velri_slot_bind_rows(velri_slot *slot, velri_storage_id id,
+                                  struct velri_sys_row_table *table, const int32_t *ids,
+                                  size_t rows_per_item);
 
 /* Execute the prepared launch plan synchronously on this slot with 0 B device/heap allocs. */
 velri_status velri_slot_run(velri_slot *slot, const velri_step_params *params,

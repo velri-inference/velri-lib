@@ -2,6 +2,7 @@
 #define VELRI_LIB_RUNTIME_INTERNAL_H
 
 #include "core_internal.h"
+#include "rows.h"
 
 /*
  * Private runtime declarations shared between `src/runtime/slot_state.c` and `executor.c`.
@@ -37,7 +38,15 @@ typedef struct {
     velri_device_id dev;
 } velri_peer_uva_entry;
 
+typedef struct {
+    uint32_t sid;
+    size_t rows_per_item;
+} velri_slot_stream;
+
 struct velri_slot {
+    velri_slot_stream *streams;
+    velri_sys_row_request *reads;
+    uint32_t num_streams;
     velri_plan *plan;
     velri_state_group *state_group; /* Retained shared or private STATE slab group */
     uint32_t *state_ordinal;        /* [num_user_storages] -> ordinal in state_group (or UINT32_MAX) */

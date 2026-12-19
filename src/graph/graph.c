@@ -42,7 +42,9 @@ velri_status velri_graph_add_storage(velri_graph *graph, const velri_storage_des
     if (desc->align != 0U && !velri_is_pow2(desc->align)) {
         return VELRI_ERR_INVALID;
     }
-    if ((desc->flags & ~(uint32_t)VELRI_STORAGE_FLAG_NO_ZERO_INIT) != 0U) {
+    uint32_t allowed = VELRI_STORAGE_FLAG_NO_ZERO_INIT;
+    if (desc->kind == VELRI_STORAGE_INPUT) allowed |= VELRI_STORAGE_FLAG_STREAM_INPUT;
+    if ((desc->flags & ~allowed) != 0U) {
         return VELRI_ERR_INVALID;
     }
 
@@ -59,6 +61,13 @@ velri_status velri_graph_add_storage(velri_graph *graph, const velri_storage_des
         graph->storages[id].align = 64U;
     }
     *out_id = id;
+    return VELRI_OK;
+}
+
+velri_status velri_graph_stream_input(velri_graph *graph, velri_storage_id id) {
+    if (!graph || id >= graph->num_storages || graph->storages[id].kind != VELRI_STORAGE_INPUT)
+        return VELRI_ERR_INVALID;
+    graph->storages[id].flags |= VELRI_STORAGE_FLAG_STREAM_INPUT;
     return VELRI_OK;
 }
 

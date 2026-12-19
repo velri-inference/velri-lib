@@ -18,7 +18,7 @@
      uint32_t)
 #define CPU_SIG_ROPE(T)                                                                            \
     (const T *, uint32_t, uint32_t, const float *, const float *, T *, uint32_t, uint32_t,         \
-     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
+     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
 #define CPU_SIG_ACT (const float *, float *, uint32_t, uint32_t, float)
 #define CPU_SIG_GATED (const float *, const float *, float *, uint32_t, uint32_t, float)
 #define CPU_SIG_GATED_QUANT                                                                        \

@@ -42,6 +42,7 @@ velri_status velri_vk_ensure_enc_scratch(vk_encoded_dispatch **buf, uint32_t *ca
         }
         new_cap *= 2U;
     }
+    if (sizeof(vk_encoded_dispatch) > SIZE_MAX / new_cap) return VELRI_ERR_OVERFLOW;
     vk_encoded_dispatch *nb =
         (vk_encoded_dispatch *)realloc(*buf, (size_t)new_cap * sizeof(*nb));
     if (!nb) {
@@ -4311,9 +4312,8 @@ velri_status velri_vk_submit_batch(velri_backend_device *dev, const velri_submit
     }
     struct velri_completion *slot = acquire_ring_slot_locked(dev);
 
-    st = velri_vk_ensure_enc_scratch(&slot->enc_scratch, &slot->enc_scratch_cap, count);
-    if (st == VELRI_OK) {
-        st = velri_vk_ensure_arg_buf_locked(dev, &slot->arg_buf, need_arg_bytes);
+    if (slot->enc_scratch_cap < count || !slot->arg_buf || slot->arg_buf->size < need_arg_bytes) {
+        st = VELRI_ERR_NOMEM;
     }
     vk_buf *sk_buf = nullptr;
     if (st == VELRI_OK && need_sk_bytes > 0U) {
