@@ -8,7 +8,7 @@
 - **CPU backend (`cpu` in `VELRI_BACKENDS`):** 59 portable multi-ISA C23 kernels (`src/backend/cpu/kernels/*.c` sharing `src/math/math_constants.h`) compiled natively by Clang or GCC across x86-64 (`base`, `avx2`, `avx512`, plus `vdpbf16ps` BF16 folded into `kernels/linear.c` and canonical `w8a8.c` VNNI), ARM64 (`aarch64`), and RISC-V 64 (`rv64gc` / `rv64gcv` RVV 1.0), dispatched over a persistent 1-to-1 core-pinned worker pool (`velri_pool`, CCD home-task bitmap) with `0 B` hot-path heap allocations.
 - **Vulkan backend (`vulkan` in `VELRI_BACKENDS`):** 117 modular GLSL 460 → `spirv-val`-verified SPIR-V 1.6 compute pipelines (`src/backend/vulkan/kernels/*.comp`, 45 single-source C23/GLSL `vk_abi_types.h` structs) supporting `VK_KHR_cooperative_matrix` + Split-K, XOR-swizzled F32 & strict-F32 F16W/BF16W tiled GEMMs, tiled FlashAttention-2, Split-KV decode, fused LayerNorm+Linear(+GELU), QKV+RoPE, and gate/up+SiLU, DAG barrier elision, and async 8-slot fence rings.
 - **Cross-compilation targets:** Linux (x86-64, AArch64, RISC-V 64), Windows (x86-64, ARM64), Android (`arm64-v8a`, `x86_64`), and macOS.
-- **License:** MIT License (`MIT`).
+- **License:** MIT + NO CLAUDE (`LicenseRef-MITNC-1.0`), source-available. Third-party code retains its original licenses.
 - **Author / Organization:** Vemloir / [velri-inference](https://github.com/velri-inference).
 
 ## Measured Throughput (Verified)

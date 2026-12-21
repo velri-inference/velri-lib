@@ -1,6 +1,6 @@
 # Velri-lib — C23 Tensor, Graph & Compute Library (CPU + Vulkan)
 
-**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[CPU & Vulkan Kernels](docs/EN/kernels.md)** · **[Velri Engine](../README.md)** · **License: [MIT](LICENSE)**
+**[Website](https://velri-inference.github.io/)** · **[English Docs](docs/EN/architecture.md)** · **[Русский](docs/RU/architecture.md)** · **[CPU & Vulkan Kernels](docs/EN/kernels.md)** · **[Velri Engine](../README.md)** · **License: [MITNC-1.0](LICENSE)**
 
 **Velri-lib** (`VelriLib::velri`, `v0.7.0`) is the standalone C23 neural-network computation library powering the [Velri](../README.md) inference engine. It provides zero-copy tensor views, liveness scratch memory planning, UMA-aware execution graphs, **20 pure MatOps** + `VELRI_OP_CUSTOM`, **15 semantic region emitters**, and modular compute backends — multi-ISA **C23 CPU** (x86-64 AVX2 / AVX-512 VNNI / BF16, ARM64, RISC-V 64) and AOT **GLSL 460 → Vulkan 1.3 / SPIR-V 1.6** — behind a public **C23 API** (`<velri_lib/velri_lib.h>`), with **zero Python, PyTorch, CUDA, LLVM, or shader-compiler runtime dependencies**.
 
@@ -132,4 +132,8 @@ Consumers include `<velri_lib/velri_lib.h>` and link `VelriLib::velri`. `glslc`/
 
 ## License & Citation
 
-Licensed under the **[MIT License](LICENSE)**. Citation metadata is provided in [`CITATION.cff`](CITATION.cff).
+Original work is available under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)**. This is a source-available license, not OSI-approved open source. Third-party code retains its original licenses.
+
+The Vulkan radix selector adapts GGML code under the [MIT license](LICENSE.ggml).
+
+Citation metadata is provided in [`CITATION.cff`](CITATION.cff).

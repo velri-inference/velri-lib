@@ -237,7 +237,7 @@ void bitonic_merge_top_desc(uint p_len, uint tid) {
 }
 
 /* Radix selection adapted from GGML's topk_radix_select.comp (llama.cpp
- * c3df4b7e2, MIT, Copyright (c) 2023-2026 The ggml authors; see LICENSE).
+ * c3df4b7e2, MIT, Copyright (c) 2023-2026 The ggml authors; see LICENSE.ggml).
  * Scatter stores scores in column order. Append the inverted column to break
  * ties before compaction, so atomic append order cannot change the winners. */
 uint64_t ranked_key(uint score, uint col, uint index_bits) {

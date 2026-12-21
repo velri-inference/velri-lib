@@ -278,7 +278,7 @@ include(CMakePackageConfigHelpers)
 install(TARGETS velri EXPORT VelriLibTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/VelriLib)
+install(FILES LICENSE LICENSE.ggml DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/VelriLib)
 install(EXPORT VelriLibTargets NAMESPACE VelriLib::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VelriLib)
 configure_package_config_file(cmake/VelriLibConfig.cmake.in
